@@ -1,0 +1,275 @@
+import {
+  type DeploymentStatus,
+  type DeployStrategy,
+  type ServiceSpec,
+  sameSpec,
+  type Variables,
+} from '@space-station/shared'
+import { ZodError } from 'zod'
+import type { App } from '#/app.ts'
+import { loadSpec, loadVars, storeSpec, storeVars } from './specs.ts'
+
+// ── Projects ──────────────────────────────────────────────────────────────────
+
+export interface ProjectRow {
+  id: string
+  slug: string
+  name: string
+  description: string
+  shared_vars: string
+  shared_vars_draft: string | null
+  created_at: number
+  updated_at: number
+}
+
+export interface Project {
+  id: string
+  slug: string
+  name: string
+  description: string
+  shared: Variables
+  sharedDraft: Variables | null
+  createdAt: number
+  updatedAt: number
+}
+
+export function toProject(app: App, r: ProjectRow): Project {
+  return {
+    id: r.id,
+    slug: r.slug,
+    name: r.name,
+    description: r.description,
+    shared: loadVars(app.box, r.shared_vars) ?? {},
+    sharedDraft: loadVars(app.box, r.shared_vars_draft),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }
+}
+
+export function getProject(app: App, id: string): Project | null {
+  const r = app.db.get<ProjectRow>('SELECT * FROM projects WHERE id = :id', { id })
+  return r ? toProject(app, r) : null
+}
+
+export function getProjectBySlug(app: App, slug: string): Project | null {
+  const r = app.db.get<ProjectRow>('SELECT * FROM projects WHERE slug = :slug', { slug })
+  return r ? toProject(app, r) : null
+}
+
+export function saveSharedDraft(app: App, projectId: string, draft: Variables | null): void {
+  app.db.run('UPDATE projects SET shared_vars_draft = :d, updated_at = :t WHERE id = :id', {
+    d: draft ? storeVars(app.box, draft) : null,
+    t: Date.now(),
+    id: projectId,
+  })
+}
+
+// ── Services ──────────────────────────────────────────────────────────────────
+
+export interface ServiceRow {
+  id: string
+  project_id: string
+  slug: string
+  name: string
+  icon: string
+  desired_state: 'running' | 'stopped'
+  spec: string | null
+  draft: string | null
+  pending_delete: number
+  active_deployment_id: string | null
+  next_seq: number
+  position: number
+  created_at: number
+  updated_at: number
+}
+
+export interface Service {
+  id: string
+  projectId: string
+  slug: string
+  name: string
+  icon: string
+  desiredState: 'running' | 'stopped'
+  /** Last applied spec; null until the service is first applied. */
+  spec: ServiceSpec | null
+  /** Staged changes; null when there are none. */
+  draft: ServiceSpec | null
+  /**
+   * Set when the stored staged changes cannot be read. draft is then null, so nothing else breaks on them;
+   * discarding the service's changes, or staging a new edit, replaces them.
+   */
+  draftError?: string
+  /** 0 = no, 1 = delete (keep volumes), 2 = delete with its volumes. */
+  pendingDelete: 0 | 1 | 2
+  activeDeploymentId: string | null
+  nextSeq: number
+  position: number
+  createdAt: number
+  updatedAt: number
+}
+
+/** Rows already logged as unreadable (by id, part and version), so a broken row is logged once, not on every read. */
+const reported = new Set<string>()
+
+function unreadable(app: App, r: ServiceRow, part: 'settings' | 'staged settings', err: unknown): string {
+  const message =
+    err instanceof ZodError
+      ? err.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
+      : err instanceof Error
+        ? err.message
+        : String(err)
+  const id = `${r.id}:${part}:${r.updated_at}`
+  if (!reported.has(id)) {
+    reported.add(id)
+    app.log.error({ serviceId: r.id, error: message }, `the ${part} of service ${r.slug} cannot be read`)
+  }
+  return message
+}
+
+export function toService(app: App, r: ServiceRow): Service {
+  let draft: ServiceSpec | null = null
+  let draftError: string | undefined
+  try {
+    draft = loadSpec(app.box, r.draft)
+  } catch (err) {
+    draftError = unreadable(app, r, 'staged settings', err)
+  }
+  const spec = loadSpec(app.box, r.spec)
+  return {
+    id: r.id,
+    projectId: r.project_id,
+    slug: r.slug,
+    name: r.name,
+    icon: r.icon,
+    desiredState: r.desired_state,
+    spec,
+    // A stored draft that changes nothing (saved while reordering still counted) is no staged change. The row keeps
+    // it until the next edit or a discard replaces it; a rollback clears it.
+    draft: spec && draft && sameSpec(spec, draft) ? null : draft,
+    ...(draftError === undefined ? {} : { draftError }),
+    pendingDelete: (r.pending_delete as 0 | 1 | 2) ?? 0,
+    activeDeploymentId: r.active_deployment_id,
+    nextSeq: r.next_seq,
+    position: r.position,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }
+}
+
+export function getService(app: App, id: string): Service | null {
+  const r = app.db.get<ServiceRow>('SELECT * FROM services WHERE id = :id', { id })
+  return r ? toService(app, r) : null
+}
+
+export interface ListOptions {
+  /**
+   * Throw on a service whose applied settings cannot be read instead of leaving it out: for checks that must see
+   * every service before something is removed (whether a volume or network is still used).
+   */
+  strict?: boolean
+}
+
+/** A service whose applied settings cannot be read is logged and left out, so it cannot break every list. */
+function toServices(app: App, rows: ServiceRow[], opts: ListOptions): Service[] {
+  const out: Service[] = []
+  for (const r of rows) {
+    try {
+      out.push(toService(app, r))
+    } catch (err) {
+      const message = unreadable(app, r, 'settings', err)
+      if (opts.strict)
+        throw new Error(
+          `The settings of service ${r.slug} cannot be read, so Space station cannot tell what it uses: ${message}`,
+        )
+    }
+  }
+  return out
+}
+
+export function listServices(app: App, projectId: string, opts: ListOptions = {}): Service[] {
+  return toServices(
+    app,
+    app.db.all<ServiceRow>('SELECT * FROM services WHERE project_id = :p ORDER BY position, created_at', {
+      p: projectId,
+    }),
+    opts,
+  )
+}
+
+export function listAllServices(app: App, opts: ListOptions = {}): Service[] {
+  return toServices(app, app.db.all<ServiceRow>('SELECT * FROM services ORDER BY created_at'), opts)
+}
+
+/** The spec the user is looking at: staged if there are staged changes, else the applied one. */
+export function effectiveSpec(s: Service): ServiceSpec {
+  const spec = s.draft ?? s.spec
+  if (!spec) throw new Error(`Service ${s.slug} has no spec`)
+  return spec
+}
+
+export function saveDraft(app: App, serviceId: string, draft: ServiceSpec | null): void {
+  app.db.run('UPDATE services SET draft = :d, updated_at = :t WHERE id = :id', {
+    d: draft ? storeSpec(app.box, draft) : null,
+    t: Date.now(),
+    id: serviceId,
+  })
+}
+
+export function saveSpec(app: App, serviceId: string, spec: ServiceSpec): void {
+  app.db.run('UPDATE services SET spec = :s, draft = NULL, updated_at = :t WHERE id = :id', {
+    s: storeSpec(app.box, spec),
+    t: Date.now(),
+    id: serviceId,
+  })
+}
+
+// ── Deployments ───────────────────────────────────────────────────────────────
+
+export type DeployTrigger = 'apply' | 'redeploy' | 'rollback' | 'restart' | 'commit'
+
+export interface DeploymentRow {
+  id: string
+  service_id: string
+  seq: number
+  status: DeploymentStatus
+  trigger: DeployTrigger
+  strategy: DeployStrategy | null
+  spec: string
+  env: string | null
+  image_ref: string | null
+  image_id: string | null
+  repo_digest: string | null
+  git_sha: string | null
+  git_message: string | null
+  git_author: string | null
+  container_id: string | null
+  container_name: string | null
+  rollback_of: string | null
+  error: string | null
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
+}
+
+export function getDeployment(app: App, id: string): DeploymentRow | null {
+  return app.db.get<DeploymentRow>('SELECT * FROM deployments WHERE id = :id', { id }) ?? null
+}
+
+export function deploymentSpec(app: App, d: DeploymentRow): ServiceSpec {
+  const spec = loadSpec(app.box, d.spec)
+  if (!spec) throw new Error('Deployment has no spec')
+  return spec
+}
+
+export function deploymentEnv(app: App, d: DeploymentRow): Record<string, string> {
+  return d.env ? (JSON.parse(app.box.open(d.env)) as Record<string, string>) : {}
+}
+
+export function updateDeployment(app: App, id: string, fields: Partial<Omit<DeploymentRow, 'id'>>): void {
+  const keys = Object.keys(fields)
+  if (keys.length === 0) return
+  app.db.run(`UPDATE deployments SET ${keys.map((k) => `${k} = :${k}`).join(', ')} WHERE id = :id`, {
+    ...(fields as Record<string, string | number | null>),
+    id,
+  })
+}

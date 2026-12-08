@@ -1,0 +1,397 @@
+import { type Browser, expect, type Page, test } from '@playwright/test'
+import { AUTH_FILE, BASE_URL, RUN } from './fixtures.ts'
+import { call, openProject, openReview, serviceCard, serviceSheet } from './helpers.ts'
+
+// The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, and how
+// the page keeps its place around its sheets and dialogs: history, scroll position, focus, a project switch. Two
+// projects of its own, with staged services that are never deployed: nothing of it reaches Docker.
+
+test.describe.configure({ mode: 'serial' })
+
+const ONE = { name: `E2E ${RUN} shell`, slug: `e2e-${RUN}-shell` }
+const TWO = { name: `E2E ${RUN} shell two`, slug: `e2e-${RUN}-shell-two` }
+/** Never bound: the services are only staged. */
+const HOST_PORT = 39187
+const SECRET = `e2e-${RUN}-never-shown`
+
+const made: { projects: string[]; services: string[] } = { projects: [], services: [] }
+
+/** A page of its own, signed in like the tests' pages, to set up and clean up through the API. */
+async function withPage(browser: Browser, run: (page: Page) => Promise<void>) {
+  const context = await browser.newContext({ baseURL: BASE_URL, storageState: AUTH_FILE })
+  try {
+    const page = await context.newPage()
+    await page.goto('/projects')
+    await run(page)
+  } finally {
+    await context.close()
+  }
+}
+
+test.beforeAll(async ({ browser }) => {
+  await withPage(browser, async (page) => {
+    for (const p of [ONE, TWO])
+      made.projects.push((await call<{ id: string }>(page, 'projects.create', p)).id)
+    const [one] = made.projects
+    const db = await call<{ id: string }>(page, 'services.create', {
+      projectId: one,
+      name: 'db',
+      source: { type: 'image', image: 'postgres:18-alpine' },
+      ports: [
+        { containerPort: 5432, protocol: 'tcp' },
+        { containerPort: 9187, protocol: 'tcp', host: { hostPort: HOST_PORT, hostIp: '127.0.0.1' } },
+      ],
+      mounts: [
+        { type: 'volume', volume: 'pgdata', target: '/var/lib/postgresql' },
+        { type: 'bind', source: '/srv/initdb', target: '/docker-entrypoint-initdb.d', readOnly: true },
+      ],
+      variables: [
+        { key: 'POSTGRES_USER', value: 'shop' },
+        { key: 'POSTGRES_PASSWORD', value: SECRET, secret: true },
+      ],
+    })
+    made.services.push(db.id)
+    await call(page, 'services.update', {
+      id: db.id,
+      change: {
+        section: 'resources',
+        value: {
+          cpus: null,
+          memoryMb: 512,
+          memoryReservationMb: null,
+          allowSwap: false,
+          pidsLimit: null,
+          nofile: null,
+          shmSizeMb: null,
+        },
+      },
+    })
+    const cache = await call<{ id: string }>(page, 'services.create', {
+      projectId: one,
+      name: 'cache',
+      source: { type: 'image', image: 'redis:8-alpine' },
+    })
+    made.services.push(cache.id)
+  })
+})
+
+test.afterAll(async ({ browser }) => {
+  await withPage(browser, async (page) => {
+    for (const id of made.services) await call(page, 'services.discard', { id })
+    for (const id of made.projects) await call(page, 'projects.delete', { id })
+  })
+})
+
+test('the project switcher lists every project with its staged mark and switches by keyboard', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  const trigger = page.getByRole('button', { name: `${ONE.name}, switch project`, exact: true })
+  await trigger.focus()
+  await page.keyboard.press('Enter')
+  const menu = page.getByRole('menu')
+  await expect(menu).toBeVisible()
+  // the open project is the checked one; only it has staged changes
+  await expect(
+    menu.getByRole('menuitemradio', { name: `${ONE.name} (staged changes)`, exact: true }),
+  ).toHaveAttribute('aria-checked', 'true')
+  const two = menu.getByRole('menuitemradio', { name: TWO.name, exact: true })
+  await expect(two).toHaveAttribute('aria-checked', 'false')
+
+  // the arrow keys move through the menu, Enter chooses
+  for (let i = 0; i < 30 && !(await two.evaluate((el) => el.matches(':focus'))); i++)
+    await page.keyboard.press('ArrowDown')
+  await expect(two).toBeFocused()
+  await page.keyboard.press('Enter')
+
+  await expect(menu).toBeHidden()
+  await expect(page).toHaveURL(new RegExp(`/projects/${TWO.slug}$`))
+  await expect(page.getByRole('heading', { level: 1, name: TWO.name })).toBeVisible()
+  await expect(page.getByRole('button', { name: `${TWO.name}, switch project`, exact: true })).toBeFocused()
+  // nothing staged there: no pill
+  await expect(page.getByRole('button', { name: /^Review \d+ staged changes?/ })).toHaveCount(0)
+})
+
+test('the pill counts what the bottom bar counts and opens the review, which starts on the dialog', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  // two new services: one change each, however much they list
+  const pill = page.getByRole('button', { name: 'Review 2 staged changes', exact: true })
+  await expect(pill).toHaveText('2 staged')
+  await expect(page.getByText('2 staged changes', { exact: true })).toBeVisible()
+
+  const review = await openReview(pill)
+  await expect(page).toHaveURL(/[?&]review=true/)
+  await expect(review.getByRole('button', { name: 'Deploy 2 changes', exact: true })).toBeEnabled()
+  // the dialog itself has the focus, not the first item's Discard: Enter does nothing, Cmd+Enter would deploy
+  await expect(review).toBeFocused()
+  const calls: string[] = []
+  page.on('request', (r) => {
+    if (r.url().includes('/api/trpc/') && r.method() === 'POST') calls.push(new URL(r.url()).pathname)
+  })
+  await page.keyboard.press('Enter')
+  // a click would have sent its request at once
+  await page.waitForTimeout(500)
+  expect(calls).toEqual([])
+  await expect(review).toBeVisible()
+  await expect(review.getByRole('button', { name: 'Discard' })).toHaveCount(2)
+
+  // what the new database is created with
+  const row = (label: string) =>
+    review.getByRole('listitem').filter({ has: page.getByText(label, { exact: true }) })
+  await expect(row('Source').filter({ hasText: 'postgres:18-alpine' })).toBeVisible()
+  await expect(row('Port 5432/tcp')).toContainText('private')
+  await expect(row('Port 9187/tcp')).toContainText(`host 127.0.0.1:${HOST_PORT}`)
+  await expect(row('Mount /var/lib/postgresql')).toContainText('volume pgdata → /var/lib/postgresql')
+  await expect(row('Mount /docker-entrypoint-initdb.d')).toContainText(
+    '/srv/initdb → /docker-entrypoint-initdb.d (read-only)',
+  )
+  await expect(row('Variables')).toContainText('2 (1 secret)')
+  await expect(row('Memory limit')).toContainText('512 MB')
+  await expect(review).not.toContainText(SECRET)
+  // a new service has no old container: no strategy, and no live/restart tag on its settings
+  await expect(review.getByText('Recreate', { exact: true })).toHaveCount(0)
+  await expect(review.getByText('restart', { exact: true })).toHaveCount(0)
+
+  await page.keyboard.press('Escape')
+  await expect(review).toBeHidden()
+  await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}$`))
+  // the dialog has no trigger of its own: the focus goes back to the pill that opened it
+  await expect(pill).toBeFocused()
+})
+
+const PALETTE_SEARCH = 'Search projects, services, pages and actions'
+
+/** Stages a busybox service in one of the spec's projects, as another tab would; returns its id. */
+async function stageService(page: Page, projectId: string | undefined, name: string): Promise<string> {
+  const source = { type: 'image', image: 'busybox:1.37' }
+  return (await call<{ id: string }>(page, 'services.create', { projectId, name, source })).id
+}
+
+test('a service that goes away closes its sheet in place, so Back goes on to the pages before', async ({
+  page,
+}) => {
+  await page.goto('/projects')
+  await expect(page.getByRole('heading', { level: 1, name: 'Projects' })).toBeVisible()
+  // the sidebar's link: a navigation inside the app, with history entries of its own
+  await page.getByRole('link', { name: ONE.name, exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1, name: ONE.name })).toBeVisible()
+  const id = await stageService(page, made.projects[0], 'gone')
+  let discarded = false
+  try {
+    await serviceCard(page, 'gone').click()
+    await expect(serviceSheet(page, 'gone')).toBeVisible()
+    await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}\\?service=gone$`))
+
+    // discarded elsewhere (the review, another tab): the sheet closes and the URL forgets the service
+    await call(page, 'services.discard', { id })
+    discarded = true
+    await expect(serviceSheet(page, 'gone')).toBeHidden()
+    await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}$`))
+
+    // the entry that named it was replaced, not followed by a new one Back would keep returning from
+    await page.goBack()
+    await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}$`))
+    await page.goBack()
+    await expect(page).toHaveURL(/\/projects$/)
+    await expect(page.getByRole('heading', { level: 1, name: 'Projects' })).toBeVisible()
+  } finally {
+    if (!discarded) await call(page, 'services.discard', { id })
+  }
+})
+
+test('the palette opens the sheet of a service another tab just added to a project seen before', async ({
+  page,
+}) => {
+  await openProject(page, TWO)
+  // on to ONE inside the app: TWO's page stays cached
+  await page.getByRole('link', { name: ONE.name, exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1, name: ONE.name })).toBeVisible()
+  const id = await stageService(page, made.projects[1], 'late')
+  try {
+    // the live update has come in: TWO is marked as staged, and its cached page (without "late") as outdated
+    await page.getByRole('button', { name: `${ONE.name}, switch project`, exact: true }).click()
+    await expect(
+      page.getByRole('menuitemradio', { name: `${TWO.name} (staged changes)`, exact: true }),
+    ).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    await page.keyboard.press('ControlOrMeta+K')
+    const dialog = page.getByRole('dialog', { name: 'Command palette' })
+    await dialog.getByRole('combobox', { name: PALETTE_SEARCH }).fill('late')
+    const late = dialog.getByRole('option', { name: new RegExp(`^late ${TWO.name} Not deployed$`) })
+    await expect(late).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('Enter')
+
+    // the page waits for TWO's list rather than closing the sheet of a service the cached one doesn't have
+    await expect(serviceSheet(page, 'late')).toBeVisible()
+    await expect(page).toHaveURL(new RegExp(`/projects/${TWO.slug}\\?service=late$`))
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('opening and closing the sheets and the review keeps the page where it was scrolled to, and the focus', async ({
+  page,
+}) => {
+  // short: the page scrolls
+  await page.setViewportSize({ width: 1100, height: 300 })
+  await openProject(page, ONE)
+  // the page's scroller: the window, whose scroll position the root element carries
+  const html = page.locator('html')
+  const scrollY = () => html.evaluate((el) => el.scrollTop)
+  const card = serviceCard(page, 'cache')
+  // the keyboard, which doesn't scroll anything into view by itself
+  await card.focus()
+  // halfway down, clear of both ends
+  await html.evaluate((el) => {
+    el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) / 2)
+  })
+  const y = await scrollY()
+  expect(y).toBeGreaterThan(0)
+
+  await page.keyboard.press('Enter')
+  const sheet = serviceSheet(page, 'cache')
+  await expect(sheet).toBeVisible()
+  await expect(page).toHaveURL(/[?&]service=cache\b/)
+  expect(await scrollY()).toBe(y)
+  await sheet.getByRole('tab', { name: 'Variables' }).click()
+  await expect(page).toHaveURL(/[?&]tab=variables\b/)
+  expect(await scrollY()).toBe(y)
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}$`))
+  // the sheet has no trigger of its own: the focus goes back to the card that opened it
+  await expect(card).toBeFocused()
+  expect(await scrollY()).toBe(y)
+
+  const shared = page.getByRole('button', { name: 'Shared variables' })
+  await shared.focus()
+  await page.keyboard.press('Enter')
+  const sharedSheet = page.getByRole('dialog', { name: 'Shared variables' })
+  await expect(sharedSheet).toBeVisible()
+  expect(await scrollY()).toBe(y)
+  await page.keyboard.press('Escape')
+  await expect(sharedSheet).toBeHidden()
+  await expect(shared).toBeFocused()
+  expect(await scrollY()).toBe(y)
+
+  const review = await openReview(page.getByRole('button', { name: 'Review 2 staged changes', exact: true }))
+  expect(await scrollY()).toBe(y)
+  await page.keyboard.press('Escape')
+  await expect(review).toBeHidden()
+  expect(await scrollY()).toBe(y)
+})
+
+test('a project switch closes the New service dialog instead of staging in the other project', async ({
+  page,
+}) => {
+  // Docker Hub, answered in the browser: nothing to suggest, no tags
+  await page.route(/\/api\/trpc\/images\.search\?/, (route) =>
+    route.fulfill({ json: { result: { data: [] } } }),
+  )
+  await page.route(/\/api\/trpc\/images\.tags\?/, (route) =>
+    route.fulfill({ json: { result: { data: { tags: [] } } } }),
+  )
+  await openProject(page, TWO)
+  await page.getByRole('link', { name: ONE.name, exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1, name: ONE.name })).toBeVisible()
+  await page.getByRole('button', { name: 'New service' }).first().click()
+  const dialog = page.getByRole('dialog', { name: 'New service' })
+  const image = dialog.getByRole('combobox', { name: 'Docker image' })
+  await image.fill('busybox:1.37')
+
+  // Back (a mouse button, a swipe) gets past the modal; TWO's page comes from the cache at once
+  await page.goBack()
+  await expect(page).toHaveURL(new RegExp(`/projects/${TWO.slug}$`))
+  await expect(page.getByRole('heading', { level: 1, name: TWO.name })).toBeVisible()
+  await expect(dialog).toBeHidden()
+  // TWO's own dialog starts empty
+  await page.getByRole('button', { name: 'New service' }).first().click()
+  await expect(image).toHaveValue('')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+})
+
+test('in the tag picker, Enter takes the tag the search narrows to, and the typed text only when none matches', async ({
+  page,
+}) => {
+  const day = 86_400_000
+  const tags = ['18-alpine', '18', '17-alpine'].map((name) => ({ name, updatedAt: Date.now() - 2 * day }))
+  await page.route(/\/api\/trpc\/images\.search\?/, (route) =>
+    route.fulfill({ json: { result: { data: [] } } }),
+  )
+  await page.route(/\/api\/trpc\/images\.tags\?/, (route) =>
+    route.fulfill({ json: { result: { data: { tags } } } }),
+  )
+  await openProject(page, ONE)
+  await page.getByRole('button', { name: 'New service' }).first().click()
+  const dialog = page.getByRole('dialog', { name: 'New service' })
+  const image = dialog.getByRole('combobox', { name: 'Docker image' })
+  await image.fill('postgres')
+  const tag = dialog.getByRole('combobox', { name: 'Tag' })
+  const search = page.getByPlaceholder('Search, or type a tag')
+
+  // a partial tag that is valid by itself too: the list's match comes first, not "Use 18-al"
+  await tag.click()
+  await search.fill('18-al')
+  await expect(page.getByRole('option', { name: 'Use 18-al' })).toBeVisible()
+  await expect(page.getByRole('option', { name: /^18-alpine\b/ })).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Enter')
+  await expect(image).toHaveValue('postgres:18-alpine')
+
+  // nothing in the list matches: the typed tag
+  await tag.click()
+  await search.fill('15.10')
+  await expect(page.getByRole('option', { name: 'Use 15.10' })).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Enter')
+  await expect(image).toHaveValue('postgres:15.10')
+
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+})
+
+test('a New service form of the palette, once closed, stops asking for its project on live updates', async ({
+  page,
+}) => {
+  // Docker Hub, answered in the browser: nothing to suggest, no tags
+  await page.route(/\/api\/trpc\/images\.search\?/, (route) =>
+    route.fulfill({ json: { result: { data: [] } } }),
+  )
+  await page.route(/\/api\/trpc\/images\.tags\?/, (route) =>
+    route.fulfill({ json: { result: { data: { tags: [] } } } }),
+  )
+  await openProject(page, ONE)
+  await page.keyboard.press('ControlOrMeta+K')
+  const palette = page.getByRole('dialog', { name: 'Command palette' })
+  await palette.getByRole('combobox', { name: PALETTE_SEARCH }).fill('new serv')
+  const action = palette.getByRole('option', { name: `New service in ${ONE.name}`, exact: true })
+  await expect(action).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Enter')
+  const dialog = page.getByRole('dialog', { name: 'New service' })
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  // on to TWO inside the app: the closed form stays mounted (it animates out), and nothing shown is ONE's
+  await page.getByRole('link', { name: TWO.name, exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1, name: TWO.name })).toBeVisible()
+
+  // the projects.get requests from here on, by the project they ask for (in a batch's input, quoted)
+  const asked: string[] = []
+  page.on('request', (r) => {
+    const url = decodeURIComponent(r.url())
+    if (/\/api\/trpc\/[^?]*\bprojects\.get\b/.test(url)) asked.push(url)
+  })
+  const askedFor = (slug: string) => asked.some((url) => url.includes(`"${slug}"`))
+  const id = await stageService(page, made.projects[1], 'ping')
+  try {
+    // the live update refetched what is shown: TWO's page
+    await expect(serviceCard(page, 'ping')).toBeVisible()
+    expect(askedFor(TWO.slug)).toBe(true)
+    // and not ONE, which only the closed form had asked for
+    expect(askedFor(ONE.slug)).toBe(false)
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})

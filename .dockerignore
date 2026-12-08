@@ -1,0 +1,13 @@
+# Keeps Space station's image build context small and free of local state.
+.git
+.claude
+**/node_modules
+**/dist
+data
+apps/server/data
+**/.env
+*.log
+coverage
+test-results
+playwright-report
+**/.DS_Store

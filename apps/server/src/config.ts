@@ -1,0 +1,65 @@
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { DOCKER_PREFIX } from '#/core/naming.ts'
+
+export interface Config {
+  production: boolean
+  /** SQLite DB, master key (unless moved), deployment logs, backups. */
+  dataDir: string
+  masterKeyFile: string
+  host: string
+  port: number
+  /** Built web app to serve, or null in development (Vite serves it). */
+  webDist: string | null
+  /** Extra Host header values to accept besides IP literals, localhost and configured panel hostnames. */
+  allowedHosts: string[]
+  logLevel: string
+  /** Docker endpoint override, e.g. unix:///var/run/docker.sock. Defaults to DOCKER_HOST or the docker CLI context. */
+  dockerHost: string | undefined
+  /** Name of the managed Caddy container. */
+  caddyContainer: string
+  /** Host ports Caddy publishes (80/443 on a server; higher ports when 80/443 are taken, e.g. in development). */
+  caddyHttpPort: number
+  caddyHttpsPort: number
+  /** ACME directory for DNS-01 certificates; null = Let's Encrypt production. Set the staging URL to try things out. */
+  acmeCa: string | null
+}
+
+function portFrom(name: string, value: string | undefined, fallback: number, allowZero = false): number {
+  const port = Number(value ?? fallback)
+  if (!Number.isInteger(port) || port < (allowZero ? 0 : 1) || port > 65535)
+    throw new Error(`${name} must be a port number, got ${value}`)
+  return port
+}
+
+const here = (rel: string) => fileURLToPath(new URL(rel, import.meta.url))
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const production = env.NODE_ENV === 'production'
+  const dataDir = env.SPACE_STATION_DATA_DIR ?? (production ? '/data' : here('../data'))
+  const webDistDefault = here('../../web/dist')
+  const webDist =
+    env.SPACE_STATION_WEB_DIST ?? (existsSync(webDistDefault) && production ? webDistDefault : null)
+  const port = portFrom('SPACE_STATION_PORT', env.SPACE_STATION_PORT, 3000, true)
+  const acmeCa = env.SPACE_STATION_ACME_CA?.trim() || null
+  if (acmeCa && !/^https:\/\/[^\s]+$/.test(acmeCa))
+    throw new Error('SPACE_STATION_ACME_CA must be an https:// URL')
+  return {
+    production,
+    dataDir,
+    masterKeyFile: env.SPACE_STATION_MASTER_KEY_FILE ?? `${dataDir}/master.key`,
+    host: env.SPACE_STATION_HOST ?? (production ? '0.0.0.0' : '127.0.0.1'),
+    port,
+    webDist,
+    allowedHosts: (env.SPACE_STATION_ALLOWED_HOSTS ?? '')
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean),
+    logLevel: env.SPACE_STATION_LOG_LEVEL ?? (production ? 'info' : 'debug'),
+    dockerHost: env.SPACE_STATION_DOCKER_HOST ?? env.DOCKER_HOST,
+    caddyContainer: env.SPACE_STATION_CADDY_CONTAINER ?? `${DOCKER_PREFIX}-caddy`,
+    caddyHttpPort: portFrom('SPACE_STATION_CADDY_HTTP_PORT', env.SPACE_STATION_CADDY_HTTP_PORT, 80),
+    caddyHttpsPort: portFrom('SPACE_STATION_CADDY_HTTPS_PORT', env.SPACE_STATION_CADDY_HTTPS_PORT, 443),
+    acmeCa,
+  }
+}

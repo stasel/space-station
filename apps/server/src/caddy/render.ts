@@ -1,0 +1,227 @@
+/**
+ * Renders the managed Caddy's JSON config from the Domains data and every proxied port. It is a pure function (unit
+ * tested); the manager uploads the result into the Caddy container, validates it there and reloads.
+ *
+ * Choices worth knowing:
+ * - Automatic HTTPS is off. Each TLS domain gets one wildcard certificate (plus the bare domain when a route uses
+ *   it) through `tls.certificates.automate`, so service hostnames never show up in public certificate logs and new
+ *   subdomains work without waiting for a certificate. The HTTP→HTTPS redirect is an explicit route.
+ * - DNS-01 checks propagation through public resolvers: the LAN's split DNS answers for the domain itself and
+ *   would never show the TXT record.
+ * - Error pages never echo the request (no Host header in the body), so they can't be used to inject markup.
+ */
+
+import { storageName } from './certs.ts'
+
+export type CertMode = 'dns01' | 'internal' | 'http'
+
+export interface RenderDomain {
+  id: string
+  name: string
+  certMode: CertMode
+  /** dns01 only: the `provider` object of Caddy's DNS challenge (holds the API token); null when the key is gone. */
+  dnsProvider: Record<string, unknown> | null
+}
+
+export interface RenderRoute {
+  hostname: string
+  domainId: string
+  /** host:port Caddy connects to, e.g. shop-web-4:3000. */
+  upstream: string
+}
+
+export interface RenderInput {
+  domains: RenderDomain[]
+  routes: RenderRoute[]
+  acmeEmail: string
+  /** ACME directory; null = Let's Encrypt production. */
+  acmeCa: string | null
+  /** The host port browsers use for HTTPS (redirects add it when it isn't 443). */
+  publicHttpsPort: number
+  resolvers?: string[]
+}
+
+export interface RenderResult {
+  config: Record<string, unknown>
+  /** Names Caddy keeps certificates for, e.g. *.example.com. */
+  certificateNames: string[]
+  warnings: string[]
+}
+
+/** Public resolvers for the DNS-01 propagation check. */
+export const PUBLIC_RESOLVERS = ['1.1.1.1:53', '8.8.8.8:53', '9.9.9.9:53']
+
+const ERROR_PAGE = [
+  '<!doctype html><html lang="en"><head><meta charset="utf-8">',
+  '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  '<title>{http.error.status_code} {http.error.status_text}</title></head>',
+  '<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0f0e14;color:#d9d6e3;',
+  'font:15px/1.5 system-ui,sans-serif">',
+  '<main style="max-width:28rem;padding:2rem;text-align:center">',
+  '<p style="margin:0;font-size:3rem;font-weight:600;color:#a78bfa">{http.error.status_code}</p>',
+  '<p style="margin:.25rem 0 1rem;font-weight:600">{http.error.status_text}</p>',
+  '<p style="margin:0;color:#8f8a9e">Nothing is answering at this address right now. If you run this service, ',
+  'check that it is deployed and running in Space station.</p>',
+  '</main></body></html>',
+].join('')
+
+const errorRoutes = () => [
+  {
+    handle: [
+      {
+        handler: 'static_response',
+        status_code: '{http.error.status_code}',
+        headers: { 'Content-Type': ['text/html; charset=utf-8'], 'Cache-Control': ['no-store'] },
+        body: ERROR_PAGE,
+      },
+    ],
+  },
+]
+
+const notFoundRoute = () => ({
+  handle: [{ handler: 'error', status_code: 404, error: 'No service at this address' }],
+})
+
+function proxyRoutes(routes: RenderRoute[]): Record<string, unknown>[] {
+  const byUpstream = new Map<string, Set<string>>()
+  for (const r of routes)
+    byUpstream.set(r.upstream, (byUpstream.get(r.upstream) ?? new Set()).add(r.hostname))
+  return [...byUpstream]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([upstream, hosts]) => ({
+      match: [{ host: [...hosts].sort() }],
+      handle: [
+        {
+          handler: 'reverse_proxy',
+          upstreams: [{ dial: upstream }],
+          // a config reload (every deploy) would otherwise cut every open WebSocket at once
+          stream_close_delay: '5m',
+        },
+      ],
+      terminal: true,
+    }))
+}
+
+/**
+ * certmagic's storage folder for a CA (ACMEIssuer.IssuerKey, made safe): the host and port as written, plus the path
+ * with slashes turned into dashes. Not `new URL()`, which drops a written :443 that Go's url.Parse keeps.
+ */
+export function acmeIssuerKey(ca: string | null): string {
+  const url = ca ?? 'https://acme-v02.api.letsencrypt.org/directory'
+  const m = /^[a-z][a-z\d+.-]*:\/\/(?:[^/?#]*@)?([^/?#]*)([^?#]*)/i.exec(url)
+  let key = url
+  if (m) {
+    try {
+      const path = decodeURIComponent(m[2] ?? '')
+        .replace(/[/\\]/g, '-')
+        .replace(/^-+|-+$/g, '')
+      key = path ? `${m[1]}-${path}` : (m[1] ?? '')
+    } catch {
+      // a bad escape: url.Parse fails too, and certmagic keys by the whole URL
+    }
+  }
+  return storageName(key)
+}
+
+export function renderCaddyConfig(input: RenderInput): RenderResult {
+  const warnings: string[] = []
+  const domains = [...input.domains].sort((a, b) => a.name.localeCompare(b.name))
+  const byId = new Map(domains.map((d) => [d.id, d]))
+
+  // one route per hostname: the first wins (the panel's own route is passed first)
+  const seen = new Map<string, string>()
+  const routes: RenderRoute[] = []
+  for (const r of input.routes) {
+    if (!byId.has(r.domainId)) continue
+    const host = r.hostname.toLowerCase()
+    const taken = seen.get(host)
+    if (taken) {
+      if (taken !== r.upstream) warnings.push(`${host} is routed twice; ${r.upstream} was left out`)
+      continue
+    }
+    seen.set(host, r.upstream)
+    routes.push({ ...r, hostname: host })
+  }
+
+  const isTls = (d: RenderDomain) => d.certMode !== 'http'
+  const tlsRoutes = routes.filter((r) => isTls(byId.get(r.domainId) as RenderDomain))
+  const httpRoutes = routes.filter((r) => !isTls(byId.get(r.domainId) as RenderDomain))
+  const tlsDomains = domains.filter(isTls)
+  const httpDomains = domains.filter((d) => !isTls(d))
+
+  const certificateNames: string[] = []
+  const policies: Record<string, unknown>[] = []
+  for (const d of tlsDomains) {
+    if (d.certMode === 'dns01' && !d.dnsProvider) {
+      warnings.push(`${d.name} has no DNS API key, so it gets no certificate`)
+      continue
+    }
+    const names = [`*.${d.name}`]
+    // its own routes only: a route of example.com named app.example.com is not the domain app.example.com's
+    if (tlsRoutes.some((r) => r.domainId === d.id && r.hostname === d.name)) names.push(d.name)
+    certificateNames.push(...names)
+    const issuer =
+      d.certMode === 'internal'
+        ? { module: 'internal' }
+        : {
+            module: 'acme',
+            ...(input.acmeCa ? { ca: input.acmeCa } : {}),
+            ...(input.acmeEmail ? { email: input.acmeEmail } : {}),
+            challenges: { dns: { provider: d.dnsProvider, resolvers: input.resolvers ?? PUBLIC_RESOLVERS } },
+          }
+    policies.push({ subjects: names, issuers: [issuer] })
+  }
+
+  const servers: Record<string, unknown> = {}
+  if (tlsDomains.length) {
+    servers.https = {
+      listen: [':443'],
+      routes: [...proxyRoutes(tlsRoutes), notFoundRoute()],
+      errors: { routes: errorRoutes() },
+      tls_connection_policies: [{}],
+      automatic_https: { disable: true },
+    }
+  }
+  if (tlsDomains.length || httpDomains.length) {
+    const port = input.publicHttpsPort === 443 ? '' : `:${input.publicHttpsPort}`
+    const redirect = tlsDomains.length
+      ? [
+          {
+            match: [{ host: tlsDomains.flatMap((d) => [d.name, `*.${d.name}`]) }],
+            handle: [
+              {
+                handler: 'static_response',
+                status_code: 308,
+                headers: { Location: [`https://{http.request.host}${port}{http.request.uri}`] },
+              },
+            ],
+            terminal: true,
+          },
+        ]
+      : []
+    servers.http = {
+      listen: [':80'],
+      routes: [...proxyRoutes(httpRoutes), ...redirect, notFoundRoute()],
+      errors: { routes: errorRoutes() },
+      automatic_https: { disable: true },
+    }
+  }
+
+  const apps: Record<string, unknown> = {
+    http: { grace_period: '10s', servers },
+    // the internal CA's root would otherwise be "installed" into the container's own trust store on every start
+    pki: { certificate_authorities: { local: { install_trust: false } } },
+  }
+  if (certificateNames.length)
+    apps.tls = { certificates: { automate: certificateNames }, automation: { policies } }
+
+  return {
+    config: {
+      admin: { listen: 'localhost:2019' },
+      logging: { logs: { default: { level: 'INFO', encoder: { format: 'json' } } } },
+      apps,
+    },
+    certificateNames,
+    warnings,
+  }
+}

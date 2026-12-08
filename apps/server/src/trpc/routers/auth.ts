@@ -1,0 +1,158 @@
+import { setTimeout as delay } from 'node:timers/promises'
+import { z } from 'zod'
+import { RateLimiter } from '#/auth/guards.ts'
+import { dummyPasswordHash, hashPassword, verifyPassword } from '#/auth/password.ts'
+import { createSession, deleteOtherSessions, deleteSession, listSessions } from '#/auth/sessions.ts'
+import { closeEndedSessionSockets } from '#/auth/socket-registry.ts'
+import { audit } from '#/db/audit.ts'
+import { now } from '#/db/sqlite.ts'
+import { newId } from '#/ids.ts'
+import { clearSessionCookies, setSessionCookie } from '../context.ts'
+import { type Context, fail, protectedProcedure, publicProcedure, router } from '../init.ts'
+
+const usernameSchema = z
+  .string()
+  .trim()
+  .min(2)
+  .max(64)
+  .regex(/^[A-Za-z0-9._@-]+$/, 'Letters, digits and . _ @ -')
+const passwordSchema = z.string().min(10, 'Use at least 10 characters').max(512)
+
+// The hard limits are per address and per account and address, so no client can lock out another: failures
+// from elsewhere never refuse the admin's own sign-in. Across addresses, an account under attack only gets slower.
+const attemptsByIp = new RateLimiter(10, 60_000)
+const attemptsByAccountIp = new RateLimiter(20, 15 * 60_000)
+const attemptsByAccount = new RateLimiter(20, 15 * 60_000)
+const ACCOUNT_BACKOFF_MS = 2_000
+/** Guesses at the current password, to change it: per session, as only a signed-in admin gets that far. */
+const attemptsBySession = new RateLimiter(10, 15 * 60_000)
+
+function refuseIf(wait: number): void {
+  if (wait > 0) fail(`Too many attempts. Try again in ${wait}s`, 'TOO_MANY_REQUESTS')
+}
+
+/** The address first: an attempt it refuses never reaches the account's limits, so it can't use them up. */
+async function limitLogin(ctx: Context, account: string): Promise<void> {
+  refuseIf(attemptsByIp.hit(ctx.ip))
+  // an address never contains a space, so the key is unambiguous
+  refuseIf(attemptsByAccountIp.hit(`${ctx.ip} ${account}`))
+  if (attemptsByAccount.hit(account) > 0) await delay(ACCOUNT_BACKOFF_MS)
+}
+
+function userCount(ctx: Context): number {
+  return ctx.app.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM users')?.n ?? 0
+}
+
+export const authRouter = router({
+  state: publicProcedure.query(({ ctx }) => ({
+    needsSetup: userCount(ctx) === 0,
+    user: ctx.user ? { username: ctx.user.username } : null,
+  })),
+
+  setup: publicProcedure
+    .input(z.object({ token: z.string().max(200), username: usernameSchema, password: passwordSchema }))
+    .mutation(async ({ ctx, input }) => {
+      refuseIf(attemptsByIp.hit(ctx.ip))
+      if (userCount(ctx) > 0) fail('The admin account already exists', 'FORBIDDEN')
+      if (!ctx.app.setupToken.verify(input.token))
+        fail("Wrong setup token. Copy it from Space station's log", 'FORBIDDEN')
+      const hash = await hashPassword(input.password)
+      const id = newId()
+      const t = now()
+      ctx.app.db.tx(() => {
+        if (userCount(ctx) > 0) fail('The admin account already exists', 'FORBIDDEN')
+        ctx.app.db.run(
+          'INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES (:id, :u, :h, :t, :t)',
+          {
+            id,
+            u: input.username,
+            h: hash,
+            t,
+          },
+        )
+      })
+      ctx.app.setupToken.consume()
+      const token = createSession(ctx.app.db, id, ctx.ip, ctx.userAgent)
+      if (ctx.reply) setSessionCookie(ctx.reply, token, ctx.secure)
+      audit(ctx.app.db, { actor: input.username, action: 'auth.setup', ip: ctx.ip })
+      return { username: input.username }
+    }),
+
+  login: publicProcedure
+    // trimmed here, so the per-account limit and the lookup (COLLATE NOCASE) see the same name
+    .input(z.object({ username: z.string().trim().max(64), password: z.string().max(512) }))
+    .mutation(async ({ ctx, input }) => {
+      const account = input.username.toLowerCase()
+      await limitLogin(ctx, account)
+      const user = ctx.app.db.get<{ id: string; username: string; password_hash: string }>(
+        'SELECT id, username, password_hash FROM users WHERE username = :u',
+        { u: input.username },
+      )
+      const ok = await verifyPassword(input.password, user?.password_hash ?? (await dummyPasswordHash()))
+      if (!user || !ok) {
+        audit(ctx.app.db, { actor: input.username.slice(0, 64), action: 'auth.login_failed', ip: ctx.ip })
+        fail('Wrong username or password', 'UNAUTHORIZED')
+      }
+      attemptsByIp.reset(ctx.ip)
+      attemptsByAccountIp.reset(`${ctx.ip} ${account}`)
+      const token = createSession(ctx.app.db, user.id, ctx.ip, ctx.userAgent)
+      if (ctx.reply) setSessionCookie(ctx.reply, token, ctx.secure)
+      audit(ctx.app.db, { actor: user.username, action: 'auth.login', ip: ctx.ip })
+      return { username: user.username }
+    }),
+
+  logout: protectedProcedure.mutation(({ ctx }) => {
+    if (ctx.token) deleteSession(ctx.app.db, ctx.token)
+    closeEndedSessionSockets(ctx.app)
+    if (ctx.reply) clearSessionCookies(ctx.reply, ctx.secure)
+    return { ok: true }
+  }),
+
+  changePassword: protectedProcedure
+    .input(z.object({ current: z.string().max(512), next: passwordSchema }))
+    .mutation(async ({ ctx, input }) => {
+      refuseIf(attemptsBySession.hit(ctx.user.tokenHash))
+      const row = ctx.app.db.get<{ password_hash: string }>(
+        'SELECT password_hash FROM users WHERE id = :id',
+        { id: ctx.user.userId },
+      )
+      if (!row || !(await verifyPassword(input.current, row.password_hash)))
+        fail('The current password is wrong', 'FORBIDDEN')
+      ctx.app.db.run('UPDATE users SET password_hash = :h, updated_at = :t WHERE id = :id', {
+        h: await hashPassword(input.next),
+        t: now(),
+        id: ctx.user.userId,
+      })
+      const revoked = deleteOtherSessions(ctx.app.db, ctx.user.userId, ctx.user.tokenHash)
+      closeEndedSessionSockets(ctx.app)
+      audit(ctx.app.db, {
+        actor: ctx.user.username,
+        action: 'auth.password_changed',
+        detail: `${revoked} other sessions signed out`,
+        ip: ctx.ip,
+      })
+      return { revoked }
+    }),
+
+  sessions: protectedProcedure.query(({ ctx }) =>
+    listSessions(ctx.app.db, ctx.user.userId).map((s) => ({
+      current: s.token_hash === ctx.user.tokenHash,
+      createdAt: s.created_at,
+      lastSeenAt: s.last_seen_at,
+      ip: s.ip,
+      userAgent: s.user_agent,
+    })),
+  ),
+
+  revokeOtherSessions: protectedProcedure.mutation(({ ctx }) => {
+    const revoked = deleteOtherSessions(ctx.app.db, ctx.user.userId, ctx.user.tokenHash)
+    closeEndedSessionSockets(ctx.app)
+    audit(ctx.app.db, {
+      actor: ctx.user.username,
+      action: 'auth.sessions_revoked',
+      detail: String(revoked),
+      ip: ctx.ip,
+    })
+    return { revoked }
+  }),
+})

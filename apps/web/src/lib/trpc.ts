@@ -1,0 +1,120 @@
+import type { AppRouter } from '@server/trpc/router.ts'
+import { MutationCache, QueryCache, QueryClient } from '@tanstack/react-query'
+import {
+  createTRPCClient,
+  createWSClient,
+  httpBatchLink,
+  httpLink,
+  splitLink,
+  TRPCClientError,
+  wsLink,
+} from '@trpc/client'
+import type { inferRouterInputs, inferRouterOutputs } from '@trpc/server'
+import { createTRPCOptionsProxy } from '@trpc/tanstack-react-query'
+
+export type RouterOutputs = inferRouterOutputs<AppRouter>
+export type RouterInputs = inferRouterInputs<AppRouter>
+
+export function errorCode(err: unknown): string | undefined {
+  return err instanceof TRPCClientError ? (err.data as { code?: string } | undefined)?.code : undefined
+}
+
+export function errorMessage(err: unknown): string {
+  if (err instanceof TRPCClientError) {
+    const issues = (err.data as { issues?: { path: string; message: string }[] | null } | undefined)?.issues
+    if (issues?.length) return issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join('\n')
+    return err.message
+  }
+  return err instanceof Error ? err.message : String(err)
+}
+
+let onSignedOut: (() => void) | null = null
+
+/** Sets what happens when the server says the session is gone; main.tsx sends the user to sign in. */
+export function handleSignedOut(fn: () => void): void {
+  onSignedOut = fn
+}
+
+/**
+ * Whether `err` says the session is gone (signed out in another tab, revoked, expired); if so, it is handed on.
+ * Every query and mutation reports here, and so do the live updates.
+ */
+export function signedOut(err: unknown): boolean {
+  if (errorCode(err) !== 'UNAUTHORIZED') return false
+  onSignedOut?.()
+  return true
+}
+
+export const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    onError: (err) => {
+      signedOut(err)
+    },
+  }),
+  mutationCache: new MutationCache({
+    onError: (err) => {
+      signedOut(err)
+    },
+  }),
+  defaultOptions: {
+    queries: {
+      staleTime: 10_000,
+      refetchOnWindowFocus: true,
+      retry: (count, err) => {
+        const code = errorCode(err)
+        if (code === 'UNAUTHORIZED' || code === 'NOT_FOUND' || code === 'FORBIDDEN' || code === 'BAD_REQUEST')
+          return false
+        return count < 2
+      },
+    },
+  },
+})
+
+const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/trpc`
+
+/** Logs, live status and deploy progress share this one WebSocket (no per-stream connections). */
+export const wsClient = createWSClient({
+  url: wsUrl,
+  lazy: { enabled: true, closeMs: 5_000 },
+  retryDelayMs: (attempt) => Math.min(500 * 2 ** attempt, 10_000),
+  keepAlive: { enabled: true, intervalMs: 20_000, pongTimeoutMs: 10_000 },
+})
+
+/**
+ * Batched queries answer together, when the slowest is done. A slow query (`docker system df`) opts out with
+ * {@link UNBATCHED}, so the queries next to it don't wait for it. So do the procedures that wait on an outside
+ * service ({@link callsOutside}).
+ */
+export const UNBATCHED = { trpc: { context: { skipBatch: true } } }
+
+/** Procedures that call GitHub, Docker Hub or a DNS provider, which can take seconds to answer, or time out. */
+function callsOutside(path: string): boolean {
+  return (
+    (path.startsWith('github.') && path !== 'github.status') ||
+    path === 'images.search' ||
+    path === 'images.tags' ||
+    path === 'domains.providerZones'
+  )
+}
+
+export const trpcClient = createTRPCClient<AppRouter>({
+  links: [
+    splitLink({
+      condition: (op) => op.type === 'subscription',
+      true: wsLink({ client: wsClient }),
+      false: splitLink({
+        condition: (op) => op.context.skipBatch === true || callsOutside(op.path),
+        true: httpLink({ url: '/api/trpc' }),
+        false: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000 }),
+      }),
+    }),
+  ],
+})
+
+/** Query/mutation option factories usable both in components and in route loaders. */
+export const trpc = createTRPCOptionsProxy<AppRouter>({ client: trpcClient, queryClient })
+
+/** The WebSocket's session is fixed when it connects, so reconnect after signing in or out. */
+export function resetRealtime(): void {
+  wsClient.close()
+}

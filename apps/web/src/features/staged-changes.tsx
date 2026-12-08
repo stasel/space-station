@@ -1,0 +1,483 @@
+import type { DeployStrategy, SpecChange } from '@space-station/shared'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import { ArrowRight, CircleAlert, Rocket, TriangleAlert, Undo2, Zap } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import { ConfirmDialog, Loading } from '@/components/common'
+import { TonePill } from '@/components/status'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Kbd } from '@/components/ui/kbd'
+import { Spinner } from '@/components/ui/spinner'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { plural } from '@/lib/format'
+import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
+import { cn } from '@/lib/utils'
+
+type Summary = RouterOutputs['changes']['summary']
+type Item = Summary['items'][number]
+
+const STRATEGY: Record<
+  DeployStrategy,
+  { label: string; hint: string; tone: 'success' | 'info' | 'warning' }
+> = {
+  live: { label: 'Live', hint: 'Applied to the running container without a restart', tone: 'success' },
+  'start-first': {
+    label: 'Start first',
+    hint:
+      'The new container starts next to the old one. Once it passes its health check, the proxy and the private ' +
+      'names (<service>, <service>.<project>.internal) switch to it and the old one stops',
+    tone: 'info',
+  },
+  recreate: {
+    label: 'Recreate',
+    hint: 'The old container stops before the new one starts (host ports, volumes, bind mounts, devices, privileged mode or host networking rule out running both, or the old one is not running): brief downtime',
+    tone: 'warning',
+  },
+}
+
+const KIND_LABEL: Record<Item['kind'], string> = {
+  create: 'New service',
+  update: 'Update',
+  delete: 'Delete',
+  redeploy: 'Redeploy',
+}
+
+/** Floating bar at the bottom of the project canvas while something is staged. */
+export function StagedBar({
+  projectId,
+  count,
+  errors,
+  onReview,
+}: {
+  projectId: string
+  count: number
+  errors: number
+  onReview: () => void
+}) {
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  const discard = useMutation(
+    trpc.changes.discard.mutationOptions({
+      onSuccess: () => {
+        setConfirmDiscard(false)
+        toast.success('Staged changes discarded')
+      },
+      onError: (e) => toast.error(errorMessage(e)),
+    }),
+  )
+  if (count === 0) return null
+  return (
+    <>
+      <div className="pointer-events-none sticky bottom-6 z-10 mt-8 flex justify-center">
+        <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-staged/40 bg-popover/95 py-1.5 pr-1.5 pl-4 shadow-lg shadow-staged/10 backdrop-blur animate-in fade-in slide-in-from-bottom-4">
+          <span className="relative flex size-2">
+            <span className="absolute inline-flex size-full animate-ping rounded-full bg-staged opacity-60" />
+            <span className="relative inline-flex size-2 rounded-full bg-staged" />
+          </span>
+          <span className="font-medium text-sm">{plural(count, 'staged change')}</span>
+          {errors > 0 && (
+            <span className="inline-flex items-center gap-1 text-destructive text-xs">
+              <CircleAlert className="size-3.5" />
+              {plural(errors, 'problem')}
+            </span>
+          )}
+          <Button size="sm" variant="ghost" className="rounded-full" onClick={() => setConfirmDiscard(true)}>
+            Discard
+          </Button>
+          <Button size="sm" className="rounded-full bg-staged hover:bg-staged/85" onClick={onReview}>
+            <Rocket />
+            Review &amp; deploy
+          </Button>
+        </div>
+      </div>
+      <ConfirmDialog
+        open={confirmDiscard}
+        onOpenChange={setConfirmDiscard}
+        title="Discard all staged changes?"
+        description="New services that were never deployed are removed. Running services are not touched."
+        confirmLabel="Discard all"
+        pending={discard.isPending}
+        onConfirm={() => discard.mutate({ projectId })}
+      />
+    </>
+  )
+}
+
+export function ReviewDialog({
+  projectId,
+  open,
+  onOpenChange,
+  onDeployed,
+}: {
+  projectId: string
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onDeployed: () => void
+}) {
+  const summary = useQuery({
+    ...trpc.changes.summary.queryOptions({ projectId }),
+    enabled: open,
+    staleTime: 0,
+  })
+  const deploy = useMutation(
+    trpc.changes.deploy.mutationOptions({
+      onSuccess: (r) => {
+        toast.success(
+          r.deploymentIds.length
+            ? `Deploying ${plural(r.deploymentIds.length, 'service')}`
+            : 'Changes applied',
+        )
+        for (const e of r.deleteErrors) toast.error(`Could not delete ${e}`)
+        onDeployed()
+      },
+    }),
+  )
+  const discardShared = useMutation(
+    trpc.changes.discardShared.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
+  )
+  const data = summary.data
+  const problems = data ? data.errors.length + data.items.reduce((n, i) => n + i.errors.length, 0) : 0
+  const empty = data && data.items.length === 0 && data.shared.length === 0
+  // the server deploys what is staged when the request arrives: only deploy from a summary that is up to date
+  // (a reopened dialog shows the cached one while it refetches)
+  const canDeploy =
+    !!data && !summary.isFetching && !summary.error && !empty && problems === 0 && !deploy.isPending
+
+  const resetDeploy = deploy.reset
+  useEffect(() => {
+    if (open) resetDeploy()
+  }, [open, resetDeploy])
+
+  const content = useRef<HTMLDivElement>(null)
+  /** What had the focus when the review opened (the top bar's pill, the bottom bar, the service sheet). */
+  const opener = useRef<HTMLElement | null>(null)
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        ref={content}
+        className="flex max-h-[min(860px,92vh)] flex-col gap-0 p-0 sm:max-w-3xl"
+        // The focus starts on the dialog itself, not on its first button (an item's Discard): Enter does nothing
+        // there, and Cmd+Enter deploys. Tab goes on to the items and the footer.
+        onOpenAutoFocus={(e) => {
+          e.preventDefault()
+          opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+          content.current?.focus()
+        }}
+        // the dialog has no trigger of its own: the focus goes back to what opened it, while that is still there
+        onCloseAutoFocus={(e) => {
+          if (!opener.current?.isConnected) return
+          e.preventDefault()
+          opener.current.focus()
+          opener.current = null
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && canDeploy) deploy.mutate({ projectId })
+        }}
+      >
+        <DialogHeader className="border-b p-5">
+          <DialogTitle>Review staged changes</DialogTitle>
+          <DialogDescription>
+            Deploying applies everything below. Services that others reference deploy first; each one rolls
+            back on its own if its health check fails.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+          {!data ? (
+            summary.error ? (
+              <Alert variant="destructive">
+                <CircleAlert />
+                <AlertTitle>Could not load the changes</AlertTitle>
+                <AlertDescription>{errorMessage(summary.error)}</AlertDescription>
+              </Alert>
+            ) : (
+              <Loading />
+            )
+          ) : summary.error ? (
+            <Alert variant="destructive">
+              <CircleAlert />
+              <AlertTitle>Could not load the changes</AlertTitle>
+              <AlertDescription>{errorMessage(summary.error)}</AlertDescription>
+            </Alert>
+          ) : empty ? (
+            <p className="py-10 text-center text-muted-foreground text-sm">Nothing is staged.</p>
+          ) : (
+            <>
+              {data.errors.length > 0 && (
+                <Alert variant="destructive">
+                  <CircleAlert />
+                  <AlertTitle>Fix these before deploying</AlertTitle>
+                  <AlertDescription>
+                    <ul className="list-disc pl-4">
+                      {data.errors.map((e) => (
+                        <li key={e}>{e}</li>
+                      ))}
+                    </ul>
+                  </AlertDescription>
+                </Alert>
+              )}
+              {data.warnings.length > 0 && (
+                <Alert>
+                  <TriangleAlert />
+                  <AlertTitle>Variables that no longer resolve</AlertTitle>
+                  <AlertDescription>
+                    <p>These services are not redeployed now. Fix them before their next deploy.</p>
+                    <ul className="list-disc pl-4">
+                      {data.warnings.map((w) => (
+                        <li key={w}>{w}</li>
+                      ))}
+                    </ul>
+                  </AlertDescription>
+                </Alert>
+              )}
+              {data.shared.length > 0 && (
+                <ItemBlock
+                  title="Shared variables"
+                  badge={<TonePill tone="staged">Project</TonePill>}
+                  action={
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={discardShared.isPending}
+                      onClick={() => discardShared.mutate({ projectId })}
+                    >
+                      <Undo2 />
+                      Discard
+                    </Button>
+                  }
+                >
+                  <ChangeList changes={data.shared} />
+                  <p className="mt-2 text-muted-foreground text-xs">
+                    Services that reference these variables are redeployed.
+                  </p>
+                </ItemBlock>
+              )}
+              {data.items.map((item) => (
+                <ReviewItem key={`${item.kind}-${item.serviceId}`} item={item} />
+              ))}
+            </>
+          )}
+          {deploy.error && (
+            <Alert variant="destructive">
+              <CircleAlert />
+              <AlertTitle>Deploy refused</AlertTitle>
+              <AlertDescription className="whitespace-pre-line">
+                {errorMessage(deploy.error)}
+              </AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter className="m-0 items-center border-t p-4 sm:justify-between">
+          <span className="hidden text-muted-foreground text-xs sm:inline-flex sm:items-center sm:gap-1">
+            <Kbd>⌘</Kbd>
+            <Kbd>Enter</Kbd> to deploy
+          </span>
+          <div className="flex gap-2">
+            <Button variant="outline" onClick={() => onOpenChange(false)}>
+              Close
+            </Button>
+            <Button
+              className="bg-staged hover:bg-staged/85"
+              disabled={!canDeploy}
+              onClick={() => deploy.mutate({ projectId })}
+            >
+              {deploy.isPending ? <Spinner /> : <Rocket />}
+              {problems > 0
+                ? `${plural(problems, 'problem')} to fix`
+                : `Deploy ${data ? plural(data.count, 'change') : ''}`}
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ReviewItem({ item }: { item: Item }) {
+  const discard = useMutation(
+    trpc.services.discard.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
+  )
+  const undelete = useMutation(
+    trpc.services.unstageDelete.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
+  )
+  // a new service, or one without a running deployment, has no old container to start next to or to stop (null)
+  const strategy = item.strategy && item.kind !== 'create' ? STRATEGY[item.strategy] : null
+  return (
+    <ItemBlock
+      title={item.name}
+      subtitle={item.slug}
+      danger={item.kind === 'delete'}
+      badge={
+        <>
+          <TonePill tone={item.kind === 'delete' ? 'danger' : item.kind === 'redeploy' ? 'info' : 'staged'}>
+            {KIND_LABEL[item.kind]}
+          </TonePill>
+          {strategy && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span>
+                  <TonePill tone={strategy.tone}>
+                    {item.strategy === 'live' && <Zap className="size-3" />}
+                    {strategy.label}
+                  </TonePill>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs">{strategy.hint}</TooltipContent>
+            </Tooltip>
+          )}
+        </>
+      }
+      action={
+        item.kind === 'redeploy' ? null : (
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={discard.isPending || undelete.isPending}
+            onClick={() =>
+              item.kind === 'delete'
+                ? undelete.mutate({ id: item.serviceId })
+                : discard.mutate({ id: item.serviceId })
+            }
+          >
+            <Undo2 />
+            {item.kind === 'delete' ? 'Keep service' : 'Discard'}
+          </Button>
+        )
+      }
+    >
+      {item.kind === 'redeploy' && (
+        <p className="mb-2 text-muted-foreground text-xs">
+          Resolved variables change because of shared or referenced variables.
+          {item.stopped &&
+            ' The service is stopped and stays stopped: it gets a new container with these values, which runs once you start the service.'}
+        </p>
+      )}
+      {item.kind === 'update' && item.stopped && (
+        <p className="mb-2 text-warning text-xs">
+          The service is stopped: deploying these changes starts it.
+        </p>
+      )}
+      {/* a new service lists what it is created with, all of it needing the new container; a deleted one goes */}
+      <ChangeList changes={item.changes} impact={item.kind !== 'create' && item.kind !== 'delete'} />
+      {item.withVolumes && (
+        <p className="mt-2 text-destructive text-xs">
+          Its volumes are deleted too. Their data cannot be recovered.
+        </p>
+      )}
+      {item.warnings.length > 0 && (
+        <ul className="mt-3 space-y-1">
+          {item.warnings.map((w) => (
+            <li
+              key={w.message}
+              className={cn(
+                'flex items-start gap-1.5 text-xs',
+                w.level === 'danger' ? 'text-destructive' : 'text-warning',
+              )}
+            >
+              <TriangleAlert className="mt-px size-3.5 shrink-0" />
+              {w.message}
+            </li>
+          ))}
+        </ul>
+      )}
+      {item.errors.length > 0 && (
+        <ul className="mt-3 space-y-1">
+          {item.errors.map((e) => (
+            <li key={e} className="flex items-start gap-1.5 text-destructive text-xs">
+              <CircleAlert className="mt-px size-3.5 shrink-0" />
+              {e}
+            </li>
+          ))}
+        </ul>
+      )}
+    </ItemBlock>
+  )
+}
+
+function ItemBlock({
+  title,
+  subtitle,
+  badge,
+  action,
+  danger,
+  children,
+}: {
+  title: string
+  subtitle?: string
+  badge?: React.ReactNode
+  action?: React.ReactNode
+  danger?: boolean
+  children: React.ReactNode
+}) {
+  return (
+    <section className={cn('rounded-lg border bg-card/50', danger && 'border-destructive/30')}>
+      <header className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
+        <span className="font-medium text-sm">{title}</span>
+        {subtitle && <span className="font-mono text-muted-foreground text-xs">{subtitle}</span>}
+        <span className="flex items-center gap-1.5">{badge}</span>
+        <span className="ml-auto">{action}</span>
+      </header>
+      <div className="px-4 py-3">{children}</div>
+    </section>
+  )
+}
+
+/** `impact`: tag each change as live or restart. */
+export function ChangeList({ changes, impact = true }: { changes: SpecChange[]; impact?: boolean }) {
+  if (changes.length === 0)
+    return <p className="text-muted-foreground text-xs">No setting changes (fresh pull or rebuild).</p>
+  return (
+    <ul className="divide-y divide-border/60">
+      {changes.map((c, i) => (
+        <li
+          // biome-ignore lint/suspicious/noArrayIndexKey: a read-only list rebuilt as a whole, never reordered
+          key={i}
+          className={cn(
+            'grid items-start gap-3 py-1.5 text-xs',
+            impact ? 'grid-cols-[minmax(0,11rem)_1fr_auto]' : 'grid-cols-[minmax(0,11rem)_1fr]',
+          )}
+        >
+          <span className="break-words text-muted-foreground">{c.label}</span>
+          <span className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono">
+            {c.before !== null && c.kind !== 'added' && (
+              <span
+                className={cn(
+                  'break-all',
+                  c.kind === 'removed'
+                    ? 'text-destructive line-through'
+                    : 'text-muted-foreground line-through decoration-muted-foreground/40',
+                )}
+              >
+                {c.before || '""'}
+              </span>
+            )}
+            {c.kind === 'changed' && c.before !== null && (
+              <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
+            )}
+            {c.after !== null && c.kind !== 'removed' && (
+              <span className="break-all text-success">{c.after || '""'}</span>
+            )}
+          </span>
+          {impact && (
+            <span
+              className={cn(
+                'rounded px-1.5 py-px text-[10px] uppercase tracking-wide',
+                c.impact === 'live' ? 'bg-success/10 text-success' : 'bg-muted text-muted-foreground',
+              )}
+            >
+              {c.impact === 'live' ? 'live' : 'restart'}
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  )
+}

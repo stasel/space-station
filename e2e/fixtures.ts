@@ -1,0 +1,59 @@
+/**
+ * Fixed values of the end-to-end suite, shared by playwright.config.ts, the throwaway panel (server.ts), the global
+ * teardown and the specs, plus the free-port lookup of server.ts and the specs. The credentials and the setup token
+ * only ever exist on that throwaway instance.
+ */
+import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/** Fixed, so that a panel left over from an interrupted run makes the next run fail clearly instead of piling up. */
+export const PORT = 3917
+export const BASE_URL = `http://127.0.0.1:${PORT}`
+
+/** Handed to startPanel like the Docker test harness does; the setup page asks for it. */
+export const SETUP_TOKEN = 'e2e-setup-token-for-the-throwaway-panel'
+/** The admin account the setup spec creates. */
+export const ADMIN = { username: 'e2e-admin', password: 'e2e-throwaway-password' } as const
+
+/**
+ * One id per `playwright test` run. The config sets it in the main process; the web server and the workers inherit
+ * it. It keeps this run's Docker names (prefix, project slugs) apart from any other panel on the same daemon.
+ */
+const run = process.env.SPACE_STATION_E2E_RUN || randomBytes(3).toString('hex')
+if (!/^[a-z0-9]{1,8}$/.test(run))
+  throw new Error(`SPACE_STATION_E2E_RUN must be 1-8 lowercase letters or digits, got ${run}`)
+process.env.SPACE_STATION_E2E_RUN = run
+export const RUN = run
+
+/** The project the dependent specs share: deploy → rollback → delete, and deploy → palette, volumes. */
+export const PROJECT = { name: `E2E ${RUN}`, slug: `e2e-${RUN}` } as const
+/** busybox's named volume (deploy.spec.ts), and the file its start command writes there (volumes.spec.ts). */
+export const DATA_VOLUME = `${PROJECT.slug}_data`
+export const DATA_FILE = { name: 'e2e.txt', content: `written by the e2e busybox of run ${RUN}` } as const
+
+/** Written by server.ts while it runs; read by the global teardown, and by the next run after a hard kill. */
+export const STATE_FILE = join(tmpdir(), `space-station-e2e-server-${PORT}.json`)
+/** Data dirs are made with this prefix in the temp dir; cleanup deletes nothing else. */
+export const DATA_DIR_PREFIX = 'space-station-e2e-data-'
+/** The admin session, saved by auth.spec.ts for the specs that start signed in. */
+export const AUTH_FILE = fileURLToPath(new URL('../test-results/.auth/admin.json', import.meta.url))
+
+/** Pulling an image into an empty Docker cache can take a while. */
+export const PULL_TIMEOUT = 180_000
+/** A deploy pulls the image, waits for the health check (5 s) and then watches for crashes (30 s). */
+export const DEPLOY_TIMEOUT = 240_000
+
+/** A TCP port nothing listens on right now: the kernel's pick for 127.0.0.1:0 (so never 80, 443 or 5432). */
+export function freePort(): Promise<number> {
+  return new Promise((done, fail) => {
+    const srv = createServer()
+    srv.once('error', fail)
+    srv.listen({ port: 0, host: '127.0.0.1' }, () => {
+      const { port } = srv.address() as { port: number }
+      srv.close(() => done(port))
+    })
+  })
+}

@@ -1,0 +1,165 @@
+# Development
+
+How to run, change and test Space station. [architecture.md](architecture.md) explains how it works inside;
+[server-setup.md](server-setup.md) covers running it on a server.
+
+## Setup
+
+You need Node 26, Docker (Docker Desktop on a Mac works) and, for the end-to-end tests, Google Chrome.
+
+```bash
+npm install
+npm run dev
+```
+
+`npm run dev` starts both dev servers:
+
+- **API**: `npm run dev -w @space-station/server`, on `127.0.0.1:3000`. `node --watch` runs `src/main.ts` directly and
+  restarts on every saved file. It reads `apps/server/.env` when there is one. While no admin account exists, it
+  prints a one-time setup token to stderr; the setup page asks for it.
+- **Web**: `npm run dev -w @space-station/web`, Vite on <http://localhost:5173>. It forwards `/api` (HTTP and WebSocket) to
+  `SPACE_STATION_API_URL`, by default `http://127.0.0.1:3000`.
+
+Both can run on their own, e.g. the API in one terminal and Vite in another. `.claude/launch.json` has `space-station-dev`
+(runs `npm run dev`) and `space-station-dev-attach` (opens an already running <http://localhost:5173>).
+
+The dev instance keeps its data in `apps/server/data`: `space-station.db`, `master.key`, `backups/` and `deployments/`. Its
+Docker objects carry its own instance id. `npm run dev:reset` lists them, `npm run dev:reset -- --yes` removes them,
+and `-- --yes --data` also deletes `apps/server/data`, so the next start begins with a new setup.
+
+## Environment variables
+
+All are optional. `config.ts` reads them, except `SPACE_STATION_DOCKER_PREFIX` (`core/naming.ts`), `SPACE_STATION_SETUP_TOKEN`
+(`bootstrap.ts`) and `SPACE_STATION_SELF_CONTAINER` (`caddy/manager.ts`).
+
+| Variable                                                          | Default                                           | What it does                                                                           |
+| ----------------------------------------------------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `NODE_ENV`                                                        | (development)                                     | `production` changes the defaults below and serves the built web app                   |
+| `SPACE_STATION_DATA_DIR`                                          | `/data` in production, else `apps/server/data`    | Database, master key, backups, deployment logs                                         |
+| `SPACE_STATION_MASTER_KEY_FILE`                                   | `<data dir>/master.key`                           | The key that encrypts variables and tokens                                             |
+| `SPACE_STATION_HOST`, `SPACE_STATION_PORT`                        | `0.0.0.0` in production, else `127.0.0.1`; `3000` | Where the API listens                                                                  |
+| `SPACE_STATION_WEB_DIST`                                          | `apps/web/dist` in production                     | The built web app to serve                                                             |
+| `SPACE_STATION_ALLOWED_HOSTS`                                     | (none)                                            | Comma-separated host names accepted in the Host header, besides IPs and localhost      |
+| `SPACE_STATION_LOG_LEVEL`                                         | `info` in production, else `debug`                | Pino log level                                                                         |
+| `SPACE_STATION_DOCKER_HOST`, `DOCKER_HOST`                        | the local socket                                  | Which Docker daemon to use                                                             |
+| `SPACE_STATION_DOCKER_PREFIX`                                     | `space-station`                                   | Prefix of Space station's own objects: Caddy, its volumes, edge networks, built images |
+| `SPACE_STATION_CADDY_CONTAINER`                                   | `<prefix>-caddy`                                  | Name of the proxy container                                                            |
+| `SPACE_STATION_CADDY_HTTP_PORT`, `SPACE_STATION_CADDY_HTTPS_PORT` | `80`, `443`                                       | Host ports of the proxy; set others on a Mac to keep 80/443 free                       |
+| `SPACE_STATION_ACME_CA`                                           | Let's Encrypt production                          | ACME directory URL, e.g. Let's Encrypt staging                                         |
+| `SPACE_STATION_SETUP_TOKEN`                                       | random                                            | A fixed setup token (the tests use it)                                                 |
+| `SPACE_STATION_SELF_CONTAINER`                                    | the container's hostname                          | Space station's own container, which joins the internal network so Caddy reaches it    |
+
+## Commands
+
+| Command                                  | What it does                                                             |
+| ---------------------------------------- | ------------------------------------------------------------------------ |
+| `npm run check`                          | Biome (lint and format check) and `tsc` in shared, server, web and e2e   |
+| `npm run format`                         | Biome with `--write`: fixes formatting and safe lint issues              |
+| `npm test`                               | Unit tests (Vitest project `unit`)                                       |
+| `npx vitest run --project unit <file>`   | One unit test file                                                       |
+| `npm run test:docker`                    | Integration tests against the local Docker daemon (slow)                 |
+| `npx vitest run --project docker <file>` | One Docker test file                                                     |
+| `npm run test:e2e`                       | Builds the web app, then all Playwright specs                            |
+| `npx playwright test --project <name>`   | One e2e project and the projects it depends on (build the web app first) |
+| `npm run smoke`                          | Boots a throwaway instance and checks `/api/health`                      |
+| `npm run build`                          | Builds the web app into `apps/web/dist`                                  |
+| `npm run dev:reset`                      | Lists (and with `-- --yes` removes) the dev instance's Docker objects    |
+
+## Code conventions
+
+### TypeScript that Node can run
+
+The server runs its TypeScript source directly (Node's type stripping); `tsc` only checks types. So:
+
+- Use erasable syntax only: no `enum`, `namespace`, parameter properties (`constructor(private x)`) or
+  `import x = require()`. `tsconfig` sets `erasableSyntaxOnly`, so `npm run check` catches them, but the unit tests
+  would not: Vitest compiles them happily. `npm run smoke` boots the real thing.
+- Relative imports carry the `.ts` extension: `import { x } from './foo.ts'`. Inside `apps/server`, use
+  `#/dir/file.ts` for `src/dir/file.ts`.
+- Type-only imports use `import type` or inline `type` (`verbatimModuleSyntax`).
+- The web app is bundled by Vite and imports with `@/…`. Web modules that the unit tests load (pure helpers such as
+  `features/metrics-ticks.ts`) must not import anything from the web app or the browser.
+
+### Style
+
+- Biome 2 (`biome.json`): 2 spaces, line width 110, single quotes, no semicolons; it formats Markdown too. Run
+  `npm run format`, or `npx biome check --write <files>`, before `npm run check`.
+- Biome skips `apps/web/src/components/ui` (shadcn/ui as generated), `routeTree.gen.ts` and `feedback-*.md`.
+- Comments explain why, in plain sentences. Exported functions and classes have a doc comment saying what they do and
+  what they guarantee.
+- TypeScript is strict, with `noUncheckedIndexedAccess`.
+
+### Server patterns
+
+- Functions take `app: App` first and reach the database, Docker and the bus through it.
+- Before changing or removing any Docker object, check `isOurs(labels, app.instanceId)`; filter lists with
+  `instanceFilter()`. Label every object you create (`baseLabels` in `docker/labels.ts`).
+- Run child processes through `run()` in `security/spawn.ts`: argv only, no shell, explicit environment.
+- After changing data a page shows, call `app.bus.change({ kind: … })`, and make sure `apps/web/src/lib/live.ts`
+  refetches the right queries for that kind.
+- Record user actions that change things in the audit log (`audit(app.db, …)` in `db/audit.ts`).
+- Pass anything that may contain a secret through a redactor (`createRedactor` in `security/redact.ts`) before it
+  reaches a log or an error message.
+- In tRPC routers, throw with `fail(message, code)` or `notFound(what)` (`trpc/init.ts`). `DockerUnavailableError`
+  becomes `PRECONDITION_FAILED`.
+- Logic that the browser and the server both need (validation, diffs, status) goes in `packages/shared`.
+
+## Recipes
+
+- **A new API call**: add a procedure to the router in `apps/server/src/trpc/routers/`, using `protectedProcedure`
+  and a zod input. A new router is registered in `trpc/router.ts`. The web calls it with TanStack Query:
+  `useQuery(trpc.<router>.<proc>.queryOptions(input))` or `useMutation(trpc.<router>.<proc>.mutationOptions())`.
+- **A new service setting**: the schema in `packages/shared/src/spec.ts` (with a default, as old specs lack it); the
+  diff label and whether it applies live in `packages/shared/src/diff.ts`; the container in
+  `apps/server/src/engine/spec-to-container.ts`; what drift compares in `engine/drift.ts`; the compose export in
+  `engine/compose.ts`; the form in `apps/web/src/features/service-settings.tsx`; and tests for each.
+- **A schema change**: a new `apps/server/src/db/migrations/NNN_name.sql` with the next number. Never edit a
+  migration that has run somewhere.
+- **A new e2e spec**: `e2e/<name>.spec.ts` plus a project for it in `playwright.config.ts` with its dependencies
+  (usually `auth`) and `storageState: AUTH_FILE`. The config refuses to load while a spec has no project.
+
+## Testing
+
+| Kind   | Where                                           | Runs against                                        |
+| ------ | ----------------------------------------------- | --------------------------------------------------- |
+| unit   | `packages/shared/test`, `apps/server/test/unit` | pure code, fakes; also the web app's pure helpers   |
+| docker | `apps/server/test/docker`                       | a real instance (`harness.ts`) and the local Docker |
+| e2e    | `e2e/*.spec.ts`                                 | a throwaway instance on port 3917, in Google Chrome |
+| smoke  | `npm run smoke`                                 | a real boot of `main.ts`                            |
+
+- **Unit tests** cover the shared package, the server's logic and the web app's pure helpers (those tests live in
+  `apps/server/test/unit` and import `../../../web/src/…`).
+- **Docker tests**: `harness.ts` boots a real instance with its own temp data folder and instance id, and signs in
+  through the API. Vitest gives each run its own `SPACE_STATION_DOCKER_PREFIX`. Files run one at a time, with 5-minute
+  timeouts. The GitHub tests need network access. Use `findFreePorts()` for host ports.
+- **End-to-end tests**: `e2e/server.ts` starts a throwaway instance on the fixed port 3917 with a fixed setup token and
+  account (`e2e/fixtures.ts`; they exist only on that instance). Specs depend on each other through Playwright
+  projects (auth → deploy → rollback → delete, and so on; see the comment in `playwright.config.ts`). They run with
+  one worker. The fixed port means one e2e run at a time; a busy port means an earlier run is still going or was cut
+  short. `e2e/global-teardown.ts` and `e2e/instance.ts` remove what a run created.
+- Tests must never bind host ports 80, 443 or 5432, which other software on a developer's machine may use.
+
+Which tests to run:
+
+| You changed                                    | Run                                                 |
+| ---------------------------------------------- | --------------------------------------------------- |
+| anything                                       | `npm run check` and `npm test`                      |
+| server startup, imports, new TypeScript syntax | also `npm run smoke`                                |
+| the engine, Docker calls, Caddy, networking    | also the related `npm run test:docker` files        |
+| UI flows                                       | also the related e2e project, or `npm run test:e2e` |
+
+## Troubleshooting
+
+- **A deploy in the dev instance says "Deployment cancelled: Space station is shutting down".** Saving a server file
+  makes `node --watch` restart the API, which cancels running deployments. Redeploy once you are done editing.
+- **Vite hangs before it listens.** A killed Vite leaves lock files in `apps/web/node_modules/.vite/lock/` with its
+  process id. Remove one only when that process no longer runs. To find running Vite processes, anchor the pattern:
+  `pgrep -f 'node_modules/.bin/vite$'` (without `$` it also matches Vitest).
+- **Port 3917 is in use when the e2e tests start.** Another e2e run is going, or one was cut short and its
+  `node e2e/server.ts` still runs. Stop that process with SIGTERM: it then removes its Docker objects and data. When
+  it was killed outright, the state file (`e2e/instance.ts`) lets the global teardown or the next start clean up.
+- **The detected LAN IP is 192.168.65.x.** That is Docker Desktop's VM on a Mac. Set the server LAN IP in Settings.
+- **"Docker is unavailable"**: Space station could not reach the daemon; it retries every 10 seconds. Check Docker is
+  running and `DOCKER_HOST`.
+- **Leftover Docker objects** from tests carry `space-station.managed=true` and a test instance id or prefix. Remove only those,
+  never objects without Space station's labels.

@@ -1,0 +1,113 @@
+# Space station
+
+Space station is a control panel for the Docker services on one server, for your LAN. You create services from a public
+Docker image or a GitHub repository with a Dockerfile, edit their variables, ports, volumes and limits, review the
+staged changes, and deploy. Deploys are health-checked and roll back on their own when the new version fails.
+
+- **Services** from a Docker image or a GitHub repository (a branch, or a pinned commit; private repositories through
+  a token). Builds run with `docker buildx`, and their logs stream live.
+- **Staged changes**: every edit is a draft until you deploy it, shown as a diff with secrets masked. Each change is
+  tagged as live (no restart), start-first or recreate.
+- **Deploys** come with a health gate and automatic rollback. Proxied services switch over with zero downtime. You can
+  roll back to any of the last deployments, or deploy any commit.
+- **Start-first deploys** run the new container next to the old one. The proxy and the private DNS names
+  (`api`, `api.myproject.internal`) switch to it only once it is healthy, so until then every request from the proxy
+  or from other services' active containers reaches the old container, and a version that isn't ready or fails its
+  health check gets none of them. Only a container that is itself still starting, of another service deploying at
+  the same time, can reach it. Both answer the private names for another 3 seconds, then the old one stops; a new
+  connection made to it at that moment can be refused or time out ([details](docs/server-setup.md#private-dns-names)).
+  A deploy that needs a new container starts it first only when the old container is running and the service uses
+  bridge networking (not host), publishes no host ports, has no volumes or bind mounts, and neither it nor the
+  container it replaces has devices or is privileged; otherwise it recreates: the old container stops before the new
+  one starts, a brief downtime.
+- **Drift detection**: every minute Space station compares each running container with its deployment (running or
+  stopped, image, variables, limits, ports, mounts, networks and DNS names) and shows what changed behind its back,
+  e.g. a `docker update` or `docker network disconnect` by hand, with a redeploy to fix it. It never changes anything
+  on its own ([details](docs/server-setup.md#drift-detection)).
+- **Restarts mid-deploy**: when Space station stops during a deploy, the next start fails that deployment and puts the
+  previous container back. Space station is reachable at once while this runs in the background; the service shows as
+  Recovering, and its deploys and actions wait until it is done.
+- **Variables**: per service and shared per project, with references (`${{shared.KEY}}`, `${{db.PASSWORD}}`). They
+  are encrypted at rest, and secrets never come back to the browser or show up in logs.
+- **Ports**: each container port is private, tunnelled through the proxy on subdomains of your domains (HTTPS), and/or
+  exposed on the host (TCP/UDP, e.g. Postgres for LAN clients).
+- **Domains**: Space station runs its own Caddy, with one wildcard certificate per domain through DNS-01 (DigitalOcean
+  or Cloudflare). This works on a LAN-only server, and service names stay out of certificate logs.
+- **Networking and storage**: a private network and DNS names per project (`db.myproject.internal`) that lead active
+  containers only to each service's active container while it runs, shared networks, named volumes and bind mounts.
+- **Limits**: CPU, memory, swap, processes and `/dev/shm`, plus any of Docker's ulimits with a soft and a hard limit
+  (`nofile`, `nproc`, `memlock`, `core`, `stack`…; -1 is unlimited), e.g. more open files for a database: Docker 29
+  starts containers with 1024 ([details](docs/server-setup.md#limits-and-ulimits)).
+- **Volume backups**: download any of Space station's volumes as a `.tar.gz` from the Volumes page. Each download is
+  recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
+- **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
+  service, review the staged changes or sign out.
+- **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station.
+
+Space station talks to the Docker Engine API directly. It doesn't use docker compose, and it only touches Docker objects
+it labelled itself. Docker's build cache, which every build on the host shares, is left to Docker's own garbage
+collection ([docs/server-setup.md](docs/server-setup.md#build-cache)).
+
+## Install on a server
+
+See [docs/server-setup.md](docs/server-setup.md). In short, on a Linux server with Docker Engine 29 or newer:
+
+```bash
+git clone <this repository> /opt/space-station && cd /opt/space-station
+cp deploy/.env.example deploy/.env     # set SPACE_STATION_BIND_IP
+docker compose -f deploy/docker-compose.yml up -d --build
+docker logs space-station                      # the one-time setup token
+```
+
+## Development
+
+You need Node 26 and Docker (Docker Desktop on a Mac works).
+
+```bash
+npm install
+npm run dev
+```
+
+The API runs on `127.0.0.1:3000` and the web app on <http://localhost:5173>. The first start prints a one-time setup
+token for the admin account. The dev instance keeps its data in `apps/server/data`. To run the proxy on Docker Desktop
+without taking ports 80/443, set `SPACE_STATION_CADDY_HTTP_PORT` and `SPACE_STATION_CADDY_HTTPS_PORT` in `apps/server/.env`.
+
+| Command               | What it does                                                                                                                                              |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`         | API (Node runs the TypeScript directly, restarting on changes) and Vite.                                                                                  |
+| `npm run check`       | Biome (lint and format check) and TypeScript in every workspace.                                                                                          |
+| `npm test`            | Unit tests.                                                                                                                                               |
+| `npm run test:docker` | Integration tests against the local Docker daemon. Each run uses its own instance id and removes what it created. The GitHub tests need network access.   |
+| `npm run test:e2e`    | Builds the web app, then Playwright tests in the installed Google Chrome against a throwaway instance on port 3917. Needs Docker; cleans up after itself. |
+| `npm run smoke`       | Boots a throwaway instance and checks `/api/health`.                                                                                                      |
+| `npm run dev:reset`   | Lists the dev instance's Docker objects. Add `-- --yes` to remove them, and `--data` to also delete `apps/server/data`.                                   |
+| `npm run build`       | Builds the web app into `apps/web/dist`. The production server serves it.                                                                                 |
+
+### Layout
+
+```
+packages/shared   zod schemas (service spec, ports, variables), .env parser, diffs, status mapping
+apps/server       Fastify + tRPC API, deploy engine, Docker adapter, Caddy manager, GitHub builds, SQLite
+apps/web          React 19 + Vite, Tailwind v4 + shadcn/ui, TanStack Router and Query
+e2e               Playwright tests against a throwaway instance
+deploy            Space station's Dockerfile and bootstrap compose file
+docs              server setup, architecture, development
+```
+
+- [docs/architecture.md](docs/architecture.md): how Space station works inside, with a code map per feature.
+- [docs/development.md](docs/development.md): environment variables, conventions, recipes, tests and dev problems.
+- [AGENTS.md](AGENTS.md): instructions for coding agents (`CLAUDE.md` points Claude Code to it).
+
+## Security model
+
+- One admin account, meant for your LAN. Access to Space station means access to the Docker socket, which is
+  root-equivalent on the host.
+- Sessions are stored server-side, with HttpOnly and SameSite=Strict cookies, and expired ones are removed daily.
+  Logins are rate-limited. Space station checks the Host header against an allowlist and requires a same-origin Origin
+  header on every change and WebSocket. The audit log keeps a year of entries.
+- Variables, DNS tokens and the GitHub token are encrypted with AES-256-GCM under a master key. The key is kept in its
+  own file next to the database (`/data/master.key`), and neither the database nor its daily copies contain it: back
+  it up separately, and keep it out of copies of the database. When the key file of an existing database is missing
+  or doesn't belong to it, Space station refuses to start rather than create a new key.
+- Space station runs `docker` and `git` without a shell, with an explicit environment. Tokens reach `git` through
+  environment config, never through the command line.

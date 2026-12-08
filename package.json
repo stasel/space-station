@@ -1,0 +1,42 @@
+{
+  "name": "space-station",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Control panel for Docker services on a single host",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c blue,magenta \"npm run dev -w @space-station/server\" \"npm run dev -w @space-station/web\"",
+    "build": "npm run build -w @space-station/web",
+    "start": "NODE_ENV=production node apps/server/src/main.ts",
+    "typecheck": "tsc -p packages/shared && tsc -p apps/server && tsc -p apps/web && tsc -p e2e",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "check": "npm run lint && npm run typecheck",
+    "test": "vitest run --project unit",
+    "test:docker": "vitest run --project docker",
+    "test:e2e": "npm run build && playwright test",
+    "smoke": "node apps/server/src/main.ts --smoke",
+    "dev:reset": "node apps/server/scripts/dev-reset.ts"
+  },
+  "allowScripts": {
+    "ssh2": false,
+    "cpu-features": false,
+    "protobufjs": false,
+    "fsevents": true
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@playwright/test": "1.65.2",
+    "@types/node": "26.6.11",
+    "concurrently": "10.1.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

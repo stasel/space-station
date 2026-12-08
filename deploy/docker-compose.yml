@@ -1,0 +1,40 @@
+# Runs Space station itself. It manages every other service (and its own Caddy) through the Docker API; it never
+# manages this container. On the server, from the repository root:
+#
+#   cp deploy/.env.example deploy/.env      # then set SPACE_STATION_BIND_IP to the server's LAN address
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   docker logs space-station               # prints the one-time setup token for the admin account
+#
+# Upgrades: git pull, then the same `up -d --build`. The database is backed up automatically before migrations.
+
+name: space-station
+
+services:
+  space-station:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: space-station:local
+    container_name: space-station
+    restart: unless-stopped
+    environment:
+      # lets Space station find its own container, to connect it to the proxy's network for its own hostname
+      SPACE_STATION_SELF_CONTAINER: space-station
+      SPACE_STATION_ALLOWED_HOSTS: ${SPACE_STATION_ALLOWED_HOSTS:-}
+      SPACE_STATION_ACME_CA: ${SPACE_STATION_ACME_CA:-}
+      SPACE_STATION_CADDY_HTTP_PORT: ${SPACE_STATION_CADDY_HTTP_PORT:-80}
+      SPACE_STATION_CADDY_HTTPS_PORT: ${SPACE_STATION_CADDY_HTTPS_PORT:-443}
+      SPACE_STATION_LOG_LEVEL: ${SPACE_STATION_LOG_LEVEL:-info}
+    ports:
+      # LAN only: Docker-published ports bypass ufw/firewalld, so never bind this to 0.0.0.0 on a public host
+      - "${SPACE_STATION_BIND_IP:?set SPACE_STATION_BIND_IP in deploy/.env to the server's LAN IP (or 127.0.0.1)}:3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - space-station-data:/data
+    logging:
+      driver: local
+    stop_grace_period: 30s
+
+volumes:
+  space-station-data:
+    name: space-station-data

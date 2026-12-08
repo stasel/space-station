@@ -1,0 +1,237 @@
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { DNS_IMAGE, STOCK_IMAGE } from '#/caddy/image.ts'
+import { bootPanel, findFreePorts, type Harness, waitForDeployment } from './harness.ts'
+
+let h: Harness
+let projectId = ''
+const project = `itest${Math.floor(Math.random() * 1e6)}`
+const domain = `${project}.localhost`
+let httpPort = 0
+let httpsPort = 0
+let rootCa = ''
+
+interface Reply {
+  status: number
+  body: string
+  location?: string
+}
+
+/**
+ * Caddy's internal root certificate, fetched once Caddy has made it. Never an empty `ca`: Node would fall back to its
+ * default roots, and every request to Caddy would fail on its certificate.
+ */
+async function caddyRoot(): Promise<string> {
+  rootCa ||= await until(
+    'the internal root certificate',
+    async () => (await h.api.domains.rootCertificate.query()).pem,
+  )
+  return rootCa
+}
+
+/** HTTPS to Caddy on the loopback, with the right SNI and Host, trusting only Caddy's internal root. */
+async function viaCaddy(host: string, path = '/'): Promise<Reply> {
+  const ca = await caddyRoot()
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        host: '127.0.0.1',
+        port: httpsPort,
+        path,
+        servername: host,
+        headers: { host },
+        ca,
+        timeout: 5000,
+      },
+      (res) => {
+        let body = ''
+        res.on('data', (c) => {
+          body += c
+        })
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }))
+      },
+    )
+    req.on('timeout', () => req.destroy(new Error('timeout')))
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+function plainHttp(host: string): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: '127.0.0.1', port: httpPort, path: '/x?y=1', headers: { host } },
+      (res) => {
+        res.resume()
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body: '', location: res.headers.location ?? undefined }),
+        )
+      },
+    )
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+async function until<T>(
+  what: string,
+  fn: () => Promise<T | null | undefined | false>,
+  ms = 120_000,
+): Promise<T> {
+  const end = Date.now() + ms
+  let last: unknown
+  while (Date.now() < end) {
+    try {
+      const v = await fn()
+      if (v) return v
+    } catch (err) {
+      last = err
+    }
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  throw new Error(`Timed out waiting for ${what}${last ? `: ${String(last)}` : ''}`)
+}
+
+beforeAll(async () => {
+  const ports = await findFreePorts('http', 'https')
+  httpPort = ports.http
+  httpsPort = ports.https
+  h = await bootPanel({
+    SPACE_STATION_CADDY_HTTP_PORT: String(httpPort),
+    SPACE_STATION_CADDY_HTTPS_PORT: String(httpsPort),
+  })
+  projectId = (await h.api.projects.create.mutate({ name: 'Proxy', slug: project })).id
+})
+
+afterAll(async () => {
+  await h?.close()
+})
+
+describe('managed Caddy', () => {
+  let domainId = ''
+  let serviceId = ''
+
+  it('starts Caddy when the first domain is added', async () => {
+    domainId = (await h.api.domains.create.mutate({ name: domain, certMode: 'internal', credentialId: null }))
+      .id
+    const status = await until('Caddy to run', async () => {
+      const s = await h.api.domains.caddy.query()
+      if (s.state === 'error') throw new Error(s.error ?? 'error')
+      return s.state === 'running' ? s : null
+    })
+    expect(await caddyRoot()).toContain('BEGIN CERTIFICATE')
+    // the stock image, or the DNS image for good once any panel on this Docker host has built it (it is shared)
+    expect([STOCK_IMAGE, DNS_IMAGE]).toContain(status.image)
+  })
+
+  it('tunnels a subdomain to the chosen container port over HTTPS', async () => {
+    serviceId = (
+      await h.api.services.create.mutate({
+        projectId,
+        name: 'Web',
+        source: { type: 'image', image: 'nginx:alpine' },
+        ports: [
+          {
+            containerPort: 80,
+            protocol: 'tcp',
+            name: 'http',
+            proxy: [{ domainId, subdomain: 'web' }],
+            host: null,
+          },
+        ],
+      })
+    ).id
+    const svc = await h.api.services.get.query({ id: serviceId })
+    const deploy = svc.effective?.deploy
+    if (!deploy) throw new Error('no deploy settings')
+    await h.api.services.update.mutate({
+      id: serviceId,
+      change: {
+        section: 'deploy',
+        value: {
+          ...deploy,
+          watchSeconds: 2,
+          healthTimeoutSeconds: 60,
+          stopTimeoutSeconds: 2,
+          healthcheck: { type: 'http', port: 80, path: '/' },
+        },
+      },
+    })
+    const { deploymentIds } = await h.api.changes.deploy.mutate({ projectId })
+    const [d] = await Promise.all(deploymentIds.map((id) => waitForDeployment(h, id)))
+    expect(d?.status, d?.error ?? '').toBe('active')
+
+    const reply = await until('the route to answer', async () => {
+      const r = await viaCaddy(`web.${domain}`)
+      return r.status === 200 ? r : null
+    })
+    expect(reply.body).toContain('Welcome to nginx')
+  })
+
+  it('redirects plain HTTP to HTTPS and answers unknown hosts with 404', async () => {
+    const r = await plainHttp(`web.${domain}`)
+    expect(r.status).toBe(308)
+    expect(r.location).toBe(`https://web.${domain}:${httpsPort}/x?y=1`)
+    const missing = await viaCaddy(`nothing.${domain}`)
+    expect(missing.status).toBe(404)
+    expect(missing.body).toContain('Nothing is answering')
+  })
+
+  it('reports the wildcard certificate as issued', async () => {
+    const d = await until('the certificate status', async () => {
+      await h.api.domains.retryCaddy.mutate()
+      const list = await h.api.domains.list.query()
+      const mine = list.find((x) => x.id === domainId)
+      return mine?.certStatus === 'issued' ? mine : null
+    })
+    expect(d.certExpiresAt).toBeGreaterThan(Date.now())
+  })
+
+  it('keeps serving while a new deployment takes over (start-first)', async () => {
+    const failures: string[] = []
+    let ok = 0
+    let stop = false
+    const probe = (async () => {
+      while (!stop) {
+        try {
+          const r = await viaCaddy(`web.${domain}`)
+          if (r.status === 200) ok++
+          else failures.push(`HTTP ${r.status}`)
+        } catch (err) {
+          failures.push(String(err))
+        }
+        await new Promise((r) => setTimeout(r, 100))
+      }
+    })()
+    const { deploymentId } = await h.api.services.redeploy.mutate({ id: serviceId })
+    const d = await waitForDeployment(h, deploymentId)
+    // the previous container drains and stops after the cutover
+    await new Promise((r) => setTimeout(r, 6000))
+    stop = true
+    await probe
+    expect(d.status, d.error ?? '').toBe('active')
+    expect(d.strategy).toBe('start-first')
+    expect(failures).toEqual([])
+    expect(ok).toBeGreaterThan(10)
+  })
+
+  it('removes the route live when the subdomain is unset', async () => {
+    const svc = await h.api.services.get.query({ id: serviceId })
+    const ports = svc.effective?.ports ?? []
+    await h.api.services.update.mutate({
+      id: serviceId,
+      change: { section: 'ports', value: ports.map((p) => ({ ...p, proxy: [] })) },
+    })
+    const { deploymentIds } = await h.api.changes.deploy.mutate({ projectId })
+    const [d] = await Promise.all(deploymentIds.map((id) => waitForDeployment(h, id)))
+    expect(d?.status, d?.error ?? '').toBe('active')
+    expect(d?.strategy).toBe('live')
+    await until('the route to go away', async () => (await viaCaddy(`web.${domain}`)).status === 404)
+  })
+
+  it('stops Caddy when the last domain is removed', async () => {
+    await h.api.domains.delete.mutate({ id: domainId })
+    await until('Caddy to stop', async () => (await h.api.domains.caddy.query()).state === 'stopped')
+  })
+})

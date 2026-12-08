@@ -1,0 +1,120 @@
+import { readdirSync } from 'node:fs'
+import { defineConfig } from '@playwright/test'
+import { AUTH_FILE, BASE_URL } from './e2e/fixtures.ts'
+
+/**
+ * End-to-end tests against a throwaway panel (e2e/server.ts) and the local Docker daemon, in the installed Google
+ * Chrome. `npm run test:e2e` builds the web app first. The specs depend on each other through projects:
+ * auth → deploy → rollback → delete, deploy → palette and deploy → volumes, auth → github, auth → staged-shell,
+ * auth → dialog-forms, auth → tests-coverage → domains-cards (which needs no domain: tests-coverage removes its own
+ * at the end), auth → lan-ip and auth → ui-coverage. lan-ip clears the server LAN IP while it runs and puts it back;
+ * with one worker no other spec runs meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses
+ * to load while one has none, as Playwright would skip it without a word.
+ */
+const config = defineConfig({
+  testDir: './e2e',
+  outputDir: './test-results',
+  fullyParallel: false,
+  // one panel and one Docker daemon: the specs run one after the other
+  workers: 1,
+  // flaky tests should show up, not pass on a second try
+  retries: 0,
+  forbidOnly: !!process.env.CI,
+  timeout: 5 * 60_000,
+  expect: { timeout: 15_000 },
+  reporter: [['list'], ['html', { open: 'never' }]],
+  globalTeardown: './e2e/global-teardown.ts',
+  use: {
+    baseURL: BASE_URL,
+    channel: 'chrome',
+    viewport: { width: 1600, height: 1000 },
+    actionTimeout: 15_000,
+    trace: 'retain-on-failure',
+    screenshot: 'only-on-failure',
+  },
+  projects: [
+    { name: 'auth', testMatch: 'auth.spec.ts' },
+    { name: 'deploy', testMatch: 'deploy.spec.ts', dependencies: ['auth'], use: { storageState: AUTH_FILE } },
+    {
+      name: 'rollback',
+      testMatch: 'rollback.spec.ts',
+      dependencies: ['deploy'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'delete',
+      testMatch: 'delete.spec.ts',
+      dependencies: ['rollback'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'palette',
+      testMatch: 'palette.spec.ts',
+      dependencies: ['deploy'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'volumes',
+      testMatch: 'volumes.spec.ts',
+      dependencies: ['deploy'],
+      use: { storageState: AUTH_FILE },
+    },
+    { name: 'github', testMatch: 'github.spec.ts', dependencies: ['auth'], use: { storageState: AUTH_FILE } },
+    {
+      name: 'staged-shell',
+      testMatch: 'staged-shell.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'dialog-forms',
+      testMatch: 'dialog-forms.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'tests-coverage',
+      testMatch: 'tests-coverage.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'domains-cards',
+      testMatch: 'domains-cards.spec.ts',
+      dependencies: ['tests-coverage'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'lan-ip',
+      testMatch: 'lan-ip-first-run.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'ui-coverage',
+      testMatch: 'ui-coverage.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+  ],
+  webServer: {
+    command: 'node e2e/server.ts',
+    url: `${BASE_URL}/api/health`,
+    reuseExistingServer: false,
+    timeout: 120_000,
+    stdout: 'pipe',
+    stderr: 'pipe',
+    // SIGTERM lets the panel remove its Docker objects; the global teardown has usually stopped it already
+    gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 },
+  },
+})
+
+const unregistered = readdirSync(new URL('./e2e', import.meta.url)).filter(
+  (file) => file.endsWith('.spec.ts') && !config.projects?.some((p) => p.testMatch === file),
+)
+if (unregistered.length)
+  throw new Error(
+    `No project in playwright.config.ts runs ${unregistered.join(', ')}: add one for each spec.`,
+  )
+
+export default config

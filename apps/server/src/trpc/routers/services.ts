@@ -1,0 +1,295 @@
+import {
+  defaultSpec,
+  envKeySchema,
+  idSchema,
+  MAX_PORTS,
+  mountSchema,
+  portSpecSchema,
+  RESERVED_SERVICE_SLUGS,
+  type ServiceSpec,
+  sameSpec,
+  serviceSpecSchema,
+  slugify,
+  slugSchema,
+  sourceSchema,
+  specSectionSchema,
+  VARIABLE_VALUE_MAX,
+} from '@space-station/shared'
+import { z } from 'zod'
+import type { App } from '#/app.ts'
+import {
+  getDeployment,
+  getProject,
+  getService,
+  listAllServices,
+  listServices,
+  type Service,
+  saveDraft,
+} from '#/core/records.ts'
+import { audit } from '#/db/audit.ts'
+import { ApplyError, rollbackTo } from '#/engine/apply.ts'
+import { DeployError } from '#/engine/engine.ts'
+import { newId } from '#/ids.ts'
+import { fail, notFound, protectedProcedure, router } from '../init.ts'
+import { requireProject, requireService, serviceDetail } from '../views.ts'
+
+/** Validates a full spec and turns zod issues into one readable error. */
+function validateSpec(app: App, spec: ServiceSpec): ServiceSpec {
+  const r = serviceSpecSchema.safeParse(spec)
+  if (!r.success) fail(r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n'))
+  const domainIds = new Set(app.db.all<{ id: string }>('SELECT id FROM domains').map((d) => d.id))
+  for (const p of r.data.ports)
+    for (const route of p.proxy)
+      if (!domainIds.has(route.domainId)) fail('Unknown domain. Add it on the Domains page first.')
+  return r.data
+}
+
+/** Stores the edit as the service's draft; an edit back to the applied spec (in any order) leaves nothing staged. */
+function stage(app: App, serviceId: string, applied: ServiceSpec | null, next: ServiceSpec): void {
+  saveDraft(app, serviceId, applied && sameSpec(applied, next) ? null : next)
+}
+
+const initialVariable = z.object({
+  key: envKeySchema,
+  value: z.string().max(VARIABLE_VALUE_MAX),
+  secret: z.boolean().default(false),
+})
+
+/** A service staged for deletion is frozen: no setting changes and no new deployments until that is settled. */
+function notStagedForDeletion(svc: Service): void {
+  if (svc.pendingDelete) fail('This service is staged for deletion')
+}
+
+async function guarded<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (err) {
+    if (err instanceof DeployError) fail(err.message, 'PRECONDITION_FAILED')
+    throw err
+  }
+}
+
+export const servicesRouter = router({
+  get: protectedProcedure.input(z.object({ id: idSchema })).query(({ ctx, input }) => {
+    const svc = requireService(ctx.app, input.id)
+    const project = requireProject(ctx.app, svc.projectId)
+    return serviceDetail(ctx.app, svc, project)
+  }),
+
+  bySlug: protectedProcedure
+    .input(z.object({ project: z.string(), service: z.string() }))
+    .query(({ ctx, input }) => {
+      const row = ctx.app.db.get<{ id: string }>(
+        'SELECT s.id FROM services s JOIN projects p ON p.id = s.project_id WHERE p.slug = :p AND s.slug = :s',
+        { p: input.project, s: input.service },
+      )
+      if (!row) notFound('Service')
+      const svc = requireService(ctx.app, row.id)
+      return serviceDetail(ctx.app, svc, requireProject(ctx.app, svc.projectId))
+    }),
+
+  /** Stages a new service. Nothing runs until the change is applied. */
+  create: protectedProcedure
+    .input(
+      z.object({
+        projectId: idSchema,
+        name: z.string().trim().min(1).max(64),
+        slug: slugSchema.optional(),
+        icon: z.string().max(64).default(''),
+        source: sourceSchema,
+        ports: z.array(portSpecSchema).max(MAX_PORTS).default([]),
+        mounts: z.array(mountSchema).max(64).default([]),
+        variables: z.array(initialVariable).max(500).default([]),
+      }),
+    )
+    .mutation(({ ctx, input }) => {
+      const { app } = ctx
+      const project = requireProject(app, input.projectId)
+      const slug = input.slug ?? slugify(input.name)
+      if (!slugSchema.safeParse(slug).success) fail('Choose a slug: lowercase letters, digits and dashes')
+      if (RESERVED_SERVICE_SLUGS.has(slug))
+        fail(`"${slug}" is reserved: \${{${slug}.KEY}} means a shared variable. Choose another slug.`)
+      const existing = listServices(app, project.id)
+      if (existing.some((s) => s.slug === slug)) fail(`This project already has a service called "${slug}"`)
+      // container names are <project>-<service>-<n>: make sure no other project can produce the same names
+      const prefix = `${project.slug}-${slug}`
+      for (const s of listAllServices(app)) {
+        const p = getProject(app, s.projectId)
+        if (p && p.id !== project.id && `${p.slug}-${s.slug}` === prefix)
+          fail(
+            `"${slug}" would clash with service ${s.slug} of project ${p.slug} (both named ${prefix}-…). Pick another slug.`,
+          )
+      }
+      const spec = validateSpec(app, {
+        ...defaultSpec(input.source),
+        ports: input.ports,
+        mounts: input.mounts,
+        variables: Object.fromEntries(
+          input.variables.map((v) => [v.key, { value: v.value, secret: v.secret, buildArg: false }]),
+        ),
+      })
+      const id = newId()
+      const t = Date.now()
+      const position =
+        app.db.get<{ n: number }>(
+          'SELECT COALESCE(MAX(position), 0) + 1 AS n FROM services WHERE project_id = :p',
+          { p: project.id },
+        )?.n ?? 1
+      app.db.run(
+        `INSERT INTO services (id, project_id, slug, name, icon, position, created_at, updated_at)
+         VALUES (:id, :p, :slug, :name, :icon, :pos, :t, :t)`,
+        { id, p: project.id, slug, name: input.name, icon: input.icon, pos: position, t },
+      )
+      saveDraft(app, id, spec)
+      audit(app.db, {
+        actor: ctx.user.username,
+        action: 'service.stage_create',
+        target: `${project.slug}/${slug}`,
+        ip: ctx.ip,
+      })
+      app.bus.change({ kind: 'project', projectId: project.id })
+      return { id, slug }
+    }),
+
+  /** Stages a change to one settings section. */
+  update: protectedProcedure
+    .input(z.object({ id: idSchema, change: specSectionSchema }))
+    .mutation(({ ctx, input }) => {
+      const { app } = ctx
+      const svc = requireService(app, input.id)
+      notStagedForDeletion(svc)
+      const base = svc.draft ?? svc.spec
+      if (!base) fail('The service has no settings yet')
+      const next = validateSpec(app, { ...base, [input.change.section]: input.change.value } as ServiceSpec)
+      stage(app, svc.id, svc.spec, next)
+      app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId: svc.id })
+      return { ok: true }
+    }),
+
+  /** Name and icon are cosmetic and change immediately. */
+  rename: protectedProcedure
+    .input(
+      z.object({ id: idSchema, name: z.string().trim().min(1).max(64), icon: z.string().max(64).optional() }),
+    )
+    .mutation(({ ctx, input }) => {
+      const svc = requireService(ctx.app, input.id)
+      ctx.app.db.run('UPDATE services SET name = :n, icon = :i, updated_at = :t WHERE id = :id', {
+        n: input.name,
+        i: input.icon ?? svc.icon,
+        t: Date.now(),
+        id: svc.id,
+      })
+      ctx.app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId: svc.id })
+      return { ok: true }
+    }),
+
+  discard: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
+    const svc = requireService(ctx.app, input.id)
+    if (svc.spec === null) ctx.app.db.run('DELETE FROM services WHERE id = :id', { id: svc.id })
+    else ctx.app.db.run('UPDATE services SET draft = NULL, pending_delete = 0 WHERE id = :id', { id: svc.id })
+    ctx.app.bus.change({ kind: 'project', projectId: svc.projectId })
+    return { removed: svc.spec === null }
+  }),
+
+  stageDelete: protectedProcedure
+    .input(z.object({ id: idSchema, withVolumes: z.boolean().default(false), confirm: z.string() }))
+    .mutation(({ ctx, input }) => {
+      const svc = requireService(ctx.app, input.id)
+      if (input.confirm !== svc.slug) fail(`Type ${svc.slug} to confirm`)
+      if (svc.spec === null) {
+        ctx.app.db.run('DELETE FROM services WHERE id = :id', { id: svc.id })
+      } else {
+        ctx.app.db.run('UPDATE services SET pending_delete = :v, updated_at = :t WHERE id = :id', {
+          v: input.withVolumes ? 2 : 1,
+          t: Date.now(),
+          id: svc.id,
+        })
+      }
+      ctx.app.bus.change({ kind: 'project', projectId: svc.projectId })
+      return { ok: true }
+    }),
+
+  unstageDelete: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
+    const svc = requireService(ctx.app, input.id)
+    ctx.app.db.run('UPDATE services SET pending_delete = 0 WHERE id = :id', { id: svc.id })
+    ctx.app.bus.change({ kind: 'project', projectId: svc.projectId })
+    return { ok: true }
+  }),
+
+  start: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) =>
+    guarded(async () => {
+      await ctx.app.engine.start(input.id, ctx.user.username)
+      return { ok: true }
+    }),
+  ),
+
+  stop: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) =>
+    guarded(async () => {
+      await ctx.app.engine.stop(input.id, ctx.user.username)
+      return { ok: true }
+    }),
+  ),
+
+  restart: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) =>
+    guarded(async () => {
+      await ctx.app.engine.restart(input.id, ctx.user.username)
+      return { ok: true }
+    }),
+  ),
+
+  /** Same settings, fresh image pull (or the branch's newest commit). */
+  redeploy: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
+    const svc = requireService(ctx.app, input.id)
+    if (!svc.spec) fail('Apply the service first')
+    notStagedForDeletion(svc)
+    const id = ctx.app.engine.enqueue(svc.id, { trigger: 'redeploy', actor: ctx.user.username })
+    return { deploymentId: id }
+  }),
+
+  /**
+   * Compares the running container with its deployment now (the reconciler does every minute). `checked` is false
+   * while the service is busy: a deploy or action in flight changes its container anyway.
+   */
+  checkDrift: protectedProcedure.input(z.object({ id: idSchema })).mutation(async ({ ctx, input }) => {
+    const svc = requireService(ctx.app, input.id)
+    const checked = await ctx.app.engine.drift.check(svc.id)
+    const active = getService(ctx.app, svc.id)?.activeDeploymentId
+    return { checked, drift: ctx.app.engine.drift.get(svc.id, active) }
+  }),
+
+  /** GitHub sources: build and deploy one commit, without pinning it in the settings. */
+  deployCommit: protectedProcedure
+    .input(z.object({ id: idSchema, sha: z.string().regex(/^[0-9a-f]{40}$/, 'Use the full commit SHA') }))
+    .mutation(({ ctx, input }) => {
+      const svc = requireService(ctx.app, input.id)
+      if (!svc.spec) fail('Apply the service first')
+      notStagedForDeletion(svc)
+      if (svc.spec.source.type !== 'github') fail('Only services built from GitHub have commits')
+      const id = ctx.app.engine.enqueue(svc.id, {
+        trigger: 'commit',
+        commit: input.sha,
+        actor: ctx.user.username,
+      })
+      return { deploymentId: id }
+    }),
+
+  /**
+   * Deploys an earlier deployment's exact snapshot and makes its settings current again. Refused with what an apply
+   * of those settings would be refused for (a hostname or host port another service took since, a deleted network).
+   */
+  rollback: protectedProcedure
+    .input(z.object({ deploymentId: idSchema }))
+    .mutation(async ({ ctx, input }) => {
+      const { app } = ctx
+      const from = getDeployment(app, input.deploymentId) ?? notFound('Deployment')
+      const svc = requireService(app, from.service_id)
+      notStagedForDeletion(svc)
+      if (svc.draft) fail('Discard or apply the staged changes of this service first')
+      try {
+        return { deploymentId: await rollbackTo(app, from, ctx.user.username) }
+      } catch (err) {
+        if (err instanceof ApplyError) fail(err.problems.join('\n'), 'PRECONDITION_FAILED')
+        throw err
+      }
+    }),
+})

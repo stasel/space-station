@@ -1,0 +1,215 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
+import {
+  Activity,
+  Boxes,
+  ChevronsUpDown,
+  FolderKanban,
+  Globe,
+  HardDrive,
+  LogOut,
+  Network,
+  Settings,
+} from 'lucide-react'
+import { CommandPalette, type PaletteLink } from '@/components/command-palette'
+import { LanIpBanner } from '@/components/lan-ip-banner'
+import { Dot } from '@/components/status'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarMenuSub,
+  SidebarMenuSubButton,
+  SidebarMenuSubItem,
+  SidebarProvider,
+  SidebarRail,
+} from '@/components/ui/sidebar'
+import { type LiveStatus, useLiveUpdates } from '@/lib/live'
+import { resetRealtime, trpc } from '@/lib/trpc'
+
+const NAV = [
+  { to: '/domains', label: 'Domains', icon: Globe },
+  { to: '/networks', label: 'Networks', icon: Network },
+  { to: '/volumes', label: 'Volumes', icon: HardDrive },
+  { to: '/settings', label: 'Settings', icon: Settings },
+  { to: '/system', label: 'System', icon: Activity },
+] as const
+
+/** Everything the sidebar links to, for the command palette. */
+const PAGES: readonly PaletteLink[] = [{ to: '/projects', label: 'Projects', icon: FolderKanban }, ...NAV]
+
+const LIVE: Record<LiveStatus, { label: string; tone: 'success' | 'warning' | 'danger' }> = {
+  live: { label: 'Live', tone: 'success' },
+  connecting: { label: 'Connecting…', tone: 'warning' },
+  reconnecting: { label: 'Reconnecting…', tone: 'warning' },
+  offline: { label: 'Offline', tone: 'danger' },
+}
+
+/** Whether `pathname` is `path` or a page below it, whole path segments only ("/projects/app" is not "/projects/a"). */
+function within(pathname: string, path: string): boolean {
+  return pathname === path || pathname.startsWith(`${path}/`)
+}
+
+export function AppLayout() {
+  const live = useLiveUpdates(true)
+  const signOut = useSignOut()
+  return (
+    <SidebarProvider>
+      <CommandPalette pages={PAGES} onSignOut={signOut}>
+        <AppSidebar live={live} />
+        {/* the banner hands the focus to the main landmark when it closes: no outline around the whole page */}
+        <SidebarInset className="min-w-0 outline-none">
+          <LanIpBanner />
+          <Outlet />
+        </SidebarInset>
+      </CommandPalette>
+    </SidebarProvider>
+  )
+}
+
+function useSignOut(): () => void {
+  const qc = useQueryClient()
+  const navigate = useNavigate()
+  const logout = useMutation(
+    trpc.auth.logout.mutationOptions({
+      onSettled: async () => {
+        resetRealtime()
+        qc.clear()
+        await navigate({ to: '/login' })
+      },
+    }),
+  )
+  return logout.mutate
+}
+
+function AppSidebar({ live }: { live: LiveStatus }) {
+  const pathname = useRouterState({ select: (s) => s.location.pathname })
+  const projects = useQuery(trpc.projects.list.queryOptions())
+  return (
+    <Sidebar collapsible="icon">
+      <SidebarHeader>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton size="lg" asChild>
+              <Link to="/projects">
+                <span className="flex aspect-square size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+                  <Boxes className="size-4" />
+                </span>
+                <span className="grid flex-1 text-left leading-tight">
+                  <span className="truncate font-semibold">Space station</span>
+                  <span className="flex items-center gap-1.5 truncate text-muted-foreground text-xs">
+                    <Dot tone={LIVE[live].tone} className="size-1.5" />
+                    {LIVE[live].label}
+                  </span>
+                </span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarHeader>
+      <SidebarContent>
+        <SidebarGroup>
+          <SidebarGroupLabel>Workspace</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={pathname === '/projects'} tooltip="Projects">
+                  <Link to="/projects">
+                    <FolderKanban />
+                    <span>Projects</span>
+                  </Link>
+                </SidebarMenuButton>
+                {(projects.data?.length ?? 0) > 0 && (
+                  <SidebarMenuSub>
+                    {projects.data?.map((p) => (
+                      <SidebarMenuSubItem key={p.id}>
+                        <SidebarMenuSubButton asChild isActive={within(pathname, `/projects/${p.slug}`)}>
+                          <Link to="/projects/$projectSlug" params={{ projectSlug: p.slug }}>
+                            <span className="truncate">{p.name}</span>
+                            {p.staged > 0 && <span className="ml-auto size-1.5 rounded-full bg-staged" />}
+                          </Link>
+                        </SidebarMenuSubButton>
+                      </SidebarMenuSubItem>
+                    ))}
+                  </SidebarMenuSub>
+                )}
+              </SidebarMenuItem>
+              {NAV.map((item) => (
+                <SidebarMenuItem key={item.to}>
+                  <SidebarMenuButton asChild isActive={within(pathname, item.to)} tooltip={item.label}>
+                    <Link to={item.to}>
+                      <item.icon />
+                      <span>{item.label}</span>
+                    </Link>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              ))}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+      <SidebarFooter>
+        <UserMenu />
+      </SidebarFooter>
+      <SidebarRail />
+    </Sidebar>
+  )
+}
+
+function UserMenu() {
+  const state = useQuery(trpc.auth.state.queryOptions())
+  const signOut = useSignOut()
+  const name = state.data?.user?.username ?? ''
+  return (
+    <SidebarMenu>
+      <SidebarMenuItem>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <SidebarMenuButton size="lg">
+              <span className="flex size-8 items-center justify-center rounded-lg bg-accent font-medium text-sm uppercase">
+                {name.slice(0, 1)}
+              </span>
+              <span className="grid flex-1 text-left text-sm leading-tight">
+                <span className="truncate font-medium">{name}</span>
+                <span className="truncate text-muted-foreground text-xs">Administrator</span>
+              </span>
+              <ChevronsUpDown className="ml-auto size-4" />
+            </SidebarMenuButton>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent side="top" align="start" className="w-56">
+            <DropdownMenuLabel className="font-normal text-muted-foreground text-xs">
+              Signed in as {name}
+            </DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem asChild>
+              <Link to="/settings">
+                <Settings />
+                Settings
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => signOut()}>
+              <LogOut />
+              Sign out
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  )
+}

@@ -1,0 +1,166 @@
+import { describeSource, diffSpecs, hostnameFor, type SpecChange, specWarnings } from '@space-station/shared'
+import type { App } from '#/app.ts'
+import { domainNames } from '#/core/env.ts'
+import { privateDomain } from '#/core/naming.ts'
+import {
+  type DeploymentRow,
+  getDeployment,
+  getProject,
+  getService,
+  type Project,
+  type Service,
+} from '#/core/records.ts'
+import { viewSpec } from '#/core/specs.ts'
+import { notFound } from './init.ts'
+
+export function requireProject(app: App, id: string): Project {
+  return getProject(app, id) ?? notFound('Project')
+}
+
+export function requireService(app: App, id: string): Service {
+  return getService(app, id) ?? notFound('Service')
+}
+
+export function domainSchemes(app: App): Map<string, { name: string; scheme: 'https' | 'http' }> {
+  return new Map(
+    app.db
+      .all<{ id: string; name: string; cert_mode: string }>('SELECT id, name, cert_mode FROM domains')
+      .map((d) => [d.id, { name: d.name, scheme: d.cert_mode === 'http' ? 'http' : 'https' }]),
+  )
+}
+
+export function deploymentSummary(d: DeploymentRow): DeploymentSummary
+export function deploymentSummary(d: DeploymentRow | null): DeploymentSummary | null
+export function deploymentSummary(d: DeploymentRow | null): DeploymentSummary | null {
+  if (!d) return null
+  let source = ''
+  let sourceType: 'image' | 'github' = 'image'
+  try {
+    const raw = JSON.parse(d.spec) as { source?: Parameters<typeof describeSource>[0] }
+    if (raw.source) {
+      source = describeSource(raw.source)
+      sourceType = raw.source.type
+    }
+  } catch {
+    // unreadable spec: leave the summary empty
+  }
+  return {
+    id: d.id,
+    serviceId: d.service_id,
+    seq: d.seq,
+    status: d.status,
+    trigger: d.trigger,
+    strategy: d.strategy,
+    source,
+    sourceType,
+    imageRef: d.image_ref,
+    imageId: d.image_id,
+    repoDigest: d.repo_digest,
+    gitSha: d.git_sha,
+    gitMessage: d.git_message,
+    gitAuthor: d.git_author,
+    containerName: d.container_name,
+    hasContainer: d.container_id !== null,
+    rollbackOf: d.rollback_of,
+    error: d.error,
+    createdAt: d.created_at,
+    startedAt: d.started_at,
+    finishedAt: d.finished_at,
+  }
+}
+
+export interface DeploymentSummary {
+  id: string
+  serviceId: string
+  seq: number
+  status: DeploymentRow['status']
+  trigger: DeploymentRow['trigger']
+  strategy: DeploymentRow['strategy']
+  source: string
+  sourceType: 'image' | 'github'
+  imageRef: string | null
+  imageId: string | null
+  repoDigest: string | null
+  gitSha: string | null
+  gitMessage: string | null
+  gitAuthor: string | null
+  containerName: string | null
+  hasContainer: boolean
+  rollbackOf: string | null
+  error: string | null
+  createdAt: number
+  startedAt: number | null
+  finishedAt: number | null
+}
+
+/** `redeployStaged`: a deploy of the project redeploys it for its resolved variables alone (no edit of its own). */
+export function serviceCard(
+  app: App,
+  svc: Service,
+  project: Project,
+  opts: { redeployStaged?: boolean } = {},
+) {
+  const domains = domainSchemes(app)
+  const applied = svc.spec
+  const effective = svc.draft ?? svc.spec
+  const { status, active, container, drift } = app.engine.status(svc)
+  const latest = app.db.get<DeploymentRow>(
+    'SELECT * FROM deployments WHERE service_id = :s ORDER BY seq DESC LIMIT 1',
+    { s: svc.id },
+  )
+  const urls = (applied?.ports ?? []).flatMap((p) =>
+    p.proxy.flatMap((r) => {
+      const d = domains.get(r.domainId)
+      return d ? [`${d.scheme}://${hostnameFor(r.subdomain, d.name)}`] : []
+    }),
+  )
+  return {
+    id: svc.id,
+    projectId: project.id,
+    projectSlug: project.slug,
+    slug: svc.slug,
+    name: svc.name,
+    icon: svc.icon,
+    status,
+    desiredState: svc.desiredState,
+    sourceType: (effective?.source.type ?? 'image') as 'image' | 'github',
+    source: effective ? describeSource(effective.source) : '',
+    imageRef: active?.image_ref ?? null,
+    gitSha: active?.git_sha ?? null,
+    deployedAt: active?.finished_at ?? null,
+    urls,
+    hostPorts: (applied?.ports ?? []).flatMap((p) =>
+      p.host ? [{ port: p.host.hostPort, protocol: p.protocol }] : [],
+    ),
+    volumes: (effective?.mounts ?? []).filter((m) => m.type === 'volume').length,
+    staged: svc.draft !== null,
+    redeployStaged: !!opts.redeployStaged,
+    isNew: svc.spec === null,
+    pendingDelete: svc.pendingDelete,
+    latestDeployment: latest ? { id: latest.id, seq: latest.seq, status: latest.status } : null,
+    container,
+    /** How the running container differs from its deployment (the reconciler's drift check); null when it does not. */
+    drift,
+    privateDomain: privateDomain(project.slug, svc.slug),
+  }
+}
+
+export function serviceDetail(app: App, svc: Service, project: Project) {
+  const card = serviceCard(app, svc, project)
+  const domains = domainNames(app)
+  const effective = svc.draft ?? svc.spec
+  const changes: SpecChange[] = svc.draft
+    ? diffSpecs(svc.spec, svc.draft, { domainName: (id) => domains.get(id) })
+    : []
+  const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
+  return {
+    ...card,
+    createdAt: svc.createdAt,
+    activeDeployment: deploymentSummary(active),
+    spec: svc.spec ? viewSpec(svc.spec) : null,
+    draft: svc.draft ? viewSpec(svc.draft) : null,
+    effective: effective ? viewSpec(effective) : null,
+    changes,
+    warnings: effective ? specWarnings(effective) : [],
+  }
+}

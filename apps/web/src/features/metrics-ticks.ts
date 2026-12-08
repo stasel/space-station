@@ -1,0 +1,68 @@
+/** The time axis of the metrics charts (metrics.tsx). No imports: the unit tests load it outside the web app. */
+
+export type MetricsRange = '1h' | '6h' | '24h' | '7d'
+
+/** Samples spanning less than this (a new container) get ticks with seconds in the short ranges. */
+export const SECONDS_BELOW_MS = 10 * 60_000
+
+/**
+ * Samples spanning less than this get ticks with hours and minutes in the long ranges too. Half a day, well below
+ * the span of a full last 24 hours: that span is a day, or a day less one 4-minute average, depending on the minute,
+ * and a limit there would switch the axis between the two formats from one refresh to the next.
+ */
+export const MINUTES_BELOW_MS = 12 * 3_600_000
+
+/**
+ * How the charts of a range label their time axis: hours and minutes, or weekday and hour once the samples of the
+ * last 24 hours or 7 days span half a day or more. The axis runs from the first sample to the last, whatever the
+ * range, and its ticks are round times about a fifth of that apart (d3's time ticks: a minute, 5 or 15 minutes, an
+ * hour, 3 hours…): for a service that has run for an hour, ticks minutes apart would otherwise all show the same
+ * weekday and hour. For the same reason the short ranges add seconds while the samples span less than 10 minutes;
+ * the long ranges never do, as their samples are 4 minutes apart or more. The browser's locale and time zone unless
+ * given.
+ */
+export function timeTickFormatter(
+  range: MetricsRange,
+  points: readonly { t: number }[],
+  { locale, timeZone }: { locale?: string; timeZone?: string } = {},
+): (t: number) => string {
+  const short = range === '1h' || range === '6h'
+  const span = (points.at(-1)?.t ?? 0) - (points[0]?.t ?? 0)
+  const format = new Intl.DateTimeFormat(locale, {
+    timeZone,
+    ...(short || span < MINUTES_BELOW_MS
+      ? { hour: '2-digit', minute: '2-digit', ...(short && span < SECONDS_BELOW_MS && { second: '2-digit' }) }
+      : { weekday: 'short', hour: '2-digit' }),
+  })
+  return (t) => format.format(t)
+}
+
+/** A break in a chart's lines: Recharts does not join the points on either side of a point without values. */
+export interface ChartGap {
+  t: number
+  cpu: null
+  mem: null
+  rx: null
+  tx: null
+}
+
+/**
+ * The points with a gap wherever no container ran (stopped, between deployments) or the panel was down, so the
+ * charts do not draw a line through that time as if the service had run at the last values. Points further apart
+ * than three of their own spacing count as a gap: `intervalSeconds` as metrics.service reports it (10 s for the last
+ * hour, whose older part is one-minute averages, so a minute at least; the group of minutes for longer ranges).
+ */
+export function withGaps<P extends { t: number }>(
+  points: readonly P[],
+  intervalSeconds: number,
+): (P | ChartGap)[] {
+  const gapMs = 3 * Math.max(60, intervalSeconds) * 1000
+  const out: (P | ChartGap)[] = []
+  points.forEach((p, i) => {
+    const prev = points[i - 1]
+    if (prev && p.t - prev.t > gapMs)
+      out.push({ t: Math.round((prev.t + p.t) / 2), cpu: null, mem: null, rx: null, tx: null })
+    out.push(p)
+  })
+  return out
+}

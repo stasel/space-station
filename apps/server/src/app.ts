@@ -1,0 +1,49 @@
+import type { FastifyBaseLogger } from 'fastify'
+import type { SetupToken } from '#/auth/setup-token.ts'
+import type { Bus } from '#/bus.ts'
+import type { CaddyManager } from '#/caddy/manager.ts'
+import type { Config } from '#/config.ts'
+import type { Settings } from '#/db/settings.ts'
+import type { Db } from '#/db/sqlite.ts'
+import type { DockerConnection } from '#/docker/client.ts'
+import type { Engine } from '#/engine/engine.ts'
+import type { MetricsSampler } from '#/metrics/sampler.ts'
+import type { SecretBox } from '#/security/secretbox.ts'
+
+/** Docker may be down when the panel starts; requests that need it fail with a clear message until it is back. */
+export class DockerHolder {
+  conn: DockerConnection | null = null
+  error: string | null = 'Not connected yet'
+
+  get(): DockerConnection {
+    if (!this.conn) throw new DockerUnavailableError(this.error ?? 'Docker is not connected')
+    return this.conn
+  }
+}
+
+export class DockerUnavailableError extends Error {
+  override name = 'DockerUnavailableError'
+}
+
+/** Everything a request handler or background job needs. Built once in main.ts. */
+export interface App {
+  readonly cfg: Config
+  readonly log: FastifyBaseLogger
+  readonly db: Db
+  readonly box: SecretBox
+  readonly bus: Bus
+  readonly settings: Settings
+  readonly docker: DockerHolder
+  readonly setupToken: SetupToken
+  readonly instanceId: string
+  /** Remote addresses whose X-Forwarded-* headers are trusted (the managed Caddy). */
+  readonly trustedProxies: Set<string>
+  /** Extra hostnames accepted in the Host header (the panel's own routes through Caddy). */
+  readonly allowedHosts: Set<string>
+  readonly startedAt: number
+  readonly version: string
+  /** Set right after the App object is built (the engine needs the App). */
+  engine: Engine
+  metrics: MetricsSampler
+  caddy: CaddyManager
+}

@@ -1,0 +1,1204 @@
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import {
+  type ContainerSnapshot,
+  defaultSpec,
+  type GithubSource,
+  type ServiceSpec,
+} from '@space-station/shared'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { type App, DockerHolder } from '#/app.ts'
+import { Bus, type Change } from '#/bus.ts'
+import { builtImageRepo } from '#/core/naming.ts'
+import { type DeploymentRow, getService, type Service } from '#/core/records.ts'
+import { storeSpec } from '#/core/specs.ts'
+import { listAudit } from '#/db/audit.ts'
+import { migrate } from '#/db/migrate.ts'
+import { Settings } from '#/db/settings.ts'
+import { Db } from '#/db/sqlite.ts'
+import { baseLabels, LABEL } from '#/docker/labels.ts'
+import { ContainerStates } from '#/docker/state.ts'
+import { Engine } from '#/engine/engine.ts'
+import { ensureServiceInfra } from '#/engine/infra.ts'
+import { Semaphore } from '#/engine/locks.ts'
+import { readDeploymentLog } from '#/engine/logger.ts'
+import { BUILD_KEY_LABEL, buildFromGitHub, buildKey } from '#/github/build.ts'
+import { SecretBox } from '#/security/secretbox.ts'
+
+// ── a fake Docker daemon: just enough of dockerode, with Docker's answers for the cases that matter ──────────────
+
+type Labels = Record<string, string>
+interface FakeContainer {
+  Id: string
+  Names: string[]
+  State: string
+  Labels: Labels
+  Image: string
+  volumes: string[]
+  restart?: string
+  stopFails?: boolean
+}
+interface FakeImage {
+  Id: string
+  RepoTags: string[]
+  RepoDigests: string[]
+  Labels: Labels
+}
+
+const dockerError = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode })
+const matches = (labels: Labels | null | undefined, filters: string[] = []) =>
+  filters.every((f) => {
+    const [k = '', v] = f.split('=')
+    return v === undefined ? !!labels && k in labels : labels?.[k] === v
+  })
+
+class FakeDocker {
+  calls: string[] = []
+  volumes = new Map<string, Labels | null>()
+  containers: FakeContainer[] = []
+  images: FakeImage[] = []
+  networks = new Map<string, Labels>()
+  streams: PassThrough[] = []
+  failLists = 0
+  /** Images a pull fetches, by the ref asked for; a pull of any other ref fails (offline). */
+  pullable = new Map<string, FakeImage>()
+  modem = {
+    followProgress: (_stream: unknown, done: (err: Error | null, output: unknown[]) => void) =>
+      done(null, []),
+  }
+
+  #image(ref: string) {
+    return this.images.find((i) => i.Id === ref || i.RepoTags.includes(ref) || i.RepoDigests.includes(ref))
+  }
+
+  getVolume(name: string) {
+    return {
+      inspect: async () => {
+        if (!this.volumes.has(name)) throw dockerError(404, 'no such volume')
+        return { Name: name, Labels: this.volumes.get(name) }
+      },
+      remove: async () => {
+        this.calls.push(`volume.remove ${name}`)
+        this.volumes.delete(name)
+      },
+    }
+  }
+
+  // like Docker: creating an existing volume hands back that volume
+  async createVolume(o: { Name: string; Labels: Labels }) {
+    this.calls.push(`volume.create ${o.Name}`)
+    if (!this.volumes.has(o.Name)) this.volumes.set(o.Name, o.Labels)
+    return this.getVolume(o.Name)
+  }
+
+  async listContainers(
+    o: { all?: boolean; filters?: { label?: string[]; volume?: string[]; status?: string[] } } = {},
+  ) {
+    if (this.failLists > 0) {
+      this.failLists--
+      throw dockerError(500, 'daemon hiccup')
+    }
+    const f = o.filters ?? {}
+    return this.containers
+      .filter(
+        (c) =>
+          (o.all || c.State === 'running') &&
+          matches(c.Labels, f.label) &&
+          (!f.volume || f.volume.some((v) => c.volumes.includes(v))) &&
+          (!f.status || f.status.includes(c.State)),
+      )
+      .map((c) => ({ ...c }))
+  }
+
+  getContainer(id: string) {
+    const find = () => {
+      const c = this.containers.find((x) => x.Id === id)
+      if (!c) throw dockerError(404, 'no such container')
+      return c
+    }
+    return {
+      id,
+      update: async (o: { RestartPolicy?: { Name: string } }) => {
+        this.calls.push(`container.update ${id} ${o.RestartPolicy?.Name ?? ''}`)
+        find().restart = o.RestartPolicy?.Name
+      },
+      stop: async (o: { t?: number } = {}) => {
+        this.calls.push(`container.stop ${id} t=${o.t ?? 'own'}`)
+        const c = find()
+        if (c.stopFails) throw dockerError(500, 'cannot stop')
+        if (c.State !== 'running' && c.State !== 'restarting') throw dockerError(304, 'not modified')
+        c.State = 'exited'
+      },
+      start: async () => {
+        this.calls.push(`container.start ${id}`)
+        find().State = 'running'
+      },
+      remove: async (o: { force?: boolean; v?: boolean } = {}) => {
+        this.calls.push(`container.remove ${id}${o.force ? ' force' : ''}${o.v ? ' v' : ''}`)
+        const c = find()
+        if (c.State === 'running' && !o.force) throw dockerError(409, 'container is running')
+        this.containers = this.containers.filter((x) => x !== c)
+      },
+      inspect: async () => {
+        throw dockerError(404, 'no such container')
+      },
+      logs: async () => {
+        throw dockerError(404, 'no such container')
+      },
+    }
+  }
+
+  /** The container the next createContainer makes (a test that needs one sets it). */
+  next: FakeContainer | null = null
+
+  async createContainer() {
+    const c = this.next
+    if (!c) throw dockerError(500, 'not in this test')
+    this.next = null
+    this.containers.push(c)
+    return this.getContainer(c.Id)
+  }
+
+  async listImages(o: { filters?: { label?: string[] } } = {}) {
+    return this.images
+      .filter((i) => matches(i.Labels, o.filters?.label))
+      .map((i) => ({ Id: i.Id, RepoTags: [...i.RepoTags], Labels: i.Labels }))
+  }
+
+  getImage(ref: string) {
+    return {
+      inspect: async () => {
+        const i = this.#image(ref)
+        if (!i) throw dockerError(404, 'no such image')
+        return { Id: i.Id, RepoDigests: i.RepoDigests, Config: { Labels: i.Labels } }
+      },
+      // like Docker without force: a tag is untagged and the image goes with its last tag, unless a container uses it
+      remove: async (o: { force?: boolean } = {}) => {
+        this.calls.push(`image.remove ${ref}${o.force ? ' force' : ''}`)
+        const i = this.#image(ref)
+        if (!i) throw dockerError(404, 'no such image')
+        const used = this.containers.some((c) => c.Image === i.Id)
+        if (ref !== i.Id && i.RepoTags.length > 1) {
+          i.RepoTags = i.RepoTags.filter((t) => t !== ref)
+          return []
+        }
+        if (!o.force && (used || (ref === i.Id && i.RepoTags.length > 1))) throw dockerError(409, 'conflict')
+        this.images = this.images.filter((x) => x !== i)
+        return []
+      },
+      tag: async (o: { repo: string; tag: string }) => {
+        this.calls.push(`image.tag ${ref} ${o.repo}:${o.tag}`)
+        this.#image(ref)?.RepoTags.push(`${o.repo}:${o.tag}`)
+      },
+    }
+  }
+
+  getNetwork(name: string) {
+    return {
+      inspect: async () => {
+        const labels = this.networks.get(name)
+        if (!labels) throw dockerError(404, 'no such network')
+        return { Name: name, Labels: labels }
+      },
+    }
+  }
+
+  async createNetwork(o: { Name: string; Labels: Labels }) {
+    this.networks.set(o.Name, o.Labels)
+  }
+
+  pull(ref: string, _o: unknown, cb: (err: Error | null, stream?: PassThrough) => void) {
+    this.calls.push(`pull ${ref}`)
+    const image = this.pullable.get(ref)
+    if (!image) return cb(new Error('offline'))
+    this.images.push(image)
+    cb(null, new PassThrough())
+  }
+
+  async getEvents() {
+    const s = new PassThrough()
+    this.streams.push(s)
+    return s
+  }
+}
+
+// ── a real database and Engine around the fake ─────────────────────────────────────────────────────────────────
+
+const quiet = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {} }
+const cleanup: (() => void)[] = []
+afterEach(() => {
+  for (const fn of cleanup.splice(0).reverse()) fn()
+})
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'panel-eds-'))
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+  migrate(join(dir, 'space-station.db'), join(dir, 'backups'), quiet as never)
+  const db = new Db(join(dir, 'space-station.db'))
+  cleanup.push(() => db.close())
+  const docker = new FakeDocker()
+  const holder = new DockerHolder()
+  holder.conn = { docker } as never
+  holder.error = null
+  const settings = new Settings(db)
+  const app = {
+    cfg: { dataDir: dir },
+    log: quiet,
+    db,
+    box: new SecretBox(randomBytes(32)),
+    bus: new Bus(),
+    settings,
+    docker: holder,
+    instanceId: settings.get('instanceId'),
+  } as unknown as App
+  const states = {
+    get: () => null,
+    inspect: async (id: string): Promise<ContainerSnapshot | null> => {
+      const c = docker.containers.find((x) => x.Id === id)
+      return c ? ({ id, name: c.Names[0] ?? id, state: c.State } as ContainerSnapshot) : null
+    },
+    // a container keeps the restart policy it was created with (the deployment's) until updated
+    details: async (id: string) => {
+      const c = docker.containers.find((x) => x.Id === id)
+      return c
+        ? {
+            Id: id,
+            State: { Status: c.State, Running: c.State === 'running' },
+            HostConfig: { RestartPolicy: { Name: c.restart ?? 'unless-stopped' } },
+          }
+        : null
+    },
+  }
+  const engine = new Engine(app, states as unknown as ContainerStates)
+  const changes: Change[] = []
+  app.bus.onChange((c) => changes.push(c))
+  const t = Date.now()
+  db.run(
+    `INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES ('prj_shop', 'shop', 'Shop', :t, :t)`,
+    {
+      t,
+    },
+  )
+  return { app, docker, engine, changes, mine: (extra: Labels = {}) => ({ ...ours(app), ...extra }) }
+}
+
+const ours = (app: App): Labels => ({ [LABEL.managed]: 'true', [LABEL.instance]: app.instanceId })
+
+const imageSpec = (image: string, patch: Partial<ServiceSpec> = {}, stopTimeoutSeconds = 30): ServiceSpec => {
+  const base = defaultSpec({ type: 'image', image })
+  return { ...base, ...patch, deploy: { ...base.deploy, stopTimeoutSeconds } }
+}
+const volumeMount = (volume: string) => ({
+  type: 'volume' as const,
+  volume,
+  target: `/${volume}`,
+  readOnly: false,
+})
+
+function addService(
+  app: App,
+  id: string,
+  slug: string,
+  spec: ServiceSpec,
+  o: { draft?: ServiceSpec; active?: string; nextSeq?: number } = {},
+) {
+  const t = Date.now()
+  app.db.run(
+    `INSERT INTO services (id, project_id, slug, name, spec, draft, active_deployment_id, next_seq, created_at, updated_at)
+     VALUES (:id, 'prj_shop', :slug, :slug, :spec, :draft, :active, :next, :t, :t)`,
+    {
+      id,
+      slug,
+      spec: storeSpec(app.box, spec),
+      draft: o.draft ? storeSpec(app.box, o.draft) : null,
+      active: o.active ?? null,
+      next: o.nextSeq ?? 1,
+      t,
+    },
+  )
+}
+
+function addDeployment(
+  app: App,
+  d: Pick<DeploymentRow, 'id' | 'service_id' | 'seq' | 'status'> & Partial<DeploymentRow>,
+  spec: ServiceSpec | string,
+) {
+  app.db.run(
+    `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, image_ref, image_id, repo_digest, container_id, created_at)
+     VALUES (:id, :s, :seq, :status, 'apply', :spec, :env, :ref, :img, :digest, :cid, :t)`,
+    {
+      id: d.id,
+      s: d.service_id,
+      seq: d.seq,
+      status: d.status,
+      spec: typeof spec === 'string' ? spec : storeSpec(app.box, spec),
+      env: app.box.seal('{}'),
+      ref: d.image_ref ?? null,
+      img: d.image_id ?? null,
+      digest: d.repo_digest ?? null,
+      cid: d.container_id ?? null,
+      t: Date.now() + d.seq,
+    },
+  )
+}
+
+const deployment = (app: App, id: string) =>
+  app.db.get<DeploymentRow>('SELECT * FROM deployments WHERE id = :id', { id }) as DeploymentRow
+
+// ── volumes ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('a service volume Space station did not create', () => {
+  const spec = imageSpec('postgres:17', { mounts: [volumeMount('data')] })
+
+  it('is refused on deploy instead of being mounted (a docker compose volume, another install)', async () => {
+    const { app, docker } = setup()
+    docker.volumes.set('shop_data', {
+      'com.docker.compose.project': 'shop',
+      'com.docker.compose.volume': 'data',
+    })
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      /volume named shop_data already exists and was not created by this Space station/,
+    )
+    docker.volumes.set('shop_data', { ...baseLabels('another-install', 'volume'), [LABEL.project]: 'shop' })
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      /not created by this Space station/,
+    )
+    expect(docker.calls.filter((c) => c.startsWith('volume.'))).toEqual([])
+  })
+
+  it('is refused when containers outside the project use Space station volume', async () => {
+    const { app, docker, mine } = setup()
+    docker.volumes.set(
+      'shop_data',
+      mine({ [LABEL.role]: 'volume', [LABEL.project]: 'shop', [LABEL.volume]: 'data' }),
+    )
+    const user = (Id: string, Labels: Labels, State = 'running') =>
+      ({ Id, Names: [`/${Id}`], State, Labels, Image: 'x', volumes: ['shop_data'] }) as FakeContainer
+    // the project's own services may share it, and a backup probe reads it
+    docker.containers.push(
+      user('shop-worker-3', mine({ [LABEL.role]: 'service', [LABEL.project]: 'shop' })),
+      user('backup-probe', mine({ [LABEL.role]: 'probe' })),
+    )
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).resolves.toBeUndefined()
+    docker.containers.push(user('compose-db-1', { 'com.docker.compose.project': 'shop' }, 'exited'))
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      /shop_data is used by containers Space station does not run for this project \(compose-db-1\)/,
+    )
+  })
+
+  it('is created with Space station labels when missing, and a foreign one appearing meanwhile is refused', async () => {
+    const { app, docker } = setup()
+    const lines: string[] = []
+    await ensureServiceInfra(app, 'shop', 'db', spec, (l) => lines.push(l))
+    expect(docker.volumes.get('shop_data')).toMatchObject({
+      ...ours(app),
+      [LABEL.role]: 'volume',
+      [LABEL.project]: 'shop',
+      [LABEL.volume]: 'data',
+    })
+    expect(lines).toEqual(['Created volume shop_data'])
+
+    // Docker hands back a same-named volume someone else created between the check and the create
+    docker.volumes.clear()
+    docker.createVolume = async (o) => {
+      docker.volumes.set(o.Name, { 'com.docker.compose.project': 'shop' })
+      return docker.getVolume(o.Name)
+    }
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      /not created by this Space station/,
+    )
+  })
+})
+
+// ── delete service ──────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('deleting a service', () => {
+  it('keeps volumes Space station did not create, and staged-only ones', async () => {
+    const { app, docker, engine, mine } = setup()
+    const spec = imageSpec('postgres:17', { mounts: [volumeMount('data'), volumeMount('cache')] })
+    const draft = { ...spec, mounts: [...spec.mounts, volumeMount('staged')] }
+    addService(app, 'svc_db', 'db', spec, { draft })
+    const volume = (v: string) => mine({ [LABEL.role]: 'volume', [LABEL.project]: 'shop', [LABEL.volume]: v })
+    docker.volumes.set('shop_data', {
+      'com.docker.compose.project': 'shop',
+      'com.docker.compose.volume': 'data',
+    })
+    docker.volumes.set('shop_cache', volume('cache'))
+    docker.volumes.set('shop_staged', volume('staged'))
+
+    await engine.deleteService('svc_db', true, 'admin')
+
+    expect([...docker.volumes.keys()].sort()).toEqual(['shop_data', 'shop_staged'])
+    expect(docker.calls.filter((c) => c.startsWith('volume.remove'))).toEqual(['volume.remove shop_cache'])
+    expect(listAudit(app.db, 1)[0]?.detail).toBe(
+      'with volumes; kept shop_data (not created by Space station)',
+    )
+  })
+
+  it('keeps its volumes while another service of the project cannot be read (it may use them)', async () => {
+    const { app, docker, engine, mine } = setup()
+    addService(app, 'svc_db', 'db', imageSpec('postgres:17', { mounts: [volumeMount('data')] }))
+    addService(app, 'svc_api', 'api', imageSpec('nginx:1'))
+    app.db.run(`UPDATE services SET spec = '{"source":42}' WHERE id = 'svc_api'`)
+    docker.volumes.set(
+      'shop_data',
+      mine({ [LABEL.role]: 'volume', [LABEL.project]: 'shop', [LABEL.volume]: 'data' }),
+    )
+
+    await engine.deleteService('svc_db', true, 'admin')
+
+    expect(app.db.get(`SELECT id FROM services WHERE id = 'svc_db'`)).toBeUndefined()
+    expect([...docker.volumes.keys()]).toEqual(['shop_data'])
+    expect(docker.calls.filter((c) => c.startsWith('volume.remove'))).toEqual([])
+    expect(listAudit(app.db, 1)[0]?.detail).toBe(
+      "with volumes; kept shop_data (another service's settings cannot be read)",
+    )
+  })
+
+  it('stops its running container gracefully before removing it, and forces only when the stop fails', async () => {
+    const { app, docker, engine, mine } = setup()
+    addService(app, 'svc_db', 'db', imageSpec('postgres:17'))
+    const labels = mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_db' })
+    docker.containers.push(
+      { Id: 'c-active', Names: ['/shop-db-2'], State: 'running', Labels: labels, Image: 'i', volumes: [] },
+      { Id: 'c-old', Names: ['/shop-db-1'], State: 'exited', Labels: labels, Image: 'i', volumes: [] },
+      // someone else's container carrying the service-id label only
+      {
+        Id: 'c-user',
+        Names: ['/x'],
+        State: 'running',
+        Labels: { [LABEL.serviceId]: 'svc_db' },
+        Image: 'i',
+        volumes: [],
+      },
+    )
+    await engine.deleteService('svc_db', false, 'admin')
+    // with their anonymous volumes (v): named volumes stay
+    expect(docker.calls).toEqual([
+      'container.update c-active no',
+      'container.stop c-active t=own',
+      'container.remove c-active v',
+      'container.remove c-old v',
+    ])
+    expect(docker.containers.map((c) => c.Id)).toEqual(['c-user'])
+
+    addService(app, 'svc_stuck', 'stuck', imageSpec('postgres:17'))
+    docker.calls = []
+    docker.containers.push({
+      Id: 'c-stuck',
+      Names: ['/shop-stuck-1'],
+      State: 'running',
+      Labels: mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_stuck' }),
+      Image: 'i',
+      volumes: [],
+      stopFails: true,
+    })
+    await engine.deleteService('svc_stuck', false, 'admin')
+    expect(docker.calls.slice(-2)).toEqual(['container.remove c-stuck v', 'container.remove c-stuck force v'])
+  })
+
+  it('never touches a container started by hand from an image Space station built for it', async () => {
+    const { app, docker, engine, mine } = setup()
+    addService(app, 'svc_api', 'api', imageSpec('x'))
+    docker.containers.push(
+      {
+        Id: 'c-api',
+        Names: ['/shop-api-1'],
+        State: 'running',
+        Labels: mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_api' }),
+        Image: 'sha256:built',
+        volumes: [],
+      },
+      // `docker run -d space-station/shop-api:1-abc node worker.js`: Docker copies the image's labels onto
+      // the container
+      ...['running', 'exited'].map((State) => ({
+        Id: `c-worker-${State}`,
+        Names: [`/worker-${State}`],
+        State,
+        Labels: mine({ [LABEL.role]: 'image', [LABEL.serviceId]: 'svc_api' }),
+        Image: 'sha256:built',
+        volumes: [],
+      })),
+    )
+    await engine.deleteService('svc_api', false, 'admin')
+    expect(docker.calls.filter((c) => c.startsWith('container.'))).toEqual([
+      'container.update c-api no',
+      'container.stop c-api t=own',
+      'container.remove c-api v',
+    ])
+    expect(docker.containers.map((c) => [c.Id, c.State])).toEqual([
+      ['c-worker-running', 'running'],
+      ['c-worker-exited', 'exited'],
+    ])
+  })
+
+  it('untags only its own tags, without force, and never touches images of others', async () => {
+    const { app, docker, engine, mine } = setup()
+    const api = builtImageRepo('shop', 'api')
+    const web = builtImageRepo('shop', 'web')
+    addService(app, 'svc_api', 'api', imageSpec('x'))
+    addDeployment(
+      app,
+      { id: 'dep_1', service_id: 'svc_api', seq: 1, status: 'superseded', image_ref: `${api}:1-aaa` },
+      imageSpec('x'),
+    )
+    addDeployment(
+      app,
+      { id: 'dep_2', service_id: 'svc_api', seq: 2, status: 'active', image_ref: `${api}:2-bbb` },
+      imageSpec('x'),
+    )
+    const built = (serviceId: string) => mine({ [LABEL.role]: 'image', [LABEL.serviceId]: serviceId })
+    docker.images.push(
+      { Id: 'sha256:own', RepoTags: [`${api}:1-aaa`], RepoDigests: [], Labels: built('svc_api') },
+      // web built it, api reused it (before builds were per service)
+      {
+        Id: 'sha256:shared',
+        RepoTags: [`${web}:1-bbb`, `${api}:2-bbb`],
+        RepoDigests: [],
+        Labels: built('svc_web'),
+      },
+      // api built it, web reused it: web's tag keeps it
+      { Id: 'sha256:reused', RepoTags: [`${web}:3-ccc`], RepoDigests: [], Labels: built('svc_api') },
+      { Id: 'sha256:dangling', RepoTags: [], RepoDigests: [], Labels: built('svc_api') },
+      { Id: 'sha256:user', RepoTags: [`${api}:9-mine`], RepoDigests: [], Labels: {} },
+      {
+        Id: 'sha256:other-install',
+        RepoTags: [`${api}:7-ddd`],
+        RepoDigests: [],
+        Labels: { ...baseLabels('another-install', 'image'), [LABEL.serviceId]: 'svc_api' },
+      },
+    )
+    await engine.deleteService('svc_api', false, 'admin')
+    expect(docker.calls.filter((c) => c.startsWith('image.')).sort()).toEqual([
+      'image.remove sha256:dangling',
+      `image.remove ${api}:1-aaa`,
+      `image.remove ${api}:2-bbb`,
+    ])
+    expect(docker.images.map((i) => [i.Id, i.RepoTags])).toEqual([
+      ['sha256:shared', [`${web}:1-bbb`]],
+      ['sha256:reused', [`${web}:3-ccc`]],
+      ['sha256:user', [`${api}:9-mine`]],
+      ['sha256:other-install', [`${api}:7-ddd`]],
+    ])
+  })
+})
+
+// ── retention ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('retention after a deploy', () => {
+  it('stops kept containers that still run, and removes only its own built tags', async () => {
+    const { app, docker, engine, mine } = setup()
+    const repo = builtImageRepo('shop', 'tools')
+    addService(app, 'svc_tools', 'tools', imageSpec('redis:7'), { active: 'dep_8', nextSeq: 9 })
+    for (let seq = 1; seq <= 8; seq++) {
+      const ref = seq === 1 ? 'space-station/tools:1.0' : seq === 2 ? `${repo}:2-abc1234` : 'redis:7'
+      const image = seq === 1 ? 'sha256:user' : seq === 2 ? 'sha256:built' : 'sha256:redis'
+      const running = seq === 4 || seq === 8
+      addDeployment(
+        app,
+        {
+          id: `dep_${seq}`,
+          service_id: 'svc_tools',
+          seq,
+          status: seq === 8 ? 'active' : 'superseded',
+          image_ref: ref,
+          image_id: image,
+          container_id: `c${seq}`,
+        },
+        imageSpec('redis:7', {}, seq === 4 ? 42 : 30),
+      )
+      docker.containers.push({
+        Id: `c${seq}`,
+        Names: [`/shop-tools-${seq}`],
+        State: running ? 'running' : 'exited',
+        Labels: mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_tools' }),
+        Image: image,
+        volumes: [],
+      })
+    }
+    docker.images.push(
+      // the user's own image, named in the panel's namespace
+      { Id: 'sha256:user', RepoTags: ['space-station/tools:1.0'], RepoDigests: [], Labels: {} },
+      {
+        Id: 'sha256:built',
+        RepoTags: [`${repo}:2-abc1234`],
+        RepoDigests: [],
+        Labels: mine({ [LABEL.role]: 'image', [LABEL.serviceId]: 'svc_tools' }),
+      },
+    )
+
+    // a redeploy whose pull fails: retention still runs when it ends
+    const id = engine.enqueue('svc_tools', { trigger: 'redeploy', actor: 'admin' })
+    await engine.whenDone(id)
+    expect(deployment(app, id).status).toBe('failed')
+
+    expect(docker.calls).toContain('container.stop c4 t=42')
+    expect(docker.containers.find((c) => c.Id === 'c4')).toMatchObject({ State: 'exited', restart: 'no' })
+    expect(docker.calls.filter((c) => c.includes(' c8'))).toEqual([])
+    expect(docker.containers.map((c) => c.Id).sort()).toEqual(['c3', 'c4', 'c5', 'c6', 'c7', 'c8'])
+    // with their anonymous volumes (image VOLUMEs no mount covers): unlabelled, nothing else would remove them
+    expect(docker.calls.filter((c) => c.startsWith('container.remove')).sort()).toEqual([
+      'container.remove c1 force v',
+      'container.remove c2 force v',
+    ])
+    expect(docker.calls.filter((c) => c.startsWith('image.remove'))).toEqual([
+      `image.remove ${repo}:2-abc1234`,
+    ])
+    expect(docker.images.map((i) => i.Id)).toEqual(['sha256:user'])
+  })
+})
+
+// ── a failed deploy ─────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('a deploy that fails after its container was created', () => {
+  it('stops the new container with the service stop timeout', async () => {
+    const { app, docker, engine, mine } = setup()
+    const spec = imageSpec('redis:7', {}, 55)
+    addService(app, 'svc_q', 'q', spec, { active: 'dep_1', nextSeq: 2 })
+    addDeployment(
+      app,
+      {
+        id: 'dep_1',
+        service_id: 'svc_q',
+        seq: 1,
+        status: 'active',
+        image_ref: 'redis:7',
+        image_id: 'sha256:redis',
+        container_id: 'c1',
+      },
+      spec,
+    )
+    docker.images.push({ Id: 'sha256:redis', RepoTags: ['redis:7'], RepoDigests: [], Labels: {} })
+    const labels = mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_q' })
+    docker.containers.push({
+      Id: 'c1',
+      Names: ['/shop-q-1'],
+      State: 'running',
+      Labels: labels,
+      Image: 'sha256:redis',
+      volumes: [],
+    })
+    // created and running, then the deploy fails (the fake cannot inspect it)
+    docker.next = {
+      Id: 'c2',
+      Names: ['/shop-q-2'],
+      State: 'running',
+      Labels: labels,
+      Image: 'sha256:redis',
+      volumes: [],
+    }
+
+    const id = engine.enqueue('svc_q', { trigger: 'redeploy', actor: 'admin' })
+    await engine.whenDone(id)
+    expect(deployment(app, id).status).toBe('failed')
+    expect(docker.calls).toContain('container.stop c2 t=55')
+    expect(docker.containers.find((c) => c.Id === 'c2')).toMatchObject({ State: 'exited', restart: 'no' })
+    expect(readDeploymentLog(app, id).map((l) => l.m)).toContain('Stopping the new container (timeout 55s)')
+    // the previous deployment keeps running
+    expect(docker.calls.filter((c) => c.includes(' c1'))).toEqual([])
+  })
+})
+
+// ── image digests ───────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('the repo digest of a kept or rolled-back image', () => {
+  it('is carried forward when the image no longer reports one (containerd store, tag moved)', async () => {
+    const { app, docker, engine } = setup()
+    const spec = imageSpec('redis:7')
+    addService(app, 'svc_cache', 'cache', spec, { active: 'dep_2', nextSeq: 3 })
+    addDeployment(
+      app,
+      {
+        id: 'dep_1',
+        service_id: 'svc_cache',
+        seq: 1,
+        status: 'superseded',
+        image_ref: 'redis:7',
+        image_id: 'sha256:old',
+        repo_digest: 'redis@sha256:aaa',
+      },
+      spec,
+    )
+    addDeployment(
+      app,
+      {
+        id: 'dep_2',
+        service_id: 'svc_cache',
+        seq: 2,
+        status: 'active',
+        image_ref: 'redis:7',
+        image_id: 'sha256:cur',
+        repo_digest: 'redis@sha256:bbb',
+      },
+      spec,
+    )
+    docker.images.push(
+      { Id: 'sha256:old', RepoTags: [], RepoDigests: [], Labels: {} },
+      { Id: 'sha256:cur', RepoTags: [], RepoDigests: [], Labels: {} },
+    )
+
+    // an apply keeps the current image
+    const kept = engine.enqueue('svc_cache', { trigger: 'apply', actor: 'admin' })
+    await engine.whenDone(kept)
+    expect(deployment(app, kept)).toMatchObject({ image_id: 'sha256:cur', repo_digest: 'redis@sha256:bbb' })
+
+    // a rollback finds the old image by id
+    const rb = engine.enqueue('svc_cache', {
+      trigger: 'rollback',
+      from: deployment(app, 'dep_1'),
+      actor: 'admin',
+    })
+    await engine.whenDone(rb)
+    expect(deployment(app, rb)).toMatchObject({ image_id: 'sha256:old', repo_digest: 'redis@sha256:aaa' })
+  })
+})
+
+// ── rollback to a deployment whose image is gone (docker image prune, or retention) ─────────────────────────────
+
+describe('a rollback to a deployment whose image is gone', () => {
+  /** Service cache running deployment #2; #1 ran an image that is no longer on the host. */
+  function pruned(digest: string | null) {
+    const s = setup()
+    const spec = imageSpec('redis:7')
+    addService(s.app, 'svc_cache', 'cache', spec, { active: 'dep_2', nextSeq: 3 })
+    for (const seq of [1, 2])
+      addDeployment(
+        s.app,
+        {
+          id: `dep_${seq}`,
+          service_id: 'svc_cache',
+          seq,
+          status: seq === 1 ? 'superseded' : 'active',
+          image_ref: 'redis:7',
+          image_id: seq === 1 ? 'sha256:old' : 'sha256:cur',
+          repo_digest: seq === 1 ? digest : 'redis@sha256:bbb',
+        },
+        spec,
+      )
+    s.docker.images.push({
+      Id: 'sha256:cur',
+      RepoTags: ['redis:7'],
+      RepoDigests: ['redis@sha256:bbb'],
+      Labels: {},
+    })
+    const rollback = async () => {
+      const id = s.engine.enqueue('svc_cache', {
+        trigger: 'rollback',
+        from: deployment(s.app, 'dep_1'),
+        actor: 'a',
+      })
+      await s.engine.whenDone(id)
+      return id
+    }
+    return { ...s, rollback }
+  }
+
+  it('pulls it again by its repo digest, never by its tag (which names a newer image now)', async () => {
+    const { app, docker, rollback } = pruned('redis@sha256:aaa')
+    docker.pullable.set('redis@sha256:aaa', {
+      Id: 'sha256:old',
+      RepoTags: [],
+      RepoDigests: ['redis@sha256:aaa'],
+      Labels: {},
+    })
+    const id = await rollback()
+    expect(docker.calls.filter((c) => c.startsWith('pull'))).toEqual(['pull redis@sha256:aaa'])
+    expect(deployment(app, id)).toMatchObject({ image_id: 'sha256:old', repo_digest: 'redis@sha256:aaa' })
+    expect(readDeploymentLog(app, id).map((l) => l.m)).toContain(
+      'The image is gone; pulling redis@sha256:aaa',
+    )
+  })
+
+  it('fails without a repo digest, before any pull or container', async () => {
+    const { app, docker, rollback } = pruned(null)
+    const id = await rollback()
+    expect(deployment(app, id)).toMatchObject({
+      status: 'failed',
+      error: 'The image of that deployment no longer exists and cannot be pulled by digest',
+    })
+    expect(docker.calls.filter((c) => c.startsWith('pull') || c.startsWith('container.'))).toEqual([])
+    // the running deployment is left as it was
+    expect(getService(app, 'svc_cache')?.activeDeploymentId).toBe('dep_2')
+    expect(deployment(app, 'dep_2').status).toBe('active')
+  })
+
+  it('fails when the digest cannot be pulled, and the running deployment stays', async () => {
+    const { app, docker, rollback } = pruned('redis@sha256:aaa')
+    const id = await rollback()
+    expect(docker.calls.filter((c) => c.startsWith('pull'))).toEqual(['pull redis@sha256:aaa'])
+    expect(deployment(app, id)).toMatchObject({ status: 'failed', error: 'offline' })
+    expect(getService(app, 'svc_cache')?.activeDeploymentId).toBe('dep_2')
+    expect(deployment(app, 'dep_2').status).toBe('active')
+  })
+
+  it('of a GitHub source rebuilds its commit (here: reuses this service’s build of it with the same settings)', async () => {
+    const { app, docker, engine, mine } = setup()
+    const source: GithubSource = {
+      type: 'github',
+      repo: 'org/app',
+      branch: 'main',
+      commit: null,
+      rootDir: '',
+      dockerfile: 'Dockerfile',
+      target: '',
+    }
+    const spec = defaultSpec(source)
+    const first = 'a'.repeat(40)
+    addService(app, 'svc_app', 'app', spec, { active: 'dep_2', nextSeq: 3 })
+    for (const seq of [1, 2])
+      addDeployment(
+        app,
+        {
+          id: `dep_${seq}`,
+          service_id: 'svc_app',
+          seq,
+          status: seq === 1 ? 'removed' : 'active',
+          image_ref: `${builtImageRepo('shop', 'app')}:${seq}-${seq === 1 ? 'aaaaaaa' : 'bbbbbbb'}`,
+          image_id: seq === 1 ? 'sha256:gone' : 'sha256:cur',
+        },
+        spec,
+      )
+    // what the rollback carries over (a message, so the commit needs no lookup)
+    app.db.run(
+      `UPDATE deployments SET git_sha = :sha, git_message = 'first', git_author = 'ann' WHERE id = 'dep_1'`,
+      {
+        sha: first,
+      },
+    )
+    docker.images.push({
+      Id: 'sha256:rebuilt',
+      RepoTags: [],
+      RepoDigests: [],
+      Labels: mine({
+        [LABEL.role]: 'image',
+        [LABEL.serviceId]: 'svc_app',
+        [BUILD_KEY_LABEL]: buildKey(source, first, [], []),
+      }),
+    })
+    const id = engine.enqueue('svc_app', { trigger: 'rollback', from: deployment(app, 'dep_1'), actor: 'a' })
+    await engine.whenDone(id)
+    expect(deployment(app, id)).toMatchObject({
+      git_sha: first,
+      git_message: 'first',
+      image_id: 'sha256:rebuilt',
+      image_ref: `${builtImageRepo('shop', 'app')}:3-aaaaaaa`,
+    })
+    const log = readDeploymentLog(app, id).map((l) => l.m)
+    expect(log).toContain('The image of deployment #1 is gone; rebuilding its commit')
+    expect(log).toContain(`Commit aaaaaaa "first" by ann`)
+  })
+})
+
+// ── recovery after a restart ────────────────────────────────────────────────────────────────────────────────────
+
+describe('recovering after a Space station restart', () => {
+  it('fails interrupted rows even when one cannot be recovered, and stops stray containers', async () => {
+    const { app, docker, engine, mine, changes } = setup()
+    const container = (Id: string, serviceId: string, deploymentId: string, State = 'running') =>
+      ({
+        Id,
+        Names: [`/${Id}`],
+        State,
+        Labels: mine({
+          [LABEL.role]: 'service',
+          [LABEL.serviceId]: serviceId,
+          [LABEL.deployment]: deploymentId,
+        }),
+        Image: 'i',
+        volumes: [],
+      }) as FakeContainer
+
+    // a service whose active deployment's snapshot no longer reads: its interrupted row cannot be fully recovered
+    addService(app, 'svc_broken', 'broken', imageSpec('x'), { active: 'dep_b1', nextSeq: 3 })
+    addDeployment(
+      app,
+      { id: 'dep_b1', service_id: 'svc_broken', seq: 1, status: 'active', container_id: 'cb1' },
+      '{}',
+    )
+    addDeployment(
+      app,
+      { id: 'dep_b2', service_id: 'svc_broken', seq: 2, status: 'deploying' },
+      imageSpec('x'),
+    )
+    docker.containers.push(container('cb1', 'svc_broken', 'dep_b1', 'exited'))
+
+    // a start-first cutover cut short (dep_a2 still runs next to the active dep_a3), and an interrupted dep_a4
+    addService(app, 'svc_api', 'api', imageSpec('x'), { active: 'dep_a3', nextSeq: 5 })
+    addDeployment(
+      app,
+      { id: 'dep_a2', service_id: 'svc_api', seq: 2, status: 'superseded', container_id: 'ca2' },
+      imageSpec('x', {}, 42),
+    )
+    addDeployment(
+      app,
+      { id: 'dep_a3', service_id: 'svc_api', seq: 3, status: 'active', container_id: 'ca3' },
+      imageSpec('x'),
+    )
+    addDeployment(
+      app,
+      { id: 'dep_a4', service_id: 'svc_api', seq: 4, status: 'deploying', container_id: 'ca4' },
+      imageSpec('x', {}, 77),
+    )
+    docker.containers.push(
+      container('ca2', 'svc_api', 'dep_a2'),
+      container('ca3', 'svc_api', 'dep_a3'),
+      container('ca4', 'svc_api', 'dep_a4'),
+      { Id: 'user', Names: ['/user'], State: 'running', Labels: {}, Image: 'i', volumes: [] },
+      {
+        Id: 'other-install',
+        Names: ['/other'],
+        State: 'running',
+        Labels: { ...baseLabels('another-install', 'service'), [LABEL.serviceId]: 'svc_api' },
+        Image: 'i',
+        volumes: [],
+      },
+    )
+
+    const recovery = engine.recoverInterrupted()
+    // claimed before it returns (the panel listens right after): both services show as recovering meanwhile
+    const status = (id: string) => engine.status(getService(app, id) as Service).status
+    expect([status('svc_broken'), status('svc_api')]).toEqual(['recovering', 'recovering'])
+    await expect(recovery).resolves.toBeUndefined()
+    expect([status('svc_broken'), status('svc_api')]).not.toContain('recovering')
+
+    for (const id of ['dep_b2', 'dep_a4'])
+      expect(deployment(app, id)).toMatchObject({
+        status: 'failed',
+        error: 'Interrupted by a Space station restart',
+      })
+    expect(readDeploymentLog(app, 'dep_b2').map((l) => l.m)).toEqual([
+      'Interrupted: Space station stopped while this deployment was running',
+      expect.stringMatching(/^Recovery failed/),
+    ])
+    expect(docker.calls).toEqual(
+      expect.arrayContaining([
+        'container.update ca4 no',
+        'container.stop ca4 t=77',
+        'container.update ca2 no',
+        'container.stop ca2 t=42',
+      ]),
+    )
+    // the active container keeps running, with its deployment's restart policy set again
+    expect(docker.calls.filter((c) => /ca3|user|other-install|cb1/.test(c))).toEqual([
+      'container.update ca3 unless-stopped',
+    ])
+    expect(docker.containers.filter((c) => c.State === 'running').map((c) => c.Id)).toEqual([
+      'ca3',
+      'user',
+      'other-install',
+    ])
+    expect(changes).toEqual(
+      expect.arrayContaining([
+        { kind: 'deployment', projectId: 'prj_shop', serviceId: 'svc_broken', deploymentId: 'dep_b2' },
+        { kind: 'deployment', projectId: 'prj_shop', serviceId: 'svc_api', deploymentId: 'dep_a4' },
+        { kind: 'service', projectId: 'prj_shop', serviceId: 'svc_api' },
+      ]),
+    )
+  })
+})
+
+describe('starting on a restored older database', () => {
+  it('leaves running the containers of deployments it does not know, and gives new containers unused names', async () => {
+    const { app, docker, engine, mine } = setup()
+    const container = (Id: string, serviceId: string, deploymentId: string, seq: number, State: string) =>
+      ({
+        Id,
+        Names: [`/${Id}`],
+        State,
+        Labels: mine({
+          [LABEL.role]: 'service',
+          [LABEL.serviceId]: serviceId,
+          [LABEL.deployment]: deploymentId,
+          [LABEL.seq]: String(seq),
+        }),
+        Image: 'i',
+        volumes: [],
+      }) as FakeContainer
+    // the copy knows deployment #1 of web; #2 and #3 were made after it, and #3 serves the service now
+    addService(app, 'svc_web', 'web', imageSpec('x'), { active: 'dep_w1', nextSeq: 2 })
+    addDeployment(
+      app,
+      { id: 'dep_w1', service_id: 'svc_web', seq: 1, status: 'active', container_id: 'cw1' },
+      imageSpec('x'),
+    )
+    // a service whose number is ahead already keeps it
+    addService(app, 'svc_db', 'db', imageSpec('x'), { nextSeq: 9 })
+    docker.containers.push(
+      container('cw1', 'svc_web', 'dep_w1', 1, 'exited'),
+      container('cw2', 'svc_web', 'dep_w2', 2, 'exited'),
+      container('cw3', 'svc_web', 'dep_w3', 3, 'running'),
+      container('cd3', 'svc_db', 'dep_d3', 3, 'exited'),
+      // a hand-made container's number does not count
+      {
+        Id: 'hand',
+        Names: ['/hand'],
+        State: 'exited',
+        Labels: mine({ [LABEL.role]: 'image', [LABEL.serviceId]: 'svc_web', [LABEL.seq]: '50' }),
+        Image: 'i',
+        volumes: [],
+      },
+    )
+
+    await engine.recoverInterrupted()
+    expect(docker.calls.filter((c) => c.includes(' cw'))).toEqual([])
+    expect(docker.containers.find((c) => c.Id === 'cw3')?.State).toBe('running')
+    const nextSeq = (id: string) =>
+      app.db.get<{ next_seq: number }>('SELECT next_seq FROM services WHERE id = :id', { id })?.next_seq
+    expect([nextSeq('svc_web'), nextSeq('svc_db')]).toEqual([4, 9])
+
+    const id = engine.enqueue('svc_web', { trigger: 'redeploy', actor: 'admin' })
+    expect(deployment(app, id).seq).toBe(4)
+    await engine.whenDone(id)
+  })
+})
+
+// ── builds ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('build reuse', () => {
+  it('reuses only an image this service built', async () => {
+    const { app, docker, mine } = setup()
+    const source: GithubSource = {
+      type: 'github',
+      repo: 'org/app',
+      branch: 'main',
+      commit: null,
+      rootDir: '',
+      dockerfile: 'Dockerfile',
+      target: '',
+    }
+    const sha = 'a'.repeat(40)
+    const key = buildKey(source, sha, [], [])
+    const image = (Id: string, Labels: Labels): FakeImage => ({ Id, RepoTags: [], RepoDigests: [], Labels })
+    docker.images.push(
+      image(
+        'sha256:sibling',
+        mine({ [LABEL.role]: 'image', [LABEL.serviceId]: 'svc_web', [BUILD_KEY_LABEL]: key }),
+      ),
+      image('sha256:other-install', {
+        ...baseLabels('another-install', 'image'),
+        [LABEL.serviceId]: 'svc_api',
+        [BUILD_KEY_LABEL]: key,
+      }),
+      image('sha256:spoofed', { [BUILD_KEY_LABEL]: key }),
+    )
+    const cancelled = new AbortController()
+    cancelled.abort()
+    const input = {
+      app,
+      projectSlug: 'shop',
+      serviceSlug: 'api',
+      serviceId: 'svc_api',
+      seq: 3,
+      source,
+      sha,
+      variables: {},
+      env: {},
+      token: null,
+      log: { sys() {}, out() {}, err() {} },
+      signal: cancelled.signal,
+    }
+    // nothing to reuse: it goes on to build (and stops there, being cancelled)
+    await expect(buildFromGitHub(input)).rejects.toThrow('Cancelled')
+    expect(docker.calls).toEqual([])
+
+    docker.images.push(
+      image(
+        'sha256:own',
+        mine({ [LABEL.role]: 'image', [LABEL.serviceId]: 'svc_api', [BUILD_KEY_LABEL]: key }),
+      ),
+    )
+    const tag = `${builtImageRepo('shop', 'api')}:3-aaaaaaa`
+    await expect(buildFromGitHub(input)).resolves.toMatchObject({ id: 'sha256:own', reused: true, tag })
+    expect(docker.calls).toEqual([`image.tag sha256:own ${tag}`])
+  })
+
+  it('names built images after the install, so two installs never share tags', async () => {
+    const before = process.env.SPACE_STATION_DOCKER_PREFIX
+    try {
+      for (const [prefix, repo] of [
+        [undefined, 'space-station/shop-api'],
+        ['my.panel_2', 'my-panel-2/shop-api'],
+      ] as const) {
+        if (prefix === undefined) delete process.env.SPACE_STATION_DOCKER_PREFIX
+        else process.env.SPACE_STATION_DOCKER_PREFIX = prefix
+        vi.resetModules()
+        const naming = await import('#/core/naming.ts')
+        expect(naming.builtImageRepo('shop', 'api')).toBe(repo)
+      }
+    } finally {
+      if (before === undefined) delete process.env.SPACE_STATION_DOCKER_PREFIX
+      else process.env.SPACE_STATION_DOCKER_PREFIX = before
+      vi.resetModules()
+    }
+  })
+})
+
+describe('the build slot', () => {
+  it('lets a cancelled waiter give up its place at once', async () => {
+    const sem = new Semaphore(1)
+    let release = () => {}
+    const first = sem.run(() => new Promise<void>((r) => (release = r)))
+    const ac = new AbortController()
+    const ran: string[] = []
+    const cancelled = sem.run(async () => void ran.push('cancelled'), ac.signal)
+    const next = sem.run(async () => void ran.push('next'))
+    ac.abort()
+    await expect(cancelled).rejects.toThrow('Cancelled')
+    expect(sem.full).toBe(true)
+    release()
+    await first
+    await next
+    expect(ran).toEqual(['next'])
+    expect(sem.full).toBe(false)
+    // already cancelled: never queued
+    await expect(sem.run(async () => void ran.push('late'), ac.signal)).rejects.toThrow('Cancelled')
+    expect(sem.full).toBe(false)
+  })
+
+  it('still runs a task that was handed the slot just before its cancel', async () => {
+    const sem = new Semaphore(1)
+    let release = () => {}
+    const first = sem.run(() => new Promise<void>((r) => (release = r)))
+    const ac = new AbortController()
+    let ran = false
+    const granted = sem.run(async () => {
+      await new Promise((r) => setTimeout(r, 5))
+      ran = true
+    }, ac.signal)
+    release()
+    await first
+    ac.abort()
+    await granted
+    expect(ran).toBe(true)
+    expect(sem.full).toBe(false)
+  })
+})
+
+// ── Docker events ───────────────────────────────────────────────────────────────────────────────────────────────
+
+describe('the Docker event subscription', () => {
+  it('keeps exactly one stream: start() again closes the previous one, stop() the last', async () => {
+    const { app, docker } = setup()
+    const states = new ContainerStates(app)
+    await states.start()
+    await states.start()
+    expect(docker.streams.map((s) => s.destroyed)).toEqual([true, false])
+    states.stop()
+    expect(docker.streams.map((s) => s.destroyed)).toEqual([true, true])
+  })
+
+  it('closes the stream of an attempt whose first listing failed', async () => {
+    const { app, docker } = setup()
+    const states = new ContainerStates(app)
+    docker.failLists = 1
+    await states.start()
+    expect(docker.streams.map((s) => s.destroyed)).toEqual([true])
+    // a start() (bootstrap reconnecting) replaces the pending retry instead of adding to it
+    await states.start()
+    states.stop()
+    expect(docker.streams.map((s) => s.destroyed)).toEqual([true, true])
+  })
+})

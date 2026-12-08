@@ -1,0 +1,417 @@
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { defaultSpec, type PortSpec, type ServiceSpec } from '@space-station/shared'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { App } from '#/app.ts'
+import { storeSpec } from '#/core/specs.ts'
+import { migrate } from '#/db/migrate.ts'
+import { Settings } from '#/db/settings.ts'
+import { Db } from '#/db/sqlite.ts'
+import { dnsProvider, uncoveredDomains } from '#/dns/providers.ts'
+import { SecretBox } from '#/security/secretbox.ts'
+import { appRouter } from '#/trpc/router.ts'
+
+// DNS key tests (a write probe and a zone check) and live routes, against a throwaway database and a fake provider
+// API in place of fetch. No network, no Docker.
+
+const dir = mkdtempSync(join(tmpdir(), 'panel-web-domains-'))
+const quiet = {
+  info() {},
+  warn() {},
+  debug() {},
+  trace() {},
+  fatal() {},
+  error() {},
+  child() {
+    return quiet
+  },
+}
+migrate(join(dir, 'space-station.db'), join(dir, 'backups'), quiet as never)
+const db = new Db(join(dir, 'space-station.db'))
+const box = new SecretBox(randomBytes(32))
+const caddy = { apply: vi.fn(async () => {}) }
+const app = {
+  cfg: { port: 3000, caddyHttpPort: 80, caddyHttpsPort: 443, allowedHosts: [] },
+  log: quiet,
+  db,
+  box,
+  bus: { change() {} },
+  settings: new Settings(db),
+  docker: { conn: null },
+  allowedHosts: new Set<string>(),
+  instanceId: 'web-domains',
+  caddy,
+} as unknown as App
+const api = appRouter.createCaller({
+  app,
+  user: { userId: 'u1', username: 'admin', tokenHash: 'x' },
+  token: 't',
+  ip: '127.0.0.1',
+  userAgent: 'test',
+  secure: false,
+  reply: {} as never,
+})
+
+afterAll(() => {
+  db.raw.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+/** A provider account behind a token: its zones, and whether the token may create and delete records. */
+interface Account {
+  zones: string[]
+  create?: boolean
+  remove?: boolean
+}
+
+interface Call {
+  method: string
+  url: string
+  body: unknown
+  aborted: boolean
+}
+
+let calls: Call[]
+let accounts: Record<string, Account>
+/**
+ * Runs when a record is created, before the answer (e.g. to cancel the request). A request whose signal is aborted by
+ * then loses the answer, as with a real fetch, although the record exists.
+ */
+let onCreate: () => void
+
+const json = (status: number, body?: unknown) =>
+  new Response(body === undefined ? null : JSON.stringify(body), { status })
+
+/** Just enough of the DigitalOcean and Cloudflare APIs. */
+async function fakeFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
+  const url = new URL(String(input))
+  const method = init.method ?? 'GET'
+  const body = init.body ? JSON.parse(String(init.body)) : undefined
+  calls.push({ method, url: url.toString(), body, aborted: !!init.signal?.aborted })
+  const token = new Headers(init.headers).get('authorization')?.replace('Bearer ', '') ?? ''
+  const acct = accounts[token]
+  if (url.host === 'api.digitalocean.com') {
+    if (!acct) return json(401, { id: 'unauthorized', message: 'Unable to authenticate you' })
+    if (method === 'GET' && url.pathname === '/v2/domains') {
+      const per = Number(url.searchParams.get('per_page'))
+      return json(200, {
+        domains: acct.zones.slice(0, per).map((name) => ({ name })),
+        meta: { total: acct.zones.length },
+      })
+    }
+    if (method === 'POST') {
+      if (!acct.create) return json(403, { id: 'forbidden', message: 'You do not have access' })
+      onCreate()
+      init.signal?.throwIfAborted()
+      return json(201, { domain_record: { id: 4242, type: 'TXT', name: body.name } })
+    }
+    if (method === 'DELETE') return acct.remove ? json(204) : json(403, { id: 'forbidden', message: 'No' })
+  }
+  if (url.host === 'api.cloudflare.com') {
+    if (!acct) return json(401, { success: false, errors: [{ code: 1000, message: 'Invalid API Token' }] })
+    if (url.pathname === '/client/v4/user/tokens/verify')
+      return json(200, { success: true, result: { status: 'active' } })
+    if (method === 'GET' && url.pathname === '/client/v4/zones')
+      return json(200, {
+        success: true,
+        result: acct.zones.map((name, i) => ({ id: `zone${i}`, name })),
+        result_info: { total_count: acct.zones.length, total_pages: 1 },
+      })
+    const denied = json(403, { success: false, errors: [{ code: 10000, message: 'Authentication error' }] })
+    if (method === 'POST') {
+      if (!acct.create) return denied
+      onCreate()
+      init.signal?.throwIfAborted()
+      return json(200, { success: true, result: { id: 'rec1' } })
+    }
+    if (method === 'DELETE')
+      return acct.remove ? json(200, { success: true, result: { id: 'rec1' } }) : denied
+  }
+  return json(404, { message: 'not faked' })
+}
+
+beforeEach(() => {
+  calls = []
+  accounts = {}
+  onCreate = () => {}
+  caddy.apply.mockClear()
+  vi.stubGlobal('fetch', fakeFetch)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+const writes = () => calls.filter((c) => c.method !== 'GET')
+
+describe('DNS key test (write probe)', () => {
+  it('fails a DigitalOcean token that can read domains but not create records', async () => {
+    accounts['do-read-only-token'] = { zones: ['example.com'] }
+    const r = await dnsProvider('digitalocean').test('do-read-only-token')
+    expect(r.ok).toBe(false)
+    expect(r.message).toContain('can read example.com but cannot create DNS records in it (403)')
+    expect(writes().map((c) => c.method)).toEqual(['POST'])
+  })
+
+  it('passes a DigitalOcean token that creates and deletes a test record, and deletes the one it made', async () => {
+    accounts['do-full-token'] = { zones: ['example.com'], create: true, remove: true }
+    const r = await dnsProvider('digitalocean').test('do-full-token')
+    expect(r).toEqual({
+      ok: true,
+      message: 'Token works; 1 domain in the account, records writable in example.com',
+    })
+    const [create, remove] = writes()
+    expect(create?.url).toBe('https://api.digitalocean.com/v2/domains/example.com/records')
+    expect(create?.body).toMatchObject({
+      type: 'TXT',
+      name: expect.stringMatching(/^_space-station-key-test-[0-9a-f]{8}$/),
+    })
+    expect(remove?.method).toBe('DELETE')
+    expect(remove?.url).toBe('https://api.digitalocean.com/v2/domains/example.com/records/4242')
+  })
+
+  it('fails a token that can create records but not delete them, naming the record left behind', async () => {
+    accounts['do-no-delete-token'] = { zones: ['example.com'], create: true }
+    const r = await dnsProvider('digitalocean').test('do-no-delete-token')
+    expect(r.ok).toBe(false)
+    expect(r.message).toMatch(
+      /cannot delete them \(403\).*_space-station-key-test-[0-9a-f]{8}\.example\.com by hand/,
+    )
+  })
+
+  it('still deletes the test record when the request is cancelled while it is being created', async () => {
+    accounts['do-full-token'] = { zones: ['example.com'], create: true, remove: true }
+    const ac = new AbortController()
+    onCreate = () => ac.abort()
+    await dnsProvider('digitalocean').test('do-full-token', ac.signal)
+    const remove = writes().find((c) => c.method === 'DELETE')
+    expect(remove?.url).toBe('https://api.digitalocean.com/v2/domains/example.com/records/4242')
+    expect(remove?.aborted).toBe(false)
+  })
+
+  it('creates no test record when the request was cancelled before', async () => {
+    accounts['cf-full-token'] = { zones: ['example.com'], create: true, remove: true }
+    const ac = new AbortController()
+    const real = fakeFetch
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const res = await real(input, init)
+      // cancelled once the zones are listed, before the probe
+      if (String(input).includes('/zones?')) ac.abort()
+      return res
+    })
+    const r = await dnsProvider('cloudflare').test('cf-full-token', ac.signal)
+    expect(r.ok).toBe(false)
+    expect(writes()).toEqual([])
+  })
+
+  it('says writing is unchecked when the account has no domain', async () => {
+    accounts['do-empty-token'] = { zones: [], create: true, remove: true }
+    const r = await dnsProvider('digitalocean').test('do-empty-token')
+    expect(r.ok).toBe(true)
+    expect(r.message).toContain('writing records is checked once it has one')
+    expect(writes()).toEqual([])
+  })
+
+  it('fails a Cloudflare token with Zone:Read but no DNS:Edit', async () => {
+    accounts['cf-zone-read-token'] = { zones: ['example.com'] }
+    const r = await dnsProvider('cloudflare').test('cf-zone-read-token')
+    expect(r.ok).toBe(false)
+    expect(r.message).toContain('cannot create DNS records in it (403). Add Zone → DNS → Edit')
+  })
+
+  it('passes a Cloudflare token that creates and deletes a test record', async () => {
+    accounts['cf-full-token'] = { zones: ['example.com'], create: true, remove: true }
+    const r = await dnsProvider('cloudflare').test('cf-full-token')
+    expect(r).toEqual({ ok: true, message: 'Token works; 1 zone visible, records writable in example.com' })
+    const [create, remove] = writes()
+    expect(create?.url).toBe('https://api.cloudflare.com/client/v4/zones/zone0/dns_records')
+    expect(create?.body).toMatchObject({
+      type: 'TXT',
+      name: expect.stringMatching(/^_space-station-key-test-.*\.example\.com$/),
+    })
+    expect(remove?.url).toBe('https://api.cloudflare.com/client/v4/zones/zone0/dns_records/rec1')
+  })
+})
+
+describe('uncoveredDomains', () => {
+  it('accepts a zone and names under it, nothing else', () => {
+    expect(
+      uncoveredDomains(
+        ['example.com', 'other.org'],
+        ['example.com', 'lab.example.com', 'EXAMPLE.COM.', 'notexample.com', 'x.org'],
+      ),
+    ).toEqual(['notexample.com', 'x.org'])
+  })
+})
+
+let n = 0
+const id = (prefix: string) => `${prefix}_wd_${String(++n).padStart(6, '0')}`
+
+function addKey(provider: string, label: string, token: string): string {
+  const keyId = id('key')
+  db.run(
+    `INSERT INTO dns_credentials (id, provider, label, token, last_test_at, last_test_ok, last_test_message, created_at, updated_at)
+     VALUES (:id, :p, :l, :tok, 1, 1, 'Token works', 1, 1)`,
+    { id: keyId, p: provider, l: label, tok: box.seal(token) },
+  )
+  return keyId
+}
+
+function addDomain(name: string, mode: 'dns01' | 'internal', keyId: string | null = null): string {
+  const domainId = id('dom')
+  db.run(
+    `INSERT INTO domains (id, name, credential_id, cert_mode, cert_status, created_at, updated_at)
+     VALUES (:id, :n, :c, :m, 'issued', 1, 1)`,
+    { id: domainId, n: name, c: keyId, m: mode },
+  )
+  return domainId
+}
+
+const keyRow = (keyId: string) =>
+  db.get<{ token: string; last_test_ok: number; last_test_message: string }>(
+    'SELECT token, last_test_ok, last_test_message FROM dns_credentials WHERE id = :id',
+    { id: keyId },
+  )
+
+describe('DNS key coverage', () => {
+  it('refuses to rotate to a token that cannot manage a domain using the key, and saves nothing', async () => {
+    const keyId = addKey('digitalocean', 'Personal DO', 'old-token-personal')
+    addDomain('rotate-a.com', 'dns01', keyId)
+    accounts['other-team-token'] = { zones: ['other-team.org'], create: true, remove: true }
+    await expect(
+      api.domains.updateCredential({ id: keyId, label: 'Personal DO', token: 'other-team-token' }),
+    ).rejects.toThrow(/The new token cannot manage rotate-a\.com/)
+    expect(box.open(keyRow(keyId)?.token ?? '')).toBe('old-token-personal')
+    expect(caddy.apply).not.toHaveBeenCalled()
+
+    accounts['right-team-token'] = { zones: ['other-team.org', 'rotate-a.com'], create: true, remove: true }
+    await api.domains.updateCredential({ id: keyId, label: 'Personal DO', token: 'right-team-token' })
+    expect(box.open(keyRow(keyId)?.token ?? '')).toBe('right-team-token')
+    expect(caddy.apply).toHaveBeenCalledTimes(1)
+  })
+
+  it('accepts a domain under one of the zones', async () => {
+    const keyId = addKey('cloudflare', 'CF', 'old-token-cloudflare')
+    addDomain('lab.under-zone.net', 'dns01', keyId)
+    accounts['cf-zone-token'] = { zones: ['under-zone.net'], create: true, remove: true }
+    await expect(
+      api.domains.updateCredential({ id: keyId, label: 'CF', token: 'cf-zone-token' }),
+    ).resolves.toEqual({ ok: true })
+  })
+
+  it('records a failed test naming the domains the stored token cannot manage', async () => {
+    const keyId = addKey('digitalocean', 'Shared', 'stored-token-shared')
+    addDomain('test-a.com', 'dns01', keyId)
+    addDomain('test-b.com', 'dns01', keyId)
+    accounts['stored-token-shared'] = { zones: ['test-a.com'], create: true, remove: true }
+    const r = await api.domains.testCredential({ id: keyId })
+    expect(r.ok).toBe(false)
+    expect(r.message).toMatch(/^The token cannot manage test-b\.com/)
+    expect(keyRow(keyId)).toMatchObject({ last_test_ok: 0, last_test_message: r.message })
+  })
+
+  it('checks the key a domain is switched to, and only then', async () => {
+    const keyA = addKey('digitalocean', 'A', 'token-switch-a')
+    const keyB = addKey('digitalocean', 'B', 'token-switch-b')
+    accounts['token-switch-a'] = { zones: ['switch.com'] }
+    accounts['token-switch-b'] = { zones: ['elsewhere.com'] }
+    const domainId = addDomain('switch.com', 'internal')
+    await expect(api.domains.update({ id: domainId, certMode: 'dns01', credentialId: keyB })).rejects.toThrow(
+      /The key B cannot manage switch\.com/,
+    )
+    expect(db.get('SELECT cert_mode FROM domains WHERE id = :id', { id: domainId })).toEqual({
+      cert_mode: 'internal',
+    })
+
+    await api.domains.update({ id: domainId, certMode: 'dns01', credentialId: keyA })
+    expect(db.get('SELECT cert_mode, credential_id FROM domains WHERE id = :id', { id: domainId })).toEqual({
+      cert_mode: 'dns01',
+      credential_id: keyA,
+    })
+    calls = []
+    // the same key again: nothing to check
+    await api.domains.update({ id: domainId, certMode: 'dns01', credentialId: keyA })
+    expect(calls).toEqual([])
+  })
+})
+
+describe('live routes', () => {
+  const port = (domainId: string, subdomain: string): PortSpec => ({
+    containerPort: 80,
+    protocol: 'tcp',
+    name: '',
+    proxy: [{ domainId, subdomain }],
+    host: null,
+  })
+  const spec = (ports: PortSpec[]): ServiceSpec => ({
+    ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
+    ports,
+  })
+
+  /** A service whose applied spec moved its route, while its active deployment (with a container) has the old one. */
+  function failedMove(
+    projectSlug: string,
+    live: ServiceSpec,
+    applied: ServiceSpec,
+    containerName: string | null,
+  ) {
+    const projectId = id('prj')
+    const serviceId = id('svc')
+    const deploymentId = id('dep')
+    db.run('INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES (:id, :s, :s, 1, 1)', {
+      id: projectId,
+      s: projectSlug,
+    })
+    db.run(
+      `INSERT INTO services (id, project_id, slug, name, spec, created_at, updated_at)
+       VALUES (:id, :p, 'web', 'web', :spec, 1, 1)`,
+      { id: serviceId, p: projectId, spec: storeSpec(box, applied) },
+    )
+    db.run(
+      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, container_name, created_at)
+       VALUES (:id, :s, 3, 'active', 'apply', :spec, :c, 1)`,
+      { id: deploymentId, s: serviceId, spec: storeSpec(box, live), c: containerName },
+    )
+    db.run(
+      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, created_at)
+       VALUES (:id, :s, 4, 'failed', 'apply', :spec, 2)`,
+      { id: id('dep'), s: serviceId, spec: storeSpec(box, applied) },
+    )
+    db.run('UPDATE services SET active_deployment_id = :d WHERE id = :s', { d: deploymentId, s: serviceId })
+    return serviceId
+  }
+
+  it('lists the running deployment’s route as live and refuses to delete its domain', async () => {
+    const oldId = addDomain('old-shop.com', 'internal')
+    const newId = addDomain('new-shop.com', 'internal')
+    failedMove('shop', spec([port(oldId, 'shop')]), spec([port(newId, 'shop')]), 'shop-web-3')
+
+    const list = await api.domains.list()
+    expect(list.find((d) => d.id === oldId)?.routes).toMatchObject([
+      { hostname: 'shop.old-shop.com', live: true, applied: false, staged: false, removing: true },
+    ])
+    expect(list.find((d) => d.id === newId)?.routes).toMatchObject([
+      { hostname: 'shop.new-shop.com', live: false, applied: true, staged: false, removing: false },
+    ])
+
+    await expect(api.domains.delete({ id: oldId })).rejects.toThrow(
+      /Still used by shop\/web\..*still serves shop\.old-shop\.com/,
+    )
+    await expect(api.domains.delete({ id: newId })).rejects.toThrow(/Still used by shop\/web/)
+    expect(db.get('SELECT 1 AS x FROM domains WHERE id = :id', { id: oldId })).toEqual({ x: 1 })
+    await expect(
+      api.domains.setPanelRoute({ route: { domainId: oldId, subdomain: 'shop' } }),
+    ).rejects.toThrow('shop.old-shop.com is used by shop/web')
+    expect(caddy.apply).not.toHaveBeenCalled()
+  })
+
+  it('does not count a deployment that never got a container as live', async () => {
+    const oldId = addDomain('never-ran.com', 'internal')
+    const newId = addDomain('applied-only.com', 'internal')
+    failedMove('nocontainer', spec([port(oldId, 'app')]), spec([port(newId, 'app')]), null)
+    await expect(api.domains.delete({ id: oldId })).resolves.toEqual({ ok: true })
+    expect(caddy.apply).toHaveBeenCalledTimes(1)
+  })
+})

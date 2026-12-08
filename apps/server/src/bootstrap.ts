@@ -1,0 +1,215 @@
+import { mkdirSync, readFileSync } from 'node:fs'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+import type { FastifyInstance } from 'fastify'
+import { type App, DockerHolder } from '#/app.ts'
+import { purgeExpiredSessions } from '#/auth/sessions.ts'
+import { SetupToken } from '#/auth/setup-token.ts'
+import { Bus } from '#/bus.ts'
+import { CaddyManager } from '#/caddy/manager.ts'
+import type { Config } from '#/config.ts'
+import { syncAllowedHosts } from '#/core/domains.ts'
+import { getService } from '#/core/records.ts'
+import { pruneAudit } from '#/db/audit.ts'
+import { existingNightlyBackup, migrate, NIGHTLY_KEEP, nightlyBackup } from '#/db/migrate.ts'
+import { Settings } from '#/db/settings.ts'
+import { Db } from '#/db/sqlite.ts'
+import { connectDocker, dockerErrorMessage } from '#/docker/client.ts'
+import { ContainerStates } from '#/docker/state.ts'
+import { removeStaleHelpers } from '#/docker/volume-backup.ts'
+import { Engine } from '#/engine/engine.ts'
+import { sleep } from '#/engine/locks.ts'
+import { createFastify, registerHttp } from '#/http/server.ts'
+import { MetricsSampler } from '#/metrics/sampler.ts'
+import { openSecretBox } from '#/security/secretbox.ts'
+import { appRouter } from '#/trpc/router.ts'
+
+/** How long close() waits for a recovery still running (main.ts allows 10 s for the whole shutdown). */
+const RECOVERY_WAIT_MS = 3_000
+
+export interface Panel {
+  app: App
+  fastify: FastifyInstance
+  /** http://host:port the panel listens on. */
+  url: string
+  close(): Promise<void>
+}
+
+export interface StartOptions {
+  setupToken?: string
+  /** Keep retrying the Docker connection in the background (off for smoke tests). */
+  retryDocker?: boolean
+}
+
+export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<Panel> {
+  const trustedProxies = new Set<string>()
+  const fastify = createFastify(cfg, trustedProxies)
+  const log = fastify.log
+
+  mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 })
+  const dbFile = join(cfg.dataDir, 'space-station.db')
+  const backupDir = join(cfg.dataDir, 'backups')
+  migrate(dbFile, backupDir, log)
+  const db = new Db(dbFile)
+  const settings = new Settings(db)
+  let secrets: ReturnType<typeof openSecretBox>
+  try {
+    secrets = openSecretBox(cfg.masterKeyFile, db, settings)
+  } catch (err) {
+    db.close()
+    throw err
+  }
+  if (secrets.created)
+    log.warn({ file: cfg.masterKeyFile }, 'created a new master key: back it up separately from the database')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+    version?: string
+  }
+
+  const app = {
+    cfg,
+    log,
+    db,
+    box: secrets.box,
+    bus: new Bus(),
+    settings,
+    docker: new DockerHolder(),
+    setupToken: new SetupToken(opts.setupToken ?? process.env.SPACE_STATION_SETUP_TOKEN),
+    instanceId: settings.get('instanceId'),
+    trustedProxies,
+    allowedHosts: new Set(cfg.allowedHosts),
+    startedAt: Date.now(),
+    version: pkg.version ?? '0.0.0',
+  } as App
+  syncAllowedHosts(app)
+  const states = new ContainerStates(app)
+  app.engine = new Engine(app, states)
+  app.metrics = new MetricsSampler(app)
+  app.caddy = new CaddyManager(app)
+  app.engine.routesChanged = () => app.caddy.apply()
+  states.onServiceChange = (serviceId) => {
+    const svc = getService(app, serviceId)
+    if (svc) app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId })
+  }
+
+  let closed = false
+  let dockerRetry: NodeJS.Timeout | undefined
+  /** The recovery of interrupted deployments and the drift check after it, running in the background. */
+  let recovery: Promise<void> = Promise.resolve()
+  const connect = async (): Promise<void> => {
+    try {
+      const conn = await connectDocker(cfg.dockerHost)
+      app.docker.conn = conn
+      app.docker.error = null
+      log.info(
+        { endpoint: conn.endpoint, engine: conn.daemon.version, api: conn.apiVersion },
+        'connected to Docker',
+      )
+      await states.start()
+      // Claimed before anything else is awaited: each service's recovery holds its lock from here on, so a deploy or
+      // action asked for once the panel listens waits for it. The recovery itself runs on in the background, so a
+      // container that ignores its stop signal cannot keep the panel unreachable for its whole stop timeout.
+      recovery = app.engine.recoverInterrupted().then(() => app.engine.drift.checkAll())
+      // a volume download helper that a restart left behind pins its volume; nothing of this process uses one yet.
+      // Awaited (it is quick), so on the first connect the panel listens only after it: a download started meanwhile
+      // could lose its helper
+      await removeStaleHelpers(app, conn.docker, { minAgeSeconds: 0 }).catch((err) =>
+        log.warn({ error: dockerErrorMessage(err) }, 'removing leftover backup helpers failed'),
+      )
+      void app.caddy.apply()
+      app.bus.change({ kind: 'system' })
+    } catch (err) {
+      app.docker.error = dockerErrorMessage(err)
+      log.error({ error: app.docker.error }, 'cannot reach Docker; retrying in 10s')
+      if (opts.retryDocker !== false && !closed) dockerRetry = setTimeout(connect, 10_000)
+    }
+  }
+  await connect()
+
+  // Docker events can be missed (only the last 256 are replayable), so container states are re-read periodically.
+  // Then the reconciler compares every active container with its deployment (read-only; it skips busy services).
+  const reconcile = setInterval(() => {
+    if (!app.docker.conn) return
+    const since = performance.now()
+    // a refresh that failed (Docker unreachable, say) would fail every service's check too: one warning is enough
+    void states.refresh().then(
+      () => app.engine.drift.checkAll(since),
+      (err) => log.warn({ err }, 'reconcile failed'),
+    )
+  }, 60_000)
+  reconcile.unref()
+
+  const backup = () => {
+    try {
+      const at = new Date()
+      const existing = existingNightlyBackup(backupDir, at)
+      // e.g. on the first start after a restore: today's copy may be the only one of the state before it
+      if (existing) {
+        log.info({ file: existing }, 'kept the database copy made earlier today')
+        if (settings.get('lastBackupError')) settings.set('lastBackupError', null)
+        return
+      }
+      const file = nightlyBackup(db.raw, backupDir, NIGHTLY_KEEP, at)
+      settings.set('lastBackupAt', Date.now())
+      settings.set('lastBackupError', null)
+      log.info({ file }, 'database backed up')
+    } catch (err) {
+      log.warn({ err }, 'the database backup failed')
+      try {
+        settings.set('lastBackupError', (err as Error).message || String(err))
+      } catch {
+        // a database that cannot even store this: the warning above is all there is
+      }
+    }
+  }
+  const lastBackup = settings.get('lastBackupAt')
+  if (!lastBackup || Date.now() - lastBackup > 20 * 3_600_000) backup()
+
+  // Expired sessions and year-old audit entries. Build cache is left to Docker's own garbage collection: the panel
+  // shares the daemon's builder, so a prune would also remove other projects' cache.
+  const cleanUp = () => {
+    try {
+      const sessions = purgeExpiredSessions(db)
+      const audits = pruneAudit(db)
+      if (sessions || audits) log.info({ sessions, audits }, 'removed expired sessions and old audit entries')
+    } catch (err) {
+      log.warn({ err }, 'removing expired sessions and old audit entries failed')
+    }
+  }
+  cleanUp()
+
+  const housekeeping = setInterval(() => {
+    backup()
+    cleanUp()
+  }, 24 * 3_600_000)
+  housekeeping.unref()
+
+  app.metrics.start()
+  app.caddy.start()
+
+  await registerHttp(fastify, app, appRouter)
+  await fastify.listen({ host: cfg.host, port: cfg.port })
+  const addr = fastify.server.address() as AddressInfo
+  const host = addr.family === 'IPv6' ? `[${addr.address}]` : addr.address
+
+  return {
+    app,
+    fastify,
+    url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${addr.port}`,
+    async close() {
+      closed = true
+      clearTimeout(dockerRetry)
+      clearInterval(reconcile)
+      clearInterval(housekeeping)
+      app.metrics.stop()
+      // a recovery still running would go on with a closed database; what it has not done yet, the next start does
+      const wait = new AbortController()
+      await Promise.race([recovery, sleep(RECOVERY_WAIT_MS, wait.signal)])
+      wait.abort()
+      // an apply still running (e.g. the one connect() started) would otherwise go on with a closed database
+      await app.caddy.stop()
+      states.stop()
+      await fastify.close()
+      db.close()
+    },
+  }
+}

@@ -1,0 +1,36 @@
+import { router } from './init.ts'
+import { authRouter } from './routers/auth.ts'
+import { changesRouter } from './routers/changes.ts'
+import { deploymentsRouter } from './routers/deployments.ts'
+import { domainsRouter } from './routers/domains.ts'
+import { eventsRouter } from './routers/events.ts'
+import { githubRouter } from './routers/github.ts'
+import { imagesRouter, networksRouter, volumesRouter } from './routers/infra.ts'
+import { metricsRouter } from './routers/metrics.ts'
+import { portsRouter } from './routers/ports.ts'
+import { projectsRouter } from './routers/projects.ts'
+import { servicesRouter } from './routers/services.ts'
+import { settingsRouter } from './routers/settings.ts'
+import { systemRouter } from './routers/system.ts'
+import { variablesRouter } from './routers/variables.ts'
+
+export const appRouter = router({
+  auth: authRouter,
+  changes: changesRouter,
+  deployments: deploymentsRouter,
+  domains: domainsRouter,
+  events: eventsRouter,
+  github: githubRouter,
+  images: imagesRouter,
+  metrics: metricsRouter,
+  networks: networksRouter,
+  ports: portsRouter,
+  projects: projectsRouter,
+  services: servicesRouter,
+  settings: settingsRouter,
+  system: systemRouter,
+  variables: variablesRouter,
+  volumes: volumesRouter,
+})
+
+export type AppRouter = typeof appRouter

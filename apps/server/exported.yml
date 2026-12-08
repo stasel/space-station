@@ -1,0 +1,43 @@
+# Shop: exported by the panel on 2026-12-08, as it runs now.
+# Run it with: docker compose up -d   (stop the panel's containers of this project first: Compose
+# starts its own on the same volumes and host ports)
+
+# Volumes are the panel's existing data volumes (external: true). On another machine, remove "external" and
+# "name" to start with empty volumes.
+
+# No registry digest is known for api, db (built or loaded locally): the tag is used.
+
+name: shop_compose
+services:
+  api:
+    image: nginx:alpine
+    restart: unless-stopped
+    stop_grace_period: 30s
+    hostname: api.shop.internal
+    networks:
+      default:
+        aliases:
+          - api.shop.internal
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "5"
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    stop_grace_period: 30s
+    hostname: db.shop.internal
+    networks:
+      default:
+        aliases:
+          - db.shop.internal
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "5"
+networks:
+  default:
+    name: s-default
+    external: true
