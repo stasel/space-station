@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
 import {
   Activity,
-  Boxes,
   ChevronsUpDown,
   FolderKanban,
   Globe,
@@ -11,6 +10,7 @@ import {
   Network,
   Settings,
 } from 'lucide-react'
+import { BrandTile } from '@/components/brand'
 import { CommandPalette, type PaletteLink } from '@/components/command-palette'
 import { LanIpBanner } from '@/components/lan-ip-banner'
 import { Dot } from '@/components/status'
@@ -108,9 +108,7 @@ function AppSidebar({ live }: { live: LiveStatus }) {
           <SidebarMenuItem>
             <SidebarMenuButton size="lg" asChild>
               <Link to="/projects">
-                <span className="flex aspect-square size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-                  <Boxes className="size-4" />
-                </span>
+                <BrandTile />
                 <span className="grid flex-1 text-left leading-tight">
                   <span className="truncate font-semibold">Space station</span>
                   <span className="flex items-center gap-1.5 truncate text-muted-foreground text-xs">

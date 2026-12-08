@@ -24,7 +24,7 @@ import { Link } from '@tanstack/react-router'
 import { Check, Play, Square, Trash2, TriangleAlert } from 'lucide-react'
 import { createContext, type ReactNode, useContext, useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, CopyButton } from '@/components/common'
+import { Code, CopyButton } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -56,9 +56,11 @@ import {
   portsValid,
   withoutIpMode,
 } from '@/features/ports-editor'
+import { DeleteServiceDialog, useServiceActions } from '@/features/service-actions'
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { dateTime } from '@/lib/format'
 import { SERVICE_ICONS, ServiceIcon } from '@/lib/icons'
+import { serviceActionState } from '@/lib/service-actions'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -1107,43 +1109,15 @@ function AdvancedSection({ service, initial }: { service: ServiceDetail; initial
 
 function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted: () => void }) {
   const [open, setOpen] = useState(false)
-  const [withVolumes, setWithVolumes] = useState(false)
-  const stageDelete = useMutation(
-    trpc.services.stageDelete.mutationOptions({
-      onSuccess: () => {
-        setOpen(false)
-        toast.success(service.isNew ? 'Service removed' : 'Deletion staged', {
-          description: service.isNew ? undefined : 'Deploy the staged changes to remove it.',
-        })
-        onDeleted()
-      },
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
-  const unstage = useMutation(
-    trpc.services.unstageDelete.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const start = useMutation(
-    trpc.services.start.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const stop = useMutation(
-    trpc.services.stop.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const running = service.desiredState === 'running' && !!service.activeDeployment
-  // Deleting the service removes the volumes its applied settings mount, not a staged edit's: a volume only staged
-  // never held data, and one a staged edit unmounts still does
-  const appliedVolumes = [
-    ...new Set((service.spec?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : []))),
-  ]
-  // the dialog offers to delete the volumes only for these; a choice made earlier is never sent unseen
-  const offerVolumes = !service.isNew && appliedVolumes.length > 0
+  const { start, stop, keep } = useServiceActions()
+  const { running, canControl } = serviceActionState(service)
   return (
     <section className="rounded-xl border border-destructive/30">
       <header className="px-5 pt-4">
         <h3 className="font-medium text-destructive">Danger zone</h3>
       </header>
       <div className="divide-y px-5 py-2">
-        {service.activeDeployment && (
+        {canControl && (
           <div className="flex items-center gap-4 py-3">
             <div className="min-w-0 flex-1">
               <div className="font-medium text-sm">{running ? 'Stop the service' : 'Start the service'}</div>
@@ -1189,65 +1163,21 @@ function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted:
             <Button
               variant="outline"
               size="sm"
-              disabled={unstage.isPending}
-              onClick={() => unstage.mutate({ id: service.id })}
+              disabled={keep.isPending}
+              onClick={() => keep.mutate({ id: service.id })}
             >
               <Check />
               Keep service
             </Button>
           ) : (
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => {
-                // every opening starts with the volumes kept
-                setWithVolumes(false)
-                setOpen(true)
-              }}
-            >
+            <Button variant="destructive" size="sm" onClick={() => setOpen(true)}>
               <Trash2 />
               Delete…
             </Button>
           )}
         </div>
       </div>
-      <ConfirmDialog
-        open={open}
-        onOpenChange={setOpen}
-        title={`Delete ${service.name}?`}
-        description={
-          service.isNew ? (
-            <p>The service was never deployed; it is removed right away.</p>
-          ) : (
-            <p>The deletion is staged. Nothing stops until you deploy the staged changes.</p>
-          )
-        }
-        typeToConfirm={service.slug}
-        confirmLabel={service.isNew ? 'Remove' : 'Stage deletion'}
-        pending={stageDelete.isPending}
-        onConfirm={(typed) =>
-          stageDelete.mutate({ id: service.id, withVolumes: offerVolumes && withVolumes, confirm: typed })
-        }
-      >
-        {offerVolumes && (
-          <label className="flex items-start gap-2.5 rounded-lg border border-destructive/30 p-3 text-sm">
-            <Checkbox
-              className="mt-0.5"
-              checked={withVolumes}
-              onCheckedChange={(v) => setWithVolumes(v === true)}
-            />
-            <span>
-              Also delete its volumes
-              <span className="block font-mono text-xs">
-                {appliedVolumes.map((v) => `${service.projectSlug}_${v}`).join(', ')}
-              </span>
-              <span className="block text-muted-foreground text-xs">
-                The data in them is gone for good. A volume another service also mounts is kept.
-              </span>
-            </span>
-          </label>
-        )}
-      </ConfirmDialog>
+      <DeleteServiceDialog service={service} open={open} onOpenChange={setOpen} onDeleted={onDeleted} />
     </section>
   )
 }

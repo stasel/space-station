@@ -1,4 +1,13 @@
-import { APEX, hostnameFor, isUnspecifiedIp, LABEL_RE, unspecifiedIpMessage } from '@space-station/shared'
+import {
+  APEX,
+  hostnameFor,
+  isUnspecifiedIp,
+  LABEL_RE,
+  parseThemeColor,
+  THEME_COLORS,
+  THEME_LABELS,
+  unspecifiedIpMessage,
+} from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
@@ -22,10 +31,12 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { dateTime, plural, timeAgo } from '@/lib/format'
 import { publicUrl } from '@/lib/public-url'
+import { applyTheme } from '@/lib/theme'
 import { errorMessage, trpc, trpcClient } from '@/lib/trpc'
 
 export function SettingsPage() {
@@ -41,12 +52,13 @@ export function SettingsPage() {
           <p className="text-destructive text-sm">{errorMessage(settings.error)}</p>
         ) : (
           <>
-            <ServerSection lanIp={settings.data.serverLanIp} acmeEmail={settings.data.acmeEmail} />
+            <ServerSection lanIp={settings.data.serverLanIp} />
             <PanelAddressSection
               current={settings.data.panelRoute}
               port={settings.data.panelPort}
               lanIp={settings.data.serverLanIp}
             />
+            <AppearanceSection />
             <GithubSection />
             <PasswordSection />
             <SessionsSection />
@@ -57,14 +69,12 @@ export function SettingsPage() {
   )
 }
 
-function ServerSection({ lanIp, acmeEmail }: { lanIp: string; acmeEmail: string }) {
-  // What is typed in each field, null while it is untouched (or back at the stored value): an untouched field follows
-  // the stored value, which the LAN IP banner, the Domains page or another tab can change while this form is open.
+function ServerSection({ lanIp }: { lanIp: string }) {
+  // What is typed, null while it is untouched (or back at the stored value): an untouched field follows the stored
+  // value, which the LAN IP banner or another tab can change while this form is open.
   const [ipEdit, setIpEdit] = useState<string | null>(null)
-  const [emailEdit, setEmailEdit] = useState<string | null>(null)
   const [ipError, setIpError] = useState<string | null>(null)
   const ip = ipEdit ?? lanIp
-  const email = emailEdit ?? acmeEmail
   const editIp = (v: string) => {
     setIpEdit(v === lanIp ? null : v)
     setIpError(null)
@@ -74,11 +84,10 @@ function ServerSection({ lanIp, acmeEmail }: { lanIp: string; acmeEmail: string 
     trpc.settings.update.mutationOptions({
       onSuccess: (r, vars) => {
         toast.success('Saved')
-        // at once, so the saved fields show what was saved (the live refetch follows)
+        // at once, so the field shows what was saved (the live refetch follows)
         qc.setQueryData(trpc.settings.get.queryKey(), (s) => s && { ...s, ...vars })
-        // the edits that were saved, unless typed on since
+        // the edit that was saved, unless typed on since
         setIpEdit((e) => (e?.trim() === vars.serverLanIp ? null : e))
-        setEmailEdit((e) => (e?.trim() === vars.acmeEmail ? null : e))
         // the services still on the old address, at once (the live refetch follows)
         if (vars.serverLanIp !== undefined) qc.setQueryData(trpc.settings.staleHostPorts.queryKey(), r.rebind)
       },
@@ -90,14 +99,10 @@ function ServerSection({ lanIp, acmeEmail }: { lanIp: string; acmeEmail: string 
       onError: (e) => toast.error(errorMessage(e)),
     }),
   )
-  // only the fields that changed: the other one may have changed elsewhere since this page loaded it
-  const changes = {
-    ...(ip.trim() !== lanIp && { serverLanIp: ip.trim() }),
-    ...(email.trim() !== acmeEmail && { acmeEmail: email.trim() }),
-  }
-  const dirty = changes.serverLanIp !== undefined || changes.acmeEmail !== undefined
+  const changes = ip.trim() !== lanIp ? { serverLanIp: ip.trim() } : {}
+  const dirty = changes.serverLanIp !== undefined
   return (
-    <Section title="Server" description="Used for host ports, DNS checks and certificates.">
+    <Section title="Server" description="Used for host ports and DNS checks.">
       <Card>
         <CardContent>
           <form
@@ -139,22 +144,6 @@ function ServerSection({ lanIp, acmeEmail }: { lanIp: string; acmeEmail: string 
                   Desktop, Detect finds the VM's address, not your Mac's.
                 </FieldDescription>
                 {ipError && <FieldError>{ipError}</FieldError>}
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="acme-email">Email for certificate notices</FieldLabel>
-                <Input
-                  id="acme-email"
-                  type="email"
-                  className="max-w-sm"
-                  placeholder="you@example.com"
-                  value={email}
-                  onChange={(e) => setEmailEdit(e.target.value === acmeEmail ? null : e.target.value)}
-                />
-                <FieldDescription>
-                  The contact on your Let's Encrypt account, for rare notices such as a revoked certificate.
-                  Let's Encrypt no longer emails before a certificate expires: the Domains page warns when a
-                  renewal fails. Optional.
-                </FieldDescription>
               </Field>
               {update.error && (
                 <FieldError className="whitespace-pre-line">{errorMessage(update.error)}</FieldError>
@@ -498,6 +487,63 @@ const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new'
  * A fine-grained token (Contents: read, Metadata: read) for private repositories and the repository picker.
  * It goes to the server once and is stored encrypted; no API returns it.
  */
+/**
+ * The accent colour, for the whole server (the sign-in page included). Applied at once; a failed save puts the
+ * previous one back.
+ */
+function AppearanceSection() {
+  const qc = useQueryClient()
+  const key = trpc.auth.state.queryKey()
+  const state = useQuery({ ...trpc.auth.state.queryOptions(), staleTime: 5_000 })
+  const setTheme = useMutation(
+    trpc.settings.setTheme.mutationOptions({
+      onMutate: ({ color }) => {
+        const prev = qc.getQueryData(key)
+        qc.setQueryData(key, (s) => s && { ...s, theme: color })
+        applyTheme(color)
+        return { prev }
+      },
+      onError: (e, _vars, context) => {
+        if (context?.prev) {
+          qc.setQueryData(key, context.prev)
+          applyTheme(context.prev.theme)
+        }
+        toast.error(errorMessage(e))
+      },
+    }),
+  )
+  return (
+    <Section
+      title="Appearance"
+      description="The accent colour of Space station, the same in every browser and on the sign-in page."
+    >
+      <Card>
+        <CardContent>
+          <RadioGroup
+            aria-label="Accent colour"
+            className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+            value={state.data?.theme}
+            onValueChange={(v) => setTheme.mutate({ color: parseThemeColor(v) })}
+          >
+            {THEME_COLORS.map((c) => (
+              // data-theme on the card: its own --primary paints the dot and the checked border
+              <label
+                key={c}
+                data-theme={c}
+                className="flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2.5 has-[[data-state=checked]]:border-primary has-[[data-state=checked]]:bg-primary/10"
+              >
+                <RadioGroupItem value={c} />
+                <span aria-hidden="true" className="size-3.5 shrink-0 rounded-full bg-primary" />
+                <span className="text-sm">{THEME_LABELS[c]}</span>
+              </label>
+            ))}
+          </RadioGroup>
+        </CardContent>
+      </Card>
+    </Section>
+  )
+}
+
 function GithubSection() {
   const status = useQuery(trpc.github.status.queryOptions())
   const [token, setToken] = useState('')

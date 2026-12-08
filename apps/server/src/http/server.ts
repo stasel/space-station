@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import fastifyCookie from '@fastify/cookie'
 import fastifyHelmet from '@fastify/helmet'
@@ -9,6 +10,7 @@ import Fastify, { type FastifyInstance, LogController } from 'fastify'
 import type { App } from '#/app.ts'
 import { checkSameOrigin, isAllowedHost } from '#/auth/guards.ts'
 import type { Config } from '#/config.ts'
+import { renderIndexHtml, themeColor } from '#/core/theme.ts'
 import { createContextFactory } from '#/trpc/context.ts'
 import type { AppRouter } from '#/trpc/router.ts'
 import { registerBackupDownload } from './backup-download.ts'
@@ -142,19 +144,27 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
   registerBackupDownload(fastify, app)
 
   if (cfg.webDist && existsSync(join(cfg.webDist, 'index.html'))) {
+    const indexPath = join(cfg.webDist, 'index.html')
     await fastify.register(fastifyStatic, {
       root: cfg.webDist,
       wildcard: false,
       index: false,
+      // index.html always goes through the not-found handler below, which writes the accent colour into it
+      allowedPath: (path) => path !== '/index.html',
       // @fastify/static defaults to max-age 0 and no immutable; hashed assets can be cached forever.
       setHeaders(res, path) {
         if (path.includes('/assets/')) res.header('cache-control', 'public, max-age=31536000, immutable')
         else res.header('cache-control', 'no-cache')
       },
     })
-    fastify.setNotFoundHandler((req, reply) => {
+    // Every page of the app is index.html, with the accent colour on <html data-theme> so the first paint has it and
+    // the CSP needs no inline script. Read on each request, as sendFile did: a rebuild of the web app takes effect.
+    fastify.setNotFoundHandler(async (req, reply) => {
       if (req.method === 'GET' && !req.url.startsWith('/api/'))
-        return reply.header('cache-control', 'no-cache').sendFile('index.html')
+        return reply
+          .header('cache-control', 'no-cache')
+          .type('text/html; charset=utf-8')
+          .send(renderIndexHtml(await readFile(indexPath, 'utf8'), themeColor(app)))
       return reply.code(404).send({ error: 'Not found' })
     })
   }

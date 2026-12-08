@@ -11,6 +11,7 @@ import {
 } from '@tanstack/react-router'
 import { z } from 'zod'
 import { AppLayout } from '@/components/app-layout'
+import { ThemeSync } from '@/components/theme-sync'
 import { Button } from '@/components/ui/button'
 import { errorCode, errorMessage, trpc } from '@/lib/trpc'
 import { LoginPage, SetupPage } from '@/pages/auth'
@@ -22,7 +23,14 @@ import { SettingsPage } from '@/pages/settings'
 import { SystemPage } from '@/pages/system'
 import { VolumesPage } from '@/pages/volumes'
 
-const rootRoute = createRootRouteWithContext<{ queryClient: QueryClient }>()({ component: Outlet })
+const rootRoute = createRootRouteWithContext<{ queryClient: QueryClient }>()({
+  component: () => (
+    <>
+      <ThemeSync />
+      <Outlet />
+    </>
+  ),
+})
 
 /**
  * Whether the browser is signed in, as the server last said; navigations ask again when that is over 5 s old. A

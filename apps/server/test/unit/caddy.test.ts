@@ -27,7 +27,6 @@ const base: RenderInput = {
     { hostname: 'printer.plain.lan', domainId: 'd3', upstream: 'misc-cups-1:631' },
     { hostname: 'orphan.gone.com', domainId: 'd9', upstream: 'x-y-1:80' },
   ],
-  acmeEmail: 'ops@example.com',
   acmeCa: null,
   publicHttpsPort: 443,
 }
@@ -52,11 +51,12 @@ describe('Caddy config', () => {
     expect(acme.subjects).toEqual(['*.example.com'])
     expect(acme.issuers[0]).toMatchObject({
       module: 'acme',
-      email: 'ops@example.com',
       challenges: { dns: { provider: { name: 'digitalocean', auth_token: 'dop_v1_secret' } } },
     })
     expect(acme.issuers[0].challenges.dns.resolvers.length).toBeGreaterThan(0)
     expect(acme.issuers[0].ca).toBeUndefined()
+    // Let's Encrypt needs no contact address, and Space station no longer asks for one
+    expect(acme.issuers[0].email).toBeUndefined()
     expect(internal).toEqual({ subjects: ['*.home.lan'], issuers: [{ module: 'internal' }] })
   })
 

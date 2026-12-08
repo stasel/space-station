@@ -35,10 +35,12 @@ import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DeploymentsTab, RuntimeLog } from '@/features/deployments'
 import { MetricsTab } from '@/features/metrics'
+import { useServiceActions } from '@/features/service-actions'
 import { SettingsTab, UnstagedEditsContext } from '@/features/service-settings'
 import { VariablesEditor } from '@/features/variables'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { ServiceIcon } from '@/lib/icons'
+import { serviceActionState } from '@/lib/service-actions'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import type { ServiceTab } from '@/router'
 
@@ -288,31 +290,10 @@ function ServiceActions({
   service: Detail
   onDeployment: (id: string) => void
 }) {
-  const redeploy = useMutation(
-    trpc.services.redeploy.mutationOptions({
-      onSuccess: (r) => {
-        toast.success('Redeploying')
-        onDeployment(r.deploymentId)
-      },
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
-  const restart = useMutation(
-    trpc.services.restart.mutationOptions({
-      onSuccess: () => toast.success('Restarted'),
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
-  const start = useMutation(
-    trpc.services.start.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const stop = useMutation(
-    trpc.services.stop.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const running = s.status !== 'stopped' && s.desiredState === 'running'
-  const busy = s.status === 'deploying' || s.status === 'recovering'
+  const { redeploy, restart, start, stop } = useServiceActions({ onDeployment })
+  const state = serviceActionState(s)
   // the same rule for the button and the menu item
-  const canRedeploy = !redeploy.isPending && !busy && s.pendingDelete === 0
+  const canRedeploy = state.canRedeploy && !redeploy.isPending
   if (s.isNew) return null
   return (
     <div className="flex shrink-0 items-center gap-2">
@@ -333,19 +314,19 @@ function ServiceActions({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-52">
           <DropdownMenuItem
-            disabled={!s.activeDeployment || restart.isPending}
+            disabled={!state.canControl || restart.isPending}
             onSelect={() => restart.mutate({ id: s.id })}
           >
             <RotateCcw />
             Restart container
           </DropdownMenuItem>
-          {running ? (
-            <DropdownMenuItem disabled={!s.activeDeployment} onSelect={() => stop.mutate({ id: s.id })}>
+          {state.running ? (
+            <DropdownMenuItem disabled={!state.canControl} onSelect={() => stop.mutate({ id: s.id })}>
               <Square />
               Stop
             </DropdownMenuItem>
           ) : (
-            <DropdownMenuItem disabled={!s.activeDeployment} onSelect={() => start.mutate({ id: s.id })}>
+            <DropdownMenuItem disabled={!state.canControl} onSelect={() => start.mutate({ id: s.id })}>
               <Play />
               Start
             </DropdownMenuItem>
@@ -353,7 +334,7 @@ function ServiceActions({
           <DropdownMenuSeparator />
           <DropdownMenuItem disabled={!canRedeploy} onSelect={() => redeploy.mutate({ id: s.id })}>
             <RefreshCw />
-            {s.sourceType === 'github' ? 'Build and redeploy' : 'Pull and redeploy'}
+            {state.redeployLabel}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

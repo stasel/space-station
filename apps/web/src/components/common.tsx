@@ -129,6 +129,7 @@ export function ConfirmDialog({
   confirmLabel,
   typeToConfirm,
   pending,
+  confirmDisabled,
   destructive = true,
   onConfirm,
   children,
@@ -140,6 +141,8 @@ export function ConfirmDialog({
   confirmLabel: string
   typeToConfirm?: string
   pending?: boolean
+  /** Keeps the confirm button off, e.g. while what the dialog describes still loads. */
+  confirmDisabled?: boolean
   destructive?: boolean
   onConfirm: (typed: string) => void
   children?: ReactNode
@@ -148,7 +151,7 @@ export function ConfirmDialog({
   useEffect(() => {
     if (open) setTyped('')
   }, [open])
-  const ok = !typeToConfirm || typed === typeToConfirm
+  const ok = (!typeToConfirm || typed === typeToConfirm) && !confirmDisabled
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>

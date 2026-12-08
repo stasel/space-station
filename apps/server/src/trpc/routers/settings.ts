@@ -1,4 +1,4 @@
-import { isUnspecifiedIp, unspecifiedIpMessage } from '@space-station/shared'
+import { isUnspecifiedIp, themeColorSchema, unspecifiedIpMessage } from '@space-station/shared'
 import type Docker from 'dockerode'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
@@ -119,7 +119,6 @@ export const settingsRouter = router({
     const s = ctx.app.settings
     return {
       serverLanIp: s.get('serverLanIp'),
-      acmeEmail: s.get('acmeEmail'),
       panelRoute: s.get('panelRoute'),
       github: { connected: s.get('githubToken') !== null, login: s.get('githubLogin') },
       instanceId: ctx.app.instanceId,
@@ -131,7 +130,6 @@ export const settingsRouter = router({
     .input(
       z.object({
         serverLanIp: z.union([z.literal(''), z.ipv4(), z.ipv6()]).optional(),
-        acmeEmail: z.union([z.literal(''), z.email()]).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -142,7 +140,6 @@ export const settingsRouter = router({
       const ipChanged = ip !== undefined && ip !== s.get('serverLanIp')
       if (ip && ipChanged && ctx.app.docker.conn) await checkBindable(ctx.app, ip)
       if (input.serverLanIp !== undefined) s.set('serverLanIp', input.serverLanIp)
-      if (input.acmeEmail !== undefined) s.set('acmeEmail', input.acmeEmail)
       audit(ctx.app.db, {
         actor: ctx.user.username,
         action: 'settings.update',
@@ -158,11 +155,25 @@ export const settingsRouter = router({
           ctx.app.log.warn({ err }, 'could not check the domains again'),
         )
       }
-      // the LAN IP is where Caddy publishes 80/443; the email goes into the ACME account
+      if (!ipChanged) return { ok: true, rebind: [] }
+      // the LAN IP is where Caddy publishes 80/443: Caddy is recreated on the new address; services' containers
+      // keep theirs until redeployed
       void ctx.app.caddy.apply()
-      // Caddy is recreated on the new address; services' containers keep theirs until redeployed
-      return { ok: true, rebind: ipChanged ? await staleHostPorts(ctx.app) : [] }
+      return { ok: true, rebind: await staleHostPorts(ctx.app) }
     }),
+
+  /** The accent colour, apart from update so a colour change never touches Caddy. */
+  setTheme: protectedProcedure.input(z.object({ color: themeColorSchema })).mutation(({ ctx, input }) => {
+    ctx.app.settings.set('themeColor', input.color)
+    audit(ctx.app.db, {
+      actor: ctx.user.username,
+      action: 'settings.theme',
+      detail: input.color,
+      ip: ctx.ip,
+    })
+    ctx.app.bus.change({ kind: 'settings' })
+    return { color: input.color }
+  }),
 
   /** Services still publishing host ports on an earlier LAN IP (see staleHostPorts). */
   staleHostPorts: protectedProcedure.query(async ({ ctx }) => staleHostPorts(ctx.app)),

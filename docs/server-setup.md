@@ -136,8 +136,8 @@ Settings in `deploy/.env`:
 ## 5. First steps in Space station
 
 1. **Settings → Server.** Press **Detect** next to "Server LAN IP" (or type it in). Ports you expose on the host
-   bind to this address, and the DNS check compares against it. Optionally, add an email address for certificate
-   notices.
+   bind to this address, and the DNS check compares against it. Let's Encrypt needs no email address, so Space
+   station does not ask for one.
 2. **Domains → DNS API keys.** Add your DigitalOcean token. **Test** checks it right away. The first key makes
    Space station build its proxy image: Caddy plus the DNS modules, built once on the server, which takes a few
    minutes. The proxy card on the System page shows the progress.

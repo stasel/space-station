@@ -67,8 +67,14 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   caddy: () => [trpc.domains.caddy.queryKey()],
   networks: () => [trpc.networks.pathKey()],
   volumes: () => [trpc.volumes.pathKey()],
-  // the staged changes' host port warnings depend on the LAN IP
-  settings: () => [trpc.settings.pathKey(), trpc.github.pathKey(), trpc.changes.pathKey()],
+  // the staged changes' host port warnings depend on the LAN IP; auth.state carries the accent colour, so other tabs
+  // follow a change
+  settings: () => [
+    trpc.settings.pathKey(),
+    trpc.github.pathKey(),
+    trpc.changes.pathKey(),
+    trpc.auth.state.queryKey(),
+  ],
   system: () => [trpc.system.pathKey()],
 }
 

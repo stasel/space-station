@@ -1,5 +1,5 @@
 import { domainNameProblem } from '@space-station/shared'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
   ArrowRight,
@@ -10,7 +10,6 @@ import {
   Globe,
   KeyRound,
   Lock,
-  Mail,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -83,7 +82,7 @@ export function DomainsPage() {
   const creds = useQuery(trpc.domains.credentials.queryOptions())
   // the same query as the proxy card's, so one request; certificates are only requested while the proxy runs
   const caddy = useQuery(trpc.domains.caddy.queryOptions())
-  // the ACME email and the panel's hostname, also on the Settings page
+  // the panel's hostname, also on the Settings page
   const settings = useQuery(trpc.settings.get.queryOptions())
   const [addDomain, setAddDomain] = useState(false)
   const [addKey, setAddKey] = useState(false)
@@ -137,7 +136,6 @@ export function DomainsPage() {
                   ))}
                 </div>
               )}
-              {settings.data && <AcmeEmailCard current={settings.data.acmeEmail} />}
             </Section>
 
             {routes.length > 0 && (
@@ -372,114 +370,6 @@ function CertBadge({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) {
       <Spinner className="size-3" />
       getting certificate
     </TonePill>
-  )
-}
-
-/** The ACME account's email, edited in place. Settings → Server has the same field. */
-function AcmeEmailCard({ current }: { current: string }) {
-  const qc = useQueryClient()
-  const [editing, setEditing] = useState(false)
-  const [email, setEmail] = useState(current)
-  const editButton = useRef<HTMLButtonElement>(null)
-  // back to the Edit button once the form closes, so the keyboard does not lose its place
-  const refocus = useRef(false)
-  useEffect(() => {
-    if (!editing && refocus.current) {
-      refocus.current = false
-      editButton.current?.focus()
-    }
-  }, [editing])
-  const close = () => {
-    refocus.current = true
-    setEditing(false)
-  }
-  const update = useMutation(
-    trpc.settings.update.mutationOptions({
-      onSuccess: (_r, vars) => {
-        // at once, so the card does not show the old address until the live refetch
-        qc.setQueryData(trpc.settings.get.queryKey(), (s) => s && { ...s, acmeEmail: vars.acmeEmail ?? '' })
-        toast.success('Saved')
-        close()
-      },
-    }),
-  )
-  return (
-    // a named group: its value, Edit button and error belong to the label
-    <Card role="group" aria-labelledby="dom-acme-email-label" className="mt-3 gap-0 py-0">
-      <div className="flex flex-wrap items-center gap-3 px-4 py-3">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
-          <Mail className="size-4" />
-        </span>
-        <div className="min-w-48 flex-1">
-          <div id="dom-acme-email-label" className="font-medium text-sm">
-            Email for certificate notices
-          </div>
-          <div id="dom-acme-email-hint" className="text-muted-foreground text-xs">
-            The contact on your Let's Encrypt account, for rare notices such as a revoked certificate. Let's
-            Encrypt no longer emails before a certificate expires: this page warns when a renewal fails.
-            Optional.
-          </div>
-        </div>
-        {editing ? (
-          <form
-            // a row of its own under the text, lined up with it
-            className="flex w-full items-center gap-2 sm:pl-11"
-            onSubmit={(e) => {
-              e.preventDefault()
-              const next = email.trim()
-              if (next === current) close()
-              else update.mutate({ acmeEmail: next })
-            }}
-          >
-            <Input
-              type="email"
-              autoFocus
-              className="h-8 min-w-0 max-w-sm flex-1"
-              placeholder="you@example.com"
-              aria-labelledby="dom-acme-email-label"
-              aria-describedby={
-                update.error ? 'dom-acme-email-error dom-acme-email-hint' : 'dom-acme-email-hint'
-              }
-              aria-invalid={!!update.error}
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              onKeyDown={(e) => e.key === 'Escape' && close()}
-            />
-            <Button type="submit" size="sm" disabled={update.isPending}>
-              {update.isPending && <Spinner />}
-              Save
-            </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={close}>
-              Cancel
-            </Button>
-          </form>
-        ) : (
-          <>
-            <span className={cn('text-sm', current ? 'break-all font-mono' : 'text-muted-foreground')}>
-              {current || 'Not set'}
-            </span>
-            <Button
-              ref={editButton}
-              size="sm"
-              variant="outline"
-              aria-label="Edit email for certificate notices"
-              onClick={() => {
-                setEmail(current)
-                update.reset()
-                setEditing(true)
-              }}
-            >
-              Edit
-            </Button>
-          </>
-        )}
-      </div>
-      {editing && update.error && (
-        <FieldError id="dom-acme-email-error" className="whitespace-pre-line border-t px-4 py-2.5 text-xs">
-          {errorMessage(update.error)}
-        </FieldError>
-      )}
-    </Card>
   )
 }
 

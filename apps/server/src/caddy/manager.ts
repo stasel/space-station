@@ -520,7 +520,6 @@ export class CaddyManager {
     return {
       domains: renderDomains,
       routes: this.#routes(domains, panelUpstream),
-      acmeEmail: app.settings.get('acmeEmail'),
       acmeCa: app.cfg.acmeCa,
       publicHttpsPort: app.cfg.caddyHttpsPort,
     }

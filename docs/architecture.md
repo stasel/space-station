@@ -83,7 +83,7 @@ editing one that has shipped.
 
 | Table              | What it holds                                                                                      |
 | ------------------ | -------------------------------------------------------------------------------------------------- |
-| `settings`         | key/value: `serverLanIp`, `acmeEmail`, `panelRoute`, `githubToken`, `githubLogin`, last backup     |
+| `settings`         | key/value: `serverLanIp`, `panelRoute`, `themeColor`, `githubToken`, `githubLogin`, last backup    |
 | `users`            | the admin account (one)                                                                            |
 | `sessions`         | sign-ins, by token hash                                                                            |
 | `projects`         | slug, name, shared variables and their staged draft                                                |
@@ -235,7 +235,7 @@ shell, an explicit environment, stdin closed.
   `__Host-space_station_session` (Secure) over HTTPS, HttpOnly and SameSite=Strict. Signing out closes that session's
   WebSockets (`auth/socket-registry.ts`).
 - Every request: the Host header must be an IP, `localhost` or a configured hostname (`auth/guards.ts`, against DNS
-  rebinding). Every change and WebSocket upgrade needs a same-origin Origin header. Logins are rate-limited; helmet
+  rebinding). `index.html` is never served as a static file: the not-found handler sends it with the accent colour. Every change and WebSocket upgrade needs a same-origin Origin header. Logins are rate-limited; helmet
   sets the CSP.
 - tRPC procedures are `publicProcedure` or `protectedProcedure` (`trpc/init.ts`); almost everything is protected.
 - Volume backup downloads (`http/backup-download.ts`) use a one-time token that expires after a minute, and are
@@ -260,6 +260,11 @@ changed. Docker's build cache is shared by every build on the host, so Space sta
   plus `deployment`, `review` (the staged changes) and `shared` (shared variables).
 - `lib/trpc.ts`: the tRPC client (queries and mutations over HTTP, subscriptions over the WebSocket) and the
   TanStack Query client. `lib/live.ts`: refetches on bus changes.
+- The accent colour is a server setting (`themeColor`, presets in `packages/shared/src/theme.ts`). The server writes
+  it on `<html data-theme>` when it serves `index.html` (`http/server.ts`, `core/theme.ts`), so the first paint has
+  it and the CSP needs no inline script; `auth.state` (public) carries it for the sign-in page and other tabs, and
+  `components/theme-sync.tsx` applies it. `styles.css` has one `[data-theme]` block per preset; the neutrals take a
+  faint tint of the accent through `--tint-h` and `--tint`.
 - `pages/`: one file per page. `features/`: the larger parts (service sheet and settings, staged changes, variables,
   deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts. `components/ui/` is
   shadcn/ui, kept as generated and excluded from Biome.
@@ -278,8 +283,10 @@ changed. Docker's build cache is shared by every build on the host, so Space sta
 
 - An image that declares `VOLUME`s with no mount in the spec gets anonymous volumes; the deploy log warns about it.
   Explicit, labelled mounts for them are an open product decision.
-- `feedback-1.md` at the repository root holds the user's product proposals (themes, tabs, ports, volumes under
-  `/data/volumes`, shared networks). They are not planned or built yet; confirm with the user before acting on them.
+- `feedback-1.md` at the repository root holds the owner's first product review. Done: the accent colour, the
+  station mark and dropping the certificate email. Agreed with the owner but not built yet: service sheet tabs, the
+  ports split (host mappings and HTTP addresses), server-wide volumes as folders under `/data/volumes`, project
+  settings, network settings, context menus.
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.
 - Drift detection has no way to ignore a difference. A service on a shared network Space station has no record of still
   gets `s-<slug>` on deploy, and drift reports it with a general message.

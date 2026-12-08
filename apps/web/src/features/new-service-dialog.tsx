@@ -12,8 +12,9 @@ import {
 } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Box, CircleCheck, Container, FolderGit2, GitBranch, Lock, Search, Star } from 'lucide-react'
-import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { AutocompleteInput } from '@/components/autocomplete-input'
 import { Combobox, type ComboItem } from '@/components/combobox'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -27,8 +28,6 @@ import {
 } from '@/components/ui/dialog'
 import { Field, FieldDescription, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
-import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
-import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
@@ -36,6 +35,7 @@ import { emptyGithubSource, GithubSourceFields, githubSourceValid } from '@/feat
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { type DraftPort, PortsEditor, portsValid, withoutIpMode } from '@/features/ports-editor'
 import { IconPicker } from '@/features/service-settings'
+import { useDebounced } from '@/hooks/use-debounced'
 import { plural, timeAgo } from '@/lib/format'
 import { guessIcon } from '@/lib/icons'
 import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
@@ -67,19 +67,8 @@ function notPrefilled(e: Exposed): string | null {
 
 const SECRET_KEY = /pass|secret|token|key|salt|private|credential/i
 
-function useDebounced<T>(value: T, ms: number): T {
-  const [v, setV] = useState(value)
-  useEffect(() => {
-    const t = setTimeout(() => setV(value), ms)
-    return () => clearTimeout(t)
-  }, [value, ms])
-  return v
-}
-
 /** A tag as Docker's reference grammar allows it: what the tag picker takes when typed. */
 const TAG_RE = /^\w[\w.-]{0,127}$/
-const SUGGESTIONS_ID = 'ns-image-suggestions'
-const suggestionId = (i: number) => `ns-image-suggestion-${i}`
 
 /** The image with another tag; a digest goes with the old tag. */
 function withTag(image: string, tag: string): string {
@@ -100,10 +89,7 @@ const tagsQuery = (image: string) => ({
  */
 function ImageField({ value, onChange }: { value: string; onChange: (image: string) => void }) {
   const qc = useQueryClient()
-  const anchor = useRef<HTMLDivElement>(null)
   const [listOpen, setListOpen] = useState(false)
-  /** The suggestion that Enter picks, -1 for none; the input keeps the focus (aria-activedescendant). */
-  const [highlight, setHighlight] = useState(-1)
   const [tagsOpen, setTagsOpen] = useState(false)
   const term = useDebounced(value.trim(), 300)
   const search = useQuery({
@@ -112,8 +98,6 @@ function ImageField({ value, onChange }: { value: string; onChange: (image: stri
     staleTime: 60_000,
   })
   const results = search.data ?? []
-  // results that arrive after the tag picker opened stay hidden behind it
-  const shown = listOpen && !tagsOpen && results.length > 0
   const { repository, tag, digest } = splitImageRef(value.trim())
   const tags = useQuery({ ...tagsQuery(repository), enabled: tagsOpen && repository !== '' })
   const tagItems = useMemo<ComboItem[]>(
@@ -134,123 +118,61 @@ function ImageField({ value, onChange }: { value: string; onChange: (image: stri
       })),
     [tags.data],
   )
-
-  useEffect(() => {
-    if (shown && highlight >= 0)
-      document.getElementById(suggestionId(highlight))?.scrollIntoView({ block: 'nearest' })
-  }, [shown, highlight])
-
-  const close = () => {
-    setListOpen(false)
-    setHighlight(-1)
-  }
-  const pick = (name: string) => {
-    onChange(name)
-    close()
-    void qc.prefetchQuery(tagsQuery(name))
-  }
-  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    const n = results.length
-    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && n > 0) {
-      e.preventDefault()
-      const down = e.key === 'ArrowDown'
-      setListOpen(true)
-      setHighlight((h) => (!shown || h < 0 ? (down ? 0 : n - 1) : (h + (down ? 1 : -1) + n) % n))
-    } else if (e.key === 'Enter' && shown && highlight >= 0) {
-      // picks the suggestion instead of submitting the form
-      e.preventDefault()
-      const r = results[highlight]
-      if (r) pick(r.name)
-    }
-  }
+  const options = results.map((r) => ({
+    value: r.name,
+    content: (
+      <>
+        <Search className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5 font-mono text-sm">
+            {r.name}
+            {r.official && (
+              <>
+                <CircleCheck className="size-3.5 text-sky-400" />
+                <span className="sr-only">, official image</span>
+              </>
+            )}
+          </span>
+          {r.description && (
+            <span className="block truncate text-muted-foreground text-xs">{r.description}</span>
+          )}
+        </span>
+        <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
+          <Star className="size-3" />
+          {r.stars >= 1000 ? `${Math.round(r.stars / 100) / 10}k` : r.stars}
+          <span className="sr-only"> stars</span>
+        </span>
+      </>
+    ),
+  }))
 
   return (
     <div className="space-y-2">
       <div className="flex items-start gap-3">
         <Field className="min-w-0 flex-1">
           <FieldLabel htmlFor="ns-image">Docker image</FieldLabel>
-          <Popover open={shown} onOpenChange={(o) => !o && close()}>
-            <PopoverAnchor asChild>
-              <InputGroup ref={anchor}>
-                <InputGroupAddon>
-                  <Container />
-                </InputGroupAddon>
-                <InputGroupInput
-                  id="ns-image"
-                  role="combobox"
-                  aria-autocomplete="list"
-                  aria-expanded={shown}
-                  aria-controls={shown ? SUGGESTIONS_ID : undefined}
-                  aria-activedescendant={shown && highlight >= 0 ? suggestionId(highlight) : undefined}
-                  aria-describedby="ns-image-hint"
-                  autoFocus
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="font-mono"
-                  placeholder="postgres:17, ghcr.io/owner/app:1.0"
-                  value={value}
-                  onChange={(e) => {
-                    onChange(e.target.value)
-                    setListOpen(true)
-                    setHighlight(-1)
-                  }}
-                  onKeyDown={onKeyDown}
-                />
-                <InputGroupAddon align="inline-end">{search.isFetching && <Spinner />}</InputGroupAddon>
-              </InputGroup>
-            </PopoverAnchor>
-            <PopoverContent
-              align="start"
-              className="max-h-[min(18rem,var(--radix-popover-content-available-height))] w-(--radix-popover-trigger-width) gap-0 overflow-y-auto p-1"
-              // the input keeps the focus while the list is open
-              onOpenAutoFocus={(e) => e.preventDefault()}
-              onCloseAutoFocus={(e) => e.preventDefault()}
-              onInteractOutside={(e) => {
-                if (anchor.current?.contains(e.target as Node)) e.preventDefault()
-              }}
-            >
-              <div id={SUGGESTIONS_ID} role="listbox" aria-label="Docker Hub images">
-                {results.map((r, i) => (
-                  // biome-ignore lint/a11y/useKeyWithClickEvents: the input handles the keys (aria-activedescendant)
-                  <div
-                    key={r.name}
-                    id={suggestionId(i)}
-                    role="option"
-                    aria-selected={i === highlight}
-                    tabIndex={-1}
-                    className={cn(
-                      'flex cursor-default items-start gap-2.5 rounded-md px-2 py-1.5',
-                      i === highlight && 'bg-accent',
-                    )}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onMouseMove={() => setHighlight(i)}
-                    onClick={() => pick(r.name)}
-                  >
-                    <Search className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-1.5 font-mono text-sm">
-                        {r.name}
-                        {r.official && (
-                          <>
-                            <CircleCheck className="size-3.5 text-sky-400" />
-                            <span className="sr-only">, official image</span>
-                          </>
-                        )}
-                      </span>
-                      {r.description && (
-                        <span className="block truncate text-muted-foreground text-xs">{r.description}</span>
-                      )}
-                    </span>
-                    <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
-                      <Star className="size-3" />
-                      {r.stars >= 1000 ? `${Math.round(r.stars / 100) / 10}k` : r.stars}
-                      <span className="sr-only"> stars</span>
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </PopoverContent>
-          </Popover>
+          <AutocompleteInput
+            id="ns-image"
+            value={value}
+            onValueChange={onChange}
+            options={options}
+            onPick={(name) => {
+              onChange(name)
+              void qc.prefetchQuery(tagsQuery(name))
+            }}
+            listLabel="Docker Hub images"
+            // results that arrive after the tag picker opened stay hidden behind it
+            enabled={!tagsOpen}
+            onOpenChange={setListOpen}
+            loading={search.isFetching}
+            startAddon={<Container />}
+            inputProps={{
+              'aria-describedby': 'ns-image-hint',
+              autoFocus: true,
+              className: 'font-mono',
+              placeholder: 'postgres:17, ghcr.io/owner/app:1.0',
+            }}
+          />
         </Field>
         <Field className="w-44 shrink-0">
           <FieldLabel htmlFor="ns-tag">Tag</FieldLabel>
@@ -263,10 +185,7 @@ function ImageField({ value, onChange }: { value: string; onChange: (image: stri
             items={tagItems}
             onChange={(t) => onChange(withTag(value, t))}
             custom={(t) => (TAG_RE.test(t) ? t : null)}
-            onOpenChange={(o) => {
-              setTagsOpen(o)
-              if (o) close()
-            }}
+            onOpenChange={setTagsOpen}
             loading={tags.isFetching}
             empty={tags.error ? errorMessage(tags.error) : 'No tag matches'}
             disabled={repository === ''}

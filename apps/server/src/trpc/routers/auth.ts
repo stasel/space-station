@@ -4,6 +4,7 @@ import { RateLimiter } from '#/auth/guards.ts'
 import { dummyPasswordHash, hashPassword, verifyPassword } from '#/auth/password.ts'
 import { createSession, deleteOtherSessions, deleteSession, listSessions } from '#/auth/sessions.ts'
 import { closeEndedSessionSockets } from '#/auth/socket-registry.ts'
+import { themeColor } from '#/core/theme.ts'
 import { audit } from '#/db/audit.ts'
 import { now } from '#/db/sqlite.ts'
 import { newId } from '#/ids.ts'
@@ -47,6 +48,8 @@ export const authRouter = router({
   state: publicProcedure.query(({ ctx }) => ({
     needsSetup: userCount(ctx) === 0,
     user: ctx.user ? { username: ctx.user.username } : null,
+    // public like the rest: only a preset's name, so the sign-in page has the same colour
+    theme: themeColor(ctx.app),
   })),
 
   setup: publicProcedure

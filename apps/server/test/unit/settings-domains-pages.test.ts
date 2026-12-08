@@ -3,6 +3,7 @@ import { Resolver } from 'node:dns/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { publicUrl } from '@space-station/shared'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
 import { checkDomainDns, recheckAllDns } from '#/core/domains.ts'
@@ -11,12 +12,11 @@ import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
-import { publicUrl } from '../../../web/src/lib/public-url.ts'
 
 // Settings → Server and the domains' DNS checks: the server LAN IP refuses the unspecified addresses, a new LAN IP
 // forgets the DNS results checked against the old one and checks again, and the check asks for the record of the LAN
 // IP's family (A or AAAA). Against a throwaway database and a stubbed resolver: no network, no Docker. Also the web
-// app's proxy addresses (apps/web/src/lib/public-url.ts), a pure function tested here with the unit project.
+// proxy addresses (publicUrl in packages/shared), which the web app and the service cards use.
 
 const quiet = {
   info() {},
@@ -94,7 +94,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   db.run('DELETE FROM domains')
   app.settings.set('serverLanIp', '')
-  app.settings.set('acmeEmail', '')
+  vi.mocked(app.caddy.apply).mockClear()
 })
 
 interface DnsRow {
@@ -135,13 +135,19 @@ describe('server LAN IP', () => {
     expect(app.settings.get('serverLanIp')).toBe('')
   })
 
-  it('saves only the fields it is given', async () => {
+  it('keeps the address when none is given, and leaves Caddy alone unless the address changed', async () => {
     app.settings.set('serverLanIp', '192.168.1.10')
-    await api.settings.update({ acmeEmail: 'ops@example.com' })
-    expect([app.settings.get('serverLanIp'), app.settings.get('acmeEmail')]).toEqual([
-      '192.168.1.10',
-      'ops@example.com',
-    ])
+    await api.settings.update({})
+    await api.settings.update({ serverLanIp: '192.168.1.10' })
+    expect(app.settings.get('serverLanIp')).toBe('192.168.1.10')
+    expect(app.caddy.apply).not.toHaveBeenCalled()
+    await api.settings.update({ serverLanIp: '192.168.1.11' })
+    expect(app.caddy.apply).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores the certificate email an older page may still send', async () => {
+    await api.settings.update({ acmeEmail: 'ops@example.com' } as never)
+    expect(await api.settings.get()).not.toHaveProperty('acmeEmail')
   })
 })
 
@@ -182,8 +188,8 @@ describe('DNS checks after a LAN IP change', () => {
   it('keeps the results when the LAN IP stays the same', async () => {
     app.settings.set('serverLanIp', '192.168.1.10')
     const id = domain('example.com')
-    await api.settings.update({ serverLanIp: '192.168.1.10', acmeEmail: 'ops@example.com' })
-    await api.settings.update({ acmeEmail: '' })
+    await api.settings.update({ serverLanIp: '192.168.1.10' })
+    await api.settings.update({})
     expect(dnsRow(id)).toEqual({
       dns_check_at: 1,
       dns_check_ok: 1,
@@ -288,7 +294,7 @@ describe('checkDomainDns', () => {
   })
 })
 
-describe('publicUrl (web app)', () => {
+describe('publicUrl', () => {
   const ports = (httpPort: number, httpsPort: number) => ({ httpPort, httpsPort })
   it("leaves out the scheme's own port", () => {
     expect(publicUrl('https', 'app.example.com', ports(80, 443))).toBe('https://app.example.com')

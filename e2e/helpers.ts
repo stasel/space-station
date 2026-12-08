@@ -109,7 +109,7 @@ export async function stageImageService(
   await openProject(page, project)
   await page.getByRole('button', { name: 'New service' }).first().click()
   const dialog = page.getByRole('dialog', { name: 'New service' })
-  await dialog.getByLabel('Docker image').fill(image)
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill(image)
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue(name, { timeout: PULL_TIMEOUT })
   await configure?.(dialog)

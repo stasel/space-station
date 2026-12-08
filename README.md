@@ -40,6 +40,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   starts containers with 1024 ([details](docs/server-setup.md#limits-and-ulimits)).
 - **Volume backups**: download any of Space station's volumes as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
+- **Accent colour**: pick one of eight gentle colours in Settings → Appearance; every browser and the sign-in page
+  follow it.
 - **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
   service, review the staged changes or sign out.
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station.

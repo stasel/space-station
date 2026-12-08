@@ -1,4 +1,11 @@
-import { describeSource, diffSpecs, hostnameFor, type SpecChange, specWarnings } from '@space-station/shared'
+import {
+  describeSource,
+  diffSpecs,
+  hostnameFor,
+  publicUrl,
+  type SpecChange,
+  specWarnings,
+} from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { domainNames } from '#/core/env.ts'
 import { privateDomain } from '#/core/naming.ts'
@@ -108,10 +115,12 @@ export function serviceCard(
     'SELECT * FROM deployments WHERE service_id = :s ORDER BY seq DESC LIMIT 1',
     { s: svc.id },
   )
+  // with the proxy's port when it is not 80/443, so the links work when Caddy publishes other ports
+  const proxyPorts = { httpPort: app.cfg.caddyHttpPort, httpsPort: app.cfg.caddyHttpsPort }
   const urls = (applied?.ports ?? []).flatMap((p) =>
     p.proxy.flatMap((r) => {
       const d = domains.get(r.domainId)
-      return d ? [`${d.scheme}://${hostnameFor(r.subdomain, d.name)}`] : []
+      return d ? [publicUrl(d.scheme, hostnameFor(r.subdomain, d.name), proxyPorts)] : []
     }),
   )
   return {
@@ -128,6 +137,8 @@ export function serviceCard(
     imageRef: active?.image_ref ?? null,
     gitSha: active?.git_sha ?? null,
     deployedAt: active?.finished_at ?? null,
+    /** Start, stop and restart act on the active deployment's container. */
+    hasActiveDeployment: active !== null,
     urls,
     hostPorts: (applied?.ports ?? []).flatMap((p) =>
       p.host ? [{ port: p.host.hostPort, protocol: p.protocol }] : [],

@@ -7,9 +7,10 @@ import { AUTH_FILE, BASE_URL } from './e2e/fixtures.ts'
  * Chrome. `npm run test:e2e` builds the web app first. The specs depend on each other through projects:
  * auth → deploy → rollback → delete, deploy → palette and deploy → volumes, auth → github, auth → staged-shell,
  * auth → dialog-forms, auth → tests-coverage → domains-cards (which needs no domain: tests-coverage removes its own
- * at the end), auth → lan-ip and auth → ui-coverage. lan-ip clears the server LAN IP while it runs and puts it back;
- * with one worker no other spec runs meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses
- * to load while one has none, as Playwright would skip it without a word.
+ * at the end), auth → lan-ip, auth → ui-coverage and auth → appearance. lan-ip clears the server LAN IP while it
+ * runs and puts it back, and appearance does the same with the accent colour; with one worker no other spec runs
+ * meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses to load while one has none, as
+ * Playwright would skip it without a word.
  */
 const config = defineConfig({
   testDir: './e2e',
@@ -93,6 +94,12 @@ const config = defineConfig({
     {
       name: 'ui-coverage',
       testMatch: 'ui-coverage.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'appearance',
+      testMatch: 'appearance.spec.ts',
       dependencies: ['auth'],
       use: { storageState: AUTH_FILE },
     },
