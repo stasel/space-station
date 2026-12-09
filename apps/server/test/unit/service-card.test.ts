@@ -14,7 +14,8 @@ import { serviceCard } from '#/trpc/views.ts'
 import { type ServiceActionInput, serviceActionState } from '../../../web/src/lib/service-actions.ts'
 
 // The service card the project page and the service sheet show: its links carry the proxy's port when Caddy does
-// not publish 80/443, and it says whether there is an active deployment to start, stop or restart. Also the web
+// not publish 80/443, its host ports are listed once each, and it says whether there is an active deployment to
+// start, stop or restart. Also the web
 // app's rule for which service actions apply (apps/web/src/lib/service-actions.ts). A throwaway database; no Docker.
 
 const quiet = {
@@ -60,17 +61,15 @@ db.run(
 )
 const spec: ServiceSpec = {
   ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
+  routes: [
+    { domainId: 'dom_card00001', subdomain: 'app', containerPort: 80 },
+    { domainId: 'dom_card00002', subdomain: 'app', containerPort: 80 },
+  ],
+  // one host port on the LAN IP and on loopback, and the same number for UDP
   ports: [
-    {
-      containerPort: 80,
-      protocol: 'tcp',
-      name: '',
-      proxy: [
-        { domainId: 'dom_card00001', subdomain: 'app' },
-        { domainId: 'dom_card00002', subdomain: 'app' },
-      ],
-      host: null,
-    },
+    { containerPort: 5432, protocol: 'tcp', hostPort: 15432, hostIp: '' },
+    { containerPort: 5432, protocol: 'tcp', hostPort: 15432, hostIp: '127.0.0.1' },
+    { containerPort: 5433, protocol: 'udp', hostPort: 15432, hostIp: '' },
   ],
 }
 db.run(
@@ -94,6 +93,13 @@ describe('service card', () => {
     expect(card(appWith(8080, 8443)).urls).toEqual([
       'https://app.example.com:8443',
       'http://app.home.lan:8080',
+    ])
+  })
+
+  it('lists each host port once, whatever addresses it is published on', () => {
+    expect(card(appWith(80, 443)).hostPorts).toEqual([
+      { port: 15432, protocol: 'tcp' },
+      { port: 15432, protocol: 'udp' },
     ])
   })
 

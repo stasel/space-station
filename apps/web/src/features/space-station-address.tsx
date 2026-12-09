@@ -3,8 +3,7 @@
  * station.example.com. Its section is on the Domains page, under the id in `ADDRESS_SECTION_ID`; Settings and the
  * Networks page show the address in one line with a link there (`AddressSummary`, `AddressPointer`), and so do the
  * Domains page's Routes and the command palette. Following one scrolls to the section and focuses its heading
- * (`showAddressSection`). Only HTTPS domains can carry it (the server refuses the others); an address saved on plain
- * HTTP before that rule keeps working, with a warning to move it.
+ * (`showAddressSection`). Only HTTPS domains can carry it: the server refuses the others.
  */
 import { APEX, hostnameFor, LABEL_RE, subdomainProblem } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
@@ -15,16 +14,16 @@ import { toast } from 'sonner'
 import { StationMark } from '@/components/brand'
 import { ConfirmDialog } from '@/components/common'
 import { Section, sectionTitleId } from '@/components/page'
-import { TonePill } from '@/components/status'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
+import { useLeftField } from '@/hooks/use-left-field'
 import { publicUrl } from '@/lib/public-url'
 import { ADDRESS_SECTION_ID, addressDomains, pickAddressDomain } from '@/lib/space-station-address'
+import { toastError } from '@/lib/toast-error'
 import { errorMessage, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -118,8 +117,9 @@ export function SpaceStationAddressSection({
   useShowOnArrival(!domains.isPending && !caddy.isPending)
   const id = useId()
   const [sub, setSub] = useState(current?.subdomain ?? 'station')
-  // the subdomain field says it is empty only once it was left
-  const [touched, setTouched] = useState(false)
+  // the subdomain field says it is empty only once it was left; left with a click, only once that click is over
+  // (useLeftField), as the line under the row changes
+  const subLeft = useLeftField()
   // the domain picked in the select, and one just added from this section (chosen once the list has it)
   const [picked, setPicked] = useState<string | null>(null)
   const [added, setAdded] = useState<string | null>(null)
@@ -128,9 +128,7 @@ export function SpaceStationAddressSection({
   // a domain was just added from this section's "Add a domain", which goes once the list has it: the focus moves on
   const focusAdded = useRef(false)
   const [confirm, setConfirm] = useState<'use' | 'remove' | null>(null)
-  const set = useMutation(
-    trpc.domains.setPanelRoute.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
+  const set = useMutation(trpc.domains.setPanelRoute.mutationOptions({ onError: (e) => toastError(e) }))
   const all = domains.data ?? []
   const https = addressDomains(all)
   const plain = all.filter((d) => d.scheme === 'http')
@@ -141,14 +139,12 @@ export function SpaceStationAddressSection({
   const domain = https.find((d) => d.id === domainId)
   const currentDomain = all.find((d) => d.id === current?.domainId)
   const subOk = sub === APEX || LABEL_RE.test(sub)
-  const subProblem = subdomainProblem(sub, touched)
+  const subProblem = subdomainProblem(sub, subLeft.left)
   // the route itself, not its hostname: lan.example.com as @ of lan.example.com or as lan of example.com is the same
-  // name on another certificate. An address on plain HTTP is never unchanged, since the select lists HTTPS only.
+  // name on another certificate
   const unchanged = !!current && domainId === current.domainId && sub === current.subdomain
   const currentHost = current && currentDomain ? hostnameFor(current.subdomain, currentDomain.name) : null
   const currentUrl = currentHost && currentDomain && publicUrl(currentDomain.scheme, currentHost, caddy.data)
-  // saved before only HTTPS domains were allowed: it keeps working, but should move
-  const onHttp = currentDomain?.scheme === 'http'
   const nextHost = domain && subOk ? hostnameFor(sub, domain.name) : null
   // The panel and the proxy stop answering on the old hostname at once, so a tab that uses it is cut off.
   const viaPanelHost = currentHost !== null && window.location.hostname === currentHost
@@ -242,7 +238,7 @@ export function SpaceStationAddressSection({
   }
   // the address set now, on a domain whose certificate is not there (yet): say why it may not load
   const currentNotReady =
-    currentDomain && !onHttp && currentDomain.certStatus !== 'issued'
+    currentDomain && currentDomain.certStatus !== 'issued'
       ? `The certificate for ${currentDomain.name} is not issued yet${currentDomain.certError ? ` (${currentDomain.certError})` : ''}: the address loads once it is.`
       : null
 
@@ -265,7 +261,6 @@ export function SpaceStationAddressSection({
                 http://{'<server-ip>'}:{port}
               </span>
             )}
-            {onHttp && <TonePill tone="warning">plain HTTP</TonePill>}
             {current && (
               <Button
                 size="sm"
@@ -279,18 +274,6 @@ export function SpaceStationAddressSection({
             )}
           </div>
           {currentNotReady && <p className="text-warning text-xs">{currentNotReady}</p>}
-          {onHttp && currentDomain && (
-            <Alert variant="warning">
-              <TriangleAlert />
-              <AlertTitle>Space station's address is on plain HTTP</AlertTitle>
-              <AlertDescription>
-                {currentDomain.name} has no TLS, so Space station's password and session cookie cross the
-                network in the clear. Move the address to a domain with HTTPS
-                {https.length > 0 ? ' below' : ''}, or switch {currentDomain.name} to Let's Encrypt or the
-                local CA in its certificate settings.
-              </AlertDescription>
-            </Alert>
-          )}
           {https.length > 0 ? (
             <>
               <div className="flex flex-wrap items-center gap-2">
@@ -300,7 +283,7 @@ export function SpaceStationAddressSection({
                   value={sub}
                   aria-invalid={subProblem !== null}
                   aria-describedby={`${id}-sub`}
-                  onBlur={() => setTouched(true)}
+                  onBlur={subLeft.onBlur}
                   onChange={(e) => setSub(e.target.value.trim().toLowerCase())}
                 />
                 <span className="text-muted-foreground">.</span>
@@ -474,15 +457,12 @@ export function AddressSummary({ className }: { className?: string }) {
   return (
     <div className={cn('flex flex-wrap items-center gap-x-3 gap-y-1 text-sm', className)}>
       {carrier?.panel ? (
-        <>
-          <a
-            className="font-mono text-primary hover:underline"
-            href={publicUrl(carrier.scheme, carrier.panel, caddy.data)}
-          >
-            {publicUrl(carrier.scheme, carrier.panel, caddy.data)}
-          </a>
-          {carrier.scheme === 'http' && <TonePill tone="warning">plain HTTP</TonePill>}
-        </>
+        <a
+          className="font-mono text-primary hover:underline"
+          href={publicUrl(carrier.scheme, carrier.panel, caddy.data)}
+        >
+          {publicUrl(carrier.scheme, carrier.panel, caddy.data)}
+        </a>
       ) : domains.data ? (
         <span className="text-muted-foreground">Not set: reachable on its port only</span>
       ) : domains.isPending ? (

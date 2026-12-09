@@ -8,16 +8,14 @@ import {
   EDIT_TABS,
   SERVICE_TAB_LABELS,
   SERVICE_TABS,
-  serviceTabParam,
   sheetTab,
   stagedTabs,
   warningTab,
 } from '../../../web/src/lib/service-tabs.ts'
 
-// The service sheet's tabs (apps/web/src/lib/service-tabs.ts): their order, the ?tab= parameter with the links made
-// before the tabs were renamed, and which tab holds each staged section and each risky-settings warning. Pure code;
-// the section names and warning paths are read from the code that makes them, so a new one fails here until it has a
-// tab.
+// The service sheet's tabs (apps/web/src/lib/service-tabs.ts): their order, the tab a link opens, and which tab holds
+// each staged section and each risky-settings warning. Pure code; the section names and warning paths are read from
+// the code that makes them, so a new one fails here until it has a tab.
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../../../..')
 const source = (path: string) => readFileSync(join(root, path), 'utf8')
@@ -61,44 +59,12 @@ describe('the tabs', () => {
   })
 })
 
-describe('serviceTabParam', () => {
-  it('takes every tab as it is', () => {
-    for (const t of SERVICE_TABS) expect(serviceTabParam(t)).toBe(t)
-  })
-
-  it('sends links made before the rename to the tab that took over what they showed', () => {
-    expect(serviceTabParam('variables')).toBe('environment')
-    expect(serviceTabParam('settings')).toBe('general')
-  })
-
-  it('drops anything else, so the sheet opens on its default', () => {
-    for (const junk of [
-      undefined,
-      null,
-      1,
-      true,
-      '',
-      'log',
-      'Settings',
-      'GENERAL',
-      ' general',
-      '__proto__',
-      'constructor',
-      'toString',
-      'hasOwnProperty',
-      ['general'],
-      { tab: 'general' },
-    ])
-      expect(serviceTabParam(junk)).toBeUndefined()
-  })
-})
-
 describe('sheetTab', () => {
   it('opens General when the link names no tab', () => {
     expect(sheetTab({})).toBe('general')
   })
 
-  it('opens Deployments for a link to a deployment without a tab, made when Deployments was the default', () => {
+  it('opens Deployments for a link to a deployment without a tab', () => {
     expect(sheetTab({ deployment: 'd1' })).toBe('deployments')
   })
 
@@ -140,6 +106,7 @@ describe('CHANGE_TAB', () => {
       source: 'general',
       variables: 'environment',
       ports: 'networking',
+      routes: 'networking',
       networking: 'networking',
       mounts: 'volumes',
       deploy: 'advanced',
@@ -159,6 +126,7 @@ describe('warningTab', () => {
     'networking.mode': 'networking',
     mounts: 'volumes',
     ports: 'networking',
+    routes: 'networking',
     'resources.ulimits': 'advanced',
   }
 
@@ -173,8 +141,14 @@ describe('warningTab', () => {
     }
   })
 
-  it('puts every warning of a spec that sets them all off on its tab', () => {
+  it('puts every warning of two specs that set them all off on its tab', () => {
     const base = defaultSpec({ type: 'image', image: 'nginx:alpine' })
+    // host network mode publishes nothing: the warnings about how host ports are published need bridge mode
+    const bridge: ServiceSpec = {
+      ...base,
+      ports: [{ containerPort: 22, protocol: 'tcp', hostPort: 2222, hostIp: '0.0.0.0' }],
+      routes: [{ domainId: 'd1', subdomain: 'ssh', containerPort: 22 }],
+    }
     const spec: ServiceSpec = {
       ...base,
       advanced: {
@@ -187,18 +161,12 @@ describe('warningTab', () => {
       mounts: [
         { type: 'bind', source: '/var/run/docker.sock', target: '/var/run/docker.sock', readOnly: false },
       ],
-      ports: [
-        {
-          containerPort: 22,
-          protocol: 'tcp',
-          name: '',
-          proxy: [{ domainId: 'd1', subdomain: 'ssh' }],
-          host: { hostPort: 2222, hostIp: '0.0.0.0' },
-        },
-      ],
       resources: { ...base.resources, ulimits: [{ name: 'nofile', soft: 100, hard: 100 }] },
     }
-    const warnings = specWarnings(spec, { serverLanIp: '' })
+    const warnings = [
+      ...specWarnings(spec, { serverLanIp: '' }),
+      ...specWarnings(bridge, { serverLanIp: '' }),
+    ]
     expect(new Set(warnings.map((w) => w.path))).toEqual(new Set(Object.keys(expected)))
     for (const w of warnings) expect(warningTab(w.path)).toBe(expected[w.path])
   })

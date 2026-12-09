@@ -24,7 +24,7 @@ import { readState } from './instance.ts'
 /**
  * The Domains flow and the two kinds of exposure, with no internet: a DNS key whose token the provider refuses, in
  * the Add domain dialog's own key form (e2e/server.ts answers for the providers), a *.localhost domain on Caddy's
- * local CA, nginx tunnelled through the proxy on a subdomain of it, and Postgres published on a free loopback port
+ * local CA, nginx on an HTTP address of it through the proxy, and Postgres mapped to a free loopback port
  * (never 5432: a Postgres of the host may hold it). Its own project; the services, their volumes, the project and
  * the domain are removed at the end.
  */
@@ -115,7 +115,7 @@ test.afterAll(async ({ browser }) => {
       for (const s of project.services)
         await call(page, 'services.stageDelete', { id: s.id, withVolumes: true, confirm: s.slug })
       await call(page, 'changes.deploy', { projectId: project.id })
-      await call(page, 'projects.delete', { id: project.id })
+      await call(page, 'projects.delete', { id: project.id, confirm: PROJECT.slug })
     }
     for (const d of await query<{ id: string; name: string }[]>(page, 'domains.list'))
       if (d.name === DOMAIN) await call(page, 'domains.delete', { id: d.id })
@@ -154,9 +154,13 @@ test('with no DNS key, the Add domain dialog asks for one; a token the provider 
   await expect(save).toBeEnabled()
   await expect(token).toHaveValue(FAKE_TOKEN)
   await expect(dialog.getByRole('button', { name: 'Add domain', exact: true })).toBeDisabled()
-  // another provider says it in its own words; Enter in a key field checks the key
+  // another provider says it in its own words; Enter in a key field checks the key. Once the list has closed and
+  // given the focus back to its trigger: it does so a moment after the click (when its closing animation ends), and
+  // an Enter pressed in the token field before that would land on the trigger and open the list again
   await provider.click()
   await page.getByRole('option', { name: 'Cloudflare' }).click()
+  await expect(provider).toHaveText('Cloudflare')
+  await expect(provider).toBeFocused()
   await token.press('Enter')
   await expect(keyForm.getByRole('alert')).toHaveText('Invalid API Token')
   await expect(dialog).toBeVisible()
@@ -190,25 +194,40 @@ test('a *.localhost domain on the local certificate authority starts the proxy o
   await expect(page.getByText(/^Running\b/)).toBeVisible({ timeout: DEPLOY_TIMEOUT })
 })
 
-test('stages nginx tunnelled through the proxy on a subdomain', async ({ page }) => {
+test('stages nginx on an HTTP address through the proxy', async ({ page }) => {
   await createProject(page, PROJECT)
   await stageImageService(page, PROJECT, 'nginx:alpine', 'nginx', async (dialog) => {
-    const port = dialog.getByRole('group', { name: 'Port 80/tcp' })
-    await port.getByRole('button', { name: 'Add subdomain' }).click()
-    await port.getByRole('textbox', { name: 'Subdomain' }).fill('web')
-    await expect(port.getByRole('combobox', { name: 'Domain' })).toHaveText(DOMAIN)
+    // the image's port, listed for reference, gets an address: a new line pointed at it, its subdomain focused
+    await dialog
+      .getByRole('list', { name: 'Exposed ports' })
+      .getByRole('button', { name: 'Add an HTTP address for 80/tcp' })
+      .click()
+    const subdomain = dialog
+      .getByRole('group', { name: 'New HTTP address' })
+      .getByRole('textbox', { name: 'Subdomain' })
+    await expect(subdomain).toBeFocused()
+    await subdomain.fill('web')
+    const address = dialog.getByRole('group', { name: `HTTP address ${WEB_HOST}` })
+    await expect(address.getByRole('combobox', { name: 'Domain' })).toHaveText(DOMAIN)
+    await expect(address.getByRole('textbox', { name: 'Container port' })).toHaveValue('80')
   })
 })
 
 test('stages Postgres on a free host port bound to 127.0.0.1', async ({ page }) => {
   test.skip(!pgPulled, PG_NOT_PULLED)
   await stageImageService(page, PROJECT, PG_IMAGE, 'postgres', async (dialog) => {
-    const port = dialog.getByRole('group', { name: 'Port 5432/tcp' })
-    await port.getByRole('switch', { name: 'Expose on host', exact: true }).click()
-    // it starts as the container port: replaced before anything is staged
+    await dialog
+      .getByRole('list', { name: 'Exposed ports' })
+      .getByRole('button', { name: 'Forward 5432/tcp' })
+      .click()
+    // the name follows the host port as it is typed
+    const port = dialog.getByRole('group', { name: /^Port mapping 5432 to / })
+    // it starts as the container port, focused: replaced before anything is staged
     const hostPort = port.getByRole('textbox', { name: 'Host port' })
     await expect(hostPort).toHaveValue('5432')
+    await expect(hostPort).toBeFocused()
     await hostPort.fill(String(pgPort))
+    await expect(port).toHaveAccessibleName(`Port mapping 5432 to ${pgPort}/tcp`)
     await port.getByRole('combobox', { name: 'Host IP', exact: true }).click()
     await page.getByRole('option', { name: 'Specific address…' }).click()
     await expect(port.getByRole('textbox', { name: 'Host IP address' })).toHaveValue('127.0.0.1')
@@ -216,17 +235,20 @@ test('stages Postgres on a free host port bound to 127.0.0.1', async ({ page }) 
   })
 })
 
-test('the review lists the subdomain and the host port, and deploys them', async ({ page }) => {
+test('the review lists the HTTP address and the host port, and deploys them', async ({ page }) => {
   await openProject(page, PROJECT)
   const review = await openReview(page.getByRole('button', { name: 'Review & deploy' }))
-  await expect(reviewRow(review, 'Port 80/tcp')).toContainText(`proxy ${WEB_HOST}`)
-  if (pgPulled) await expect(reviewRow(review, 'Port 5432/tcp')).toContainText(`host 127.0.0.1:${pgPort}`)
+  await expect(reviewRow(review, `HTTP ${WEB_HOST}`)).toContainText('port 80')
+  if (pgPulled)
+    await expect(reviewRow(review, `Host port 127.0.0.1:${pgPort}/tcp`)).toContainText('container port 5432')
   await deployReviewed(review, pgPulled ? 'Deploy 2 changes' : 'Deploy 1 change')
   await expectOnline(page, 'nginx')
   if (pgPulled) await expectOnline(page, 'postgres')
 })
 
-test('nginx answers on its subdomain through Caddy, with a certificate of the local CA', async ({ page }) => {
+test('nginx answers on its HTTP address through Caddy, with a certificate of the local CA', async ({
+  page,
+}) => {
   await page.goto('/domains')
   const route = page.getByRole('listitem').filter({ has: page.getByRole('link', { name: WEB_HOST }) })
   await expect(route).toContainText(`${PROJECT.slug}/nginx:80`)
@@ -245,11 +267,12 @@ test('nginx answers on its subdomain through Caddy, with a certificate of the lo
     .poll(() => viaCaddy(WEB_HOST, ca).catch((err: Error) => err.message), { timeout: 60_000 })
     .toMatch(/^200 [\s\S]*Welcome to nginx!/)
 
-  // the route's service link opens the sheet on Networking, where the subdomain is set
+  // the route's service link opens the sheet on Networking, where the HTTP address is set
   await route.getByRole('link', { name: `${PROJECT.slug}/nginx:80` }).click()
   const sheet = serviceSheet(page, 'nginx')
   await expect(sheet.getByRole('tab', { name: 'Networking', selected: true })).toBeVisible()
-  await expect(sheet.getByRole('heading', { name: 'Ports', exact: true })).toBeVisible()
+  await expect(sheet.getByRole('heading', { name: 'HTTP addresses', exact: true })).toBeVisible()
+  await expect(sheet.getByRole('group', { name: `HTTP address ${WEB_HOST}` })).toBeVisible()
 })
 
 test('Postgres accepts connections on its loopback host port, and only there', async ({ page }) => {

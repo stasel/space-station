@@ -1,5 +1,6 @@
 import {
   hostnameFor,
+  primaryRoute,
   type ResolvedEnv,
   type ResolveInput,
   type ResolveScope,
@@ -24,7 +25,7 @@ export function builtinsFor(
   domains: ReadonlyMap<string, string>,
   gitSha?: string,
 ): Record<string, string> {
-  const route = spec?.ports.flatMap((p) => p.proxy)[0]
+  const route = spec ? primaryRoute(spec) : null
   const domain = route ? domains.get(route.domainId) : undefined
   return {
     SPACE_STATION_PROJECT: project.slug,

@@ -48,7 +48,9 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useReportUnstaged } from '@/features/unstaged-edits'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { plural } from '@/lib/format'
+import { toastError } from '@/lib/toast-error'
 import { errorCode, errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -160,22 +162,20 @@ function VariableRow({
   // the list never says whether a secret's value changed (an edit, a discard, another tab), so a reveal
   // is dropped as soon as the list is fetched again rather than showing and copying an old value
   const [shown, setShown] = useState<{ value: string; at: number } | null>(null)
-  const reveal = useMutation(
-    trpc.variables.reveal.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
+  const reveal = useMutation(trpc.variables.reveal.mutationOptions({ onError: (e) => toastError(e) }))
   const qc = useQueryClient()
   // pending until the list shows the new state, so the button cannot be clicked again on the old row
   const refetch = () => qc.invalidateQueries({ queryKey: trpc.variables.list.queryKey({ target }) })
   const remove = useMutation(
     trpc.variables.remove.mutationOptions({
       onSuccess: refetch,
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const restore = useMutation(
     trpc.variables.restore.mutationOptions({
       onSuccess: refetch,
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const busy = remove.isPending || restore.isPending
@@ -353,6 +353,8 @@ function VariableDialog({
   const [keepSecret, setKeepSecret] = useState(false)
   // an existing variable keeps its value unless the user types (or generates) a new one
   const [valueTouched, setValueTouched] = useState(false)
+  // opened by plain buttons (New variable, a row's edit), not a trigger: closing it sends the focus back to that one
+  const returnFocus = useReturnFocus()
 
   useEffect(() => {
     if (!open) return
@@ -396,7 +398,7 @@ function VariableDialog({
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-lg" {...returnFocus}>
         <form
           onSubmit={(e) => {
             e.preventDefault()

@@ -1,9 +1,16 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { createSession, validateSession } from '#/auth/sessions.ts'
+import { PROBE_IMAGE } from '#/core/naming.ts'
 import { getService } from '#/core/records.ts'
+import { baseLabels, isOurs, LABEL } from '#/docker/labels.ts'
+import { ensureImage } from '#/engine/images.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
+import { appRouter } from '#/trpc/router.ts'
+import type { PullUpdate } from '#/trpc/routers/infra.ts'
 import { bootPanel, findFreePort, type Harness, waitForDeployment } from './harness.ts'
 
-// The deploy pipeline against the real Docker: what a failed deploy leaves behind for a service that was stopped.
+// The deploy pipeline against the real Docker: what a failed deploy leaves behind for a service that was stopped, and
+// the pull rule deploys share with the New service dialog (an image only this server has).
 
 let h: Harness
 let projectId = ''
@@ -45,15 +52,7 @@ describe('a failed deploy of a stopped service', () => {
         projectId,
         name: 'Web',
         source: { type: 'image', image: 'nginx:alpine' },
-        ports: [
-          {
-            containerPort: 80,
-            protocol: 'tcp',
-            name: 'http',
-            proxy: [],
-            host: { hostPort: await findFreePort(), hostIp: '127.0.0.1' },
-          },
-        ],
+        ports: [{ containerPort: 80, protocol: 'tcp', hostPort: await findFreePort(), hostIp: '127.0.0.1' }],
         variables: [],
       })
     ).id
@@ -100,5 +99,85 @@ describe('a failed deploy of a stopped service', () => {
     expect(readDeploymentLog(h.panel.app, d?.id ?? '').map((l) => l.m)).toContain(
       'The previous deployment stays stopped, as the service was before this deployment',
     )
+  })
+})
+
+describe('an image only this server has', () => {
+  it("is used when its registry fails, by the dialog's pull and by a deploy, each with the registry's reason", async () => {
+    const { app } = h.panel
+    const { docker } = app.docker.get()
+    await ensureImage(docker, PROBE_IMAGE)
+    // busybox committed under a tag no registry has: its registry is a port nothing listens on, so the pull fails at
+    // once, without the network. The image carries this test instance's labels, and only it is removed afterwards.
+    const repo = `127.0.0.1:${await findFreePort()}/itest/${project}`
+    const ref = `${repo}:local`
+    const src = await docker.createContainer({
+      Image: PROBE_IMAGE,
+      Cmd: ['true'],
+      Labels: baseLabels(app.instanceId, 'probe'),
+    })
+    try {
+      await src.commit({ repo, tag: 'local', changes: `LABEL ${LABEL.role}=image` })
+    } finally {
+      await src.remove({ force: true })
+    }
+    const local = await docker.getImage(ref).inspect()
+    expect(isOurs(local.Config.Labels, app.instanceId)).toBe(true)
+    try {
+      // the dialog's pull, over the WebSocket (no reply), with a session
+      const userId = app.db.get<{ id: string }>('SELECT id FROM users')?.id ?? ''
+      const token = createSession(app.db, userId, '127.0.0.1', 'test')
+      const ws = appRouter.createCaller({
+        app,
+        user: validateSession(app.db, token),
+        token,
+        ip: '127.0.0.1',
+        userAgent: 'test',
+        secure: false,
+        reply: null,
+      })
+      const items: PullUpdate[] = []
+      for await (const item of await ws.images.pull({ ref })) items.push(item)
+      const done = items.at(-1)
+      expect(done).toMatchObject({ type: 'done', image: { ref, id: local.Id } })
+      const reason = done?.type === 'done' ? done.fallback : null
+      expect(reason).toEqual(expect.any(String))
+      expect(reason).not.toBe('')
+
+      // a deploy pulls too, and uses the same copy with a warning in its log
+      const serviceId = (
+        await h.api.services.create.mutate({
+          projectId,
+          name: 'Local only',
+          source: { type: 'image', image: ref },
+          ports: [],
+          variables: [],
+        })
+      ).id
+      await h.api.services.update.mutate({
+        id: serviceId,
+        change: { section: 'deploy', value: { ...deploySettings, command: ['sleep', '3600'] } },
+      })
+      const [deployed] = await deployStaged()
+      expect(deployed?.status, deployed?.error ?? '').toBe('active')
+      const log = readDeploymentLog(app, deployed?.id ?? '').map((l) => l.m)
+      expect(log).toContain(`Pulling ${ref}`)
+      expect(log.find((m) => m.startsWith('Pull failed ('))).toMatch(
+        new RegExp(
+          `^Pull failed \\(.+\\); using the local image ${local.Id.replace(/^sha256:/, '').slice(0, 12)}$`,
+        ),
+      )
+    } finally {
+      // only this test's image: by its tag, and only while it still carries this instance's labels
+      const left = await docker
+        .getImage(ref)
+        .inspect()
+        .catch(() => null)
+      if (left && isOurs(left.Config.Labels, app.instanceId))
+        await docker
+          .getImage(ref)
+          .remove({ force: true })
+          .catch(() => {})
+    }
   })
 })

@@ -48,22 +48,12 @@ const spec = (over: Partial<ServiceSpec> = {}): ServiceSpec => ({
   ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
   ...over,
 })
-/** Port 80, proxied on these subdomains of example.com. */
+/** HTTP addresses on these subdomains of example.com, to port 80. */
 const web = (...subdomains: string[]): ServiceSpec =>
-  spec({
-    ports: [
-      {
-        containerPort: 80,
-        protocol: 'tcp',
-        name: '',
-        proxy: subdomains.map((subdomain) => ({ domainId: DOMAIN, subdomain })),
-        host: null,
-      },
-    ],
-  })
+  spec({ routes: subdomains.map((subdomain) => ({ domainId: DOMAIN, subdomain, containerPort: 80 })) })
 /** One port published on the host: `hostIp` '' is the server LAN IP (every interface while none is set). */
 const published = (hostPort: number, hostIp: string, protocol: 'tcp' | 'udp' = 'tcp'): ServiceSpec =>
-  spec({ ports: [{ containerPort: 53, protocol, name: '', proxy: [], host: { hostPort, hostIp } }] })
+  spec({ ports: [{ containerPort: 53, protocol, hostPort, hostIp }] })
 
 interface FakeContainer {
   Id: string
@@ -271,14 +261,8 @@ describe('host ports by address', () => {
       'twice',
       spec({
         ports: [
-          { containerPort: 80, protocol: 'tcp', name: '', proxy: [], host: { hostPort: 8080, hostIp: '' } },
-          {
-            containerPort: 81,
-            protocol: 'tcp',
-            name: '',
-            proxy: [],
-            host: { hostPort: 8080, hostIp: '127.0.0.1' },
-          },
+          { containerPort: 80, protocol: 'tcp', hostPort: 8080, hostIp: '' },
+          { containerPort: 81, protocol: 'tcp', hostPort: 8080, hostIp: '127.0.0.1' },
         ],
       }),
     )

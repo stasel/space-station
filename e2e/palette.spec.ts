@@ -1,6 +1,6 @@
 import { expect, type Page, test } from '@playwright/test'
 import { ADMIN, PROJECT, RUN } from './fixtures.ts'
-import { call, openProject, serviceSheet } from './helpers.ts'
+import { call, openProject, openService, query, serviceSheet, stubQuery } from './helpers.ts'
 
 // continues with the project of deploy.spec.ts, where busybox runs (nginx may be gone: delete.spec.ts removes it)
 
@@ -57,6 +57,128 @@ test('the top bar button opens the palette too, and Escape closes it', async ({ 
   await expect(trigger).toBeFocused()
 })
 
+/**
+ * Chooses the entry the words select first, by Enter, and waits for the palette to go: out of the page, not only out
+ * of sight. A dialog the entry opens hides the palette from the accessibility tree at once (aria-hidden), while the
+ * palette still animates out for a few frames, and Radix gives an Escape pressed in those first frames to the palette
+ * rather than to the dialog that opened over it. No person presses Escape that fast; a test does.
+ */
+async function choose(page: Page, words: string, entry: string | RegExp): Promise<void> {
+  const dialog = palette(page)
+  await dialog.getByRole('combobox', { name: SEARCH }).fill(words)
+  const option =
+    typeof entry === 'string'
+      ? dialog.getByRole('option', { name: entry, exact: true })
+      : dialog.getByRole('option', { name: entry })
+  await expect(option).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('dialog', { name: 'Command palette', includeHidden: true })).toHaveCount(0)
+}
+
+test('after an entry is chosen from a page, the focus goes back where it was, or to the heading of the page it opened', async ({
+  page,
+}) => {
+  await openProject(page, PROJECT)
+  const trigger = page.getByRole('button', { name: 'Search and run commands' })
+
+  // an action that opens a dialog: once it is closed, the focus is back on what had it before the palette
+  await trigger.click()
+  await choose(page, 'new project', 'New project')
+  const newProject = page.getByRole('dialog', { name: 'New project' })
+  await expect(newProject).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(newProject).toBeHidden()
+  await expect(trigger).toBeFocused()
+
+  // a service of the open project, whose sheet opens over the page: the same once the sheet is closed
+  await trigger.click()
+  await choose(page, 'busybox', /^busybox\b/)
+  const sheet = serviceSheet(page, 'busybox')
+  await expect(sheet).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  await expect(trigger).toBeFocused()
+
+  // a page: its heading, so that the next Tab goes on from the top of that page rather than from the sidebar
+  await trigger.click()
+  await choose(page, 'net', 'Networks')
+  await expect(page).toHaveURL(/\/networks$/)
+  await expect(page.getByRole('heading', { level: 1, name: 'Networks' })).toBeFocused()
+  // a project, from there
+  await page.keyboard.press('ControlOrMeta+K')
+  await choose(page, PROJECT.name, PROJECT.name)
+  await expect(page).toHaveURL(new RegExp(`/projects/${PROJECT.slug}$`))
+  await expect(page.getByRole('heading', { level: 1, name: PROJECT.name })).toBeFocused()
+})
+
+test('after an entry is chosen from a service sheet, the focus goes back into it, or to the page it opened', async ({
+  page,
+}) => {
+  const sheet = await openService(page, PROJECT, 'busybox')
+  const tab = sheet.getByRole('tab', { name: 'Logs' })
+  await tab.click()
+  await expect(tab).toBeFocused()
+
+  // an action that opens a dialog over the sheet: once it is closed, the focus is back on the tab
+  await page.keyboard.press('ControlOrMeta+K')
+  await choose(page, 'new service', `New service in ${PROJECT.name}`)
+  const newService = page.getByRole('dialog', { name: 'New service' })
+  await expect(newService).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(newService).toBeHidden()
+  await expect(sheet).toBeVisible()
+  await expect(tab).toBeFocused()
+
+  // a page elsewhere: the sheet goes with the project page, and the focus goes to the new page's heading
+  await page.keyboard.press('ControlOrMeta+K')
+  await choose(page, 'dom', 'Domains')
+  await expect(page).toHaveURL(/\/domains$/)
+  await expect(sheet).toBeHidden()
+  await expect(page.getByRole('heading', { level: 1, name: 'Domains' })).toBeFocused()
+})
+
+test('the staged-changes review chosen from the palette gives the focus back to where it was, or to the heading', async ({
+  page,
+}) => {
+  // a change to review: a new service, staged and never deployed, so nothing of it reaches Docker
+  await page.goto('/projects')
+  const project = await query<{ id: string }>(page, 'projects.get', { slug: PROJECT.slug })
+  const source = { type: 'image', image: 'busybox:1.37' }
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: project.id,
+    name: 'palette-review',
+    source,
+  })
+  try {
+    await openProject(page, PROJECT)
+    const review = page.getByRole('dialog', { name: 'Review staged changes' })
+    const entry = `Review staged changes in ${PROJECT.name}`
+
+    // on the project page: the review opens over it as the palette goes, and closing it gives the focus back to the
+    // palette's button, not to <body> (the review's own opener was the palette's field)
+    const trigger = page.getByRole('button', { name: 'Search and run commands' })
+    await trigger.click()
+    await choose(page, 'review', entry)
+    await expect(review).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(review).toBeHidden()
+    await expect(trigger).toBeFocused()
+
+    // from the project's settings page, which it leaves: the button is gone with that page, so the project's heading
+    await page.goto(`/projects/${PROJECT.slug}/settings`)
+    await expect(page.getByRole('heading', { level: 1, name: 'Project settings' })).toBeVisible()
+    await page.getByRole('button', { name: 'Search and run commands' }).click()
+    await choose(page, 'review', entry)
+    await expect(page).toHaveURL(new RegExp(`/projects/${PROJECT.slug}\\?review=true$`))
+    await expect(review).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(review).toBeHidden()
+    await expect(page.getByRole('heading', { level: 1, name: PROJECT.name })).toBeFocused()
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
 test('Enter picks the page or service named, not an action that merely has its letters', async ({ page }) => {
   await openProject(page, PROJECT)
   await page.keyboard.press('ControlOrMeta+K')
@@ -84,6 +206,30 @@ test('Enter picks the page or service named, not an action that merely has its l
   await page.keyboard.press('Enter')
   await expect(dialog).toBeHidden()
   await expect(page).toHaveURL(/\/networks$/)
+})
+
+test("Project settings opens the open project's settings page", async ({ page }) => {
+  await openProject(page, PROJECT)
+  await page.keyboard.press('ControlOrMeta+K')
+  const dialog = palette(page)
+  const search = dialog.getByRole('combobox', { name: SEARCH })
+  const option = dialog.getByRole('option', { name: `Project settings in ${PROJECT.name}`, exact: true })
+  // by its name, and by what the page holds
+  for (const words of ['project settings', 'rename', 'export']) {
+    await search.fill(words)
+    await expect(option).toHaveAttribute('aria-selected', 'true')
+  }
+  // the Settings page still comes first for its own name
+  await search.fill('settings')
+  await expect(dialog.getByRole('option').first()).toHaveAccessibleName('Settings')
+  await expect(option).toBeVisible()
+
+  await search.fill('project settings')
+  await page.keyboard.press('Enter')
+  await expect(dialog).toBeHidden()
+  await expect(page).toHaveURL(new RegExp(`/projects/${PROJECT.slug}/settings$`))
+  await expect(page.getByRole('heading', { level: 1, name: 'Project settings' })).toBeVisible()
+  await expect(page.getByLabel('Name', { exact: true })).toHaveValue(PROJECT.name)
 })
 
 test("finds Space station's address, a section of the Domains page, by its words, and goes there", async ({
@@ -161,7 +307,83 @@ test('finds every service of every project, not only the first few of each', asy
     await expect(serviceSheet(page, 'golf')).toBeVisible()
   } finally {
     for (const service of staged) await call(page, 'services.discard', { id: service })
-    await call(page, 'projects.delete', { id })
+    await call(page, 'projects.delete', { id, confirm: other.slug })
+  }
+})
+
+test('the highlight follows the first entry as the services arrive, until it is moved', async ({ page }) => {
+  await page.goto('/projects')
+  // Two projects of their own whose names have "golf" in them, and in one a staged service called golf, never
+  // deployed: until the services arrive the projects are all "golf" finds, then the service ranks first
+  const mini = { name: `E2E ${RUN} mini golf`, slug: `e2e-${RUN}-mini-golf` }
+  const crazy = { name: `E2E ${RUN} crazy golf`, slug: `e2e-${RUN}-crazy-golf` }
+  const GOLF_PROJECT = new RegExp(`^E2E ${RUN} (mini|crazy) golf$`)
+  const ids: string[] = []
+  let service = ''
+  try {
+    for (const p of [mini, crazy]) ids.push((await call<{ id: string }>(page, 'projects.create', p)).id)
+    const source = { type: 'image', image: 'busybox:1.37' }
+    service = (
+      await call<{ id: string }>(page, 'services.create', { projectId: ids[0], name: 'golf', source })
+    ).id
+    const services = await query<unknown>(page, 'projects.allServices')
+    // the palette's list of every service, held back until released (and every refetch after it answered at once)
+    let release = () => {}
+    let held = Promise.resolve()
+    const hold = () => {
+      held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+    }
+    await stubQuery(page, 'projects.allServices', async () => {
+      await held
+      return services
+    })
+
+    /** Opens the palette on a fresh projects page (nothing cached), searches "golf", and returns what it found. */
+    const search = async () => {
+      hold()
+      await page.goto('/projects')
+      // the projects are there (the sidebar's query), so only the services are missing
+      await expect(page.getByRole('link', { name: crazy.name }).first()).toBeVisible()
+      await page.keyboard.press('ControlOrMeta+K')
+      const dialog = palette(page)
+      await dialog.getByRole('combobox', { name: SEARCH }).fill('golf')
+      const options = dialog.getByRole('option')
+      const golf = dialog.getByRole('option', { name: new RegExp(`^golf ${mini.name}\\b`) })
+      // the two projects first (stray letters of other entries score lower), the first highlighted
+      for (const i of [0, 1]) await expect(options.nth(i)).toHaveAccessibleName(GOLF_PROJECT)
+      await expect(options.first()).toHaveAttribute('aria-selected', 'true')
+      await expect(golf).toHaveCount(0)
+      return { options, golf }
+    }
+
+    // untouched: once the service is there and ranks first, it is highlighted, and Enter opens it
+    let found = await search()
+    release()
+    await expect(found.options.first()).toHaveAccessibleName(new RegExp(`^golf ${mini.name}\\b`))
+    await expect(found.golf).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(new RegExp(`/projects/${mini.slug}\\?service=golf$`))
+    await expect(serviceSheet(page, 'golf')).toBeVisible()
+
+    // moved by the user: the highlight stays where it was put when the list changes under it
+    found = await search()
+    await page.keyboard.press('ArrowDown')
+    const second = found.options.nth(1)
+    await expect(second).toHaveAttribute('aria-selected', 'true')
+    const name = (await second.textContent()) ?? ''
+    const chosen = name.includes(crazy.name) ? crazy : mini
+    release()
+    await expect(found.options.first()).toHaveAccessibleName(new RegExp(`^golf ${mini.name}\\b`))
+    await expect(found.golf).toHaveAttribute('aria-selected', 'false')
+    await expect(palette(page).getByRole('option', { selected: true })).toHaveAccessibleName(chosen.name)
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(new RegExp(`/projects/${chosen.slug}$`))
+  } finally {
+    if (service) await call(page, 'services.discard', { id: service })
+    for (const [i, id] of ids.entries())
+      await call(page, 'projects.delete', { id, confirm: [mini, crazy][i]?.slug })
   }
 })
 

@@ -204,17 +204,9 @@ beforeEach(() => {
   )
   // a service whose deploy just made deployment #2 (container shop-web-2) the active one, proxied on both domains
   const spec = defaultSpec({ type: 'image', image: 'nginx:alpine' })
-  spec.ports = [
-    {
-      containerPort: 80,
-      protocol: 'tcp',
-      name: 'http',
-      proxy: [
-        { domainId: 'dom_0000000001', subdomain: 'web' },
-        { domainId: 'dom_0000000002', subdomain: 'web' },
-      ],
-      host: null,
-    },
+  spec.routes = [
+    { domainId: 'dom_0000000001', subdomain: 'web', containerPort: 80 },
+    { domainId: 'dom_0000000002', subdomain: 'web', containerPort: 80 },
   ]
   db.run(
     `INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES ('prj_shop', 'shop', 'Shop', :t, :t)`,

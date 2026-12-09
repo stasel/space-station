@@ -144,11 +144,6 @@ describe('server LAN IP', () => {
     await api.settings.update({ serverLanIp: '192.168.1.11' })
     expect(app.caddy.apply).toHaveBeenCalledTimes(1)
   })
-
-  it('ignores the certificate email an older page may still send', async () => {
-    await api.settings.update({ acmeEmail: 'ops@example.com' } as never)
-    expect(await api.settings.get()).not.toHaveProperty('acmeEmail')
-  })
 })
 
 describe('DNS checks after a LAN IP change', () => {
@@ -163,6 +158,8 @@ describe('DNS checks after a LAN IP change', () => {
     for (const id of [a, b])
       expect(dnsRow(id)).toEqual({ dns_check_at: null, dns_check_ok: null, dns_check_message: null })
     expect(change).toHaveBeenCalledWith({ kind: 'domains' })
+    // the networks' problems say which subnet holds the LAN IP
+    expect(change).toHaveBeenCalledWith({ kind: 'networks' })
     expect(held).toHaveLength(2)
 
     change.mockClear()
@@ -270,16 +267,6 @@ describe('checkDomainDns', () => {
     expect(none.message).toMatch(
       /does not resolve\. Add a wildcard record \*\.example\.com → the server LAN IP on your LAN DNS\.$/,
     )
-  })
-
-  it('takes a LAN IP saved as 0.0.0.0 for none, instead of comparing with it', async () => {
-    app.settings.set('serverLanIp', '0.0.0.0')
-    dns = { A: ['192.168.1.10'], AAAA: 'ENODATA' }
-    expect(await checkDomainDns(app, 'example.com')).toEqual({
-      ok: true,
-      message:
-        'Resolves to 192.168.1.10. Set the server LAN IP in Settings to check it points at this server.',
-    })
   })
 
   it('reports a lookup that failed, not a missing record', async () => {

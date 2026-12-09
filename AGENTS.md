@@ -36,14 +36,32 @@ before changing it.
 | validation, statuses, variable references | `packages/shared/src/validators.ts`, `status.ts`, `variables.ts`       |
 | startup order, timers                     | `apps/server/src/bootstrap.ts` (entry: `main.ts`, config: `config.ts`) |
 | the API                                   | `apps/server/src/trpc/router.ts` → `trpc/routers/*.ts`                 |
-| database schema                           | `apps/server/src/db/migrations/001_init.sql`                           |
+| database schema (one file until release)  | `apps/server/src/db/migrations/001_init.sql`                           |
 | reading and writing projects, services    | `apps/server/src/core/records.ts`, `core/specs.ts`                     |
 | staged changes and apply                  | `apps/server/src/engine/apply.ts`                                      |
+| deleting a project, its delete preview    | `apps/server/src/engine/projects.ts`, `trpc/routers/projects.ts`       |
+| project, service, network, volume locks   | `apps/server/src/engine/locks.ts` (`withProjectLocks`, `KeyedMutex`)   |
 | deploys, start/stop, delete, recovery     | `apps/server/src/engine/engine.ts`                                     |
 | spec → Docker container options           | `apps/server/src/engine/spec-to-container.ts`                          |
 | health gate, networks and names, ports    | `engine/health.ts`, `engine/infra.ts`, `engine/ports.ts`               |
 | drift detection, compose export           | `engine/drift.ts`, `engine/compose.ts`                                 |
 | names of containers, networks, volumes    | `apps/server/src/core/naming.ts`                                       |
+| who uses a shared network or a volume     | `apps/server/src/core/usage.ts`, `trpc/routers/infra.ts`               |
+| a user's or member's staged/leaving pill  | `apps/web/src/lib/usage.ts` (Volumes and Networks pages)               |
+| network address rules, the halves         | `packages/shared/src/network.ts`                                       |
+| network settings: checks, state, members  | `apps/server/src/engine/networks.ts`, `engine/locks.ts`                |
+| recreating a network, resuming at start   | `apps/server/src/engine/network-recreate.ts`, `trpc/routers/infra.ts`  |
+| the Network section, the Networks sheet   | `features/network-settings.tsx`, `lib/network-settings.ts` (web)       |
+| volume folders, the storage check         | `apps/server/src/core/volume-storage.ts`, `engine/infra.ts`            |
+| volume states and sizes (`volumes.*`)     | `core/volume-list.ts`, `core/volume-sizes.ts`, `trpc/routers/infra.ts` |
+| volume backup downloads                   | `apps/server/src/docker/volume-backup.ts`, `http/backup-download.ts`   |
+| the Volumes page                          | `apps/web/src/pages/volumes.tsx`, `lib/volumes.ts`                     |
+| the mounts editor, "How volumes work"     | `apps/web/src/features/mounts-editor.tsx`                              |
+| a mount's volume field (pick or create)   | `apps/web/src/features/volume-picker.tsx`, `lib/volume-picker.ts`      |
+| host folder lookups (`hostFolders.*`)     | `docker/host-folders.ts`, `trpc/routers/host-folders.ts`               |
+| the host folder field, its Missing line   | `apps/web/src/features/host-folder-input.tsx`, `lib/host-folders.ts`   |
+| absolute path rules (mounts, lookups)     | `packages/shared/src/paths.ts`                                         |
+| the folder helper, own container lookup   | `apps/server/src/docker/folder-helper.ts`, `docker/self.ts`            |
 | Docker labels and the ownership check     | `apps/server/src/docker/labels.ts` (`isOurs`)                          |
 | container state, logs, port detection     | `docker/state.ts`, `docker/logs.ts`, `docker/probe.ts`                 |
 | the proxy (Caddy)                         | `apps/server/src/caddy/manager.ts`, `render.ts`, `image.ts`            |
@@ -54,13 +72,20 @@ before changing it.
 | variables, secrets, encryption            | `core/env.ts`, `security/secretbox.ts`, `security/redact.ts`           |
 | GitHub builds                             | `apps/server/src/github/` (`api.ts`, `git.ts`, `build.ts`)             |
 | the New service dialog, its GitHub fields | `apps/web/src/features/new-service-dialog.tsx`, `github-source.tsx`    |
+| image pulls: the rule, `images.pull`      | `engine/images.ts` (`pullOrLocal`), `trpc/routers/infra.ts`            |
 | GitHub repository suggestions (ranking)   | `apps/web/src/lib/repo-suggest.ts`                                     |
 | GitHub API calls, `github.*` procedures   | `apps/server/src/github/api.ts`, `trpc/routers/github.ts`              |
 | auth, sessions, request checks            | `apps/server/src/auth/`, `trpc/init.ts`, `http/server.ts`              |
 | live updates to browsers                  | `apps/server/src/bus.ts` → `apps/web/src/lib/live.ts`                  |
 | web routes                                | `apps/web/src/router.tsx`, pages in `apps/web/src/pages/`              |
+| the command palette, focus after it       | `components/command-palette.tsx`, `hooks/use-return-focus.ts` (web)    |
+| toasts of several lines                   | `apps/web/src/lib/toast-lines.ts`, `lib/toast-error.ts` (`toastError`) |
+| the project settings page                 | `apps/web/src/pages/project-settings.tsx`                              |
 | the service sheet and its tabs            | `apps/web/src/features/service-sheet.tsx`, `lib/service-tabs.ts`       |
 | the tabs' contents, settings sections     | `apps/web/src/features/service-tabs.tsx`, `service-settings.tsx`       |
+| port mappings, HTTP addresses             | `apps/web/src/features/port-forwarding.tsx`, `http-addresses.tsx`      |
+| the exposed ports, port editing rules     | `apps/web/src/features/exposed-ports.tsx`, `lib/port-drafts.ts`        |
+| the image's exposed ports, the port scan  | `apps/server/src/trpc/routers/ports.ts`, `lib/exposed-ports.ts` (web)  |
 | the staged-changes review                 | `apps/web/src/features/staged-changes.tsx`                             |
 | Space station's image, bootstrap compose  | `deploy/Dockerfile`, `deploy/docker-compose.yml`                       |
 
@@ -117,7 +142,11 @@ These protect the developer's machine and data. Follow them even when a task see
 - Code the browser and the server share goes in `packages/shared`. Web helpers that unit tests import must not import
   from the web app.
 - `apps/web/src/components/ui` is shadcn/ui as generated; Biome skips it.
-- Schema changes go in a new migration file (`db/migrations/NNN_name.sql`).
+- Until the first release, schema changes go into `db/migrations/001_init.sql` itself and spec changes into
+  `packages/shared/src/spec.ts` directly, with no migration files, no transforms of old shapes and no code that reads
+  data written by earlier builds; the developer resets the dev instance (`npm run dev:reset -- --yes --data`). From
+  the first release on, each change gets a new migration file (`db/migrations/NNN_name.sql`), and each old spec shape
+  a transform where specs are parsed.
 - Comments explain why, in plain sentences; keep the doc comments current when you change behaviour.
 
 ## Gotchas
@@ -129,8 +158,18 @@ These protect the developer's machine and data. Follow them even when a task see
 - `pgrep -f node_modules/.bin/vite` also matches Vitest; anchor it with `vite$`.
 - A killed Vite leaves lock files in `apps/web/node_modules/.vite/lock/`; remove one only when its process is gone.
 - On Docker Desktop the detected LAN IP is the VM's (192.168.65.x).
-- `SPACE_STATION_DOCKER_PREFIX` renames only Space station's own objects (Caddy, its volumes, edge networks, built images), not
-  service containers, project networks or volumes.
+- On Docker Desktop, a port mapping stops answering from the Mac after its container is reconnected to its networks
+  (a network recreate) until the container restarts: Docker itself maps it to the new address, the Mac's forward does
+  not follow. Docker tests check published ports from a host-network helper container instead.
+- `SPACE_STATION_DOCKER_PREFIX` renames Space station's own objects (Caddy, its volumes, edge networks, built images) and
+  the Docker volumes of service volumes (`<prefix>_<volume>`), not service containers or project networks.
+- Service volumes are the server's, not a project's, and each is a Docker volume bound to a folder,
+  `<data dir>/volumes/<volume>`: Docker must see the data dir at the same path (Docker Desktop: File sharing). Docker
+  tests share one prefix per run, so give their volumes names of their own. Never remove a folder outside a test
+  instance's own data dir; root-owned files go through `removeLocalFolder` (`docker/folder-helper.ts`).
+- On Docker Desktop, `docker volume ls` gives a bind volume's folder under `/host_mnt/…` (the VM's path), while
+  `docker volume inspect` gives it as created. Compare a listed volume's `Options.device` with a path only through
+  `listedVolume()` (`core/volume-storage.ts`), or every volume reads as bound elsewhere.
 - Start-first deploys need bridge networking, no host ports, no mounts, no devices or privileged mode on the new spec
   or the old, and a running old container (`canStartFirst`); the review sheet's hint and the rollback preview follow
   the same rule.

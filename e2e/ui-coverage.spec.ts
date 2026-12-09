@@ -20,17 +20,43 @@ import {
 import { readState } from './instance.ts'
 
 /**
- * Back up now on the System page, and parts of the UI that only had server-side tests: Detect ports in a service's
- * settings, the drift badge and banner with their fixes, the controls on a service's General tab, and the build log
- * of a GitHub deployment. Its own project;
+ * Back up now on the System page, and parts of the UI that only had server-side tests: the exposed ports of a service's
+ * image and the port scan in its settings, the HTTP health check port they suggest, staging its port mappings and
+ * HTTP addresses apart (host network mode too), the drift badge and banner
+ * with their fixes, the controls on a service's General tab, and the build log of a GitHub deployment. Its own project;
  * the services, the project and their containers are removed at the end (the e2e panel removes the rest).
  */
 test.describe.configure({ mode: 'serial' })
 
 const PROJECT = { name: `UI ${RUN}`, slug: `ui-${RUN}` }
-/** nginx serves one more port, which its ports table doesn't list: Detect ports finds it. */
+/** nginx serves one more port, which its image doesn't expose: the scan of the running container finds it. */
 const EXTRA_PORT = 8081
 const NGINX_COMMAND = `sh -c 'echo "server { listen ${EXTRA_PORT}; return 204; }" > /etc/nginx/conf.d/ui-coverage.conf && exec nginx -g "daemon off;"'`
+/** A host port for a mapping that is only staged, then discarded: nothing ever binds it. */
+const STAGED_HOST_PORT = 18081
+/**
+ * A domain to choose, listed in the browser only: a real one would start the proxy. One test creates a real domain on
+ * purpose (the server checks a staged address against its own) and removes it at its end.
+ */
+const STUB_DOMAIN = 'ui.localhost'
+const STUB_DOMAIN_ROW = {
+  id: 'uidomain01',
+  name: STUB_DOMAIN,
+  certMode: 'http',
+  credentialId: null,
+  credentialLabel: null,
+  provider: null,
+  certStatus: 'pending',
+  certExpiresAt: null,
+  certError: null,
+  dnsCheckAt: null,
+  dnsCheckOk: null,
+  dnsCheckMessage: null,
+  createdAt: Date.now(),
+  scheme: 'http',
+  routes: [],
+  panel: null,
+}
 /** The tiny public repository apps/server/test/docker/github.test.ts builds: busybox httpd on port 8000. */
 const REPO = 'crccheck/docker-hello-world'
 const REPO_SERVICE = 'docker-hello-world'
@@ -112,7 +138,7 @@ test.afterAll(async ({ browser }) => {
     for (const s of project.services)
       await call(page, 'services.stageDelete', { id: s.id, withVolumes: true, confirm: s.slug })
     await call(page, 'changes.deploy', { projectId: project.id })
-    await call(page, 'projects.delete', { id: project.id })
+    await call(page, 'projects.delete', { id: project.id, confirm: PROJECT.slug })
   })
 })
 
@@ -168,9 +194,9 @@ test('a copy made while the page still loads its list shows up in the list and t
   await expect(page.getByRole('row').filter({ hasText: 'system.backup' }).first()).toContainText(name)
 })
 
-test('stages and deploys nginx serving a port its table lacks', async ({ page }) => {
+test('stages and deploys nginx serving a port its image does not expose', async ({ page }) => {
   await createProject(page, PROJECT)
-  // the image exposes 80, which the dialog lists as a private port
+  // no port mapping, no HTTP address: the dialog only lists the image's 80
   const sheet = await stageImageService(page, PROJECT, 'nginx:alpine', 'nginx')
   await sheet.getByRole('tab', { name: 'Advanced' }).click()
   await sheet.getByLabel('Start command').fill(NGINX_COMMAND)
@@ -185,39 +211,459 @@ test('stages and deploys nginx serving a port its table lacks', async ({ page })
   await expectOnline(page, 'nginx')
 })
 
-test('Detect ports lists what nginx listens on beyond the table, and Add makes it a private port', async ({
+test('Scan the running container lists the ports nginx listens on, and they forward or get an HTTP address', async ({
+  page,
+}) => {
+  // a domain for the address to go on, answered in the browser (with none, the Add a domain dialog would open first)
+  await stubQuery(page, 'domains.list', [STUB_DOMAIN_ROW])
+  const sheet = await openService(page, PROJECT, 'nginx')
+  await sheet.getByRole('tab', { name: 'Networking' }).click()
+  const exposed = settingsSection(sheet, 'Exposed ports')
+  const list = exposed.getByRole('list', { name: 'Exposed ports' })
+  const items = list.getByRole('listitem')
+  // without a scan: the port the image exposes, read from the image the deployment runs
+  await expect(items).toHaveCount(1)
+  await expect(items.nth(0)).toContainText('80/tcp')
+  await expect(items.nth(0)).toContainText('exposed by the image')
+  await expect(items.nth(0)).not.toContainText('listening')
+  await expect(
+    exposed.getByText('Read from the image of the current deployment (nginx:alpine).'),
+  ).toBeVisible()
+
+  await exposed.getByRole('button', { name: 'Scan the running container' }).click()
+  // 80, which the image exposes, and the port only the command opens
+  await expect(items).toHaveCount(2)
+  await expect(items.nth(0)).toContainText('80/tcp')
+  await expect(items.nth(0)).toContainText('listening · exposed by the image')
+  await expect(items.nth(1)).toContainText(`${EXTRA_PORT}/tcp`)
+  await expect(items.nth(1)).toContainText('listening')
+  await expect(exposed.getByText(/ listens on 2 ports$/)).toBeVisible()
+
+  // Forward adds a mapping of the same port, its host port focused to change; nothing is staged
+  await list.getByRole('button', { name: `Forward ${EXTRA_PORT}/tcp` }).click()
+  const mappings = settingsSection(sheet, 'Port mappings')
+  const added = mappings.getByRole('group', { name: `Port mapping ${EXTRA_PORT} to ${EXTRA_PORT}/tcp` })
+  await expect(added.getByRole('textbox', { name: 'Host port' })).toBeFocused()
+  await expect(items.nth(1)).toContainText('forwarded')
+  await expect(mappings.getByText('Not staged yet')).toBeVisible()
+
+  // an HTTP address goes to a TCP port: a new line pointed at it, its subdomain focused
+  await list.getByRole('button', { name: 'Add an HTTP address for 80/tcp' }).click()
+  const addresses = settingsSection(sheet, 'HTTP addresses')
+  const address = addresses.getByRole('group', { name: 'New HTTP address' })
+  await expect(address.getByRole('textbox', { name: 'Subdomain' })).toBeFocused()
+  await expect(address.getByRole('textbox', { name: 'Container port' })).toHaveValue('80')
+  await expect(items.nth(0)).toContainText('has an HTTP address')
+
+  // the lines are edits like any other: Reset drops them, nothing was staged
+  await mappings.getByRole('button', { name: 'Reset' }).click()
+  await expect(added).toBeHidden()
+  await addresses.getByRole('button', { name: 'Reset' }).click()
+  await expect(address).toBeHidden()
+  await expect(sheet.getByText('Not staged yet')).toHaveCount(0)
+
+  // the image's port stays, as it was before the scan
+  await exposed.getByRole('button', { name: 'Hide scan results' }).click()
+  await expect(items).toHaveCount(1)
+  await expect(items.nth(0)).not.toContainText('listening')
+  await expect(exposed.getByRole('button', { name: 'Scan the running container' })).toBeFocused()
+})
+
+test('with no domain, an exposed port asks for one before it gets an HTTP address, which then goes on it', async ({
+  page,
+}) => {
+  // none, and the one the Add a domain dialog adds is listed in the browser too: a real one would start the proxy
+  const listed: (typeof STUB_DOMAIN_ROW)[] = []
+  await stubQuery(page, 'domains.list', listed)
+  await stubQuery(page, 'domains.create', () => {
+    listed.push(STUB_DOMAIN_ROW)
+    return { id: STUB_DOMAIN_ROW.id }
+  })
+  const sheet = await openService(page, PROJECT, 'nginx')
+  await sheet.getByRole('tab', { name: 'Networking' }).click()
+  const list = settingsSection(sheet, 'Exposed ports').getByRole('list', { name: 'Exposed ports' })
+  const addresses = settingsSection(sheet, 'HTTP addresses')
+  await expect(addresses.getByRole('button', { name: 'Add a domain', exact: true })).toBeVisible()
+
+  await list.getByRole('button', { name: 'Add an HTTP address for 80/tcp' }).click()
+  const add = page.getByRole('dialog', { name: 'Add a domain' })
+  await expect(add).toBeVisible()
+  await add.getByRole('radio', { name: /^Local certificate authority/ }).click()
+  await add.getByRole('textbox', { name: 'Domain', exact: true }).fill(STUB_DOMAIN)
+  await add.getByRole('button', { name: 'Add domain', exact: true }).click()
+  await expect(add).toBeHidden()
+  // on the new domain and the port, its subdomain to fill in; only an edit, which Reset drops
+  const address = addresses.getByRole('group', { name: 'New HTTP address' })
+  await expect(address.getByRole('combobox', { name: 'Domain' })).toHaveText(STUB_DOMAIN)
+  await expect(address.getByRole('textbox', { name: 'Container port' })).toHaveValue('80')
+  await expect(address.getByRole('textbox', { name: 'Subdomain' })).toBeFocused()
+  await addresses.getByRole('button', { name: 'Reset' }).click()
+  await expect(address).toHaveCount(0)
+  await expect(sheet.getByText('Not staged yet')).toHaveCount(0)
+})
+
+test("the exposed ports show the image's without a scan, and a new HTTP check or address starts on the likeliest", async ({
+  page,
+}) => {
+  // the image the deployment runs exposes 3000 and a range (nginx:alpine only exposes 80, the last resort anyway)
+  await stubQuery(page, 'ports.exposed', {
+    ports: [
+      { port: 3000, protocol: 'tcp' },
+      { port: 5353, protocol: 'udp' },
+    ],
+    ranges: [{ start: 49152, end: 49160, protocol: 'udp' }],
+    image: { origin: 'deployment', ref: 'example/app:1', id: `sha256:${'f'.repeat(64)}`, commit: null },
+    reason: null,
+  })
+  await stubQuery(page, 'domains.list', [STUB_DOMAIN_ROW])
+  const sheet = await openService(page, PROJECT, 'nginx')
+  const networking = sheet.getByRole('tab', { name: 'Networking' })
+  const advanced = sheet.getByRole('tab', { name: 'Advanced' })
+  await networking.click()
+  const exposed = settingsSection(sheet, 'Exposed ports')
+  const items = exposed.getByRole('list', { name: 'Exposed ports' }).getByRole('listitem')
+  await expect(items).toHaveCount(2)
+  await expect(items.nth(0)).toContainText('3000/tcp')
+  await expect(items.nth(0)).toContainText('likely HTTP')
+  await expect(items.nth(0)).toContainText('exposed by the image')
+  await expect(items.nth(1)).toContainText('5353/udp')
+  await expect(exposed).toContainText(
+    'The image also exposes 49152-49160/udp. Read from the image of the current deployment (example/app:1).',
+  )
+
+  // nginx has neither port mappings nor HTTP addresses: an HTTP check goes to the port its image exposes, not 80
+  const deploy = settingsSection(sheet, 'Deploy')
+  const checkPort = deploy.getByRole('textbox', { name: 'Health check port' })
+  /** Switches the health check to an HTTP request and back, and says which port it started on. */
+  const httpCheckPort = async () => {
+    await advanced.click()
+    await deploy.getByRole('combobox', { name: 'Health check' }).click()
+    await page.getByRole('option', { name: 'HTTP request' }).click()
+    const port = await checkPort.inputValue()
+    await expect(deploy.getByRole('textbox', { name: 'Health check path' })).toHaveValue('/')
+    // only an edit: nothing is staged
+    await deploy.getByRole('button', { name: 'Reset' }).click()
+    await expect(checkPort).toHaveCount(0)
+    await expect(sheet.getByText('Not staged yet')).toHaveCount(0)
+    await networking.click()
+    return port
+  }
+  expect(await httpCheckPort()).toBe('3000')
+
+  // a scan adds what nginx listens on: 80 ranks above 3000 for the check and a new HTTP address alike
+  await exposed.getByRole('button', { name: 'Scan the running container' }).click()
+  await expect(items).toHaveCount(4)
+  await expect(items.filter({ hasText: /^80\/tcp/ })).toContainText('listening')
+  expect(await httpCheckPort()).toBe('80')
+  const addresses = settingsSection(sheet, 'HTTP addresses')
+  /** Adds an HTTP address, says which port it started on, and resets the section again. */
+  const newAddressPort = async () => {
+    await addresses.getByRole('button', { name: 'Add HTTP address' }).click()
+    const address = addresses.getByRole('group', { name: 'New HTTP address' })
+    const port = await address.getByRole('textbox', { name: 'Container port' }).inputValue()
+    // Reset, from the empty subdomain that has the focus: leaving it says the subdomain is missing only once the
+    // click is over, so the footer stays under the pointer and the click lands
+    await expect(address.getByRole('textbox', { name: 'Subdomain' })).toBeFocused()
+    await addresses.getByRole('button', { name: 'Reset' }).click()
+    await expect(address).toHaveCount(0)
+    await expect(sheet.getByText('Not staged yet')).toHaveCount(0)
+    return port
+  }
+  expect(await newAddressPort()).toBe('80')
+
+  // a later scan finds 8080 on 127.0.0.1 only (answered in the browser: nginx has no such port). The proxy can't
+  // reach it, so a new address keeps to 3000; the check's probe shares the container's network and takes 8080
+  await stubQuery(page, 'ports.detect', {
+    containerName: 'nginx-stub',
+    ports: [
+      { port: 3000, protocol: 'tcp', loopbackOnly: false },
+      { port: 8080, protocol: 'tcp', loopbackOnly: true },
+    ],
+  })
+  await exposed.getByRole('button', { name: 'Scan the running container' }).click()
+  await expect(exposed.getByText('nginx-stub listens on 2 ports')).toBeVisible()
+  await expect(items.filter({ hasText: '8080/tcp' })).toContainText('Listens on 127.0.0.1 only')
+  expect(await newAddressPort()).toBe('3000')
+  expect(await httpCheckPort()).toBe('8080')
+})
+
+test('the exposed ports follow a staged change of image, and a scan waits for its deploy', async ({
   page,
 }) => {
   const sheet = await openService(page, PROJECT, 'nginx')
+  const project = await query<{ services: { id: string; slug: string }[] }>(page, 'projects.get', {
+    slug: PROJECT.slug,
+  })
+  const id = project.services.find((s) => s.slug === 'nginx')?.id
+  if (!id) throw new Error(`nginx is not in ${PROJECT.slug}`)
+  /** An image no registry has: only staged, never deployed or pulled. */
+  const missing = `stationtest-absent-${RUN}:1`
   await sheet.getByRole('tab', { name: 'Networking' }).click()
-  const ports = settingsSection(sheet, 'Ports')
-  await expect(ports.getByRole('group', { name: 'Port 80/tcp' })).toBeVisible()
+  const exposed = settingsSection(sheet, 'Exposed ports')
+  const list = exposed.getByRole('list', { name: 'Exposed ports' })
+  const scan = exposed.getByRole('button', { name: 'Scan the running container' })
+  await expect(list.getByRole('listitem')).toHaveCount(1)
+  await expect(list).toContainText('80/tcp')
+  await expect(scan).toBeEnabled()
+  try {
+    // staged elsewhere (another tab, the API): the open list follows without a reload
+    await call(page, 'services.update', {
+      id,
+      change: { section: 'source', value: { type: 'image', image: missing } },
+    })
+    await expect(exposed).toContainText(
+      `${missing} is not on the server: deploying pulls it, and its exposed ports show here then.`,
+    )
+    await expect(list).toHaveCount(0)
+    // the running container still runs nginx: a scan would describe that image, not the staged one
+    await expect(scan).toBeDisabled()
+    await expect(exposed).toContainText(
+      'The container runs the deployed image, not the staged one: deploy to scan it',
+    )
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+  await expect(list.getByRole('listitem')).toHaveCount(1)
+  await expect(list).toContainText('80/tcp')
+  await expect(
+    exposed.getByText('Read from the image of the current deployment (nginx:alpine).'),
+  ).toBeVisible()
+  await expect(scan).toBeEnabled()
+})
 
-  await ports.getByRole('button', { name: 'Detect ports' }).click()
-  const detected = ports.getByRole('list', { name: 'Detected ports' })
-  // 80 is in the table already: only the other port is offered
-  await expect(detected.getByRole('listitem')).toHaveCount(1)
-  await expect(detected.getByRole('listitem')).toContainText(`${EXTRA_PORT}/tcp`)
-  await expect(detected.getByRole('listitem')).toContainText('listening')
-  await expect(detected.getByRole('button', { name: 'Add 80/tcp' })).toHaveCount(0)
-  await expect(ports.getByText(/: 1 port not in the table yet$/)).toBeVisible()
+test('Port mappings and HTTP addresses stage on their own, and a host-network mapping has one port', async ({
+  page,
+}) => {
+  await stubQuery(page, 'domains.list', [STUB_DOMAIN_ROW])
+  const sheet = await openService(page, PROJECT, 'nginx')
+  const project = await query<{ services: { id: string; slug: string }[] }>(page, 'projects.get', {
+    slug: PROJECT.slug,
+  })
+  const id = project.services.find((s) => s.slug === 'nginx')?.id
+  if (!id) throw new Error(`nginx is not in ${PROJECT.slug}`)
+  try {
+    await sheet.getByRole('tab', { name: 'Networking' }).click()
+    const mappings = settingsSection(sheet, 'Port mappings')
+    const addresses = settingsSection(sheet, 'HTTP addresses')
 
-  await detected.getByRole('button', { name: `Add ${EXTRA_PORT}/tcp` }).click()
-  const added = ports.getByRole('group', { name: `Port ${EXTRA_PORT}/tcp` })
-  await expect(added).toBeVisible()
-  // private: reached by its private name only, not on the host and on no subdomain
-  await expect(added).toContainText('Private')
-  await expect(added).toContainText(`nginx.${PROJECT.slug}.internal:${EXTRA_PORT}`)
-  await expect(added.getByRole('switch', { name: 'Expose on host', exact: true })).not.toBeChecked()
-  await expect(added.getByRole('textbox', { name: 'Subdomain' })).toHaveCount(0)
-  await expect(detected).toBeHidden()
-  await expect(ports.getByText('The table already lists the ports found in', { exact: false })).toBeVisible()
-  await expect(ports.getByText('Not staged yet')).toBeVisible()
+    // a mapping typed from scratch, its container port first, and an address next to it: one edit per section
+    await mappings.getByRole('button', { name: 'Add port mapping' }).click()
+    await expect(
+      mappings
+        .getByRole('group', { name: 'New port mapping' })
+        .getByRole('textbox', { name: 'Container port' }),
+    ).toBeFocused()
+    await page.keyboard.type(String(EXTRA_PORT))
+    await mappings
+      .getByRole('group', { name: `Port mapping ${EXTRA_PORT} to ${EXTRA_PORT}/tcp` })
+      .getByRole('textbox', { name: 'Host port' })
+      .fill(String(STAGED_HOST_PORT))
+    await addresses.getByRole('button', { name: 'Add HTTP address' }).click()
+    await addresses
+      .getByRole('group', { name: 'New HTTP address' })
+      .getByRole('textbox', { name: 'Subdomain' })
+      .fill('ui')
+    const address = addresses.getByRole('group', { name: `HTTP address ui.${STUB_DOMAIN}` })
+    await address.getByRole('textbox', { name: 'Container port' }).fill('80')
 
-  // the row is an edit like any other: Reset drops it, nothing was staged
-  await ports.getByRole('button', { name: 'Reset' }).click()
-  await expect(added).toBeHidden()
-  await expect(ports.getByText('Not staged yet')).toBeHidden()
+    // staging the mappings stages them alone: the address stays, still to stage
+    await mappings.getByRole('button', { name: 'Stage changes' }).click()
+    await expect(mappings.getByText('Staged', { exact: true })).toBeVisible()
+    await expect(mappings.getByText('Not staged yet')).toHaveCount(0)
+    await expect(
+      mappings.getByRole('group', { name: `Port mapping ${EXTRA_PORT} to ${STAGED_HOST_PORT}/tcp` }),
+    ).toBeVisible()
+    await expect(address).toBeVisible()
+    await expect(addresses.getByText('Not staged yet')).toBeVisible()
+    await expect(addresses.getByText('Staged', { exact: true })).toHaveCount(0)
+
+    // the address goes as an HTTP address: the server checks its domain, which only this page lists
+    await addresses.getByRole('button', { name: 'Stage changes' }).click()
+    await expect(addresses.getByText('Unknown domain. Add it on the Domains page first.')).toBeVisible()
+    await addresses.getByRole('button', { name: 'Reset' }).click()
+    await expect(address).toBeHidden()
+
+    // the review lists the mapping by its host port
+    const review = await openReview(sheet.getByRole('button', { name: 'Review & deploy' }))
+    await expect(
+      review
+        .getByRole('listitem')
+        .filter({ has: page.getByText(`Host port ${STAGED_HOST_PORT}/tcp`, { exact: true }) }),
+    ).toContainText(`container port ${EXTRA_PORT}`)
+    await page.keyboard.press('Escape')
+    await expect(review).toBeHidden()
+
+    // in host network mode the app opens its ports on the server: a mapping is one port, staged as itself
+    await call(page, 'services.discard', { id })
+    await call(page, 'services.update', {
+      id,
+      change: { section: 'networking', value: { mode: 'host', shared: [] } },
+    })
+    // the image's ports stay listed, to add as the ports the app opens; there is nothing to scan
+    const exposed = settingsSection(sheet, 'Exposed ports')
+    await expect(exposed.getByRole('list', { name: 'Exposed ports' })).toContainText('80/tcp')
+    await expect(exposed).toContainText(
+      "In host network mode the container's sockets are the server's: there is nothing to scan",
+    )
+    await expect(exposed.getByRole('button', { name: 'Scan the running container' })).toBeDisabled()
+    await mappings.getByRole('button', { name: 'Add port mapping' }).click()
+    const line = mappings.getByRole('group', { name: 'New port mapping' })
+    await expect(line.getByRole('textbox', { name: 'Port', exact: true })).toBeFocused()
+    await expect(line.getByRole('textbox', { name: 'Host port' })).toHaveCount(0)
+    await page.keyboard.type(String(EXTRA_PORT))
+    await expect(mappings.getByRole('group', { name: `Port mapping ${EXTRA_PORT}/tcp` })).toBeVisible()
+    await mappings.getByRole('button', { name: 'Stage changes' }).click()
+    await expect(mappings.getByText('Staged', { exact: true })).toBeVisible()
+    const staged = await query<{ draft: { ports: unknown[] } | null }>(page, 'services.get', { id })
+    expect(staged.draft?.ports).toEqual([
+      { containerPort: EXTRA_PORT, protocol: 'tcp', hostPort: EXTRA_PORT, hostIp: '' },
+    ])
+  } finally {
+    // the tests below deploy nginx as it was
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('a mapping or an address staged in another tab shows up, and the focus stays where the user has it', async ({
+  page,
+}) => {
+  const sheet = await openService(page, PROJECT, 'nginx')
+  const project = await query<{ services: { id: string; slug: string }[] }>(page, 'projects.get', {
+    slug: PROJECT.slug,
+  })
+  const id = project.services.find((s) => s.slug === 'nginx')?.id
+  if (!id) throw new Error(`nginx is not in ${PROJECT.slug}`)
+  // a real domain: the server checks a staged address against its own. Removed whatever happens (domains-cards needs
+  // none), in a finally of its own, so a failed discard never leaves it
+  const domain = `focus-${RUN}.localhost`
+  const { id: domainId } = await call<{ id: string }>(page, 'domains.create', {
+    name: domain,
+    certMode: 'http',
+    credentialId: null,
+  })
+  try {
+    try {
+      await sheet.getByRole('tab', { name: 'Networking' }).click()
+      const mappings = settingsSection(sheet, 'Port mappings')
+      const addresses = settingsSection(sheet, 'HTTP addresses')
+
+      // typing the subdomain of a new address while a mapping is staged in another tab
+      await addresses.getByRole('button', { name: 'Add HTTP address' }).click()
+      const subdomain = addresses.getByRole('textbox', { name: 'Subdomain' })
+      await expect(subdomain).toBeFocused()
+      await page.keyboard.type('typing')
+      await call(page, 'services.update', {
+        id,
+        change: {
+          section: 'ports',
+          value: [{ containerPort: EXTRA_PORT, protocol: 'tcp', hostPort: STAGED_HOST_PORT, hostIp: '' }],
+        },
+      })
+      const mapping = mappings.getByRole('group', {
+        name: `Port mapping ${EXTRA_PORT} to ${STAGED_HOST_PORT}/tcp`,
+      })
+      await expect(mapping).toBeVisible()
+      await expect(subdomain).toBeFocused()
+      await expect(subdomain).toHaveValue('typing')
+
+      // and in a mapping while an address is staged in another tab
+      await addresses.getByRole('button', { name: 'Reset' }).click()
+      await expect(subdomain).toHaveCount(0)
+      const hostPort = mapping.getByRole('textbox', { name: 'Host port' })
+      await hostPort.click()
+      await call(page, 'services.update', {
+        id,
+        change: { section: 'routes', value: [{ domainId, subdomain: 'outside', containerPort: 80 }] },
+      })
+      await expect(addresses.getByRole('group', { name: `HTTP address outside.${domain}` })).toBeVisible()
+      await expect(hostPort).toBeFocused()
+
+      // an address added here still takes the focus
+      await addresses.getByRole('button', { name: 'Add HTTP address' }).click()
+      await expect(
+        addresses
+          .getByRole('group', { name: 'New HTTP address' })
+          .getByRole('textbox', { name: 'Subdomain' }),
+      ).toBeFocused()
+    } finally {
+      await call(page, 'services.discard', { id })
+    }
+  } finally {
+    await call(page, 'domains.delete', { id: domainId })
+  }
+})
+
+test('host network mode says which port mappings the server would refuse it for, and links to them', async ({
+  page,
+}) => {
+  const sheet = await openService(page, PROJECT, 'nginx')
+  const project = await query<{ services: { id: string; slug: string }[] }>(page, 'projects.get', {
+    slug: PROJECT.slug,
+  })
+  const id = project.services.find((s) => s.slug === 'nginx')?.id
+  if (!id) throw new Error(`nginx is not in ${PROJECT.slug}`)
+  try {
+    // two mappings: one host network mode takes as it is, then one made for bridge mode, whose host port is not
+    // its container port (staged only, then discarded: nothing binds either port)
+    await call(page, 'services.update', {
+      id,
+      change: {
+        section: 'ports',
+        value: [
+          {
+            containerPort: STAGED_HOST_PORT + 1,
+            protocol: 'tcp',
+            hostPort: STAGED_HOST_PORT + 1,
+            hostIp: '',
+          },
+          { containerPort: EXTRA_PORT, protocol: 'tcp', hostPort: STAGED_HOST_PORT, hostIp: '' },
+        ],
+      },
+    })
+    await sheet.getByRole('tab', { name: 'Networking' }).click()
+    const networks = settingsSection(sheet, 'Networks')
+    const hostMode = networks.getByRole('switch', { name: 'Host network mode' })
+    await hostMode.click()
+    await expect(networks).toContainText(
+      `Port mapping ${EXTRA_PORT} to ${STAGED_HOST_PORT}/tcp (LAN IP): use ${EXTRA_PORT} as the host port`,
+    )
+    await expect(hostMode).toHaveAccessibleDescription(/these port mappings must change first/)
+    // not sent to be refused: the section says what to do
+    await expect(networks.getByText('Change the port mappings first')).toBeVisible()
+    await expect(networks.getByRole('button', { name: 'Stage changes' })).toBeDisabled()
+
+    await expect(networks.locator('#host-mode-ports').getByRole('listitem')).toHaveCount(1)
+    // the link goes to the field to change: the host port of that mapping (not the first one), selected so typing
+    // replaces it
+    await networks.getByRole('link', { name: 'Port mappings' }).click()
+    const mappings = settingsSection(sheet, 'Port mappings')
+    const mapping = mappings.getByRole('group', {
+      name: `Port mapping ${EXTRA_PORT} to ${STAGED_HOST_PORT}/tcp`,
+    })
+    const hostPort = mapping.getByRole('textbox', { name: 'Host port' })
+    await expect(hostPort).toBeFocused()
+    // selected: what is typed replaces it (the group is named after the mapping, so by its new host port now)
+    await page.keyboard.type(String(EXTRA_PORT))
+    const changed = mappings
+      .getByRole('group', { name: `Port mapping ${EXTRA_PORT} to ${EXTRA_PORT}/tcp` })
+      .getByRole('textbox', { name: 'Host port' })
+    await expect(changed).toHaveValue(String(EXTRA_PORT))
+    await expect(changed).toBeFocused()
+
+    // once the host port is the container port and staged, host network mode stages
+    await mappings.getByRole('button', { name: 'Stage changes' }).click()
+    await expect(mappings.getByText('Staged', { exact: true })).toBeVisible()
+    await expect(networks).not.toContainText('these port mappings must change first')
+    await expect(hostMode).toBeChecked()
+    await networks.getByRole('button', { name: 'Stage changes' }).click()
+    await expect(networks.getByText('Staged', { exact: true })).toBeVisible()
+    const staged = await query<{ draft: { networking: { mode: string } } | null }>(page, 'services.get', {
+      id,
+    })
+    expect(staged.draft?.networking.mode).toBe('host')
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
 })
 
 test('a container changed behind Space station shows as drifted until a redeploy fixes it', async ({

@@ -14,6 +14,7 @@ import type { FastifyBaseLogger } from 'fastify'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import type { App } from '#/app.ts'
+import { volumeName } from '#/core/naming.ts'
 import { getProject } from '#/core/records.ts'
 import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
@@ -50,6 +51,7 @@ interface ComposeDoc {
   name: string
   services: Record<string, ComposeService>
   networks?: Record<string, { name: string; external?: boolean }>
+  volumes?: Record<string, { name: string; external?: boolean }>
   secrets?: Record<string, { environment: string }>
 }
 
@@ -168,10 +170,10 @@ function addService(
 }
 
 /** The export, its parsed YAML and its services by slug (Compose names them by their private name). */
-function exported(projectId: string, includeSecrets = false) {
+function exported(projectId: string, includeSecrets = false, volumesFolder: string | null = null) {
   const project = getProject(app, projectId)
   if (!project) throw new Error('no project')
-  const out = exportCompose(app, project, { includeSecrets })
+  const out = exportCompose(app, project, { includeSecrets, volumesFolder })
   const doc = parse(out.yaml) as ComposeDoc
   const suffix = `.${project.slug}.internal`
   const s: Record<string, ComposeService> = {}
@@ -648,5 +650,36 @@ describe('compose export: what runs', () => {
     expect(out.doc.networks).toEqual({ 's-default': { name: 's-default', external: true } })
     expect(Object.keys(out.s.api?.networks ?? {}).sort()).toEqual(['default', 's-default'])
     expect(Object.keys(out.s.db?.networks ?? {})).toEqual(['default'])
+  })
+})
+
+describe('compose export: volumes', () => {
+  const mount = (volume: string, target: string) => ({
+    type: 'volume' as const,
+    volume,
+    target,
+    readOnly: false,
+  })
+
+  it("mounts Space station's existing volumes, each named with the folder that holds its files", () => {
+    const p = addProject('vols')
+    addService(p, 'db', {
+      deployed: specOf(image('postgres:17'), {}, { mounts: [mount('pg-data', '/var/lib/postgresql/data')] }),
+      env: {},
+    })
+    addService(p, 'backup', {
+      deployed: specOf(image('busybox:1.37'), {}, { mounts: [mount('pg-data', '/backup')] }),
+      env: {},
+    })
+    const out = exported(p, false, '/srv/space-station/volumes')
+    // server-wide volumes: the install's Docker volume, never one Compose would create (empty) for the project
+    expect(out.doc.volumes).toEqual({ 'pg-data': { name: volumeName('pg-data'), external: true } })
+    expect(out.yaml).toContain('  # folder /srv/space-station/volumes/pg-data\n  pg-data:\n')
+    expect(out.yaml).toContain('remove "external" and "name" to start with empty volumes')
+
+    // where the data folder is for Docker is not known: the folder is named by where it sits in it
+    expect(exported(p).yaml).toContain(
+      "  # folder volumes/pg-data in Space station's data folder\n  pg-data:\n",
+    )
   })
 })

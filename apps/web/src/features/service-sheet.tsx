@@ -41,6 +41,7 @@ import {
   stagedTabs,
   warningTab,
 } from '@/lib/service-tabs'
+import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 
 const TAB_ICONS: Record<ServiceTab, LucideIcon> = {
@@ -517,7 +518,7 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
         toast.success('Redeploying')
         onDeployment(r.deploymentId)
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const check = useMutation(
@@ -526,13 +527,13 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
         if (!r.checked) toast.info('The service is busy; it is checked again once it is done')
         else if (!r.drift) toast.success('The container matches its deployment again')
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const stop = useMutation(
     trpc.services.stop.mutationOptions({
       onSuccess: () => toast.success('Stopped'),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const drift = s.drift

@@ -1,5 +1,5 @@
 /**
- * The service sheet's tabs: their order and labels, the `?tab=` parameter (old links included), and which tab holds a
+ * The service sheet's tabs: their order and labels, the tab a link opens, and which tab holds a
  * staged change or a risky-settings warning. Pure, so the unit tests import it (no imports from the web app).
  */
 import type { SpecChange } from '@space-station/shared'
@@ -36,20 +36,9 @@ export const EDIT_TABS: ReadonlySet<ServiceTab> = new Set([
   'advanced',
 ])
 
-/** Tabs that were renamed, so links and bookmarks made before still open the tab that holds what they showed. */
-const RENAMED_TABS: Record<string, ServiceTab> = { variables: 'environment', settings: 'general' }
-
-/** The tab a `?tab=` value names, following renamed tabs; undefined for anything else (the sheet's default). */
-export function serviceTabParam(value: unknown): ServiceTab | undefined {
-  if (typeof value !== 'string') return undefined
-  if ((SERVICE_TABS as readonly string[]).includes(value)) return value as ServiceTab
-  return Object.hasOwn(RENAMED_TABS, value) ? RENAMED_TABS[value] : undefined
-}
-
 /**
  * The tab the sheet opens on, from the link's `?tab=` and `?deployment=`: General when there is no tab, except for a
- * link to a deployment. Those were made when Deployments was the default tab and carry no tab: they open Deployments,
- * which shows the deployment.
+ * link to a deployment without one, which opens Deployments: the tab that shows the deployment.
  */
 export function sheetTab(search: { tab?: ServiceTab; deployment?: string }): ServiceTab {
   return search.tab ?? (search.deployment ? 'deployments' : 'general')
@@ -65,6 +54,7 @@ export const CHANGE_TAB: Readonly<Record<SpecChange['section'], ServiceTab>> = {
   source: 'general',
   variables: 'environment',
   ports: 'networking',
+  routes: 'networking',
   networking: 'networking',
   mounts: 'volumes',
   deploy: 'advanced',

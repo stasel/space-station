@@ -24,13 +24,7 @@ const slowStop = {
 }
 
 const published = (hostPort: number) => [
-  {
-    containerPort: 80,
-    protocol: 'tcp' as const,
-    name: 'http',
-    proxy: [],
-    host: { hostPort, hostIp: '127.0.0.1' },
-  },
+  { containerPort: 80, protocol: 'tcp' as const, hostPort, hostIp: '127.0.0.1' },
 ]
 
 async function create(projectId: string, name: string, hostPort: number): Promise<string> {

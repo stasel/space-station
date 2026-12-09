@@ -4,7 +4,7 @@ import {
   type ExposedPort,
   groupExposedPorts,
   MAX_PORTS,
-  type PortSpec,
+  type PortMapping,
   RESERVED_SERVICE_SLUGS,
   type ResolveScope,
   resolveServiceEnv,
@@ -132,20 +132,19 @@ describe('grouping an image EXPOSE list', () => {
 })
 
 describe('the port limit', () => {
-  const ports = (n: number): PortSpec[] =>
+  const ports = (n: number): PortMapping[] =>
     Array.from({ length: n }, (_, i) => ({
       containerPort: 1000 + i,
       protocol: 'tcp',
-      name: '',
-      proxy: [],
-      host: null,
+      hostPort: 11000 + i,
+      hostIp: '',
     }))
 
-  it('allows MAX_PORTS ports and no more', () => {
+  it('allows MAX_PORTS port mappings in an edit and no more, but loads a stored spec with more', () => {
     expect(MAX_PORTS).toBe(64)
     const spec = (n: number) => ({ source: { type: 'image', image: 'nginx:1' }, ports: ports(n) })
-    expect(serviceSpecSchema.safeParse(spec(MAX_PORTS)).success).toBe(true)
-    expect(serviceSpecSchema.safeParse(spec(MAX_PORTS + 1)).success).toBe(false)
+    expect(specSectionSchema.safeParse({ section: 'ports', value: ports(MAX_PORTS) }).success).toBe(true)
     expect(specSectionSchema.safeParse({ section: 'ports', value: ports(MAX_PORTS + 1) }).success).toBe(false)
+    expect(serviceSpecSchema.safeParse(spec(MAX_PORTS + 1)).success).toBe(true)
   })
 })

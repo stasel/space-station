@@ -57,7 +57,6 @@ describe('GitHub builds', () => {
           dockerfile: 'Dockerfile',
           target: '',
         },
-        ports: [{ containerPort: 8000, protocol: 'tcp', name: 'http', proxy: [], host: null }],
       })
     ).id
     const target = { kind: 'service' as const, serviceId }

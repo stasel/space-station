@@ -23,7 +23,7 @@ export function addressDomains<D extends { scheme: 'http' | 'https' }>(domains: 
  * The domain the section's select shows, given the ids it lists: the first of `preferred` that the list has (a
  * domain just added from the section, once the refreshed list has it; then the one picked; then the current
  * address's), else the first listed, or '' with none. An id the list lacks is never returned: another tab removed
- * the domain, or it is plain HTTP, and the select would show an empty value.
+ * the domain, and the select would show an empty value.
  */
 export function pickAddressDomain(
   ids: readonly string[],

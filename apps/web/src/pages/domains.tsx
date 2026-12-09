@@ -56,6 +56,7 @@ import { useOnOpen } from '@/hooks/use-on-open'
 import { CERT_MODES, type CertMode, certModeNeedsKey } from '@/lib/dns-keys'
 import { dateTime, timeAgo } from '@/lib/format'
 import { publicUrl } from '@/lib/public-url'
+import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -120,7 +121,7 @@ export function DomainsPage() {
                     </EmptyMedia>
                     <EmptyTitle>No domains yet</EmptyTitle>
                     <EmptyDescription>
-                      Add a domain, then give services subdomains on their Networking tab.
+                      Add a domain, then give services HTTP addresses on their Networking tab.
                       {creds.data?.length === 0 &&
                         " For Let's Encrypt certificates, the dialog also asks for your DNS provider's API key (DigitalOcean or Cloudflare)."}
                     </EmptyDescription>
@@ -175,7 +176,6 @@ export function DomainsPage() {
                           <StationMark className="size-3.5 text-primary" />
                           Space station
                         </AddressSectionLink>
-                        {panel.scheme === 'http' && <TonePill tone="warning">plain HTTP</TonePill>}
                       </li>
                     )}
                     {routes.map((r) => (
@@ -266,7 +266,7 @@ function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) 
   const check = useMutation(
     trpc.domains.checkDns.mutationOptions({
       onSuccess: (r) => (r.ok ? toast.success(r.message) : toast.error(r.message)),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const del = useMutation(
@@ -275,7 +275,7 @@ function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) 
         toast.success(`${d.name} removed`)
         setDeleting(false)
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const mode = CERT_MODES.find((m) => m.value === d.certMode)
@@ -417,8 +417,6 @@ function EditDomainDialog({
   const needsKey = certModeNeedsKey(mode)
   // the direct address, for when the panel's hostname does not load
   const settings = useQuery({ ...trpc.settings.get.queryOptions(), enabled: open && !!d.panel })
-  // the proxy's ports: the panel's new address has the one for its new scheme, when it is not 443 or 80
-  const caddy = useQuery(trpc.domains.caddy.queryOptions())
   const update = useMutation(
     trpc.domains.update.mutationOptions({
       onSuccess: () => {
@@ -434,36 +432,20 @@ function EditDomainDialog({
     setConfirm(false)
     update.reset()
   })
-  // Space station's own address needs HTTPS: the server refuses to switch its domain to Plain HTTP (one saved on
-  // plain HTTP before that rule may stay there), so the option says why up front.
-  const keepsHttps = !!d.panel && d.certMode !== 'http'
-  // This tab uses the panel's own hostname on this domain. From Plain HTTP (an address saved before the rule above),
-  // the panel's address changes scheme (:80 of a TLS domain only redirects); the internal CA's certificate is one
-  // this browser does not trust yet. Either way the tab's requests fail once the proxy reloads.
+  // Space station's own address needs HTTPS: the server refuses to switch its domain to Plain HTTP, so the option
+  // says why up front.
+  const keepsHttps = !!d.panel
+  // This tab uses the panel's own hostname on this domain, and the internal CA's certificate is one this browser does
+  // not trust yet: the tab's requests fail once the proxy reloads.
   const viaPanel = !!d.panel && window.location.hostname === d.panel
-  const scheme = mode === 'http' ? 'http' : 'https'
-  const schemeChanges = (mode === 'http') !== (d.certMode === 'http')
   const toInternal = mode === 'internal' && d.certMode !== 'internal'
-  const panelUrl = d.panel ? publicUrl(scheme, d.panel, caddy.data) : ''
   const direct = `http://${settings.data?.serverLanIp || '<server-ip>'}:${settings.data?.panelPort ?? '<port>'}`
-  const save = () => {
-    // decided now: once the proxy reloads, this tab may not reach the panel any more
-    const moveTab = viaPanel && schemeChanges ? `${panelUrl}${window.location.pathname}` : null
+  const save = () =>
     update.mutate(
       { id: d.id, certMode: mode, credentialId: needsKey ? credentialId : null },
-      {
-        // the edit dialog under it shows why
-        onError: () => setConfirm(false),
-        onSuccess: () => {
-          setConfirm(false)
-          if (!moveTab) return
-          toast.info(`Space station moves to ${panelUrl}`, { description: 'Opening it in this tab…' })
-          // the proxy takes its new config in the background: give it a moment
-          window.setTimeout(() => window.location.assign(moveTab), 2000)
-        },
-      },
+      // the edit dialog under it shows why it failed
+      { onSettled: () => setConfirm(false) },
     )
-  }
   const localCa =
     "The browser warns about the local CA's certificate until you install its root certificate (Root certificate on the proxy card)."
   return (
@@ -503,9 +485,7 @@ function EditDomainDialog({
             <Button
               disabled={update.isPending || (needsKey && (!credentialId || addingKey))}
               // Plain HTTP here only while the address moved here meanwhile: the server refuses it, and says why
-              onClick={() =>
-                viaPanel && mode !== 'http' && (schemeChanges || toInternal) ? setConfirm(true) : save()
-              }
+              onClick={() => (viaPanel && toInternal ? setConfirm(true) : save())}
             >
               {update.isPending && <Spinner />}
               Save
@@ -516,17 +496,13 @@ function EditDomainDialog({
       <ConfirmDialog
         open={confirm}
         onOpenChange={setConfirm}
-        title={
-          schemeChanges ? `Move Space station to ${panelUrl}?` : 'Serve Space station with the local CA?'
-        }
+        title="Serve Space station with the local CA?"
         description={
           <>
             <p>
-              This tab uses <span className="font-mono">{d.panel}</span>, Space station's own address.{' '}
-              {/* never to Plain HTTP: the option is off while the address is on this domain */}
-              {schemeChanges
-                ? `Once the proxy reloads, Space station answers there over HTTPS only, and this tab moves to it. ${mode === 'internal' ? localCa : 'It may not load until the new certificate is issued, a minute or so.'}`
-                : `Once the proxy reloads, this tab's requests fail until the browser accepts the new certificate. ${localCa}`}
+              This tab uses <span className="font-mono">{d.panel}</span>, Space station's own address. Once
+              the proxy reloads, this tab's requests fail until the browser accepts the new certificate.{' '}
+              {localCa}
             </p>
             <p>
               If it does not load, Space station is still on <span className="font-mono">{direct}</span>.
@@ -548,13 +524,13 @@ function CredentialCard({ c }: { c: Credential }) {
   const test = useMutation(
     trpc.domains.testCredential.mutationOptions({
       onSuccess: (r) => (r.ok ? toast.success(r.message) : toast.error(r.message)),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const del = useMutation(
     trpc.domains.deleteCredential.mutationOptions({
       onSuccess: () => setDeleting(false),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   return (

@@ -7,7 +7,13 @@ import type Docker from 'dockerode'
 import { afterEach, describe, expect, it } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { Bus, type Change } from '#/bus.ts'
-import { EDGE_NETWORK, projectNamesNetwork, projectNetwork, sharedNamesNetwork } from '#/core/naming.ts'
+import {
+  EDGE_NETWORK,
+  projectNamesNetwork,
+  projectNetwork,
+  sharedNamesNetwork,
+  volumeName,
+} from '#/core/naming.ts'
 import { getService } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
@@ -40,16 +46,8 @@ function webSpec(patch: Partial<ServiceSpec> = {}): ServiceSpec {
   return {
     ...base,
     variables: { SECRET: { value: 'hunter2', secret: true, buildArg: false } },
-    ports: [
-      {
-        containerPort: 80,
-        protocol: 'tcp',
-        name: '',
-        proxy: [{ domainId: 'dom_example', subdomain: 'www' }],
-        host: null,
-      },
-      { containerPort: 5432, protocol: 'tcp', name: '', proxy: [], host: { hostPort: 15432, hostIp: '' } },
-    ],
+    ports: [{ containerPort: 5432, protocol: 'tcp', hostPort: 15432, hostIp: '' }],
+    routes: [{ domainId: 'dom_example', subdomain: 'www', containerPort: 80 }],
     mounts: [
       { type: 'volume', volume: 'data', target: '/data', readOnly: false },
       { type: 'bind', source: '/srv/conf', target: '/etc/conf', readOnly: true },
@@ -304,8 +302,8 @@ describe('detectDrift', () => {
     expect(detectDrift(then, r, IMAGE_ENV)).toEqual([
       expect.objectContaining({
         field: 'mounts',
-        expected: '/srv/conf → /etc/conf (read-only), shop_data → /data',
-        actual: 'shop_data → /data',
+        expected: `/srv/conf → /etc/conf (read-only), ${volumeName('data')} → /data`,
+        actual: `${volumeName('data')} → /data`,
       }),
     ])
   })
@@ -340,7 +338,13 @@ describe('detectDrift', () => {
     ])
 
     // the names network does not exist (Docker could not create it): a redeploy would not change that
-    const own = new Set([projectNetwork('shop'), 's-backend', sharedNamesNetwork('backend'), EDGE_NETWORK])
+    // the networks this install created, with the subnet Docker gave each
+    const own = new Map<string, string | null>([
+      [projectNetwork('shop'), '172.25.0.0/25'],
+      ['s-backend', '172.30.0.0/16'],
+      [sharedNamesNetwork('backend'), '172.31.0.0/16'],
+      [EDGE_NETWORK, '172.29.0.0/16'],
+    ])
     expect(
       detectDrift(x, r, IMAGE_ENV, own).filter((i) => i.expected === projectNamesNetwork('shop')),
     ).toEqual([
@@ -352,8 +356,39 @@ describe('detectDrift', () => {
         fixable: false,
       },
     ])
+    // with a subnet in the project's settings, its addresses come from there when its pair has the lower half (or is
+    // not there): another network may have taken them since the save, which is what the user must change
+    const planned = {
+      subnet: '172.25.0.128/25',
+      pair: { name: projectNetwork('shop'), subnet: '172.25.0.0/25' },
+    }
+    const missingNames = (own: ReadonlyMap<string, string | null>) =>
+      detectDrift(
+        { ...x, namesSubnets: new Map([[projectNamesNetwork('shop'), planned]]) },
+        r,
+        IMAGE_ENV,
+        own,
+      ).filter((i) => i.expected === projectNamesNetwork('shop'))
+    const fromSettings = [
+      {
+        field: 'networks',
+        expected: projectNamesNetwork('shop'),
+        actual: 'missing',
+        message: `Space station could not create ${projectNamesNetwork('shop')}, so its private names may also lead to a starting container. It is created with 172.25.0.128/25, the upper half of the subnet in the project's settings, which another network may have taken since: change the subnet there, then recreate the network. Or a Docker network of that name is not Space station's.`,
+        fixable: false,
+      },
+    ]
+    expect(missingNames(own)).toEqual(fromSettings)
+    const withoutPair = new Map(own)
+    withoutPair.delete(projectNetwork('shop'))
+    expect(missingNames(withoutPair)).toEqual(fromSettings)
+    // its pair has other addresses (a subnet saved after it was created, not recreated yet): Docker picked the twin's
+    // addresses, as without settings, so the settings' half is not what failed
+    expect(missingNames(new Map([...own, [projectNetwork('shop'), '172.18.0.0/16']]))).toEqual(
+      detectDrift(x, r, IMAGE_ENV, own).filter((i) => i.expected === projectNamesNetwork('shop')),
+    )
     // it exists: the container was taken off it, which a redeploy fixes
-    own.add(projectNamesNetwork('shop'))
+    own.set(projectNamesNetwork('shop'), '172.25.0.128/25')
     expect(detectDrift(x, r, IMAGE_ENV, own)).toEqual(detectDrift(x, r, IMAGE_ENV))
 
     // host mode: the host network only, and no names
@@ -418,7 +453,7 @@ describe('detectDrift', () => {
     // as Stop leaves it
     r.HostConfig.RestartPolicy = { Name: 'no' }
     expect(detectDrift(stopped, r, IMAGE_ENV)).toEqual([])
-    // a stop from before Stop set 'no'
+    // Docker keeps a stopped unless-stopped container down too
     r.HostConfig.RestartPolicy = { Name: 'unless-stopped' }
     expect(detectDrift(stopped, r, IMAGE_ENV)).toEqual([])
     // the deployment's 'always': Docker starts it again when the daemon restarts, and a redeploy would start it too
@@ -579,11 +614,29 @@ function setup() {
   ) as ActiveDeployment
   docker.containers.set('cid_api1', reported(expectedContainer(app, row), 'cid_api1'))
   const svc = () => getService(app, 'svc_api0001') ?? (null as never)
+  /** What the drift check expects of the active container now. */
+  const expected = () => expectedContainer(app, row)
   const serviceChanges = () => changes.filter((c) => c.kind === 'service').length
-  return { app, docker, engine, changes, deployment, svc, serviceChanges }
+  return { app, docker, engine, changes, deployment, svc, serviceChanges, expected }
 }
 
 describe('the drift check', () => {
+  it("knows the addresses the project's settings give its names network, for the message when it is missing", () => {
+    const { app, expected } = setup()
+    expect(expected().namesSubnets).toEqual(new Map())
+    app.db.run(`UPDATE projects SET network = :n WHERE id = 'prj_shop'`, {
+      n: JSON.stringify({ subnet: '172.25.0.0/24' }),
+    })
+    expect(expected().namesSubnets).toEqual(
+      new Map([
+        [
+          projectNamesNetwork('shop'),
+          { subnet: '172.25.0.128/25', pair: { name: projectNetwork('shop'), subnet: '172.25.0.0/25' } },
+        ],
+      ]),
+    )
+  })
+
   it('reports drift once, through the bus, changes nothing, and forgets it once the container changes', async () => {
     const { docker, engine, svc, serviceChanges } = setup()
     await engine.drift.checkAll()

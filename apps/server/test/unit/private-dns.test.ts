@@ -30,17 +30,7 @@ const base = defaultSpec({ type: 'image', image: 'nginx:alpine' })
 const spec = (shared: string[] = [], proxied = false): ServiceSpec => ({
   ...base,
   networking: { mode: 'bridge', shared },
-  ports: proxied
-    ? [
-        {
-          containerPort: 80,
-          protocol: 'tcp',
-          name: 'http',
-          proxy: [{ domainId: 'dom_1234567890', subdomain: 'www' }],
-          host: null,
-        },
-      ]
-    : [],
+  routes: proxied ? [{ domainId: 'dom_1234567890', subdomain: 'www', containerPort: 80 }] : [],
 })
 const hostMode: ServiceSpec = { ...base, networking: { mode: 'host', shared: [] } }
 
@@ -107,7 +97,7 @@ describe('the networks of a service container', () => {
     expect(desiredNetworksForActive(hostMode, 'shop', 'db').size).toBe(0)
   })
 
-  it('never enter the fingerprint, so a container from before the names networks is not recreated for them', () => {
+  it('never enter the fingerprint, so a container is never recreated for them', () => {
     const env = { A: '1' }
     const fp = containerFingerprint(spec(), env, 'sha256:abc')
     expect(containerFingerprint(spec(['data', 'logs']), env, 'sha256:abc')).toBe(fp)
@@ -177,6 +167,8 @@ function setup(shared: string[] = ['data']) {
       expect(sql).toBe('SELECT slug FROM networks')
       return shared.map((slug) => ({ slug }))
     },
+    // no network has address settings: Docker picks (network-settings.test.ts has those that do)
+    get: () => undefined,
   }
   const app = { docker: holder, db, instanceId: 'inst' } as unknown as App
   return { app, docker, holder }

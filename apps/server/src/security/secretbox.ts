@@ -2,7 +2,6 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { Settings } from '#/db/settings.ts'
-import type { Db } from '#/db/sqlite.ts'
 
 const PREFIX = 'v1.'
 
@@ -63,52 +62,28 @@ const KEY_CHECK = 'space-station master key check'
 const RESTORE_HINT =
   'Put back the master.key that belongs to this database (see Troubleshooting in docs/server-setup.md).'
 
-/** Any value sealed in the database, for a database from before settings.keyCheck. */
-function storedSealedValue(db: Db): string | null {
-  const vars = (table: string, column: string, path: string) =>
-    `SELECT json_extract(j.value, '$.value') FROM ${table} t, json_each(t.${column}, '${path}') j WHERE t.${column} IS NOT NULL`
-  const row = db.get<{ v: string }>(
-    `SELECT v FROM (
-       SELECT json_extract(value, '$') AS v FROM settings WHERE key = 'githubToken'
-       UNION ALL SELECT token FROM dns_credentials
-       UNION ALL SELECT env FROM deployments WHERE env IS NOT NULL
-       UNION ALL ${vars('projects', 'shared_vars', '$')}
-       UNION ALL ${vars('projects', 'shared_vars_draft', '$')}
-       UNION ALL ${vars('services', 'spec', '$.variables')}
-       UNION ALL ${vars('services', 'draft', '$.variables')}
-       UNION ALL ${vars('deployments', 'spec', '$.variables')}
-     ) WHERE v GLOB '${PREFIX}*' LIMIT 1`,
-  )
-  return row?.v ?? null
-}
-
 /**
  * The SecretBox for this database. It refuses to start rather than ever seal with a second key, which would leave
  * values that no single key opens:
- * - the key file is only created while the database holds no sealed value (a first run);
- * - the key must open settings.keyCheck or, on an install from before that check, a value already sealed in it.
- * The check is written once the key is known to belong to the database.
+ * - the key file is only created while the database has no settings.keyCheck (a first run), and the check is sealed
+ *   with it then, before any other value;
+ * - a key file that is there must open the check.
  */
-export function openSecretBox(
-  file: string,
-  db: Db,
-  settings: Settings,
-): { box: SecretBox; created: boolean } {
+export function openSecretBox(file: string, settings: Settings): { box: SecretBox; created: boolean } {
   const check = settings.get('keyCheck')
-  const probe = check ?? storedSealedValue(db)
   let key = loadMasterKey(file)
   const created = !key
   if (!key) {
-    if (probe)
+    if (check)
       throw new MasterKeyError(
         `The master key ${file} is missing, but this database holds values encrypted with it. ${RESTORE_HINT}`,
       )
     key = createMasterKey(file)
   }
   const box = new SecretBox(key)
-  if (probe) {
+  if (check) {
     try {
-      box.open(probe)
+      box.open(check)
     } catch {
       throw new MasterKeyError(
         `The master key ${file} does not belong to this database: it cannot decrypt the values stored in it. ${RESTORE_HINT}`,

@@ -45,15 +45,16 @@ export interface PortCheck {
 }
 
 /**
- * The host ports a spec holds once it runs. A host-network service publishes nothing: each of its port rows is a port
- * its app opens on the host itself, on every interface as far as the panel can tell.
+ * The host ports a spec holds once it runs: one per port mapping. A host-network service publishes nothing: each of
+ * its mappings is a port its app opens on the host itself, on every interface as far as the panel can tell.
  */
 function bindsOf(spec: ServiceSpec, resolveIp: (ip: string) => string): Omit<PortUse, 'owner'>[] {
-  if (spec.networking.mode === 'host')
-    return spec.ports.map((p) => ({ ip: '', port: p.containerPort, protocol: p.protocol }))
-  return spec.ports.flatMap((p) =>
-    p.host ? [{ ip: resolveIp(p.host.hostIp), port: p.host.hostPort, protocol: p.protocol }] : [],
-  )
+  const hostNetwork = spec.networking.mode === 'host'
+  return spec.ports.map((m) => ({
+    ip: hostNetwork ? '' : resolveIp(m.hostIp),
+    port: m.hostPort,
+    protocol: m.protocol,
+  }))
 }
 
 const ownerOf = (svc: PlannedService) =>

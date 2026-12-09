@@ -5,6 +5,7 @@ import { TRPCError } from '@trpc/server'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
 import { builtImageRepo } from '#/core/naming.ts'
+import { volumeSizes } from '#/core/volume-sizes.ts'
 import { audit, listAudit } from '#/db/audit.ts'
 import { BackupRunningError, listBackups, manualBackup, NIGHTLY_KEEP } from '#/db/migrate.ts'
 import { dockerErrorMessage, isConflict, isNotFound } from '#/docker/client.ts'
@@ -265,24 +266,43 @@ export const systemRouter = router({
     }
   }),
 
+  /**
+   * Disk used on the Docker host (`docker system df`), with the folders of Space station's volumes added to Docker's
+   * volumes: Docker leaves out volumes with mount options, as volumes bound to a folder are, so it counts none of them
+   * (core/volume-sizes.ts measures the folders). Every other volume Docker sizes still counts. `volumesComplete` is
+   * false when a folder could not be measured whole, or Docker could not size one of its volumes: `volumes` is then at
+   * least that much.
+   */
   diskUsage: protectedProcedure.query(async ({ ctx }) => {
-    const { docker } = ctx.app.docker.get()
-    const df = (await docker.df()) as {
-      LayersSize?: number
-      Images?: { Size: number; Labels?: Record<string, string> | null }[]
-      Containers?: { SizeRw?: number }[]
-      Volumes?: { Name: string; UsageData?: { Size: number }; Labels?: Record<string, string> | null }[]
-      BuildCache?: { Size: number }[]
-    }
-    const managedContainers = await docker.listContainers({
-      all: true,
-      filters: instanceFilter(ctx.app.instanceId),
-    })
+    const { app } = ctx
+    const { docker } = app.docker.get()
+    const [df, managedContainers, folders] = await Promise.all([
+      docker.df() as Promise<{
+        LayersSize?: number
+        Images?: { Size: number; Labels?: Record<string, string> | null }[]
+        Containers?: { SizeRw?: number }[]
+        Volumes?: { Name: string; UsageData?: { Size: number }; Labels?: Record<string, string> | null }[]
+        BuildCache?: { Size: number }[]
+      }>,
+      docker.listContainers({ all: true, filters: instanceFilter(app.instanceId) }),
+      volumeSizes(app),
+    ])
+    // this install's volumes are bound to their folders, measured above: were Docker ever to size one, its folder
+    // would count twice
+    const dockerVolumes = (df.Volumes ?? []).filter(
+      (v) => !(isOurs(v.Labels ?? undefined, app.instanceId) && v.Labels?.[LABEL.role] === 'volume'),
+    )
+    const sizes = Object.values(folders)
+    const volumeFolders = sizes.reduce((a, f) => a + (f.bytes ?? 0), 0)
     return {
       layers: df.LayersSize ?? 0,
       images: df.Images?.length ?? 0,
       containersSize: (df.Containers ?? []).reduce((a, c) => a + (c.SizeRw ?? 0), 0),
-      volumes: (df.Volumes ?? []).reduce((a, v) => a + Math.max(0, v.UsageData?.Size ?? 0), 0),
+      // Docker gives -1 for a volume it could not size: counted as nothing, and the sum is then a lower bound
+      volumes: dockerVolumes.reduce((a, v) => a + Math.max(0, v.UsageData?.Size ?? 0), 0) + volumeFolders,
+      volumeFolders,
+      volumesComplete:
+        sizes.every((f) => f.complete) && dockerVolumes.every((v) => (v.UsageData?.Size ?? 0) >= 0),
       buildCache: (df.BuildCache ?? []).reduce((a, b) => a + (b.Size ?? 0), 0),
       managedContainers: managedContainers.length,
     }

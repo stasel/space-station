@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { type AddressInfo, createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createTRPCClient, httpLink } from '@trpc/client'
 import { type Panel, startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
+import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { instanceFilter } from '#/docker/labels.ts'
 import type { AppRouter } from '#/trpc/router.ts'
 
@@ -18,11 +19,17 @@ export interface Harness {
   close(): Promise<void>
 }
 
-/** Boots a real panel (own temp data dir and Docker instance id) and signs in through the API like a browser. */
+/**
+ * Boots a real panel (own temp data dir and Docker instance id) and signs in through the API like a browser. Its
+ * volumes' folders are in the temp data dir, which Docker must see at the same path: on Docker Desktop the temp dir
+ * (/var/folders, /private/tmp) is shared by default.
+ */
 export async function bootPanel(env: Record<string, string> = {}): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), 'panel-itest-'))
   const cfg = loadConfig({
     ...process.env,
+    // the data dir as Docker sees it is the temp dir itself, unless a test says otherwise
+    SPACE_STATION_HOST_DATA_DIR: '',
     SPACE_STATION_DATA_DIR: dir,
     SPACE_STATION_HOST: '127.0.0.1',
     SPACE_STATION_PORT: '0',
@@ -75,7 +82,8 @@ export async function bootPanel(env: Record<string, string> = {}): Promise<Harne
           .remove()
           .catch(() => {})
       await panel.close()
-      rmSync(dir, { recursive: true, force: true })
+      // the volumes' folders too: files a container wrote as root go through a helper (on Linux)
+      await removeLocalFolder(docker, panel.app.instanceId, dir)
     },
   }
 }

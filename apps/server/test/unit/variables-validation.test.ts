@@ -199,8 +199,7 @@ describe('unreadable rows', () => {
     expect(() => listAllServices(app, { strict: true })).toThrow(
       'The settings of service api cannot be read, so Space station cannot tell what it uses',
     )
-    const volume = `${f.slug}_data`
-    await expect(api.volumes.delete({ name: volume, confirm: volume })).rejects.toThrow(
+    await expect(api.volumes.delete({ volume: 'data', confirm: 'data' })).rejects.toThrow(
       'The settings of service api cannot be read',
     )
     db.run(`INSERT INTO networks (id, slug, created_at) VALUES ('net_vv_000001', 'vvshared', 1)`)

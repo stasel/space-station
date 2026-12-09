@@ -87,20 +87,33 @@ export async function staleHostPorts(app: App): Promise<StaleHostPorts[]> {
     }
     const containerId = live?.deployment.container_id
     if (!live || !containerId || live.spec.networking.mode !== 'bridge') continue
-    const ports = live.spec.ports.filter((p) => p.host && p.host.hostIp === '')
+    const ports = live.spec.ports.filter((m) => m.hostIp === '')
     if (ports.length === 0) continue
     const info = await conn.docker
       .getContainer(containerId)
       .inspect()
       .catch(() => null)
     if (!info || !isOurs(info.Config.Labels, app.instanceId)) continue
-    const bindings = (info.HostConfig.PortBindings ?? {}) as Record<string, { HostIp?: string }[] | null>
+    const bindings = (info.HostConfig.PortBindings ?? {}) as Record<
+      string,
+      { HostIp?: string; HostPort?: string }[] | null
+    >
+    // A container port can have several mappings, and two may share a host port on different addresses (the LAN IP
+    // and 127.0.0.1). A binding that a mapping with its own address asked for is that mapping's, not a stale one.
+    const pinned = new Set(
+      live.spec.ports
+        .filter((m) => m.hostIp !== '')
+        .map((m) => `${m.containerPort}/${m.protocol}|${bindAddress(m.hostIp)}|${m.hostPort}`),
+    )
     const stale = new Set<string>()
-    for (const p of ports)
-      for (const b of bindings[`${p.containerPort}/${p.protocol}`] ?? []) {
+    for (const m of ports) {
+      const key = `${m.containerPort}/${m.protocol}`
+      for (const b of bindings[key] ?? []) {
+        if (b.HostPort !== String(m.hostPort)) continue
         const at = bindAddress(b.HostIp)
-        if (at !== lan) stale.add(at)
+        if (at !== lan && !pinned.has(`${key}|${at}|${m.hostPort}`)) stale.add(at)
       }
+    }
     if (stale.size === 0) continue
     out.push({
       id: s.id,
@@ -151,6 +164,8 @@ export const settingsRouter = router({
         // the domains' DNS checks compared with the old address: forget them at once, check again in the background
         clearDnsChecks(ctx.app)
         ctx.app.bus.change({ kind: 'domains' })
+        // the networks' problems name a subnet that holds the LAN IP (engine/networks.ts checkNetworkProblems)
+        ctx.app.bus.change({ kind: 'networks' })
         void recheckAllDns(ctx.app).catch((err) =>
           ctx.app.log.warn({ err }, 'could not check the domains again'),
         )

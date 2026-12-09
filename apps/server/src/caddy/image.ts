@@ -51,7 +51,7 @@ export async function prepareImage(
   signal: AbortSignal,
 ): Promise<void> {
   if (ref !== DNS_IMAGE) {
-    await pullImage(app.docker.get().docker, ref, onLine, signal)
+    await pullImage(app.docker.get().docker, ref, { onLine, signal })
     return
   }
   const dir = workDir(app, 'caddy')

@@ -1,24 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import {
-  defaultSpec,
-  diffSpecs,
-  type Mount,
-  type PortSpec,
-  type ServiceSpec,
-  sameSpec,
-} from '../src/index.ts'
+import { defaultSpec, diffSpecs, type Mount, type ServiceSpec, sameSpec } from '../src/index.ts'
+import { mapping, route } from './fixtures/ports.ts'
 
 // A staged edit that only reorders lists whose order has no effect is no change; one that changes which hostname
 // comes first (SPACE_STATION_PUBLIC_DOMAIN, the health check's Host header) is, and the diff says so.
 
-const DOMAIN = 'dom_1234567890'
-const port = (containerPort: number, subdomains: string[] = [], hostPort?: number): PortSpec => ({
-  containerPort,
-  protocol: 'tcp',
-  name: '',
-  proxy: subdomains.map((subdomain) => ({ domainId: DOMAIN, subdomain })),
-  host: hostPort ? { hostPort, hostIp: '' } : null,
-})
+/** HTTP addresses of the subdomains, all to one port. */
+const routes = (containerPort: number, ...subdomains: string[]) =>
+  subdomains.map((s) => route(s, containerPort))
 const volume = (name: string, target: string, readOnly = false): Mount => ({
   type: 'volume',
   volume: name,
@@ -34,7 +23,8 @@ const ctx = { domainName: () => 'example.com' }
 
 describe('sameSpec', () => {
   const applied = spec({
-    ports: [port(80, ['app']), port(443, [], 8443), port(53, [], 5353)],
+    ports: [mapping(443, 8443), mapping(53, 5353), mapping(53, 5353, { protocol: 'udp' })],
+    routes: routes(80, 'app'),
     mounts: [volume('data', '/data'), volume('cache', '/cache'), volume('logs', '/var/log')],
     networking: networks('monitoring', 'backend'),
     variables: {
@@ -43,9 +33,10 @@ describe('sameSpec', () => {
     },
   })
 
-  it('ignores the order of ports, mounts, shared networks and variables', () => {
+  it('ignores the order of port mappings, mounts, shared networks and variables', () => {
     const reordered = spec({
-      ports: [port(53, [], 5353), port(80, ['app']), port(443, [], 8443)],
+      ports: [mapping(53, 5353, { protocol: 'udp' }), mapping(53, 5353), mapping(443, 8443)],
+      routes: routes(80, 'app'),
       mounts: [volume('logs', '/var/log'), volume('data', '/data'), volume('cache', '/cache')],
       networking: networks('backend', 'monitoring', 'backend'),
       variables: {
@@ -57,17 +48,28 @@ describe('sameSpec', () => {
     expect(diffSpecs(applied, reordered, ctx)).toEqual([])
   })
 
-  it('ignores the order of hostnames as long as the first one stays first', () => {
-    const a = spec({ ports: [port(80, ['app', 'www', 'shop']), port(8080, ['admin', 'api'])] })
-    const b = spec({ ports: [port(80, ['app', 'shop', 'www']), port(8080, ['api', 'admin'])] })
+  it('ignores the order of HTTP addresses as long as the first one stays first', () => {
+    const a = spec({ routes: [...routes(80, 'app', 'www', 'shop'), ...routes(8080, 'admin', 'api')] })
+    const b = spec({
+      routes: [
+        ...routes(80, 'app', 'shop'),
+        ...routes(8080, 'api'),
+        ...routes(80, 'www'),
+        ...routes(8080, 'admin'),
+      ],
+    })
     expect(sameSpec(a, b)).toBe(true)
     expect(diffSpecs(a, b, ctx)).toEqual([])
   })
 
   it('counts a changed value', () => {
     expect(
-      sameSpec(applied, { ...applied, ports: [port(80, ['app']), port(443, [], 9443), port(53, [], 5353)] }),
+      sameSpec(applied, {
+        ...applied,
+        ports: [mapping(443, 9443), mapping(53, 5353), mapping(53, 5353, { protocol: 'udp' })],
+      }),
     ).toBe(false)
+    expect(sameSpec(applied, { ...applied, routes: routes(8080, 'app') })).toBe(false)
     expect(
       sameSpec(applied, {
         ...applied,
@@ -77,34 +79,35 @@ describe('sameSpec', () => {
     expect(sameSpec(applied, { ...applied, networking: networks('monitoring') })).toBe(false)
   })
 
-  it('counts a reorder that changes the first hostname, within a port or across ports', () => {
-    const a = spec({ ports: [port(80, ['app', 'www']), port(8080, ['admin'])] })
-    const withinPort = spec({ ports: [port(80, ['www', 'app']), port(8080, ['admin'])] })
-    const acrossPorts = spec({ ports: [port(8080, ['admin']), port(80, ['app', 'www'])] })
-    expect(sameSpec(a, withinPort)).toBe(false)
-    expect(sameSpec(a, acrossPorts)).toBe(false)
-    expect(diffSpecs(a, withinPort, ctx)).toEqual([
+  it('counts a reorder that changes the first HTTP address, to the same port or another one', () => {
+    const a = spec({ routes: [...routes(80, 'app', 'www'), ...routes(8080, 'admin')] })
+    const samePort = spec({ routes: [...routes(80, 'www', 'app'), ...routes(8080, 'admin')] })
+    const otherPort = spec({ routes: [...routes(8080, 'admin'), ...routes(80, 'app', 'www')] })
+    expect(sameSpec(a, samePort)).toBe(false)
+    expect(sameSpec(a, otherPort)).toBe(false)
+    expect(diffSpecs(a, samePort, ctx)).toEqual([
       {
-        section: 'ports',
-        label: 'First public hostname',
+        section: 'routes',
+        label: 'First HTTP address',
         kind: 'changed',
         before: 'app.example.com',
         after: 'www.example.com',
         impact: 'live',
       },
     ])
-    expect(diffSpecs(a, acrossPorts, ctx).map((c) => [c.label, c.before, c.after])).toEqual([
-      ['First public hostname', 'app.example.com', 'admin.example.com'],
+    expect(diffSpecs(a, otherPort, ctx).map((c) => [c.label, c.before, c.after])).toEqual([
+      ['First HTTP address', 'app.example.com', 'admin.example.com'],
     ])
   })
 
-  it('does not list the first hostname again when a port entry already shows it', () => {
-    const a = spec({ ports: [port(80, ['app'])] })
-    expect(diffSpecs(a, spec({ ports: [port(80, ['web'])] }), ctx).map((c) => c.label)).toEqual([
-      'Port 80/tcp',
+  it('does not list the first HTTP address again when an entry of its own already shows it', () => {
+    const a = spec({ routes: routes(80, 'app') })
+    expect(diffSpecs(a, spec({ routes: routes(80, 'web') }), ctx).map((c) => c.label)).toEqual([
+      'HTTP app.example.com',
+      'HTTP web.example.com',
     ])
-    expect(diffSpecs(a, spec({ ports: [port(80, ['web', 'app'])] }), ctx).map((c) => c.label)).toEqual([
-      'Port 80/tcp',
+    expect(diffSpecs(a, spec({ routes: routes(80, 'web', 'app') }), ctx).map((c) => c.label)).toEqual([
+      'HTTP web.example.com',
     ])
   })
 

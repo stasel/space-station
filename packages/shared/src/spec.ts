@@ -1,11 +1,12 @@
 import { z } from 'zod'
 import { envKeySchema, idSchema, slugSchema, subdomainSchema } from './ids.ts'
+import { ABS_PATH_MAX, cleanAbsPath } from './paths.ts'
 
 export const portNumberSchema = z.number().int().min(1).max(65535)
 
 const absPath = z
   .string()
-  .max(1024)
+  .max(ABS_PATH_MAX)
   .regex(/^\/[^\0]*$/, 'Use an absolute path starting with /')
   .refine((p) => !p.split('/').includes('..'), 'Path may not contain ..')
 
@@ -127,8 +128,8 @@ export interface DeployIssue {
 
 /**
  * What can never deploy in a service's deploy settings (none: they are valid). serviceSpecSchema and the editor share
- * it. Not a refinement of deploySchema: stored specs and deployment snapshots, saved before the rule, must keep
- * loading.
+ * it. Not a refinement of deploySchema: a stored spec must always load, so a rule added later never makes one
+ * unreadable.
  */
 export function deployIssues(d: Pick<DeploySettings, 'healthcheck' | 'healthTimeoutSeconds'>): DeployIssue[] {
   const out: DeployIssue[] = []
@@ -228,17 +229,12 @@ export const ulimitsSchema = z
     })
   })
 
-const resourcesObject = z.object({
+export const resourcesSchema = z.object({
   cpus: z.number().positive().max(1024).nullable().default(null),
   memoryMb: z.number().int().min(6).max(4_194_304).nullable().default(null),
   memoryReservationMb: z.number().int().min(1).max(4_194_304).nullable().default(null),
   allowSwap: z.boolean().default(false),
   pidsLimit: z.number().int().min(1).max(4_194_304).nullable().default(null),
-  /**
-   * @deprecated The open-files limit (soft = hard) of specs from before `ulimits`. Parsing moves it into `ulimits`,
-   * so a parsed spec never has it; read resourceUlimits().
-   */
-  nofile: z.number().int().min(NOFILE_MIN).max(NOFILE_MAX).nullable().optional(),
   shmSizeMb: z.number().int().min(1).max(1_048_576).nullable().default(null),
   /** Process limits in the container, at most one per name. They need a new container to change. */
   ulimits: ulimitsSchema.default([]),
@@ -252,28 +248,13 @@ export interface ResourceIssue {
 /**
  * What Docker refuses in a service's resources on any host (none: they are valid); the CPU count is checked against
  * the server when the change is reviewed. serviceSpecSchema and the editor share it. Not a refinement of
- * resourcesObject: stored specs and deployment snapshots, saved before the rule, must keep loading.
+ * resourcesSchema: a stored spec must always load, so a rule added later never makes one unreadable.
  */
 export function resourceIssues(r: Pick<Resources, 'memoryMb' | 'memoryReservationMb'>): ResourceIssue[] {
   const out: ResourceIssue[] = []
   if (r.memoryMb !== null && r.memoryReservationMb !== null && r.memoryReservationMb > r.memoryMb)
     out.push({ field: 'memoryReservationMb', message: 'The reservation cannot be above the memory limit' })
   return out
-}
-
-/** Resources; a legacy `nofile` becomes the nofile ulimit (stored specs, drafts and snapshots load unchanged). */
-export const resourcesSchema = resourcesObject.transform(
-  ({ nofile, ...r }): Resources => ({ ...r, ulimits: resourceUlimits({ nofile, ulimits: r.ulimits }) }),
-)
-
-/**
- * A service's ulimits. Specs from before ulimits had only the open-files limit, in `nofile`: parsing moves it into
- * the list, and here it counts for a spec built without parsing, unless the list names nofile itself.
- */
-export function resourceUlimits(r: Pick<Resources, 'nofile' | 'ulimits'>): Ulimit[] {
-  const legacy = r.nofile ?? null
-  if (legacy === null || r.ulimits.some((u) => u.name === 'nofile')) return r.ulimits
-  return [...r.ulimits, { name: 'nofile', soft: legacy, hard: legacy }]
 }
 
 // ── Variables ─────────────────────────────────────────────────────────────────
@@ -286,31 +267,44 @@ export const variableSchema = z.object({
 })
 export const variablesSchema = z.record(envKeySchema, variableSchema)
 
-// ── Ports ─────────────────────────────────────────────────────────────────────
+// ── Ports and HTTP addresses ──────────────────────────────────────────────────
 
-export const proxyRouteSchema = z.object({
+export const portProtocolSchema = z.enum(['tcp', 'udp'])
+
+/**
+ * Where a host port listens. '' = the server LAN IP from Settings. 0.0.0.0 publishes on every interface (and bypasses
+ * ufw).
+ */
+export const hostIpSchema = z.union([z.literal(''), z.ipv4(), z.ipv6()])
+
+/**
+ * A port published on the server: clients reach `hostIp:hostPort` and Docker forwards to `containerPort` (a port
+ * mapping). Services in the same project or on a shared network reach every port of the container without one. In
+ * host network mode the container has no ports of its own: a mapping there names a port its app opens on the server
+ * itself, so `hostPort` equals `containerPort` and `hostIp` is not used (serviceSpecSchema checks).
+ */
+export const portMappingSchema = z.object({
+  containerPort: portNumberSchema,
+  protocol: portProtocolSchema.default('tcp'),
+  hostPort: portNumberSchema,
+  hostIp: hostIpSchema.default(''),
+})
+
+/**
+ * An HTTP address: a hostname on one of the domains (`subdomain` of `domainId`, `@` for the domain itself) that the
+ * proxy serves over HTTP and HTTPS and forwards to `containerPort`. HTTP runs over TCP, so the port is a TCP port.
+ * The code calls these routes; "address" means an IP there.
+ */
+export const httpRouteSchema = z.object({
   domainId: idSchema,
   subdomain: subdomainSchema,
-})
-
-export const hostBindingSchema = z.object({
-  hostPort: portNumberSchema,
-  /** '' = the server LAN IP from Settings. 0.0.0.0 publishes on every interface (and bypasses ufw). */
-  hostIp: z.union([z.literal(''), z.ipv4(), z.ipv6()]).default(''),
-})
-
-export const portSpecSchema = z.object({
   containerPort: portNumberSchema,
-  protocol: z.enum(['tcp', 'udp']).default('tcp'),
-  name: z.string().max(64).default(''),
-  /** Hostnames that Caddy tunnels (HTTP/HTTPS) to this port. Empty = not proxied. */
-  proxy: z.array(proxyRouteSchema).max(20).default([]),
-  /** Publish on the host for TCP/UDP clients. null = not published. */
-  host: hostBindingSchema.nullable().default(null),
 })
 
-/** Most ports one service can list. */
+/** Most port mappings one service can list; checked on input (services.create, services.update), not when loading. */
 export const MAX_PORTS = 64
+/** Most HTTP addresses one service can list; checked on input, like MAX_PORTS. */
+export const MAX_ROUTES = 64
 
 export interface ExposedPort {
   port: number
@@ -362,11 +356,44 @@ export function groupExposedPorts(exposed: readonly ExposedPort[]): {
   return { ports, ranges }
 }
 
+/**
+ * The ports the image of a service declares (EXPOSE), as `ports.exposed` reads them from an image already on the server
+ * (it never pulls): grouped like `groupExposedPorts`, with the image they come from or why there is none.
+ */
+export interface ImageExposedPorts {
+  ports: ExposedPort[]
+  ranges: ExposedRange[]
+  /** The image they were read from; null when there is none on the server to read (`reason` says why). */
+  image: {
+    /**
+     * 'deployment': the image the active deployment runs, which an apply of the same source keeps; 'local': the copy
+     * Docker has of the image the settings name (a new or changed source, or the deployment's image is gone).
+     */
+    origin: 'local' | 'deployment'
+    /** The reference the settings name; for a GitHub build, the tag Space station gave it. */
+    ref: string | null
+    /** Docker's image id (sha256:…). */
+    id: string
+    /** The commit a GitHub build was made from. */
+    commit: string | null
+  } | null
+  /**
+   * Why `image` is null: 'no-image', the service has no readable settings to name one; 'not-pulled', the image the
+   * settings name is not on the server and the active deployment runs another one or none; 'not-built', a GitHub
+   * source the active deployment did not build (not deployed yet, or a staged change to another repository or
+   * Dockerfile), or whose build is gone. Null when `image` is set.
+   */
+  reason: 'no-image' | 'not-pulled' | 'not-built' | null
+}
+
 // ── Mounts ────────────────────────────────────────────────────────────────────
 
 export const volumeMountSchema = z.object({
   type: z.literal('volume'),
-  /** Volume slug within the project; the Docker volume is <project>_<volume>. */
+  /**
+   * A volume of the server, by name: any service of any project that names it mounts the same one. Its files are the
+   * folder `volumes/<volume>` in Space station's data folder; the Docker volume is `<prefix>_<volume>`.
+   */
   volume: slugSchema,
   target: absPath,
   readOnly: z.boolean().default(false),
@@ -431,58 +458,89 @@ export const advancedSchema = z.object({
 
 // ── Service spec ──────────────────────────────────────────────────────────────
 
+/**
+ * A service's settings as stored and as the engine reads them. Parsing fills the defaults. It never limits how many
+ * ports or HTTP addresses a spec has: inputs are checked against MAX_PORTS and MAX_ROUTES (specSectionSchema,
+ * services.create), and a stored spec must always load.
+ */
 export const serviceSpecObject = z.object({
   source: sourceSchema,
   deploy: deploySchema.prefault({}),
   resources: resourcesSchema.prefault({}),
   variables: variablesSchema.default({}),
-  ports: z.array(portSpecSchema).max(MAX_PORTS).default([]),
+  ports: z.array(portMappingSchema).default([]),
+  routes: z.array(httpRouteSchema).default([]),
   mounts: z.array(mountSchema).max(64).default([]),
   networking: networkingSchema.prefault({}),
   advanced: advancedSchema.prefault({}),
 })
 
-export const serviceSpecSchema = serviceSpecObject.superRefine((spec, ctx) => {
-  const seenPorts = new Set<string>()
-  const seenHostPorts = new Set<string>()
-  /** subdomain@domainId → the container port that proxies it: Caddy routes a hostname to one port only. */
-  const routes = new Map<string, number>()
-  spec.ports.forEach((p, i) => {
-    const key = `${p.containerPort}/${p.protocol}`
-    if (seenPorts.has(key))
-      ctx.addIssue({ code: 'custom', path: ['ports', i], message: `Port ${key} is listed twice` })
-    seenPorts.add(key)
-    if (p.proxy.length > 0 && p.protocol !== 'tcp')
-      ctx.addIssue({ code: 'custom', path: ['ports', i, 'proxy'], message: 'Only TCP ports can be proxied' })
-    if (p.host) {
-      const hk = `${p.host.hostIp}:${p.host.hostPort}/${p.protocol}`
-      if (seenHostPorts.has(hk))
-        ctx.addIssue({
-          code: 'custom',
-          path: ['ports', i, 'host'],
-          message: `Host port ${p.host.hostPort} is used twice`,
-        })
-      seenHostPorts.add(hk)
+/** The host side of a mapping: in host network mode the address is not used, so only the port and protocol. */
+const hostPortKey = (m: PortMapping, hostNetwork: boolean) =>
+  hostNetwork ? `${m.hostPort}/${m.protocol}` : `${m.hostIp}:${m.hostPort}/${m.protocol}`
+
+/**
+ * A port mapping that breaks portMappingIssues' rules: its index in the list, why as the server says it (`message`),
+ * and the same in a few words (`short`: `use 5432 as the host port`), for a list that names the mapping and says the
+ * rule once.
+ */
+export interface PortMappingIssue {
+  index: number
+  message: string
+  short: string
+}
+
+/**
+ * Why port mappings cannot be staged together in a network mode: in host network mode the app opens its ports on the
+ * server itself, so a host port must be its container port; and a host port (per address and protocol, without the
+ * address in host network mode) used twice. serviceSpecSchema checks them, and the Networks section of a service says
+ * them before host network mode is staged on mappings made for bridge mode.
+ */
+export function portMappingIssues(ports: readonly PortMapping[], hostNetwork: boolean): PortMappingIssue[] {
+  const out: PortMappingIssue[] = []
+  const hostPorts = new Set<string>()
+  ports.forEach((m, index) => {
+    if (hostNetwork && m.hostPort !== m.containerPort) {
+      const short = `use ${m.containerPort} as the host port`
+      out.push({
+        index,
+        short,
+        message: `In host network mode the app opens its ports on the server itself: ${short} too`,
+      })
     }
-    p.proxy.forEach((r, j) => {
-      const rk = `${r.subdomain}@${r.domainId}`
-      const first = routes.get(rk)
-      if (first === undefined) routes.set(rk, p.containerPort)
-      else
-        ctx.addIssue({
-          code: 'custom',
-          path: ['ports', i, 'proxy', j],
-          message:
-            first === p.containerPort ? 'Duplicate hostname' : `This hostname already goes to port ${first}`,
-        })
-    })
+    const key = hostPortKey(m, hostNetwork)
+    if (hostPorts.has(key)) {
+      out.push({
+        index,
+        short: `host port ${m.hostPort}/${m.protocol} is used twice`,
+        message: `Host port ${m.hostPort}/${m.protocol} is used twice`,
+      })
+    }
+    hostPorts.add(key)
   })
-  if (spec.networking.mode === 'host' && spec.ports.some((p) => p.host))
-    ctx.addIssue({
-      code: 'custom',
-      path: ['ports'],
-      message: 'Host network mode does not use port publishing',
-    })
+  return out
+}
+
+/** The rules a spec must pass to be staged or deployed, on top of the shape serviceSpecObject parses. */
+export const serviceSpecSchema = serviceSpecObject.superRefine((spec, ctx) => {
+  for (const issue of portMappingIssues(spec.ports, spec.networking.mode === 'host'))
+    ctx.addIssue({ code: 'custom', path: ['ports', issue.index, 'hostPort'], message: issue.message })
+  /** subdomain@domainId → the container port it goes to: the proxy routes a hostname to one port only. */
+  const hostnames = new Map<string, number>()
+  spec.routes.forEach((r, i) => {
+    const key = `${r.subdomain}@${r.domainId}`
+    const first = hostnames.get(key)
+    if (first === undefined) hostnames.set(key, r.containerPort)
+    else
+      ctx.addIssue({
+        code: 'custom',
+        path: ['routes', i, 'subdomain'],
+        message:
+          first === r.containerPort
+            ? 'This hostname is listed twice'
+            : `This hostname already goes to port ${first}`,
+      })
+  })
   for (const issue of resourceIssues(spec.resources))
     ctx.addIssue({ code: 'custom', path: ['resources', issue.field], message: issue.message })
   for (const issue of deployIssues(spec.deploy))
@@ -490,10 +548,7 @@ export const serviceSpecSchema = serviceSpecObject.superRefine((spec, ctx) => {
   const targets = new Set<string>()
   const mount = (target: string, path: (string | number)[]) => {
     // the path Docker uses (it cleans them): /a//b/./c/ is /a/b/c, and absPath rules out ..
-    const t = `/${target
-      .split('/')
-      .filter((s) => s !== '' && s !== '.')
-      .join('/')}`
+    const t = cleanAbsPath(target)
     if (targets.has(t)) ctx.addIssue({ code: 'custom', path, message: `${t} is mounted twice` })
     targets.add(t)
   }
@@ -505,19 +560,27 @@ export const serviceSpecSchema = serviceSpecObject.superRefine((spec, ctx) => {
   }
 })
 
+/**
+ * The hostname of a service that counts as its own: SPACE_STATION_PUBLIC_DOMAIN and the Host header of the HTTP
+ * health check. The first HTTP address listed; the order of the others changes nothing.
+ */
+export function primaryRoute(spec: Pick<ServiceSpec, 'routes'>): HttpRoute | null {
+  return spec.routes[0] ?? null
+}
+
 export type ServiceSpec = z.output<typeof serviceSpecObject>
 export type ServiceSpecInput = z.input<typeof serviceSpecObject>
 export type Source = z.output<typeof sourceSchema>
 export type GithubSource = z.output<typeof githubSourceSchema>
 export type ImageSource = z.output<typeof imageSourceSchema>
 export type DeploySettings = z.output<typeof deploySchema>
-export type Resources = z.output<typeof resourcesObject>
+export type Resources = z.output<typeof resourcesSchema>
 export type Ulimit = z.output<typeof ulimitSchema>
 export type Variable = z.output<typeof variableSchema>
 export type Variables = Record<string, Variable>
-export type PortSpec = z.output<typeof portSpecSchema>
-export type ProxyRoute = z.output<typeof proxyRouteSchema>
-export type HostBinding = z.output<typeof hostBindingSchema>
+export type PortMapping = z.output<typeof portMappingSchema>
+export type HttpRoute = z.output<typeof httpRouteSchema>
+export type PortProtocol = z.output<typeof portProtocolSchema>
 export type Mount = z.output<typeof mountSchema>
 export type Networking = z.output<typeof networkingSchema>
 export type Advanced = z.output<typeof advancedSchema>
@@ -528,7 +591,8 @@ export const specSectionSchema = z.discriminatedUnion('section', [
   z.object({ section: z.literal('source'), value: sourceSchema }),
   z.object({ section: z.literal('deploy'), value: deploySchema }),
   z.object({ section: z.literal('resources'), value: resourcesSchema }),
-  z.object({ section: z.literal('ports'), value: z.array(portSpecSchema).max(MAX_PORTS) }),
+  z.object({ section: z.literal('ports'), value: z.array(portMappingSchema).max(MAX_PORTS) }),
+  z.object({ section: z.literal('routes'), value: z.array(httpRouteSchema).max(MAX_ROUTES) }),
   z.object({ section: z.literal('mounts'), value: z.array(mountSchema).max(64) }),
   z.object({ section: z.literal('networking'), value: networkingSchema }),
   z.object({ section: z.literal('advanced'), value: advancedSchema }),

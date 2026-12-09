@@ -7,14 +7,16 @@ import {
   type Advanced,
   type DeploySettings,
   deepEqual,
+  defaultHttpCheckPort,
   deployIssues,
   formatShellWords,
   type GithubSource,
   type Healthcheck,
+  likeliestHttpPort,
+  MAX_PORTS,
+  MAX_ROUTES,
   type Mount,
   type Networking,
-  NON_HTTP_PORTS,
-  type PortSpec,
   parseShellWords,
   type Resources,
   resourceIssues,
@@ -23,12 +25,12 @@ import {
   type Source,
   sameSpec,
   shortSha,
-  suggestHttpPort,
+  stableStringify,
 } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Check, ExternalLink, Pencil, Trash2 } from 'lucide-react'
-import { type ReactNode, useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Code, CopyButton } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
@@ -52,25 +54,42 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { ExposedPorts, useScannedPorts } from '@/features/exposed-ports'
 import { GithubSourceFields, githubSourceValid } from '@/features/github-source'
+import { type DomainOption, HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
-import {
-  type DomainOption,
-  type DraftPort,
-  PortsEditor,
-  portsValid,
-  withoutIpMode,
-} from '@/features/ports-editor'
+import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
 import { DeleteServiceDialog, useServiceActions } from '@/features/service-actions'
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { useReportUnstaged } from '@/features/unstaged-edits'
+import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
 import { dateTime } from '@/lib/format'
 import { SERVICE_ICONS, ServiceIcon } from '@/lib/icons'
-import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
+import {
+  type DraftMapping,
+  type DraftRoute,
+  draftPorts,
+  hostModeProblems,
+  mappingsValid,
+  newMapping,
+  routesValid,
+  stagedMappings,
+  stagedRoutes,
+} from '@/lib/port-drafts'
+import { toastError } from '@/lib/toast-error'
+import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
 export type ServiceDetail = RouterOutputs['services']['get']
-type SectionName = 'source' | 'deploy' | 'resources' | 'ports' | 'mounts' | 'networking' | 'advanced'
+type SectionName =
+  | 'source'
+  | 'deploy'
+  | 'resources'
+  | 'ports'
+  | 'routes'
+  | 'mounts'
+  | 'networking'
+  | 'advanced'
 
 /** Like JSON, but tells NaN (invalid number text) apart from null (an empty field). */
 const fingerprint = (v: unknown) =>
@@ -101,7 +120,10 @@ function useStage(edits: unknown) {
 /** The settings a service shows (its variables have their own tab and endpoint). */
 type SpecView = Omit<ServiceSpec, 'variables'>
 
-/** Ports, mounts, shared networks and ulimits compare as sets (see sameSpec): reordering alone stages nothing. */
+/**
+ * Port mappings, HTTP addresses, mounts, shared networks and ulimits compare as sets (see sameSpec): reordering alone
+ * stages nothing.
+ */
 const sameView = (a: SpecView, b: SpecView) => sameSpec({ ...a, variables: {} }, { ...b, variables: {} })
 
 function isStaged(s: ServiceDetail, section: SectionName): boolean {
@@ -110,19 +132,21 @@ function isStaged(s: ServiceDetail, section: SectionName): boolean {
 
 /**
  * Whether a section's edits differ from the staged (or applied) settings. Like isStaged, an edit that only reorders
- * ports, mounts, shared networks or ulimits is none: staging it would store no draft, and the section would stay
- * unsaved.
+ * port mappings, HTTP addresses, mounts, shared networks or ulimits is none: staging it would store no draft, and the
+ * section would stay unsaved.
  */
 function differs(s: ServiceDetail, edit: Partial<SpecView>): boolean {
   return !s.effective || !sameView(s.effective, { ...s.effective, ...edit })
 }
 
 function SectionCard({
+  id,
   title,
   description,
   staged,
   dirty,
   valid = true,
+  invalidText = 'Fix the highlighted fields',
   pending,
   error,
   onSave,
@@ -131,11 +155,15 @@ function SectionCard({
   saveLabel = 'Stage changes',
   actions,
 }: {
+  /** For links to the section from another one. */
+  id?: string
   title: string
   description?: ReactNode
   staged?: boolean
   dirty?: boolean
   valid?: boolean
+  /** What the footer says while the edits cannot be staged. */
+  invalidText?: string
   pending?: boolean
   error?: string | null
   onSave?: () => void
@@ -148,7 +176,7 @@ function SectionCard({
   // the sheet marks the tab of a section with edits not staged yet, and asks before it throws them away
   useReportUnstaged(title, !!dirty)
   return (
-    <section className={cn('rounded-xl border bg-card/40', dirty && 'border-primary/40')}>
+    <section id={id} className={cn('rounded-xl border bg-card/40', dirty && 'border-primary/40')}>
       <header className="px-5 pt-4">
         <div className="flex items-center gap-2">
           <h3 className="font-medium">{title}</h3>
@@ -165,7 +193,7 @@ function SectionCard({
             <span className="mr-auto whitespace-pre-line text-destructive text-xs">{error}</span>
           ) : (
             <span className="mr-auto text-muted-foreground text-xs">
-              {valid ? 'Not staged yet' : 'Fix the highlighted fields'}
+              {valid ? 'Not staged yet' : invalidText}
             </span>
           )}
           <Button size="sm" variant="ghost" onClick={onReset}>
@@ -187,7 +215,7 @@ export function GeneralSection({ service }: { service: ServiceDetail }) {
   const rename = useMutation(
     trpc.services.rename.mutationOptions({
       onSuccess: () => toast.success('Saved'),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const dirty = name.trim() !== service.name || icon !== service.icon
@@ -387,49 +415,180 @@ function GithubSourceSummary({ source }: { source: GithubSource }) {
   )
 }
 
-export function PortsSection({
+/**
+ * A section's edits that start again from `initial` whenever it changes (staged, discarded or deployed, here or in
+ * another tab), as a section keyed by its settings would. For sections that share a parent: the exposed ports add
+ * lines to both the port mappings and the HTTP addresses.
+ */
+function useDraft<T>(initial: T): [T, (next: T) => void] {
+  const key = stableStringify(initial)
+  const [draft, setDraft] = useState({ key, value: initial })
+  const set = (value: T) => setDraft({ key, value })
+  if (draft.key !== key) {
+    setDraft({ key, value: initial })
+    return [initial, set]
+  }
+  return [draft.value, set]
+}
+
+/** The exposed ports list while the image's are not known (loading, failed). */
+const NO_PORTS = { ports: [], ranges: [] }
+
+/**
+ * The ports the image of the service exposes (`ports.exposed`), and those the latest scan of its running container
+ * found (`useScannedPorts`). The image is the one the staged settings name when there are any, as the tabs edit them;
+ * read from the server's copy, never pulled; refetched on every change of the service or its deployments
+ * (lib/live.ts). The scan read the container that runs the deployed image: once the staged settings name another
+ * image (`otherImage`), its ports are not that image's and are left out.
+ */
+function useServicePorts(serviceId: string) {
+  // Docker may be slow to answer: the sheet's other queries don't wait for it
+  const image = useQuery(trpc.ports.exposed.queryOptions({ serviceId }, UNBATCHED))
+  const scanned = useScannedPorts(serviceId)
+  const otherImage = !scanMatchesImage(image.data)
+  return { image, otherImage, scanned: otherImage ? [] : scanned }
+}
+
+/**
+ * The Networking tab's ports: the exposed ports for reference (the image's, without a scan, and what a scan of the
+ * running container adds), then the port mappings and the HTTP addresses, each staged on its own (sections `ports`
+ * and `routes`).
+ */
+export function PortsSections({
   service,
-  initial,
+  mappings: savedMappings,
+  routes: savedRoutes,
   domains,
   serverLanIp,
   hostMode,
 }: {
   service: ServiceDetail
-  initial: DraftPort[]
-  domains: DomainOption[]
+  mappings: DraftMapping[]
+  routes: DraftRoute[]
+  /** The server's domains, undefined while they load. */
+  domains: DomainOption[] | undefined
   serverLanIp: string
   hostMode: boolean
 }) {
-  const [ports, setPorts] = useState<DraftPort[]>(initial)
-  const stage = useStage(ports)
-  const dirty = differs(service, { ports: withoutIpMode(ports) as ServiceSpec['ports'] })
-  const valid = portsValid(ports)
-  return (
-    <SectionCard
-      title="Ports"
-      description="Each port is private by default. Tunnel web ports through the proxy; expose others (databases, game servers) on the host."
-      staged={isStaged(service, 'ports')}
-      dirty={dirty}
-      valid={valid}
-      pending={stage.isPending}
-      error={stage.error ? errorMessage(stage.error) : null}
-      onSave={() =>
-        portsValid(ports) &&
-        stage.mutate({ id: service.id, change: { section: 'ports', value: withoutIpMode(ports) } })
-      }
-      onReset={() => setPorts(initial)}
-    >
-      <PortsEditor
-        ports={ports}
-        onChange={setPorts}
-        domains={domains}
-        privateHost={service.privateDomain}
-        hostMode={hostMode}
-        serverLanIp={serverLanIp}
-        detect={{ serviceId: service.id, running: service.container?.state === 'running' }}
-      />
-    </SectionCard>
+  const [mappings, setMappings] = useDraft(savedMappings)
+  const [routes, setRoutes] = useDraft(savedRoutes)
+  // the exposed ports add their HTTP addresses through the list, which asks for a domain first when there is none
+  const addresses = useRef<HttpAddressesHandle>(null)
+  const forwarding = useRef<PortForwardingHandle>(null)
+  const stagePorts = useStage(mappings)
+  const stageRoutes = useStage(routes)
+  const portsOk = mappingsValid(mappings, hostMode)
+  // an address on a domain removed since is refused by the server: not offered to stage
+  const routesOk = routesValid(routes, domains?.map((d) => d.id) ?? null)
+  const { image, otherImage, scanned } = useServicePorts(service.id)
+  const running = service.container?.state === 'running'
+  const source = service.effective?.source
+  // where a new HTTP address points: a port the user mapped or gave an address already, else one the image exposes or
+  // the container listens on (not at 127.0.0.1 only: the proxy can't reach that)
+  const httpPort = likeliestHttpPort(
+    draftPorts(mappings, routes),
+    knownPorts(image.data, scanned, { proxied: true }),
   )
+  return (
+    <>
+      <SectionCard
+        title="Exposed ports"
+        description="The ports of the container, for reference: forward one to a host port, or give it an HTTP address."
+      >
+        <ExposedPorts
+          exposed={image.data ?? NO_PORTS}
+          origin={exposedPortsOrigin(image.data)}
+          scan={{ serviceId: service.id, running, hostNetwork: hostMode, otherImage }}
+          mappings={mappings}
+          routes={routes}
+          canForward={mappings.length < MAX_PORTS}
+          canRoute={routes.length < MAX_ROUTES}
+          onForward={(p) => forwarding.current?.add(newMapping(p.port, p.protocol))}
+          onAddAddress={(p) => addresses.current?.addFor(p.port)}
+          empty={(canScan) =>
+            exposedPortsEmpty({
+              view: image.data,
+              error: image.error ? errorMessage(image.error) : null,
+              hostMode,
+              canScan,
+              image: source?.type === 'image' ? source.image : null,
+            })
+          }
+        />
+      </SectionCard>
+      <SectionCard
+        id={PORT_MAPPINGS_ID}
+        title="Port mappings"
+        description={
+          hostMode
+            ? 'In host network mode the app opens its ports on the server itself: list them so that no other service takes them.'
+            : 'Forward a port of the container to a host port, for clients outside Docker such as a database tool on your LAN.'
+        }
+        staged={isStaged(service, 'ports')}
+        dirty={differs(service, { ports: stagedMappings(mappings, hostMode) })}
+        valid={portsOk}
+        pending={stagePorts.isPending}
+        error={stagePorts.error ? errorMessage(stagePorts.error) : null}
+        onSave={() =>
+          portsOk &&
+          stagePorts.mutate({
+            id: service.id,
+            change: { section: 'ports', value: stagedMappings(mappings, hostMode) },
+          })
+        }
+        onReset={() => setMappings(savedMappings)}
+      >
+        <PortForwarding
+          ref={forwarding}
+          mappings={mappings}
+          onChange={setMappings}
+          hostMode={hostMode}
+          serverLanIp={serverLanIp}
+        />
+      </SectionCard>
+      <SectionCard
+        title="HTTP addresses"
+        description="Hostnames on your domains that the proxy serves and forwards to a port of the container. HTTP runs over TCP, so these are TCP ports."
+        staged={isStaged(service, 'routes')}
+        dirty={differs(service, { routes: stagedRoutes(routes) })}
+        valid={routesOk}
+        pending={stageRoutes.isPending}
+        error={stageRoutes.error ? errorMessage(stageRoutes.error) : null}
+        onSave={() =>
+          routesOk &&
+          stageRoutes.mutate({ id: service.id, change: { section: 'routes', value: stagedRoutes(routes) } })
+        }
+        onReset={() => setRoutes(savedRoutes)}
+      >
+        <HttpAddresses
+          ref={addresses}
+          routes={routes}
+          onChange={setRoutes}
+          domains={domains}
+          suggestedPort={httpPort}
+        />
+      </SectionCard>
+    </>
+  )
+}
+
+/** The Port mappings section of the Networking tab, which the Networks section links to. */
+const PORT_MAPPINGS_ID = 'service-port-mappings'
+
+/**
+ * Scrolls to the Port mappings section and puts the focus on the host port of mapping `index`, selected so typing
+ * replaces it (the field host network mode needs changed); its first field or its Add button when that line is not
+ * there (edited away meanwhile).
+ */
+function goToPortMappings(index: number) {
+  const section = document.getElementById(PORT_MAPPINGS_ID)
+  section?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  const line = section?.querySelectorAll<HTMLElement>('[data-mapping]')[index]
+  const field =
+    line?.querySelector<HTMLInputElement>('input[data-host-port]') ??
+    section?.querySelector<HTMLElement>('input, button')
+  field?.focus({ preventScroll: true })
+  if (field instanceof HTMLInputElement) field.select()
 }
 
 export function NetworkingSection({ service, initial }: { service: ServiceDetail; initial: Networking }) {
@@ -437,6 +596,8 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
   const networks = useQuery(trpc.networks.list.queryOptions())
   const stage = useStage(net)
   const dirty = differs(service, { networking: net })
+  // the server checks host network mode against the staged port mappings: said here before Stage changes is pressed
+  const portProblems = net.mode === 'host' ? hostModeProblems(service.effective?.ports ?? []) : []
   return (
     <SectionCard
       title="Networks"
@@ -448,6 +609,8 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
       }
       staged={isStaged(service, 'networking')}
       dirty={dirty}
+      valid={portProblems.length === 0}
+      invalidText="Change the port mappings first"
       pending={stage.isPending}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'networking', value: net } })}
@@ -497,16 +660,48 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
           <FieldContent>
             <FieldLabel htmlFor="host-mode">Host network mode</FieldLabel>
             <FieldDescription>
-              Shares the server's network stack: no private DNS, no port rows needed, every open port is on
-              the host. Only for tools that need it (some VPNs, DHCP, Home Assistant discovery).
+              Shares the server's network stack: no private DNS, every open port is on the host and port
+              mappings publish nothing (list the ports the app opens, so that no other service takes them).
+              Only for tools that need it (some VPNs, DHCP, Home Assistant discovery).
             </FieldDescription>
           </FieldContent>
           <Switch
             id="host-mode"
             checked={net.mode === 'host'}
+            aria-describedby={portProblems.length ? 'host-mode-ports' : undefined}
             onCheckedChange={(v) => setNet({ mode: v ? 'host' : 'bridge', shared: v ? [] : net.shared })}
           />
         </Field>
+        {/* always there, so a screen reader reads the block when switching host network mode on brings it */}
+        <div aria-live="polite">
+          {portProblems.length > 0 && (
+            <div id="host-mode-ports" className="space-y-1 text-destructive text-sm">
+              <p>
+                In host network mode the app opens its ports on the server itself, so these port mappings must
+                change first:
+              </p>
+              <ul className="list-disc pl-5">
+                {portProblems.map((p) => (
+                  <li key={p.text}>{p.text}</li>
+                ))}
+              </ul>
+              <p>
+                Change them in{' '}
+                <a
+                  href={`#${PORT_MAPPINGS_ID}`}
+                  className="text-primary underline-offset-4 hover:underline"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    goToPortMappings(portProblems[0]?.index ?? 0)
+                  }}
+                >
+                  Port mappings
+                </a>{' '}
+                and stage that first.
+              </p>
+            </div>
+          )}
+        </div>
       </div>
     </SectionCard>
   )
@@ -519,7 +714,7 @@ export function MountsSection({ service, initial }: { service: ServiceDetail; in
   return (
     <SectionCard
       title="Volumes"
-      description="Volumes keep data across deploys. A service with a volume restarts on deploy (two containers never write to one volume)."
+      description="Volumes keep data across deploys. A service with a volume restarts on deploy: its old and new containers never write to the volume at once."
       staged={isStaged(service, 'mounts')}
       dirty={dirty}
       valid={mountsValid(mounts)}
@@ -528,7 +723,12 @@ export function MountsSection({ service, initial }: { service: ServiceDetail; in
       onSave={() => stage.mutate({ id: service.id, change: { section: 'mounts', value: mounts } })}
       onReset={() => setMounts(initial)}
     >
-      <MountsEditor mounts={mounts} onChange={setMounts} projectSlug={service.projectSlug} />
+      <MountsEditor
+        mounts={mounts}
+        onChange={setMounts}
+        projectSlug={service.projectSlug}
+        serviceId={service.id}
+      />
     </SectionCard>
   )
 }
@@ -546,23 +746,11 @@ function tryWords(text: string): { value: string[] | null; error: string | null 
   }
 }
 
-/**
- * The port an HTTP health check most likely belongs on: the first TCP port the proxy tunnels to (unless it is a
- * well-known non-HTTP one), else the likeliest HTTP port among the TCP rows, else the first TCP port, else 80. Never
- * simply the first row: the rows are sorted by port, so that is often SSH, DNS or a UDP port.
- */
-function healthcheckHttpPort(ports: readonly PortSpec[]): number {
-  const tcp = ports.filter((p) => p.protocol === 'tcp')
-  return (
-    tcp.find((p) => p.proxy.length > 0 && !NON_HTTP_PORTS[p.containerPort])?.containerPort ??
-    suggestHttpPort(tcp.map((p) => ({ port: p.containerPort, protocol: p.protocol }))) ??
-    tcp[0]?.containerPort ??
-    80
-  )
-}
-
 export function DeploySection({ service, initial }: { service: ServiceDetail; initial: DeploySettings }) {
   const [d, setD] = useState<DeploySettings>(initial)
+  // an HTTP check of a service with neither port mappings nor HTTP addresses goes to a port its image exposes or its
+  // container was found listening on, rather than to 80 (at 127.0.0.1 too: the probe shares the container's network)
+  const { image, scanned } = useServicePorts(service.id)
   const [cmd, setCmd] = useState(words(initial.command))
   const [entry, setEntry] = useState(words(initial.entrypoint))
   const [hcCmd, setHcCmd] = useState(
@@ -598,7 +786,8 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
   const timeoutIssue = deployIssues(next).find((i) => i.field === 'healthTimeoutSeconds')
   const valid = readable && (hc.type !== 'command' || hc.command.length > 0) && !timeoutIssue
   // unreadable text is left out of next (a command that does not parse is null, like the image default): it is an
-  // edit too. Settings saved before a rule are not: they show the rule's error, but nothing to stage until edited
+  // edit too. Stored settings that break a rule are not: they show the rule's error, but nothing to stage until
+  // edited
   const dirty = !deepEqual(next, initial) || !readable
   const setHc = (type: Healthcheck['type']) =>
     setD({
@@ -607,7 +796,14 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
         type === 'uptime'
           ? { type, seconds: 5 }
           : type === 'http'
-            ? { type, port: healthcheckHttpPort(service.effective?.ports ?? []), path: '/' }
+            ? {
+                type,
+                port: defaultHttpCheckPort(
+                  service.effective ?? { ports: [], routes: [] },
+                  knownPorts(image.data, scanned),
+                ),
+                path: '/',
+              }
             : type === 'image'
               ? { type }
               : { type, command: [], intervalSeconds: 10 },
@@ -735,9 +931,9 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
 
         <div className="space-y-3 rounded-lg border p-4 sm:col-span-2">
           <div className="flex flex-wrap items-center gap-3">
-            <Label>Health check</Label>
+            <Label htmlFor="dep-hc">Health check</Label>
             <Select value={d.healthcheck.type} onValueChange={(v) => setHc(v as Healthcheck['type'])}>
-              <SelectTrigger size="sm" className="w-64">
+              <SelectTrigger id="dep-hc" size="sm" className="w-64">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -753,6 +949,7 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
               Healthy after
               <NumberInput
                 className="h-8 w-20"
+                aria-label="Healthy after (seconds)"
                 value={hc.seconds}
                 aria-invalid={!!timeoutIssue}
                 onValueChange={(v) =>
@@ -768,11 +965,13 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
               <span className="font-mono text-muted-foreground">http://container:</span>
               <NumberInput
                 className="h-8 w-20 font-mono"
+                aria-label="Health check port"
                 value={hc.port}
                 onValueChange={(v) => setD({ ...d, healthcheck: { ...hc, port: v ?? Number.NaN } })}
               />
               <Input
                 className="h-8 w-48 font-mono"
+                aria-label="Health check path"
                 value={hc.path}
                 onChange={(ev) => setD({ ...d, healthcheck: { ...hc, path: ev.target.value || '/' } })}
               />
@@ -787,6 +986,7 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
               <Input
                 className="font-mono"
                 placeholder="pg_isready -U postgres"
+                aria-label="Health check command"
                 value={hcCmd}
                 onChange={(ev) => setHcCmd(ev.target.value)}
                 aria-invalid={!!h.error}
@@ -796,6 +996,7 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
                 Every
                 <NumberInput
                   className="h-8 w-20"
+                  aria-label="Health check interval (seconds)"
                   value={hc.intervalSeconds}
                   onValueChange={(v) =>
                     setD({ ...d, healthcheck: { ...hc, intervalSeconds: v ?? Number.NaN } })
@@ -839,8 +1040,8 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
     Object.values(r).every((v) => typeof v !== 'number' || Number.isFinite(v)) && ulimitsValid(r.ulimits)
   const issues = resourceIssues(r)
   const valid = readable && issues.length === 0
-  // sameSpec sees NaN (invalid text) as null: invalid text in an empty "No limit" field is an edit too. Settings
-  // saved before a rule are not: they show the rule's error, but nothing to stage until edited
+  // sameSpec sees NaN (invalid text) as null: invalid text in an empty "No limit" field is an edit too. Stored
+  // settings that break a rule are not: they show the rule's error, but nothing to stage until edited
   const dirty = differs(service, { resources: r }) || !readable
   const num = (
     key: 'cpus' | 'memoryMb' | 'memoryReservationMb' | 'pidsLimit' | 'shmSizeMb',
@@ -1111,7 +1312,7 @@ export function DangerZone({ service, onDeleted }: { service: ServiceDetail; onD
           <div className="text-muted-foreground text-xs">
             {service.pendingDelete
               ? 'Deletion is staged.'
-              : 'Staged like any change. Removes its containers and subdomains; volumes are kept unless you choose otherwise.'}
+              : 'Staged like any change. Removes its containers and HTTP addresses; volumes are kept unless you choose otherwise.'}
           </div>
         </div>
         {service.pendingDelete ? (

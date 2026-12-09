@@ -2,13 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  type ContainerSnapshot,
-  defaultSpec,
-  type PortSpec,
-  type ServiceSpec,
-  type Variables,
-} from '@space-station/shared'
+import { type ContainerSnapshot, defaultSpec, type ServiceSpec, type Variables } from '@space-station/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { type App, DockerHolder, DockerUnavailableError } from '#/app.ts'
 import { resolveEnv } from '#/core/env.ts'
@@ -20,6 +14,7 @@ import { Db } from '#/db/sqlite.ts'
 import { applyStaged, stagedSummary } from '#/engine/apply.ts'
 import { Engine } from '#/engine/engine.ts'
 import { SecretBox } from '#/security/secretbox.ts'
+import { mapping, route } from '../../../../packages/shared/test/fixtures/ports.ts'
 
 // stagedSummary / applyStaged against a throwaway database. Docker is never connected: nothing here touches it.
 
@@ -54,13 +49,9 @@ const spec = (over: Partial<ServiceSpec> = {}): ServiceSpec => ({
   ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
   ...over,
 })
-const port = (containerPort: number, subdomains: string[] = [], host: PortSpec['host'] = null): PortSpec => ({
-  containerPort,
-  protocol: 'tcp',
-  name: '',
-  proxy: subdomains.map((subdomain) => ({ domainId: DOMAIN, subdomain })),
-  host,
-})
+/** HTTP addresses of the subdomains, all to one port. */
+const routes = (containerPort: number, ...subdomains: string[]) =>
+  subdomains.map((s) => route(s, containerPort, DOMAIN))
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'panel-apply-summary-'))
@@ -180,61 +171,67 @@ async function errorsOf(projectId: string, serviceId: string): Promise<string[]>
 describe('hostname uniqueness', () => {
   it('flags a hostname an older service takes from a newer one that serves it', async () => {
     const shop = addProject('shop')
-    const a = addDeployed(shop, 'a', spec({ ports: [port(80)] }))
-    addDeployed(shop, 'b', spec({ ports: [port(80, ['app'])] }))
-    stage(a, (s) => ({ ...s, ports: [port(80, ['app'])] }))
+    const a = addDeployed(shop, 'a', spec())
+    addDeployed(shop, 'b', spec({ routes: routes(80, 'app') }))
+    stage(a, (s) => ({ ...s, routes: routes(80, 'app') }))
     expect(await errorsOf(shop, a)).toEqual(['app.example.com is already used by shop/b'])
   })
 
   it('flags a hostname a newer service takes from an older one', async () => {
     const shop = addProject('shop')
-    addDeployed(shop, 'a', spec({ ports: [port(80, ['app'])] }))
-    const b = addDeployed(shop, 'b', spec({ ports: [port(80)] }))
-    stage(b, (s) => ({ ...s, ports: [port(80, ['app'])] }))
+    addDeployed(shop, 'a', spec({ routes: routes(80, 'app') }))
+    const b = addDeployed(shop, 'b', spec())
+    stage(b, (s) => ({ ...s, routes: routes(80, 'app') }))
     expect(await errorsOf(shop, b)).toEqual(['app.example.com is already used by shop/a'])
   })
 
   it('flags a hostname held by a service with the same slug in another project, in either order', async () => {
     const x = addProject('x')
     const y = addProject('y')
-    const older = addDeployed(x, 'web', spec({ ports: [port(80)] }))
-    addDeployed(y, 'web', spec({ ports: [port(80, ['shop'])] }))
-    stage(older, (s) => ({ ...s, ports: [port(80, ['shop'])] }))
+    const older = addDeployed(x, 'web', spec())
+    addDeployed(y, 'web', spec({ routes: routes(80, 'shop') }))
+    stage(older, (s) => ({ ...s, routes: routes(80, 'shop') }))
     expect(await errorsOf(x, older)).toEqual(['shop.example.com is already used by y/web'])
 
     saveDraft(app, older, null)
     const z = addProject('z')
-    const newer = addStaged(z, 'web', spec({ ports: [port(80, ['shop'])] }))
+    const newer = addStaged(z, 'web', spec({ routes: routes(80, 'shop') }))
     expect(await errorsOf(z, newer)).toEqual(['shop.example.com is already used by y/web'])
   })
 
   it('flags two staged services claiming the same hostname', async () => {
     const shop = addProject('shop')
-    addStaged(shop, 'a', spec({ ports: [port(80, ['app'])] }))
-    addStaged(shop, 'b', spec({ ports: [port(80, ['app'])] }))
+    addStaged(shop, 'a', spec({ routes: routes(80, 'app') }))
+    addStaged(shop, 'b', spec({ routes: routes(80, 'app') }))
     const summary = await summaryOf(shop)
     expect(summary.items.flatMap((i) => i.errors)).toEqual(['app.example.com is already used by shop/a'])
   })
 
-  it('flags the same hostname on two ports of one service (a draft saved before the schema check)', async () => {
+  it('flags the same hostname on two ports of one service, through two domains', async () => {
+    // lan of example.com and the bare lan.example.com: two HTTP addresses to the schema, one hostname to the proxy
+    const LAN = 'dom_0000000002'
+    app.db.run(
+      `INSERT INTO domains (id, name, cert_mode, created_at, updated_at) VALUES (:id, 'lan.example.com', 'internal', 1, 1)`,
+      { id: LAN },
+    )
     const shop = addProject('shop')
-    const app1 = addStaged(shop, 'app', spec({ ports: [port(80, ['app']), port(8080, ['app'])] }))
-    expect(await errorsOf(shop, app1)).toEqual(['app.example.com is proxied to two ports (80 and 8080)'])
+    const app1 = addStaged(shop, 'app', spec({ routes: [...routes(80, 'lan'), route('@', 8080, LAN)] }))
+    expect(await errorsOf(shop, app1)).toEqual(['lan.example.com is proxied to two ports (80 and 8080)'])
   })
 
   it("flags Space station's own hostname on the service that claims it, not by slug", async () => {
     app.settings.set('panelRoute', { domainId: DOMAIN, subdomain: 'panel' })
     const shop = addProject('shop')
     const blog = addProject('blog')
-    addDeployed(blog, 'web', spec({ ports: [port(80)] }))
-    const web = addStaged(shop, 'web', spec({ ports: [port(80, ['panel'])] }))
+    addDeployed(blog, 'web', spec())
+    const web = addStaged(shop, 'web', spec({ routes: routes(80, 'panel') }))
     expect(await errorsOf(shop, web)).toEqual(["panel.example.com is Space station's own hostname"])
   })
 
-  it('lets a service keep its own hostname and move it between its ports', async () => {
+  it('lets a service keep its own hostname and move it to another port', async () => {
     const shop = addProject('shop')
-    const a = addDeployed(shop, 'a', spec({ ports: [port(80, ['app']), port(8080)] }))
-    stage(a, (s) => ({ ...s, ports: [port(80), port(8080, ['app'])] }))
+    const a = addDeployed(shop, 'a', spec({ routes: routes(80, 'app') }))
+    stage(a, (s) => ({ ...s, routes: routes(8080, 'app') }))
     expect(await errorsOf(shop, a)).toEqual([])
   })
 })
@@ -295,20 +292,21 @@ describe('redeploys and predicted strategy', () => {
       shop,
       'app',
       spec({
-        ports: [port(3000, ['app'])],
+        routes: routes(3000, 'app'),
         mounts: [{ type: 'volume', volume: 'app-data', target: '/data', readOnly: false }],
         variables: { APP_URL: v('https://${{SPACE_STATION_PUBLIC_DOMAIN}}') },
       }),
     )
-    stage(app1, (s) => ({ ...s, ports: [port(3000, ['web'])] }))
+    stage(app1, (s) => ({ ...s, routes: routes(3000, 'web') }))
     const [item] = (await summaryOf(shop)).items
     expect(item?.strategy).toBe('recreate')
     expect(item?.changes.map((c) => [c.label, c.impact])).toEqual([
-      ['Port 3000/tcp', 'live'],
+      ['HTTP app.example.com', 'live'],
+      ['HTTP web.example.com', 'live'],
       ['APP_URL', 'restart'],
     ])
-    // the derived entry is not a staged edit
-    expect((await summaryOf(shop)).count).toBe(1)
+    // the derived entry is not a staged edit: the two HTTP addresses are
+    expect((await summaryOf(shop)).count).toBe(2)
   })
 
   it('predicts a new container for a resource-only edit when a referenced shared variable is staged', async () => {
@@ -341,7 +339,7 @@ describe('redeploys and predicted strategy', () => {
 
 describe('review warnings', () => {
   const exposed = (hostIp: string, hostPort = 5432) =>
-    spec({ ports: [port(hostPort, [], { hostPort, hostIp })] })
+    spec({ ports: [mapping(hostPort, hostPort, { hostIp })] })
 
   it('warns that a host port binds to every interface while no LAN IP is set', async () => {
     const shop = addProject('shop')
@@ -372,17 +370,23 @@ describe('review warnings', () => {
       expect(summary.items.find((i) => i.serviceId === id)?.warnings.map((w) => w.level)).toEqual(['danger'])
   })
 
-  it('warns when a staged service mounts a volume another service of the project mounts', async () => {
+  it('warns when a staged service mounts a volume another service mounts, of this project or another', async () => {
     const shop = addProject('shop')
     const data = { type: 'volume' as const, volume: 'data', target: '/data', readOnly: false }
     const redis = addDeployed(shop, 'redis', spec({ mounts: [data] }))
     const vault = addStaged(shop, 'vault', spec({ mounts: [data] }))
-    // a volume of the same name in another project is a different Docker volume
-    addDeployed(addProject('blog'), 'pg', spec({ mounts: [data] }))
+    // volumes are server-wide: a volume of the same name in another project is the same folder
+    const blog = addProject('blog')
+    addDeployed(blog, 'pg', spec({ mounts: [data] }))
+    // one on its way out (staged for deletion) is not named
+    const old = addDeployed(blog, 'old', spec({ mounts: [data] }))
+    app.db.run('UPDATE services SET pending_delete = 1 WHERE id = :id', { id: old })
     const summary = await summaryOf(shop)
     expect(summary.items.find((i) => i.serviceId === vault)?.warnings.map((w) => w.message)).toEqual([
-      'Volume data is also mounted by redis: they read and write the same files',
+      'Volume data is also mounted by redis, blog/pg: they read and write the same files',
     ])
+    // a warning, never an error: sharing can be on purpose
+    expect(summary.items.find((i) => i.serviceId === vault)?.errors).toEqual([])
 
     // sharing that was already applied is not repeated on every later edit
     saveSpec(app, vault, spec({ mounts: [data] }))
@@ -431,6 +435,7 @@ describe('applyStaged', () => {
         throw new Error('cannot remove container: could not kill')
       }
       app.db.run('DELETE FROM services WHERE id = :id', { id: serviceId })
+      return { keptVolumes: [], failedVolumes: [] }
     }
     const applying = applyStaged(app, shop, 'admin')
     await expect.poll(() => seen.length).toBe(1)
@@ -457,6 +462,32 @@ describe('applyStaged', () => {
     // the delete that failed is still staged; nothing else is
     const after = await summaryOf(shop)
     expect(after.items.map((i) => `${i.kind} ${i.slug}`)).toEqual(['delete old-worker'])
+  })
+
+  it('passes on the volumes a delete kept or could not remove, apart from the deletes that failed', async () => {
+    dockerConnected()
+    const shop = addProject('shop')
+    const db = addDeployed(shop, 'db', spec())
+    const cache = addDeployed(shop, 'cache', spec())
+    // both staged for deletion with their volumes
+    app.db.run('UPDATE services SET pending_delete = 2 WHERE id IN (:a, :b)', { a: db, b: cache })
+    const asked: string[] = []
+    app.engine.deleteService = async (serviceId, withVolumes) => {
+      asked.push(`${serviceId === db ? 'db' : 'cache'} ${withVolumes}`)
+      app.db.run('DELETE FROM services WHERE id = :id', { id: serviceId })
+      return serviceId === db
+        ? { keptVolumes: ['pg (used by blog/pg)'], failedVolumes: ['logs (Still in use by the container x)'] }
+        : { keptVolumes: [], failedVolumes: [] }
+    }
+
+    const result = await applyStaged(app, shop, 'admin')
+
+    expect(asked.sort()).toEqual(['cache true', 'db true'])
+    // the services are gone: only their volumes are left, never reported as a failed delete
+    expect(result.deleteErrors).toEqual([])
+    expect(result.keptVolumes).toEqual([{ service: 'db', volume: 'pg (used by blog/pg)' }])
+    expect(result.volumeErrors).toEqual([{ service: 'db', volume: 'logs (Still in use by the container x)' }])
+    expect((await summaryOf(shop)).items).toEqual([])
   })
 
   it('refuses while Docker is unavailable, and leaves every change staged', async () => {

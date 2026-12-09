@@ -1,8 +1,11 @@
+import { existsSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { startPanel } from '#/bootstrap.ts'
-import { PROBE_IMAGE } from '#/core/naming.ts'
+import { PROBE_IMAGE, volumeName } from '#/core/naming.ts'
 import { baseLabels, LABEL } from '#/docker/labels.ts'
 import { ensureImage } from '#/engine/images.ts'
+import { ensureVolume } from '#/engine/infra.ts'
 import { bootPanel, type Harness } from './harness.ts'
 
 let h: Harness
@@ -17,51 +20,55 @@ afterAll(async () => {
   await h?.close()
 })
 
-/** A volume of this panel, pinned by the download helper that a panel which stopped mid-download left behind. */
-async function pinnedVolume(name: string) {
-  const { docker } = h.panel.app.docker.get()
-  const id = h.panel.app.instanceId
-  await docker.createVolume({
-    Name: name,
-    Labels: {
-      ...baseLabels(id, 'volume'),
-      [LABEL.project]: project,
-      [LABEL.volume]: name.slice(project.length + 1),
-    },
-  })
+/**
+ * A volume of this panel (`<project>-<what>`: unique, volumes are server-wide), its folder and its Docker volume, with
+ * the download helper that a panel which stopped mid-download left behind: created, never started, labelled with the
+ * volume's name and binding its folder, as openVolumeBackup makes them. Returns its name, its Docker name and the
+ * helper.
+ */
+async function leftBehind(what: string) {
+  const { app } = h.panel
+  const { docker } = app.docker.get()
+  const volume = `${project}-${what}`
+  const name = volumeName(volume)
+  await ensureVolume(app, volume)
   const helper = await docker.createContainer({
     Image: PROBE_IMAGE,
     Cmd: ['true'],
-    Labels: { ...baseLabels(id, 'probe'), [LABEL.volume]: name },
+    Labels: { ...baseLabels(app.instanceId, 'probe'), [LABEL.volume]: volume },
     NetworkDisabled: true,
     HostConfig: {
       NetworkMode: 'none',
-      Mounts: [{ Type: 'volume', Source: name, Target: '/volume', ReadOnly: true }],
+      Mounts: [
+        {
+          Type: 'bind',
+          Source: join(realpathSync(app.cfg.dataDir), 'volumes', volume),
+          Target: '/volume',
+          ReadOnly: true,
+        },
+      ],
     },
   })
-  // created, never started, and still Docker refuses to remove the volume
-  await expect(docker.getVolume(name).remove()).rejects.toThrow(/in use/)
-  return helper
+  return { volume, name, helper }
 }
 
 describe('download helpers left behind by a restart', () => {
   it('are removed before their volume is deleted', async () => {
     const { docker } = h.panel.app.docker.get()
-    const name = `${project}_pinned`
-    const helper = await pinnedVolume(name)
-    const other = await pinnedVolume(`${project}_other`)
+    const { volume, name, helper } = await leftBehind('pinned')
+    const { helper: other } = await leftBehind('other')
 
-    await h.api.volumes.delete.mutate({ name, confirm: name })
+    await h.api.volumes.delete.mutate({ volume, confirm: volume })
     await expect(helper.inspect()).rejects.toMatchObject({ statusCode: 404 })
     await expect(docker.getVolume(name).inspect()).rejects.toMatchObject({ statusCode: 404 })
+    expect(existsSync(join(h.panel.app.cfg.dataDir, 'volumes', volume))).toBe(false)
     // only that volume's helper
     expect((await other.inspect()).Id).toBe(other.id)
   })
 
   it('are removed when Space station starts', async () => {
     const { docker } = h.panel.app.docker.get()
-    const name = `${project}_restart`
-    const helper = await pinnedVolume(name)
+    const { volume, helper } = await leftBehind('restart')
     // a probe of another kind (a health check helper) is not the sweep's to remove
     const probe = await docker.createContainer({
       Image: PROBE_IMAGE,
@@ -77,7 +84,7 @@ describe('download helpers left behind by a restart', () => {
     } finally {
       await restarted.close()
     }
-    await docker.getVolume(name).remove()
+    await h.api.volumes.delete.mutate({ volume, confirm: volume })
     await probe.remove({ force: true })
   })
 })

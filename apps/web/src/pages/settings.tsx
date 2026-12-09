@@ -32,6 +32,8 @@ import { AddressSummary } from '@/features/space-station-address'
 import { dateTime, plural, timeAgo } from '@/lib/format'
 import { GithubIcon } from '@/lib/icons'
 import { applyTheme } from '@/lib/theme'
+import { toastError } from '@/lib/toast-error'
+import { toastLines } from '@/lib/toast-lines'
 import { errorMessage, trpc, trpcClient } from '@/lib/trpc'
 
 export function SettingsPage() {
@@ -87,7 +89,7 @@ function ServerSection({ lanIp }: { lanIp: string }) {
   const detect = useMutation(
     trpc.settings.detectLanIp.mutationOptions({
       onSuccess: (r) => editIp(r.ip),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const changes = ip.trim() !== lanIp ? { serverLanIp: ip.trim() } : {}
@@ -180,7 +182,7 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
       setConfirm(false)
       if (failed.length)
         toast.error(`${failed.length} of ${ids.length} redeploys did not start`, {
-          description: failed.join('\n'),
+          description: toastLines(failed),
         })
       else toast.success(`Redeploying ${plural(ids.length, 'service')}`)
     },
@@ -291,7 +293,7 @@ function AppearanceSection() {
           qc.setQueryData(key, context.prev)
           applyTheme(context.prev.theme)
         }
-        toast.error(errorMessage(e))
+        toastError(e)
       },
     }),
   )
@@ -353,7 +355,7 @@ function GithubSection() {
         toast.success('GitHub disconnected')
         setConfirmDisconnect(false)
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const connected = status.data?.connected ?? false

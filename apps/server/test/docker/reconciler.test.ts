@@ -9,23 +9,27 @@ import type { Change } from '#/bus.ts'
 import { PROBE_IMAGE, projectNamesNetwork } from '#/core/naming.ts'
 import { type DeploymentRow, deploymentSpec, getDeployment, getService } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
+import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { baseLabels, instanceFilter, LABEL } from '#/docker/labels.ts'
 import { newId } from '#/ids.ts'
 import type { AppRouter } from '#/trpc/router.ts'
-import { bootPanel, findFreePort, type Harness, waitForDeployment } from './harness.ts'
+import { bootPanel, findFreePorts, type Harness, waitForDeployment } from './harness.ts'
 
 const MB = 1024 * 1024
 /** Stops at once on SIGTERM, so restarts and redeploys are quick. */
 const POLITE = ['sh', '-c', 'trap "exit 0" TERM; while true; do sleep 1; done']
 
-/** A busybox service with a memory limit and a volume, deployed by applying the project's staged changes. */
-async function deployService(h: Harness, projectId: string, name: string) {
+/**
+ * A busybox service with a memory limit and a volume, deployed by applying the project's staged changes. Volumes are
+ * server-wide, so each test names its own.
+ */
+async function deployService(h: Harness, projectId: string, name: string, volume: string) {
   const id = (
     await h.api.services.create.mutate({
       projectId,
       name,
       source: { type: 'image', image: PROBE_IMAGE },
-      mounts: [{ type: 'volume', volume: 'data', target: '/data', readOnly: false }],
+      mounts: [{ type: 'volume', volume, target: '/data', readOnly: false }],
       variables: [{ key: 'TOKEN', value: 'drift-secret-value', secret: true }],
     })
   ).id
@@ -117,7 +121,7 @@ describe('drift detection', () => {
         source: { type: 'image', image: PROBE_IMAGE },
         // a bind mount: Docker Desktop reports its host path under /host_mnt
         mounts: [
-          { type: 'volume', volume: 'rich', target: '/data', readOnly: false },
+          { type: 'volume', volume: `${project}-rich`, target: '/data', readOnly: false },
           { type: 'bind', source: bindDir, target: '/conf', readOnly: true },
         ],
         variables: [{ key: 'PATH', value: '/custom/bin:/bin:/usr/bin', secret: false }],
@@ -133,10 +137,11 @@ describe('drift detection', () => {
       memoryReservationMb: 32,
       allowSwap: true,
       pidsLimit: 100,
-      nofile: 4096,
+      ulimits: [{ name: 'nofile' as const, soft: 4096, hard: 4096 }],
       shmSizeMb: 16,
     }
-    const port = await findFreePort()
+    // two host ports for one container port: Docker keeps them in one list, which the drift check compares
+    const { port, loopback } = await findFreePorts('port', 'loopback')
     await h.api.services.update.mutate({
       id,
       change: {
@@ -155,14 +160,8 @@ describe('drift detection', () => {
       change: {
         section: 'ports',
         value: [
-          {
-            containerPort: 8080,
-            protocol: 'tcp',
-            name: '',
-            proxy: [],
-            host: { hostPort: port, hostIp: '127.0.0.1' },
-          },
-          { containerPort: 9090, protocol: 'udp', name: '', proxy: [], host: null },
+          { containerPort: 8080, protocol: 'tcp', hostPort: port, hostIp: '127.0.0.1' },
+          { containerPort: 8080, protocol: 'tcp', hostPort: loopback, hostIp: '127.0.0.1' },
         ],
       },
     })
@@ -207,7 +206,7 @@ describe('drift detection', () => {
   })
 
   it('sees a container changed behind Space station, changes nothing itself, and a redeploy clears it', async () => {
-    const id = await deployService(h, projectId, 'Api')
+    const id = await deployService(h, projectId, 'Api', `${project}-data`)
     // a container as its deployment made it: Docker's own additions (the image's variables, the endpoint details)
     // are no drift
     expect(await h.api.services.checkDrift.mutate({ id })).toEqual({ checked: true, drift: null })
@@ -261,7 +260,7 @@ describe('a Space station restart in the middle of a deploy', () => {
     let second: Panel | null = null
     try {
       const projectId = (await first.api.projects.create.mutate({ name: 'Recover', slug: project })).id
-      const id = await deployService(first, projectId, 'Api')
+      const id = await deployService(first, projectId, 'Api', `${project}-data`)
       const { docker } = app.docker.get()
 
       // as if the panel stopped while deployment #2 ran: its container runs, and ignores SIGTERM (PID 1 without a
@@ -342,7 +341,8 @@ describe('a Space station restart in the middle of a deploy', () => {
         // the closed panel's Docker client still works
         await removeInstance(app.docker.get().docker, instanceId)
         await second?.close()
-        rmSync(cfg.dataDir, { recursive: true, force: true })
+        // with the volumes' folders
+        await removeLocalFolder(app.docker.get().docker, instanceId, cfg.dataDir)
       }
     }
   })

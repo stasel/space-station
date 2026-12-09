@@ -139,8 +139,8 @@ export const deploymentsRouter = router({
     const project = getProject(app, svc.projectId) ?? notFound('Project')
     const services = listServices(app, project.id)
     const spec = deploymentSpec(app, d)
-    // stored redacted; redacted again with today's secrets (staged ones too) for rows written before that. The
-    // settings diff too: it holds the values of the snapshots, which may have been plain then
+    // stored redacted with the secrets of their time; redacted again with today's (staged ones too), for a value made
+    // secret since. The settings diff too: it holds the values of the snapshots, which may have been plain then
     const redact = createRedactor([
       ...deploymentSecrets(app, project, services, spec, deploymentEnv(app, d)),
       ...secretsFor(project, services, { staged: true }),

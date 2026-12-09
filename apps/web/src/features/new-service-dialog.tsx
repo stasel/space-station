@@ -1,6 +1,10 @@
 import {
   type GithubSource,
   groupExposedPorts,
+  imageRefSchema,
+  likeliestHttpPort,
+  MAX_PORTS,
+  MAX_ROUTES,
   type Mount,
   parseDotenv,
   RESERVED_SERVICE_SLUGS,
@@ -9,14 +13,26 @@ import {
   shortSha,
   slugify,
   splitImageRef,
+  uniqueVolumeName,
 } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Box, CircleCheck, Container, GitBranch, Lock, Search, Star } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { Box, CircleCheck, Container, GitBranch, Lock, Search, Star, TriangleAlert, X } from 'lucide-react'
+import { Progress as ProgressPrimitive } from 'radix-ui'
+import {
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { toast } from 'sonner'
 import { AutocompleteInput } from '@/components/autocomplete-input'
 import { Combobox, type ComboItem } from '@/components/combobox'
-import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -31,38 +47,41 @@ import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { ExposedPorts } from '@/features/exposed-ports'
 import { emptyGithubSource, GithubSourceFields, githubSourceValid } from '@/features/github-source'
+import { HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
-import { type DraftPort, PortsEditor, portsValid, withoutIpMode } from '@/features/ports-editor'
+import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
 import { IconPicker } from '@/features/service-settings'
 import { useDebounced } from '@/hooks/use-debounced'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { plural, timeAgo } from '@/lib/format'
 import { GithubIcon, guessIcon } from '@/lib/icons'
-import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
+import {
+  type DraftMapping,
+  type DraftRoute,
+  draftPorts,
+  mappingsValid,
+  newMapping,
+  routesValid,
+  stagedMappings,
+  stagedRoutes,
+} from '@/lib/port-drafts'
+import { type PullLayerState, pullAnnouncement, pullProgress, pullStatusText } from '@/lib/pull-progress'
+import { errorMessage, type RouterOutputs, signedOut, trpc, trpcClient, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
-type Inspected = RouterOutputs['images']['inspect']
+/** A message of the images.pull subscription (RouterOutputs has the stream of them). */
+type PullUpdate = RouterOutputs['images']['pull'] extends AsyncIterable<infer U> ? U : never
+type Pulled = Extract<PullUpdate, { type: 'done' }>
+type Inspected = Pulled['image']
 type Exposed = ReturnType<typeof groupExposedPorts>
-
-/** Single ports of the image that become rows; ranges and the rest are only named, so a big EXPOSE stays usable. */
-const PREFILL_PORTS = 16
-/** Ranges named in the note under Ports before the rest is only counted. */
-const NAMED_RANGES = 6
 
 /** e.g. "8 ports + 2 ranges" */
 function portSummary(e: Exposed): string {
   if (e.ranges.length === 0) return plural(e.ports.length, 'port')
   if (e.ports.length === 0) return plural(e.ranges.length, 'port range')
   return `${plural(e.ports.length, 'port')} + ${plural(e.ranges.length, 'range')}`
-}
-
-/** The exposed ports that were not prefilled as rows, e.g. "49152-65535/udp and 3 more ports"; null if none. */
-function notPrefilled(e: Exposed): string | null {
-  const parts = e.ranges.slice(0, NAMED_RANGES).map((r) => `${r.start}-${r.end}/${r.protocol}`)
-  if (e.ranges.length > NAMED_RANGES) parts.push(plural(e.ranges.length - NAMED_RANGES, 'more range'))
-  if (e.ports.length > PREFILL_PORTS) parts.push(plural(e.ports.length - PREFILL_PORTS, 'more port'))
-  const last = parts.pop()
-  return last === undefined ? null : parts.length > 0 ? `${parts.join(', ')} and ${last}` : last
 }
 
 const SECRET_KEY = /pass|secret|token|key|salt|private|credential/i
@@ -91,10 +110,16 @@ function ImageField({
   value,
   onChange,
   autoFocus,
+  pulling,
+  invalid,
 }: {
   value: string
   onChange: (image: string) => void
   autoFocus: boolean
+  /** A pull of the image runs: the text stays as it is (read-only, so a focused field keeps the focus). */
+  pulling: boolean
+  /** The text is no image reference Docker could pull (imageRefSchema): said at the field, and never sent. */
+  invalid: boolean
 }) {
   const qc = useQueryClient()
   const [listOpen, setListOpen] = useState(false)
@@ -157,7 +182,7 @@ function ImageField({
   return (
     <div className="space-y-2">
       <div className="flex items-start gap-3">
-        <Field className="min-w-0 flex-1">
+        <Field className="min-w-0 flex-1" data-invalid={invalid}>
           <FieldLabel htmlFor="ns-image">Docker image</FieldLabel>
           <AutocompleteInput
             id="ns-image"
@@ -170,17 +195,24 @@ function ImageField({
             }}
             listLabel="Docker Hub images"
             // results that arrive after the tag picker opened stay hidden behind it
-            enabled={!tagsOpen}
+            enabled={!tagsOpen && !pulling}
             onOpenChange={setListOpen}
             loading={search.isFetching}
             startAddon={<Container />}
             inputProps={{
-              'aria-describedby': 'ns-image-hint',
+              'aria-describedby': invalid ? 'ns-image-problem ns-image-hint' : 'ns-image-hint',
+              'aria-invalid': invalid,
               autoFocus,
+              readOnly: pulling,
               className: 'font-mono',
               placeholder: 'postgres:17, ghcr.io/owner/app:1.0',
             }}
           />
+          {invalid && (
+            <FieldError id="ns-image-problem">
+              Not a valid image reference: write it like postgres:17 or ghcr.io/owner/app:1.0, without spaces.
+            </FieldError>
+          )}
         </Field>
         <Field className="w-44 shrink-0">
           <FieldLabel htmlFor="ns-tag">Tag</FieldLabel>
@@ -196,12 +228,16 @@ function ImageField({
             onOpenChange={setTagsOpen}
             loading={tags.isFetching}
             empty={tags.error ? errorMessage(tags.error) : 'No tag matches'}
-            disabled={repository === ''}
+            disabled={repository === '' || pulling}
           />
         </Field>
       </div>
       <FieldDescription id="ns-image-hint">
-        Without a tag, :latest is used. Pinning a version tag makes upgrades a deliberate change.
+        {/* Space station sends no registry credentials (neither do deploys), so every pull is an anonymous one.
+            Only Docker Hub's limit is named: other registries set their own, or none, for public images */}
+        Continue pulls the image. Space station pulls without signing in, so pulls from Docker Hub fall under
+        its limit for anonymous pulls, which is low. Without a tag, :latest is used. Pinning a version tag
+        makes upgrades a deliberate change.
       </FieldDescription>
     </div>
   )
@@ -219,13 +255,199 @@ interface MountRow {
 }
 
 /**
- * Default volume name for a folder the image declares. Volumes are named per project, and many images keep their
- * data in /data, so the name includes the service's slug: two services never share a volume by accident.
+ * Default volume name for a folder the image declares. Many images keep their data in /data, so the name includes the
+ * service's slug. Volumes are server-wide, so the dialog then makes it unique (uniqueVolumeName): the same image added
+ * to two projects must not get one data folder by default.
  */
 function defaultVolume(serviceSlug: string, folder: string): string {
   const base = slugify(folder, 20) || 'data'
   const prefix = slugify(serviceSlug, 31 - base.length)
   return prefix ? `${prefix}-${base}` : base
+}
+
+/** What a footer button does now, in its `data-action`: what was pressed is compared with what it clicks. */
+type FooterAction = 'continue' | 'cancel-pull' | 'stage'
+
+/** The footer button under a press (null: the footer around the buttons, Cancel). */
+function footerAction(target: EventTarget | null): FooterAction | null {
+  const button = target instanceof Element ? target.closest<HTMLElement>('[data-action]') : null
+  return (button?.dataset.action as FooterAction | undefined) ?? null
+}
+
+/**
+ * Click handlers for the footer's buttons, which turn into one another in the same place: Continue into Cancel pull
+ * and back (the same button), Continue into Stage service. A click does only what the button said when it was
+ * pressed:
+ * - a pull that ends while Cancel pull is held down (done, or failed) turns it into Continue, or puts Stage service in
+ *   its place; the release must neither start the pull again nor stage the service, so it does nothing. That holds
+ *   for Space too, which clicks as the key comes up (Enter clicks as it goes down);
+ * - React re-renders between the two clicks of a double-click, so its second click would undo the first (cancel the
+ *   pull it just started) or go past it (stage the service with what was filled in): only the first click acts. The
+ *   same for Enter held down, whose repeats click again.
+ * A click no press came before (one an assistive technology makes) acts on what the button says then.
+ */
+function useFooterClicks() {
+  /** What the pointer went down on, for the click (detail 1, 2…) that its release makes. */
+  const pointer = useRef<FooterAction | null>(null)
+  /**
+   * The Space or Enter press under way, for the click (detail 0) it makes: what it went down on, and whether it is a
+   * key's repeat. Forgotten once the key is up and its click has run.
+   */
+  const key = useRef<{ action: FooterAction | null; repeat: boolean } | null>(null)
+  const onPointerDownCapture = (e: PointerEvent) => {
+    pointer.current = footerAction(e.target)
+  }
+  /** Listens for the key to come up, while a press is noted. */
+  const keyUp = useRef<AbortController | null>(null)
+  const onKeyDownCapture = (e: KeyboardEvent) => {
+    if (e.key !== ' ' && e.key !== 'Enter') return
+    if (!e.repeat) key.current = { action: footerAction(e.target), repeat: false }
+    // Enter clicks again with each repeat of a key held down; Space clicks once, as it comes up
+    else if (e.key === 'Enter') key.current = { action: key.current?.action ?? null, repeat: true }
+    else return
+    if (keyUp.current) return
+    const up = new AbortController()
+    keyUp.current = up
+    // on the window: the key comes up wherever the focus is by then (Stage service took the button's place). Later
+    // than the keyup itself: Space's click comes right after it
+    window.addEventListener(
+      'keyup',
+      (u) => {
+        if (u.key !== ' ' && u.key !== 'Enter') return
+        up.abort()
+        keyUp.current = null
+        const noted = key.current
+        setTimeout(() => {
+          if (key.current === noted) key.current = null
+        })
+      },
+      { capture: true, signal: up.signal },
+    )
+  }
+  const clicked = (action: FooterAction, act: () => void) => (e: MouseEvent) => {
+    if (e.detail === 0) {
+      const was = key.current
+      if (was && (was.repeat || (was.action !== null && was.action !== action))) return
+      act()
+      return
+    }
+    const was = pointer.current
+    pointer.current = null
+    if (e.detail === 1 && (was === null || was === action)) act()
+  }
+  return { onPointerDownCapture, onKeyDownCapture, clicked }
+}
+
+type PullState =
+  | { phase: 'idle'; error: string | null; cancelled: boolean }
+  | { phase: 'pulling'; ref: string; layers: PullLayerState[] }
+
+const idle = (error: string | null = null, cancelled = false): PullState => ({
+  phase: 'idle',
+  error,
+  cancelled,
+})
+
+/**
+ * The pull behind Continue: one `images.pull` subscription per pull, with its progress, and `cancel()`, which
+ * unsubscribes (the server then stops the pull). Only the pull started last may answer: one that was cancelled or
+ * replaced (the dialog closed or reopened, the GitHub tab chosen) changes nothing when its answer still arrives.
+ */
+function useImagePull() {
+  const [state, setState] = useState<PullState>(() => idle())
+  const current = useRef<{ unsubscribe: () => void } | null>(null)
+  /**
+   * `said`: the user cancelled, so a screen reader is told; a reset (dialog, tabs) says nothing. The user's cancel of a
+   * pull that has already ended (its answer and Cancel pull came together) does nothing: the pull's answer stands.
+   */
+  const cancel = useCallback((said = false) => {
+    if (said && !current.current) return
+    current.current?.unsubscribe()
+    current.current = null
+    setState(idle(null, said))
+  }, [])
+  const start = useCallback(
+    (ref: string, onDone: (done: Pulled) => void) => {
+      cancel()
+      setState({ phase: 'pulling', ref, layers: [] })
+      const sub = trpcClient.images.pull.subscribe(
+        { ref },
+        {
+          onData: (u) => {
+            if (current.current !== sub) return
+            if (u.type === 'progress') {
+              setState((s) => (s.phase === 'pulling' ? { ...s, layers: u.layers } : s))
+              return
+            }
+            current.current = null
+            sub.unsubscribe()
+            setState(idle())
+            onDone(u)
+          },
+          onError: (err) => {
+            if (current.current !== sub) return
+            current.current = null
+            if (signedOut(err)) return
+            setState(idle(errorMessage(err)))
+          },
+          // the server always ends with an answer or an error; this is a stream cut short some other way
+          onComplete: () => {
+            if (current.current !== sub) return
+            current.current = null
+            setState(idle(`The pull of ${ref} ended without an answer. Try again.`))
+          },
+        },
+      )
+      current.current = sub
+    },
+    [cancel],
+  )
+  useEffect(() => () => current.current?.unsubscribe(), [])
+  return { state, start, cancel }
+}
+
+/**
+ * The pull's progress: a bar (a share of the bytes once every layer's size is known, indeterminate before) and what
+ * it is doing in words. The words change with every snapshot, so a screen reader hears them only through the polite
+ * status line in the form, which speaks at the steps `pullAnnouncement` makes.
+ *
+ * Docker says a layer's size only when its download starts, a few layers at a time, so a pull of an image with many
+ * layers is indeterminate for most of its time. That state is a segment sweeping across (with reduced motion, a
+ * striped bar that only fades), never a full bar, which would read as done. The bar of a known share is a new
+ * element (its own key), so it starts at its width rather than shrinking from the sweep.
+ */
+function PullProgressBar({ image, layers }: { image: string; layers: PullLayerState[] }) {
+  const labelId = useId()
+  const progress = pullProgress(layers)
+  const { percent } = progress
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-baseline justify-between gap-3 text-muted-foreground text-xs">
+        <span id={labelId} className="min-w-0 truncate">
+          {pullStatusText(image, progress)}
+        </span>
+        {percent !== null && <span className="shrink-0 tabular-nums">{percent}%</span>}
+      </div>
+      <ProgressPrimitive.Root
+        value={percent}
+        aria-labelledby={labelId}
+        className="relative h-1.5 w-full overflow-hidden rounded-full bg-muted"
+      >
+        {percent === null ? (
+          <ProgressPrimitive.Indicator
+            key="unknown"
+            className="h-full w-1/3 animate-progress-sweep rounded-full bg-primary motion-reduce:w-full motion-reduce:animate-pulse motion-reduce:progress-stripes"
+          />
+        ) : (
+          <ProgressPrimitive.Indicator
+            key="known"
+            className="h-full rounded-full bg-primary transition-[width] duration-200"
+            style={{ width: `${percent}%` }}
+          />
+        )}
+      </ProgressPrimitive.Root>
+    </div>
+  )
 }
 
 export function NewServiceDialog({
@@ -248,11 +470,14 @@ export function NewServiceDialog({
   const [gh, setGh] = useState<GithubSource>(emptyGithubSource)
   const [image, setImage] = useState('')
   const [inspected, setInspected] = useState<Inspected | null>(null)
+  /** The registry's message when the pull failed and the copy the server already had was read instead. */
+  const [fallback, setFallback] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
   const [icon, setIcon] = useState('box')
-  const [ports, setPorts] = useState<DraftPort[]>([])
+  const [mappings, setMappings] = useState<DraftMapping[]>([])
+  const [routes, setRoutes] = useState<DraftRoute[]>([])
   const [mountRows, setMountRows] = useState<MountRow[]>([])
   const [envText, setEnvText] = useState('')
   /** "Pin a commit" is on in the GitHub fields but no commit is chosen yet. */
@@ -265,33 +490,39 @@ export function NewServiceDialog({
   const [focusSource, setFocusSource] = useState<'image' | 'github' | null>('image')
 
   const domains = useQuery({ ...trpc.domains.list.queryOptions(), enabled: open })
+  // undefined while they load: an HTTP address added meanwhile has no domain yet, and none is called removed
+  const domainOptions = domains.data?.map((d) => ({ id: d.id, name: d.name, scheme: d.scheme }))
+  // the exposed ports add their HTTP addresses through the list, which asks for a domain first when there is none
+  const addresses = useRef<HttpAddressesHandle>(null)
+  const forwarding = useRef<PortForwardingHandle>(null)
   const settings = useQuery({ ...trpc.settings.get.queryOptions(), enabled: open })
-  const volumes = useQuery({ ...trpc.volumes.list.queryOptions(), enabled: open && step === 'configure' })
+  // loaded on open, so the default volume names are unique by the time the configure step shows them
+  const volumes = useQuery({ ...trpc.volumes.list.queryOptions(), enabled: open })
 
   /** A repository has no image to inspect before its first build: ports are entered by hand. */
   const configureGithub = () => {
     const repoName = gh.repo.split('/')[1] ?? gh.repo
     setInspected(null)
+    setFallback(null)
     setName(repoName)
     setIcon(guessIcon(gh.repo))
-    setPorts([])
+    setMappings([])
+    setRoutes([])
     setMountRows([])
     setStep('configure')
   }
 
-  const configure = (ref: string, info: Inspected | null) => {
-    // "Skip the check" passes null: nothing may remain from an image checked earlier
+  const configure = ({ image: info, fallback: why }: Pulled) => {
+    setImage(info.ref)
     setInspected(info)
-    const base = nameFromImage(ref)
-    setName(base)
-    setIcon(guessIcon(ref))
-    setPorts(
-      groupExposedPorts(info?.exposedPorts ?? [])
-        .ports.slice(0, PREFILL_PORTS)
-        .map((p) => ({ containerPort: p.port, protocol: p.protocol, name: '', proxy: [], host: null })),
-    )
+    setFallback(why)
+    setName(nameFromImage(info.ref))
+    setIcon(guessIcon(info.ref))
+    // the image's ports are listed for reference; the user chooses which to map or give an HTTP address
+    setMappings([])
+    setRoutes([])
     setMountRows(
-      (info?.volumes ?? []).map((target): MountRow => {
+      info.volumes.map((target): MountRow => {
         const folder = slugify(target.split('/').filter(Boolean).pop() ?? 'data') || 'data'
         return { mount: { type: 'volume', volume: folder, target, readOnly: false }, auto: folder }
       }),
@@ -299,35 +530,38 @@ export function NewServiceDialog({
     setStep('configure')
   }
 
-  // results are handled per call: reset() then drops a pull that was abandoned (source switched, dialog reopened)
-  const inspect = useMutation(trpc.images.inspect.mutationOptions())
-  const { reset: resetInspect } = inspect
-  const pull = () => {
-    const ref = image.trim()
-    if (!ref || inspect.isPending) return
-    inspect.mutate(
-      { ref },
-      {
-        onSuccess: (info) => {
-          setImage(info.ref)
-          configure(info.ref, info)
-        },
-      },
-    )
+  // opened by a plain button or the command palette, not a trigger of its own: closing gives the focus back to it
+  const returnFocus = useReturnFocus()
+  const pull = useImagePull()
+  const { cancel: cancelPull } = pull
+  const footer = useFooterClicks()
+  const pulling = pull.state.phase === 'pulling'
+  // the server checks the reference the same way (images.pull, services.create): a typo is said at the field
+  const imageOk = imageRefSchema.safeParse(image).success
+  const startPull = () => {
+    if (!imageOk || pulling) return
+    pull.start(image.trim(), configure)
   }
   const exposed = useMemo(() => (inspected ? groupExposedPorts(inspected.exposedPorts) : null), [inspected])
-  const moreExposed = exposed && notPrefilled(exposed)
 
   const env = parseDotenv(envText)
   const effectiveSlug = slugTouched ? slug : slugify(name)
   const slugReserved = RESERVED_SERVICE_SLUGS.has(effectiveSlug)
   const slugOk = SLUG_RE.test(effectiveSlug) && !existingSlugs.includes(effectiveSlug) && !slugReserved
-  // default volume names follow the slug until the user edits them
-  const mounts = mountRows.map((r) =>
-    r.auto !== null && r.mount.type === 'volume'
-      ? { ...r.mount, volume: defaultVolume(effectiveSlug, r.auto) }
-      : r.mount,
-  )
+  // Default volume names follow the slug until the user edits them, and never name a volume that exists or is staged
+  // anywhere on the server (volumes are the server's), nor another row's: sharing one is chosen in the volume field.
+  const taken = new Set([
+    ...(volumes.data ?? []).map((v) => v.volume),
+    ...mountRows.flatMap((r) => (r.auto === null && r.mount.type === 'volume' ? [r.mount.volume] : [])),
+  ])
+  const mounts = mountRows.map((r) => {
+    if (r.auto === null || r.mount.type !== 'volume') return r.mount
+    const volume = uniqueVolumeName(defaultVolume(effectiveSlug, r.auto), taken)
+    taken.add(volume)
+    return { ...r.mount, volume }
+  })
+  // a default name is checked against the server's volumes before it is staged (unless they cannot be loaded)
+  const defaultsChecked = !volumes.isPending || mountRows.every((r) => r.auto === null)
   const setMounts = (next: Mount[]) =>
     setMountRows(
       next.map((m, i) => {
@@ -340,13 +574,12 @@ export function NewServiceDialog({
         return { mount: m, auto: row && row.auto !== null && sameName ? row.auto : null }
       }),
     )
-  const volumeUsers = new Map((volumes.data ?? []).map((v) => [v.name, v.services]))
   const create = useMutation(trpc.services.create.mutationOptions())
   const { reset: resetCreate } = create
 
   useEffect(() => {
-    // a pull from an earlier session must not land in this one (per-call callbacks end with reset())
-    resetInspect()
+    // closing stops a pull, and a pull from an earlier session must not land in this one (useImagePull)
+    cancelPull()
     // set on close: the content mounts again on the next open with the state left from this one (it is reset below
     // only after that first render), and the image field takes the focus only as it mounts
     setFocusSource('image')
@@ -357,21 +590,31 @@ export function NewServiceDialog({
     setGh(emptyGithubSource())
     setImage('')
     setInspected(null)
+    setFallback(null)
     setName('')
     setSlug('')
     setSlugTouched(false)
     setIcon('box')
-    setPorts([])
+    setMappings([])
+    setRoutes([])
     setMountRows([])
     setEnvText('')
-  }, [open, resetInspect, resetCreate])
+  }, [open, cancelPull, resetCreate])
 
   const ghOk = githubSourceValid(gh) && !ghPinPending
-  const sourceOk = kind === 'github' ? ghOk : image.trim() !== ''
+  const sourceOk = kind === 'github' ? ghOk : imageOk
+  const portsOk =
+    mappingsValid(mappings, false) && routesValid(routes, domainOptions?.map((d) => d.id) ?? null)
   const valid =
-    sourceOk && name.trim() && slugOk && portsValid(ports) && mountsValid(mounts) && env.errors.length === 0
+    sourceOk &&
+    name.trim() &&
+    slugOk &&
+    portsOk &&
+    mountsValid(mounts) &&
+    defaultsChecked &&
+    env.errors.length === 0
   const submit = () => {
-    if (!valid || !portsValid(ports) || create.isPending) return
+    if (!valid || create.isPending) return
     const staged = name.trim()
     create.mutate(
       {
@@ -380,7 +623,8 @@ export function NewServiceDialog({
         slug: effectiveSlug,
         icon,
         source: kind === 'github' ? gh : { type: 'image', image: image.trim() },
-        ports: withoutIpMode(ports),
+        ports: stagedMappings(mappings, false),
+        routes: stagedRoutes(routes),
         mounts,
         variables: env.entries.map((e) => ({ key: e.key, value: e.value, secret: SECRET_KEY.test(e.key) })),
       },
@@ -397,7 +641,7 @@ export function NewServiceDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* one height for both tabs and both steps, so switching never resizes it; the body scrolls inside */}
-      <DialogContent className="flex h-[min(720px,92vh)] flex-col gap-0 p-0 sm:max-w-2xl">
+      <DialogContent className="flex h-[min(720px,92vh)] flex-col gap-0 p-0 sm:max-w-2xl" {...returnFocus}>
         <DialogHeader className="border-b p-5">
           <DialogTitle>New service</DialogTitle>
           {/* the same on both tabs, so the tabs below it stay put */}
@@ -414,7 +658,8 @@ export function NewServiceDialog({
             onValueChange={(v) => {
               setKind(v as 'image' | 'github')
               setFocusSource(null)
-              resetInspect()
+              // the GitHub tab has no use for the image: its pull stops
+              cancelPull()
               resetCreate()
             }}
             className="min-h-0 flex-1 gap-0"
@@ -439,19 +684,34 @@ export function NewServiceDialog({
                 className="space-y-4 p-5"
                 onSubmit={(e) => {
                   e.preventDefault()
-                  pull()
+                  startPull()
                 }}
               >
                 <p className="text-muted-foreground">
-                  Space station pulls the image to read its ports and volumes.
+                  The next step lists the image's ports and fills in its volumes.
                 </p>
-                <ImageField value={image} onChange={setImage} autoFocus={focusSource === 'image'} />
-                {inspect.error && (
+                <ImageField
+                  value={image}
+                  onChange={setImage}
+                  autoFocus={focusSource === 'image'}
+                  pulling={pulling}
+                  invalid={image.trim() !== '' && !imageOk}
+                />
+                {pull.state.phase === 'pulling' && (
+                  <PullProgressBar image={pull.state.ref} layers={pull.state.layers} />
+                )}
+                {/* in the page before it speaks, so screen readers announce what it says (politely) */}
+                <p role="status" className="sr-only">
+                  {pull.state.phase === 'pulling'
+                    ? pullAnnouncement(pull.state.ref, pullProgress(pull.state.layers))
+                    : pull.state.cancelled
+                      ? 'Pull cancelled'
+                      : ''}
+                </p>
+                {pull.state.phase === 'idle' && pull.state.error && (
                   <Alert variant="destructive">
                     <Box />
-                    <AlertDescription className="whitespace-pre-line">
-                      {errorMessage(inspect.error)}
-                    </AlertDescription>
+                    <AlertDescription className="whitespace-pre-line">{pull.state.error}</AlertDescription>
                   </Alert>
                 )}
                 <button type="submit" className="hidden" />
@@ -517,6 +777,20 @@ export function NewServiceDialog({
               </Button>
             </div>
 
+            {fallback !== null && (
+              <Alert variant="warning">
+                <TriangleAlert />
+                <AlertTitle>Using this server's copy of {image}</AlertTitle>
+                <AlertDescription>
+                  <p className="whitespace-pre-line break-words">The pull failed: {fallback}</p>
+                  <p>
+                    What is filled in below comes from the copy Docker already has, which may be older than
+                    the registry's. Deploys pull again, and use this copy while the registry fails.
+                  </p>
+                </AlertDescription>
+              </Alert>
+            )}
+
             <div className="flex flex-wrap items-end gap-3">
               <IconPicker value={icon} seed={effectiveSlug || 'new'} onChange={setIcon} />
               <Field className="w-56">
@@ -560,26 +834,42 @@ export function NewServiceDialog({
             </p>
 
             <section className="space-y-2">
-              <h3 className="font-medium text-sm">Ports</h3>
-              {kind === 'github' && ports.length === 0 && (
-                <p className="text-muted-foreground text-xs">
-                  The image doesn't exist before the first build, so its ports aren't known yet: add the port
-                  your app listens on (its EXPOSE line, or the PORT it reads).
-                </p>
-              )}
-              {moreExposed && (
-                <p className="text-muted-foreground text-xs">
-                  The image also exposes {moreExposed}. Add the ones you need.
-                </p>
-              )}
-              <PortsEditor
-                ports={ports}
-                onChange={setPorts}
-                domains={(domains.data ?? []).map((d) => ({ id: d.id, name: d.name, scheme: d.scheme }))}
-                privateHost={`${effectiveSlug || 'service'}.${projectSlug}.internal`}
+              <h3 className="font-medium text-sm">Exposed ports</h3>
+              <ExposedPorts
+                exposed={exposed ?? { ports: [], ranges: [] }}
+                mappings={mappings}
+                routes={routes}
+                canForward={mappings.length < MAX_PORTS}
+                canRoute={routes.length < MAX_ROUTES}
+                onForward={(p) => forwarding.current?.add(newMapping(p.port, p.protocol))}
+                onAddAddress={(p) => addresses.current?.addFor(p.port)}
+                empty={
+                  kind === 'github'
+                    ? "The image doesn't exist before the first build, so its ports aren't known yet: map the port your app listens on (its EXPOSE line, or the PORT it reads), or give it an HTTP address."
+                    : 'The image exposes no ports. Map the port your app listens on, or give it an HTTP address.'
+                }
+              />
+            </section>
+
+            <section className="space-y-2">
+              <h3 className="font-medium text-sm">Port mappings</h3>
+              <PortForwarding
+                ref={forwarding}
+                mappings={mappings}
+                onChange={setMappings}
                 serverLanIp={settings.data?.serverLanIp ?? ''}
-                // the image's EXPOSE list (more than the rows prefilled) for the proxy port suggestion
-                knownPorts={inspected?.exposedPorts}
+              />
+            </section>
+
+            <section className="space-y-2">
+              <h3 className="font-medium text-sm">HTTP addresses</h3>
+              <HttpAddresses
+                ref={addresses}
+                routes={routes}
+                onChange={setRoutes}
+                domains={domainOptions}
+                // the ports the user mapped or gave an address first, then the image's single ports
+                suggestedPort={likeliestHttpPort(draftPorts(mappings, routes), exposed?.ports ?? [])}
               />
             </section>
 
@@ -587,16 +877,11 @@ export function NewServiceDialog({
               <h3 className="font-medium text-sm">Volumes</h3>
               {inspected && inspected.volumes.length > 0 && (
                 <p className="text-muted-foreground text-xs">
-                  The image declares these data folders; each gets a named volume of this service so data
+                  The image declares these data folders; each gets a volume, a folder on the server, so data
                   survives deploys.
                 </p>
               )}
-              <MountsEditor
-                mounts={mounts}
-                onChange={setMounts}
-                projectSlug={projectSlug}
-                volumeUsers={volumeUsers}
-              />
+              <MountsEditor mounts={mounts} onChange={setMounts} projectSlug={projectSlug} />
             </section>
 
             <section className="space-y-2">
@@ -654,30 +939,47 @@ export function NewServiceDialog({
           </div>
         )}
 
-        <DialogFooter className="m-0 border-t p-4">
+        <DialogFooter
+          className="m-0 border-t p-4"
+          onPointerDownCapture={footer.onPointerDownCapture}
+          onKeyDownCapture={footer.onKeyDownCapture}
+        >
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
           {step === 'source' && kind === 'github' ? (
-            <Button disabled={!ghOk} onClick={configureGithub}>
+            <Button
+              data-action="continue"
+              disabled={!ghOk}
+              onClick={footer.clicked('continue', configureGithub)}
+            >
               Continue
             </Button>
           ) : step === 'source' ? (
-            <>
-              <Button
-                variant="ghost"
-                disabled={!image.trim() || inspect.isPending}
-                onClick={() => configure(image.trim(), null)}
-              >
-                Skip the check
-              </Button>
-              <Button disabled={!image.trim() || inspect.isPending} onClick={pull}>
-                {inspect.isPending && <Spinner />}
-                {inspect.isPending ? 'Pulling…' : 'Continue'}
-              </Button>
-            </>
+            // one button that turns into Cancel pull and back, enabled throughout, so it keeps the focus. Its own
+            // key: Stage service must not take its place (and its focus) when a pull ends as Cancel pull is pressed
+            <Button
+              key="pull"
+              data-action={pulling ? 'cancel-pull' : 'continue'}
+              variant={pulling ? 'outline' : 'default'}
+              disabled={!pulling && !imageOk}
+              onClick={
+                pulling
+                  ? footer.clicked('cancel-pull', () => cancelPull(true))
+                  : footer.clicked('continue', startPull)
+              }
+            >
+              {pulling && <X />}
+              {pulling ? 'Cancel pull' : 'Continue'}
+            </Button>
           ) : (
-            <Button disabled={!valid || create.isPending} onClick={submit}>
+            <Button
+              key="stage"
+              data-action="stage"
+              disabled={!valid || create.isPending}
+              // Continue (either tab) turns into Stage service in its place
+              onClick={footer.clicked('stage', submit)}
+            >
               {create.isPending && <Spinner />}
               Stage service
             </Button>

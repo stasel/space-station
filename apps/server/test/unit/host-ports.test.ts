@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec, type PortSpec, type ServiceSpec } from '@space-station/shared'
+import { defaultSpec, type PortMapping, type ServiceSpec } from '@space-station/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { getProject, getService, saveDraft, saveSpec } from '#/core/records.ts'
@@ -48,18 +48,18 @@ const spec = (over: Partial<ServiceSpec> = {}): ServiceSpec => ({
 const publishing = (...hostPorts: number[]): ServiceSpec =>
   spec({ ports: hostPorts.map((hostPort, i) => port(80 + i, { hostPort, hostIp: '' })) })
 /** A host-network service whose app listens on these ports. */
-const hostNetwork = (...ports: PortSpec[]): ServiceSpec =>
+const hostNetwork = (...ports: PortMapping[]): ServiceSpec =>
   spec({ networking: { mode: 'host', shared: [] }, ports })
+/** A port mapping, by default of the container port to the same port on the LAN IP (as host network mode needs). */
 const port = (
   containerPort: number,
-  host: PortSpec['host'] = null,
+  host: { hostPort: number; hostIp: string } | null = null,
   protocol: 'tcp' | 'udp' = 'tcp',
-): PortSpec => ({
+): PortMapping => ({
   containerPort,
   protocol,
-  name: '',
-  proxy: [],
-  host,
+  hostPort: host?.hostPort ?? containerPort,
+  hostIp: host?.hostIp ?? '',
 })
 
 interface FakeContainer {
@@ -181,7 +181,7 @@ describe('ports held by services of other projects that are not applied yet', ()
     saveDraft(app, y, publishing(8080))
     expect(await errorsOf(a, y)).toEqual(['Host port 8080/tcp is already used by service x'])
     await expectRefused(a, y, /^y: Host port 8080\/tcp is already used by service x$/)
-    expect(must(getService(app, y)).spec?.ports[0]?.host?.hostPort).toBe(7000)
+    expect(must(getService(app, y)).spec?.ports[0]?.hostPort).toBe(7000)
   })
 
   it('also counts the port the staged edit moves to', async () => {

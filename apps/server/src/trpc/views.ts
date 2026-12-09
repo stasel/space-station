@@ -117,12 +117,10 @@ export function serviceCard(
   )
   // with the proxy's port when it is not 80/443, so the links work when Caddy publishes other ports
   const proxyPorts = { httpPort: app.cfg.caddyHttpPort, httpsPort: app.cfg.caddyHttpsPort }
-  const urls = (applied?.ports ?? []).flatMap((p) =>
-    p.proxy.flatMap((r) => {
-      const d = domains.get(r.domainId)
-      return d ? [publicUrl(d.scheme, hostnameFor(r.subdomain, d.name), proxyPorts)] : []
-    }),
-  )
+  const urls = (applied?.routes ?? []).flatMap((r) => {
+    const d = domains.get(r.domainId)
+    return d ? [publicUrl(d.scheme, hostnameFor(r.subdomain, d.name), proxyPorts)] : []
+  })
   return {
     id: svc.id,
     projectId: project.id,
@@ -140,9 +138,18 @@ export function serviceCard(
     /** Start, stop and restart act on the active deployment's container. */
     hasActiveDeployment: active !== null,
     urls,
-    hostPorts: (applied?.ports ?? []).flatMap((p) =>
-      p.host ? [{ port: p.host.hostPort, protocol: p.protocol }] : [],
-    ),
+    /**
+     * The host ports it publishes, once each: two mappings may share one on different addresses (the LAN IP and
+     * 127.0.0.1), and the card shows the port, not the address.
+     */
+    hostPorts: [
+      ...new Map(
+        (applied?.ports ?? []).map((m) => [
+          `${m.hostPort}/${m.protocol}`,
+          { port: m.hostPort, protocol: m.protocol },
+        ]),
+      ).values(),
+    ],
     volumes: (effective?.mounts ?? []).filter((m) => m.type === 'volume').length,
     staged: svc.draft !== null,
     redeployStaged: !!opts.redeployStaged,

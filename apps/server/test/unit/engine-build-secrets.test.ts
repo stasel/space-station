@@ -333,7 +333,7 @@ describe('a failed step', () => {
     expect(leaked(`${d.error}\n${s.log(d.id)}`)).toEqual([])
   })
 
-  it('is redacted when the API returns it, also as stored before reasons were redacted', async () => {
+  it('is redacted again when the API returns it, with the secrets of today', async () => {
     const s = setup()
     const d = await s.deploy(
       spec({ type: 'image', image: 'nginx:alpine' }, { TOKEN: v(RUNTIME_TOKEN, { secret: true }) }),

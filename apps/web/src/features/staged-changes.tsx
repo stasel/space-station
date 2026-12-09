@@ -4,6 +4,7 @@ import { ArrowRight, CircleAlert, Rocket, TriangleAlert, Undo2, Zap } from 'luci
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog, Loading } from '@/components/common'
+import { pageHeading } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -18,7 +19,9 @@ import {
 import { Kbd } from '@/components/ui/kbd'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { plural } from '@/lib/format'
+import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -70,7 +73,7 @@ export function StagedBar({
         setConfirmDiscard(false)
         toast.success('Staged changes discarded')
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   if (count === 0) return null
@@ -136,12 +139,16 @@ export function ReviewDialog({
             : 'Changes applied',
         )
         for (const e of r.deleteErrors) toast.error(`Could not delete ${e}`)
+        // the service is gone in both cases; only the volume is left
+        for (const v of r.volumeErrors)
+          toast.error(`Deleted ${v.service}, but could not remove its volume ${v.volume}`)
+        for (const v of r.keptVolumes) toast.info(`Deleted ${v.service} and kept its volume ${v.volume}`)
         onDeployed()
       },
     }),
   )
   const discardShared = useMutation(
-    trpc.changes.discardShared.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
+    trpc.changes.discardShared.mutationOptions({ onError: (e) => toastError(e) }),
   )
   const data = summary.data
   const problems = data ? data.errors.length + data.items.reduce((n, i) => n + i.errors.length, 0) : 0
@@ -157,8 +164,11 @@ export function ReviewDialog({
   }, [open, resetDeploy])
 
   const content = useRef<HTMLDivElement>(null)
-  /** What had the focus when the review opened (the top bar's pill, the bottom bar, the service sheet). */
-  const opener = useRef<HTMLElement | null>(null)
+  // The review has no trigger of its own: closing it gives the focus back to what opened it (the top bar's pill, the
+  // bottom bar, the service sheet), or to what had it before the command palette when the palette opened it
+  // (handOnOpener). When that is gone by then (the bar after a deploy, a palette entry that navigated here), to the
+  // project's heading, never to <body>, from where the next Tab would start over at the sidebar.
+  const returnFocus = useReturnFocus(pageHeading)
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -168,17 +178,12 @@ export function ReviewDialog({
         // The focus starts on the dialog itself, not on its first button (an item's Discard): Enter does nothing
         // there, and Cmd+Enter deploys. Tab goes on to the items and the footer.
         onOpenAutoFocus={(e) => {
+          returnFocus.onOpenAutoFocus()
           e.preventDefault()
-          opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
           content.current?.focus()
         }}
-        // the dialog has no trigger of its own: the focus goes back to what opened it, while that is still there
-        onCloseAutoFocus={(e) => {
-          if (!opener.current?.isConnected) return
-          e.preventDefault()
-          opener.current.focus()
-          opener.current = null
-        }}
+        onFocusCapture={returnFocus.onFocusCapture}
+        onCloseAutoFocus={returnFocus.onCloseAutoFocus}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && canDeploy) deploy.mutate({ projectId })
         }}
@@ -302,12 +307,8 @@ export function ReviewDialog({
 }
 
 function ReviewItem({ item }: { item: Item }) {
-  const discard = useMutation(
-    trpc.services.discard.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const undelete = useMutation(
-    trpc.services.unstageDelete.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
+  const discard = useMutation(trpc.services.discard.mutationOptions({ onError: (e) => toastError(e) }))
+  const undelete = useMutation(trpc.services.unstageDelete.mutationOptions({ onError: (e) => toastError(e) }))
   // a new service, or one without a running deployment, has no old container to start next to or to stop (null)
   const strategy = item.strategy && item.kind !== 'create' ? STRATEGY[item.strategy] : null
   return (
@@ -369,7 +370,8 @@ function ReviewItem({ item }: { item: Item }) {
       <ChangeList changes={item.changes} impact={item.kind !== 'create' && item.kind !== 'delete'} />
       {item.withVolumes && (
         <p className="mt-2 text-destructive text-xs">
-          Its volumes are deleted too. Their data cannot be recovered.
+          Its volumes and their folders are deleted too, except any that another service still mounts. Their
+          data cannot be recovered.
         </p>
       )}
       {item.warnings.length > 0 && (

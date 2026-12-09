@@ -1,7 +1,9 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { execCollect } from '#/docker/exec.ts'
 import { ensureNetwork } from '#/engine/infra.ts'
-import { bootPanel, findFreePort, type Harness, waitForDeployment } from './harness.ts'
+import { bootPanel, findFreePorts, type Harness, waitForDeployment } from './harness.ts'
 
 let h: Harness
 let projectId = ''
@@ -33,26 +35,23 @@ afterAll(async () => {
 
 describe('image service lifecycle', () => {
   let hostPort = 0
+  let secondPort = 0
   let serviceId = ''
 
   beforeAll(async () => {
-    hostPort = await findFreePort()
+    ;({ hostPort, secondPort } = await findFreePorts('hostPort', 'secondPort'))
   })
 
-  it('creates, stages and deploys nginx with an HTTP health check and a host port', async () => {
+  it('creates, stages and deploys nginx with an HTTP health check and two host ports', async () => {
     serviceId = (
       await h.api.services.create.mutate({
         projectId,
         name: 'Web',
         source: { type: 'image', image: 'nginx:alpine' },
+        // two port mappings of one container port
         ports: [
-          {
-            containerPort: 80,
-            protocol: 'tcp',
-            name: 'http',
-            proxy: [],
-            host: { hostPort, hostIp: '127.0.0.1' },
-          },
+          { containerPort: 80, protocol: 'tcp', hostPort, hostIp: '127.0.0.1' },
+          { containerPort: 80, protocol: 'tcp', hostPort: secondPort, hostIp: '127.0.0.1' },
         ],
         variables: [
           { key: 'FOO', value: 'bar', secret: false },
@@ -85,10 +84,16 @@ describe('image service lifecycle', () => {
 
     const [d] = await deployStaged()
     expect(d?.status, d?.error ?? '').toBe('active')
-    const res = await fetch(`http://127.0.0.1:${hostPort}/`)
-    expect(res.status).toBe(200)
+    for (const port of [hostPort, secondPort])
+      expect((await fetch(`http://127.0.0.1:${port}/`)).status).toBe(200)
 
     const info = await (await containerOf(serviceId)).inspect()
+    expect(info.HostConfig.PortBindings).toEqual({
+      '80/tcp': [
+        { HostIp: '127.0.0.1', HostPort: String(hostPort) },
+        { HostIp: '127.0.0.1', HostPort: String(secondPort) },
+      ],
+    })
     expect(info.Config.Env).toContain('FOO=bar')
     expect(info.Config.Env).toContain(`SPACE_STATION_PRIVATE_DOMAIN=web.${project}.internal`)
     expect(info.HostConfig.LogConfig?.Type).toBe('local')
@@ -177,15 +182,7 @@ describe('image service lifecycle', () => {
         projectId,
         name: 'Clash',
         source: { type: 'image', image: 'nginx:alpine' },
-        ports: [
-          {
-            containerPort: 80,
-            protocol: 'tcp',
-            name: '',
-            proxy: [],
-            host: { hostPort, hostIp: '127.0.0.1' },
-          },
-        ],
+        ports: [{ containerPort: 80, protocol: 'tcp', hostPort, hostIp: '127.0.0.1' }],
       })
     ).id
     await expect(h.api.changes.deploy.mutate({ projectId })).rejects.toThrow(/already used by service web/)
@@ -200,7 +197,6 @@ describe('networking and data', () => {
         projectId,
         name: 'Api',
         source: { type: 'image', image: 'nginx:alpine' },
-        ports: [{ containerPort: 80, protocol: 'tcp', name: 'http', proxy: [], host: null }],
       })
     ).id
     const client = (
@@ -260,7 +256,8 @@ describe('networking and data', () => {
         projectId,
         name: 'Store',
         source: { type: 'image', image: 'busybox:1.37' },
-        mounts: [{ type: 'volume', volume: 'store-data', target: '/data', readOnly: false }],
+        // volumes are server-wide: a name of this test's own
+        mounts: [{ type: 'volume', volume: `${project}-store`, target: '/data', readOnly: false }],
       })
     ).id
     const svc = await h.api.services.get.query({ id })
@@ -292,6 +289,9 @@ describe('networking and data', () => {
     const { docker } = h.panel.app.docker.get()
     const r = await execCollect(docker, c, ['sh', '-c', 'wc -l < /data/boots'])
     expect(Number(r.stdout.trim())).toBe(2)
+    // the files are in the volume's folder in the data dir
+    const boots = readFileSync(join(h.panel.app.cfg.dataDir, 'volumes', `${project}-store`, 'boots'), 'utf8')
+    expect(boots.trim().split('\n')).toHaveLength(2)
   })
 
   it('deletes a staged service and removes its containers', async () => {

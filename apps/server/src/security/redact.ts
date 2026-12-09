@@ -22,3 +22,16 @@ export function createRedactor(secrets: Iterable<string>): (text: string) => str
     return out
   }
 }
+
+/**
+ * Hides what a URL in a message can carry for access: the password before the host, and the query string, where
+ * registries put the signatures of their download links (e.g. `X-Amz-Signature`). Docker's pull errors quote the URLs
+ * they failed on. The scheme, host and path stay, so the message still says what failed.
+ */
+export function redactUrls(text: string): string {
+  return text.replace(
+    /\b(https?:\/\/)(?:([^\s"'/?#@:]*):[^\s"'/?#@]*@)?([^\s"'?#]*)(\?[^\s"'#]*)?/gi,
+    (_m, scheme: string, user: string | undefined, rest: string, query: string | undefined) =>
+      `${scheme}${user === undefined ? '' : `${user}:${REDACTED}@`}${rest}${query ? `?${REDACTED}` : ''}`,
+  )
+}

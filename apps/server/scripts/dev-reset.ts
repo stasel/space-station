@@ -1,6 +1,7 @@
 /**
  * Development only: removes every Docker object of this checkout's dev instance (service containers, Caddy, volumes,
- * built images, networks: everything labelled with its instance id), so the next `npm run dev` starts clean.
+ * built images, networks: everything labelled with its instance id) and the volumes' folders in its data folder
+ * (`volumes/<name>`), so the next `npm run dev` starts clean.
  *
  *   npm run dev:reset                    lists what would be removed
  *   npm run dev:reset -- --yes           removes it
@@ -8,9 +9,12 @@
  *
  * Objects without this instance's label (anything you created yourself, other panels, the shared Caddy DNS image)
  * are never touched, nor are containers you started from an image the panel built (they carry its labels, with role
- * image). When something cannot be removed, the data folder is kept, so a run after you freed it still finds it.
+ * image), nor folders outside its own data folder. A volume's folder stays when its Docker volume could not be
+ * removed, and so do files in it that containers wrote as root when SPACE_STATION_HOST_DATA_DIR says Docker sees the
+ * data folder under another path (the helper that removes them as root would mount another folder). When something
+ * cannot be removed, the data folder is kept, so a run after you freed it still finds it.
  */
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +31,8 @@ if (existsSync(envFile)) process.loadEnvFile(envFile)
 const { loadConfig } = await import('#/config.ts')
 const { connectDocker, dockerErrorMessage } = await import('#/docker/client.ts')
 const { instanceFilter, isOurs, LABEL } = await import('#/docker/labels.ts')
+const { removeLocalFolder, rootHelperProblem } = await import('#/docker/folder-helper.ts')
+const { DELETING_PREFIX, VOLUMES_FOLDER } = await import('#/core/volume-storage.ts')
 
 const cfg = loadConfig()
 if (cfg.production || resolve(cfg.dataDir) === '/data') {
@@ -85,6 +91,15 @@ const volumes = ((await docker.listVolumes({ filters })).Volumes ?? []).filter((
 )
 const images = (await docker.listImages({ filters })).filter((i) => isOurs(i.Labels, instanceId))
 const networks = (await docker.listNetworks({ filters })).filter((n) => isOurs(n.Labels, instanceId))
+// the volumes' folders of this instance: in its own data folder, and nowhere else (Space station never makes one
+// elsewhere), with the folders of deleted volumes whose removal did not finish. Other names starting with a dot are
+// not volumes (the storage check's file).
+const volumesDir = join(cfg.dataDir, VOLUMES_FOLDER)
+const folders = existsSync(volumesDir)
+  ? readdirSync(volumesDir)
+      .filter((name) => !name.startsWith('.') || name.startsWith(DELETING_PREFIX))
+      .sort()
+  : []
 
 console.log(`Dev instance ${instanceId} on ${conn.endpoint}:`)
 const show = (title: string, names: string[]) => {
@@ -113,6 +128,7 @@ show(
   'networks',
   networks.map((n) => n.Name),
 )
+show(`volume folders in ${volumesDir}`, folders)
 if (wipeData) console.log(`  data folder: ${cfg.dataDir} (database, master key, deployment logs)`)
 
 if (!yes) {
@@ -131,7 +147,31 @@ const attempt = async (what: string, fn: () => Promise<unknown>) => {
 }
 for (const c of containers)
   await attempt(`container ${containerName(c)}`, () => docker.getContainer(c.Id).remove({ force: true }))
-for (const v of volumes) await attempt(`volume ${v.Name}`, () => docker.getVolume(v.Name).remove())
+// files containers wrote as root go through a root helper that mounts the folder by this path: only when Docker sees
+// the data folder here too (SPACE_STATION_HOST_DATA_DIR names another path for it when it does not)
+const noRootHelper = rootHelperProblem(cfg.dataDir, cfg.hostDataDir)
+/** Volumes (by the name mounts use) whose Docker volume is still there: their folders stay with them. */
+const keptVolumes = new Set<string>()
+for (const v of volumes)
+  await attempt(`volume ${v.Name}`, () =>
+    docker
+      .getVolume(v.Name)
+      .remove()
+      .catch((err: unknown) => {
+        keptVolumes.add(v.Labels?.[LABEL.volume] ?? '')
+        throw err
+      }),
+  )
+for (const name of folders) {
+  if (keptVolumes.has(name)) {
+    failed.push(`volume folder ${name}`)
+    console.error(`  kept the folder of volume ${name}: its Docker volume is still there`)
+    continue
+  }
+  await attempt(`volume folder ${name}`, () =>
+    removeLocalFolder(docker, instanceId, join(volumesDir, name), undefined, { noRootHelper }),
+  )
+}
 for (const i of images) await attempt(`image ${i.Id}`, () => docker.getImage(i.Id).remove({ force: true }))
 for (const n of networks) await attempt(`network ${n.Name}`, () => docker.getNetwork(n.Id).remove())
 

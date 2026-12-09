@@ -1,41 +1,29 @@
 import { describe, expect, it } from 'vitest'
-import {
-  defaultSpec,
-  type PortSpec,
-  type ServiceSpec,
-  serviceSpecSchema,
-  specWarnings,
-} from '../src/index.ts'
+import { defaultSpec, type ServiceSpec, serviceSpecSchema, specWarnings } from '../src/index.ts'
+import { mapping, route } from './fixtures/ports.ts'
 
 const base = defaultSpec({ type: 'image', image: 'nginx:alpine' })
-const proxied = (containerPort: number, ...subdomains: string[]): PortSpec => ({
-  containerPort,
-  protocol: 'tcp',
-  name: '',
-  proxy: subdomains.map((subdomain) => ({ domainId: 'dom_1234567890', subdomain })),
-  host: null,
-})
 const issues = (spec: ServiceSpec) =>
   serviceSpecSchema.safeParse(spec).error?.issues.map((i) => [i.path.join('.'), i.message]) ?? []
 
-describe('proxied hostnames of one service', () => {
-  it('rejects a hostname proxied to two ports: Caddy would only route the first', () => {
-    expect(issues({ ...base, ports: [proxied(80, 'app'), proxied(8080, 'app')] })).toEqual([
-      ['ports.1.proxy.0', 'This hostname already goes to port 80'],
+describe('HTTP addresses of one service', () => {
+  it('rejects a hostname that goes to two ports: Caddy would only route the first', () => {
+    expect(issues({ ...base, routes: [route('app', 80), route('app', 8080)] })).toEqual([
+      ['routes.1.subdomain', 'This hostname already goes to port 80'],
     ])
   })
-  it('still rejects a hostname listed twice on one port, and allows different hostnames', () => {
-    expect(issues({ ...base, ports: [proxied(80, 'app', 'app')] })).toEqual([
-      ['ports.0.proxy.1', 'Duplicate hostname'],
+  it('still rejects a hostname listed twice for one port, and allows different hostnames', () => {
+    expect(issues({ ...base, routes: [route('app', 80), route('app', 80)] })).toEqual([
+      ['routes.1.subdomain', 'This hostname is listed twice'],
     ])
-    expect(issues({ ...base, ports: [proxied(80, 'app'), proxied(8080, 'admin')] })).toEqual([])
+    expect(issues({ ...base, routes: [route('app', 80), route('admin', 8080)] })).toEqual([])
   })
 })
 
 describe('host ports without an IP', () => {
   const exposed = (hostIp: string): ServiceSpec => ({
     ...base,
-    ports: [{ ...proxied(5432), host: { hostPort: 5432, hostIp } }],
+    ports: [mapping(5432, 5432, { hostIp })],
   })
   it('are flagged as published on every interface while no server LAN IP is set', () => {
     expect(specWarnings(exposed(''), { serverLanIp: '' })).toEqual([
@@ -43,7 +31,7 @@ describe('host ports without an IP', () => {
         level: 'danger',
         path: 'ports',
         message:
-          'Port 5432 is published on every interface because no server LAN IP is set (Settings); Docker bypasses ufw/firewalld rules',
+          'Host port 5432 is published on every interface because no server LAN IP is set (Settings); Docker bypasses ufw/firewalld rules',
       },
     ])
   })

@@ -6,7 +6,11 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 
 - **Services** from a Docker image or a GitHub repository (a branch, or a pinned commit; private repositories through
   a token). Typing `owner/` suggests that owner's repositories. Builds run with `docker buildx`, and their logs
-  stream live.
+  stream live. Choosing an image pulls it, with its progress and a Cancel button, to list its ports and fill in its
+  volumes.
+  Space station pulls without signing in to the registry, so pulls from Docker Hub fall under its limit for anonymous
+  pulls, which is low. When the registry can't be reached, the copy the server already has is used, with a warning,
+  and deploys do the same.
 - **Staged changes**: every edit is a draft until you deploy it, shown as a diff with secrets masked. Each change is
   tagged as live (no restart), start-first or recreate.
 - **Deploys** come with a health gate and automatic rollback. Proxied services switch over with zero downtime. You can
@@ -16,7 +20,7 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   or from other services' active containers reaches the old container, and a version that isn't ready or fails its
   health check gets none of them. Only a container that is itself still starting, of another service deploying at
   the same time, can reach it. Both answer the private names for another 3 seconds, then the old one stops; a new
-  connection made to it at that moment can be refused or time out ([details](docs/server-setup.md#private-dns-names)).
+  connection made to it then can be refused, reset or time out ([details](docs/server-setup.md#private-dns-names)).
   A deploy that needs a new container starts it first only when the old container is running and the service uses
   bridge networking (not host), publishes no host ports, has no volumes or bind mounts, and neither it nor the
   container it replaces has devices or is privileged; otherwise it recreates: the old container stops before the new
@@ -30,24 +34,40 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   Recovering, and its deploys and actions wait until it is done.
 - **Variables**: per service and shared per project, with references (`${{shared.KEY}}`, `${{db.PASSWORD}}`). They
   are encrypted at rest, and secrets never come back to the browser or show up in logs.
-- **Ports**: each container port is private, tunnelled through the proxy on subdomains of your domains (HTTPS), and/or
-  exposed on the host (TCP/UDP, e.g. Postgres for LAN clients).
+- **Ports**: other containers on a service's networks reach all its ports. Port mappings forward a host port to a
+  container port (TCP/UDP, e.g. Postgres for LAN clients); HTTP addresses are hostnames on your domains (HTTPS) that
+  the proxy forwards to a TCP port. The ports the image exposes, and those a scan of the running container finds, are
+  listed next to them for reference.
 - **Domains**: Space station runs its own Caddy, with one wildcard certificate per domain through DNS-01 (DigitalOcean
   or Cloudflare). This works on a LAN-only server, and service names stay out of certificate logs. Space station
   itself can have a name there too, such as `station.example.com`, over HTTPS only
   ([details](docs/server-setup.md#reaching-space-station-by-name)).
-- **Networking and storage**: a private network and DNS names per project (`db.myproject.internal`) that lead active
-  containers only to each service's active container while it runs, shared networks, named volumes and bind mounts.
+- **Networking and storage**: a private network and DNS names per project (`db.myproject.internal`) that lead only
+  to each service's active container while it runs, shared networks, volumes and bind mounts. A project or shared
+  network can have its own address block, checked against your LAN IP and every Docker network, and a shared one can
+  be internal; each lists its members with their addresses. A block changed once the network exists is applied by
+  recreating the network, which puts its containers back in place with new addresses, nothing restarted
+  ([details](docs/server-setup.md#network-addresses)).
+- **Volumes as folders**: each volume is a folder of the server, `volumes/<name>` in Space station's data folder, that
+  services of any project can mount, so you can read, copy and back it up like any folder. A service picks one of
+  the server's volumes (with who uses it and its size) or names a new one, and a host folder field suggests the
+  server's own folders as you type, also when Space station runs in a container. The Volumes page shows each one's
+  folder, size, state and the services that use it
+  ([details](docs/server-setup.md#the-data-folder-and-volumes)).
 - **Limits**: CPU, memory, swap, processes and `/dev/shm`, plus any of Docker's ulimits with a soft and a hard limit
   (`nofile`, `nproc`, `memlock`, `core`, `stack`…; -1 is unlimited), e.g. more open files for a database: Docker 29
   starts containers with 1024 ([details](docs/server-setup.md#limits-and-ulimits)).
-- **Volume backups**: download any of Space station's volumes as a `.tar.gz` from the Volumes page. Each download is
+- **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
 - **Accent colour**: pick one of eight gentle colours in Settings → Appearance; every browser and the sign-in page
   follow it.
+- **Project settings**: each project's own page (the gear on the project page) renames it, edits its shared
+  variables, exports it, and deletes it with its services at once, typed to confirm. Its volumes are kept unless you
+  tick "Also delete its volumes", and even then one a service of another project mounts stays; the dialog lists which.
 - **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
-  service, review the staged changes or sign out.
-- **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station.
+  service, open the project's settings, review the staged changes or sign out.
+- **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
+  (Project settings → Export).
 
 Space station talks to the Docker Engine API directly. It doesn't use docker compose, and it only touches Docker objects
 it labelled itself. Docker's build cache, which every build on the host shares, is left to Docker's own garbage
@@ -60,6 +80,7 @@ See [docs/server-setup.md](docs/server-setup.md). In short, on a Linux server wi
 ```bash
 git clone <this repository> /opt/space-station && cd /opt/space-station
 cp deploy/.env.example deploy/.env     # set SPACE_STATION_BIND_IP
+install -d -m 700 /srv/space-station   # the data folder, SPACE_STATION_HOST_DATA_DIR
 docker compose -f deploy/docker-compose.yml up -d --build
 docker logs space-station                      # the one-time setup token
 ```
@@ -74,8 +95,10 @@ npm run dev
 ```
 
 The API runs on `127.0.0.1:3000` and the web app on <http://localhost:5173>. The first start prints a one-time setup
-token for the admin account. The dev instance keeps its data in `apps/server/data`. To run the proxy on Docker Desktop
-without taking ports 80/443, set `SPACE_STATION_CADDY_HTTP_PORT` and `SPACE_STATION_CADDY_HTTPS_PORT` in `apps/server/.env`.
+token for the admin account. The dev instance keeps its data in `apps/server/data`, its volumes' folders included, so
+Docker must see that folder: on Docker Desktop, keep the checkout in a shared folder (your home folder is shared by
+default; Settings → Resources → File sharing). To run the proxy on Docker Desktop without taking ports 80/443, set
+`SPACE_STATION_CADDY_HTTP_PORT` and `SPACE_STATION_CADDY_HTTPS_PORT` in `apps/server/.env`.
 
 | Command               | What it does                                                                                                                                              |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -85,7 +108,7 @@ without taking ports 80/443, set `SPACE_STATION_CADDY_HTTP_PORT` and `SPACE_STAT
 | `npm run test:docker` | Integration tests against the local Docker daemon. Each run uses its own instance id and removes what it created. The GitHub tests need network access.   |
 | `npm run test:e2e`    | Builds the web app, then Playwright tests in the installed Google Chrome against a throwaway instance on port 3917. Needs Docker; cleans up after itself. |
 | `npm run smoke`       | Boots a throwaway instance and checks `/api/health`.                                                                                                      |
-| `npm run dev:reset`   | Lists the dev instance's Docker objects. Add `-- --yes` to remove them, and `--data` to also delete `apps/server/data`.                                   |
+| `npm run dev:reset`   | Lists the dev instance's Docker objects and volumes' folders. Add `-- --yes` to remove them, and `--data` to also delete `apps/server/data`.              |
 | `npm run build`       | Builds the web app into `apps/web/dist`. The production server serves it.                                                                                 |
 
 ### Layout

@@ -3,6 +3,7 @@ import { defaultSpec, type ServiceSpec } from '@space-station/shared'
 import { describe, expect, it } from 'vitest'
 import { checkSameOrigin, isAllowedHost } from '#/auth/guards.ts'
 import { hashPassword, verifyPassword } from '#/auth/password.ts'
+import { volumeName } from '#/core/naming.ts'
 import { containerCreateOptions, containerFingerprint, removesLiveLimit } from '#/engine/spec-to-container.ts'
 import { createRedactor } from '#/security/redact.ts'
 import { SecretBox } from '#/security/secretbox.ts'
@@ -24,15 +25,10 @@ describe('spec → container', () => {
   const spec: ServiceSpec = {
     ...defaultSpec({ type: 'image', image: 'postgres:17' }),
     ports: [
-      { containerPort: 5432, protocol: 'tcp', name: 'pg', proxy: [], host: { hostPort: 15432, hostIp: '' } },
-      {
-        containerPort: 8080,
-        protocol: 'tcp',
-        name: 'http',
-        proxy: [{ domainId: 'dom_1234567890', subdomain: 'admin' }],
-        host: null,
-      },
+      { containerPort: 5432, protocol: 'tcp', hostPort: 15432, hostIp: '' },
+      { containerPort: 5432, protocol: 'tcp', hostPort: 25432, hostIp: '127.0.0.1' },
     ],
+    routes: [{ domainId: 'dom_1234567890', subdomain: 'admin', containerPort: 8080 }],
     mounts: [{ type: 'volume', volume: 'data', target: '/var/lib/postgresql/data', readOnly: false }],
     networking: { mode: 'bridge', shared: ['monitoring'] },
     resources: {
@@ -41,13 +37,17 @@ describe('spec → container', () => {
       ulimits: [{ name: 'nofile', soft: 65536, hard: 65536 }],
     },
   }
-  it('publishes only host-exposed ports, on the LAN IP by default', () => {
+  it('publishes the port mappings, on the LAN IP by default, several on one container port', () => {
     const o = containerCreateOptions(input(spec))
     expect(o.name).toBe('shop-db-7')
     expect(o.HostConfig?.PortBindings).toEqual({
-      '5432/tcp': [{ HostIp: '192.168.1.10', HostPort: '15432' }],
+      '5432/tcp': [
+        { HostIp: '192.168.1.10', HostPort: '15432' },
+        { HostIp: '127.0.0.1', HostPort: '25432' },
+      ],
     })
-    expect(Object.keys(o.ExposedPorts ?? {})).toEqual(['5432/tcp', '8080/tcp'])
+    // an HTTP address needs no binding: the proxy reaches the port over the edge network
+    expect(Object.keys(o.ExposedPorts ?? {})).toEqual(['5432/tcp'])
     expect(o.Env).toEqual(['A=x=y', 'B=multi\nline'])
   })
   it('joins the project, shared and edge networks with private DNS aliases', () => {
@@ -60,7 +60,8 @@ describe('spec → container', () => {
     })
     // the hostname is a DNS name on every network: the bare slug would answer for other projects' `db`
     expect(o.Hostname).toBe('db.shop.internal')
-    expect(o.HostConfig?.Mounts?.[0]).toMatchObject({ Type: 'volume', Source: 'shop_data' })
+    // volumes are the server's, not the project's: the Docker volume carries the install's prefix
+    expect(o.HostConfig?.Mounts?.[0]).toMatchObject({ Type: 'volume', Source: volumeName('data') })
     expect(o.HostConfig?.MemorySwap).toBe(512 * 1024 * 1024)
     expect(o.HostConfig?.Ulimits).toEqual([{ Name: 'nofile', Soft: 65536, Hard: 65536 }])
     expect(o.Labels?.['space-station.deployment']).toBe('dep_1234567890')
@@ -72,19 +73,10 @@ describe('spec → container', () => {
     const long = { ...input(spec), projectSlug: 'p'.repeat(30), serviceSlug: 's'.repeat(32) }
     expect(containerCreateOptions(long).Hostname).toBeUndefined()
   })
-  it('ignores the order of ports and mounts in the fingerprint', () => {
+  it('ignores the order of port mappings and mounts in the fingerprint', () => {
     const many: ServiceSpec = {
       ...spec,
-      ports: [
-        ...spec.ports,
-        {
-          containerPort: 5433,
-          protocol: 'tcp',
-          name: 'pg2',
-          proxy: [],
-          host: { hostPort: 15433, hostIp: '' },
-        },
-      ],
+      ports: [...spec.ports, { containerPort: 5433, protocol: 'tcp', hostPort: 15433, hostIp: '' }],
       mounts: [...spec.mounts, { type: 'volume', volume: 'logs', target: '/logs', readOnly: false }],
     }
     const reordered: ServiceSpec = {

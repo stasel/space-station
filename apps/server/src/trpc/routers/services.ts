@@ -1,10 +1,12 @@
 import {
   defaultSpec,
   envKeySchema,
+  httpRouteSchema,
   idSchema,
   MAX_PORTS,
+  MAX_ROUTES,
   mountSchema,
-  portSpecSchema,
+  portMappingSchema,
   RESERVED_SERVICE_SLUGS,
   type ServiceSpec,
   sameSpec,
@@ -38,9 +40,8 @@ function validateSpec(app: App, spec: ServiceSpec): ServiceSpec {
   const r = serviceSpecSchema.safeParse(spec)
   if (!r.success) fail(r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n'))
   const domainIds = new Set(app.db.all<{ id: string }>('SELECT id FROM domains').map((d) => d.id))
-  for (const p of r.data.ports)
-    for (const route of p.proxy)
-      if (!domainIds.has(route.domainId)) fail('Unknown domain. Add it on the Domains page first.')
+  for (const route of r.data.routes)
+    if (!domainIds.has(route.domainId)) fail('Unknown domain. Add it on the Domains page first.')
   return r.data
 }
 
@@ -97,7 +98,8 @@ export const servicesRouter = router({
         slug: slugSchema.optional(),
         icon: z.string().max(64).default(''),
         source: sourceSchema,
-        ports: z.array(portSpecSchema).max(MAX_PORTS).default([]),
+        ports: z.array(portMappingSchema).max(MAX_PORTS).default([]),
+        routes: z.array(httpRouteSchema).max(MAX_ROUTES).default([]),
         mounts: z.array(mountSchema).max(64).default([]),
         variables: z.array(initialVariable).max(500).default([]),
       }),
@@ -123,6 +125,7 @@ export const servicesRouter = router({
       const spec = validateSpec(app, {
         ...defaultSpec(input.source),
         ports: input.ports,
+        routes: input.routes,
         mounts: input.mounts,
         variables: Object.fromEntries(
           input.variables.map((v) => [v.key, { value: v.value, secret: v.secret, buildArg: false }]),

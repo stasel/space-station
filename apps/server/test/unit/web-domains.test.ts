@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec, type PortSpec, type ServiceSpec } from '@space-station/shared'
+import { defaultSpec, type HttpRoute, type ServiceSpec } from '@space-station/shared'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
 import { storeSpec } from '#/core/specs.ts'
@@ -338,16 +338,14 @@ describe('DNS key coverage', () => {
 })
 
 describe('live routes', () => {
-  const port = (domainId: string, subdomain: string): PortSpec => ({
+  const port = (domainId: string, subdomain: string): HttpRoute => ({
+    domainId,
+    subdomain,
     containerPort: 80,
-    protocol: 'tcp',
-    name: '',
-    proxy: [{ domainId, subdomain }],
-    host: null,
   })
-  const spec = (ports: PortSpec[]): ServiceSpec => ({
+  const spec = (routes: HttpRoute[]): ServiceSpec => ({
     ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
-    ports,
+    routes,
   })
 
   /** A service whose applied spec moved its route, while its active deployment (with a container) has the old one. */
@@ -472,23 +470,5 @@ describe("Space station's address", () => {
     await api.domains.setPanelRoute({ route: { domainId: other, subdomain: 'station' } })
     await api.domains.update({ id: carrier, certMode: 'http', credentialId: null })
     expect(certMode(carrier)).toBe('http')
-  })
-
-  it('leaves an address saved on plain HTTP before the rule where it is, and lets its domain switch to HTTPS', async () => {
-    const legacy = addDomain('legacy-lan.com', 'http')
-    // as an older Space station saved it
-    app.settings.set('panelRoute', { domainId: legacy, subdomain: 'station' })
-    expect((await api.domains.list()).find((d) => d.id === legacy)).toMatchObject({
-      scheme: 'http',
-      panel: 'station.legacy-lan.com',
-    })
-    // saving its certificate settings unchanged is no switch
-    await api.domains.update({ id: legacy, certMode: 'http', credentialId: null })
-    expect(certMode(legacy)).toBe('http')
-    await api.domains.update({ id: legacy, certMode: 'internal', credentialId: null })
-    expect(certMode(legacy)).toBe('internal')
-    // removing it is always allowed
-    await expect(api.domains.setPanelRoute({ route: null })).resolves.toEqual({ hostname: null })
-    expect(app.settings.get('panelRoute')).toBeNull()
   })
 })

@@ -20,6 +20,9 @@ import { timeAgo } from '@/lib/format'
 import { ServiceIcon } from '@/lib/icons'
 import { trpc } from '@/lib/trpc'
 
+/** The page's heading: where the focus goes after a project is deleted (pages/project-settings.tsx). */
+export const PROJECTS_TITLE_ID = 'projects-title'
+
 export function ProjectsPage() {
   const projects = useQuery(trpc.projects.list.queryOptions())
   const [creating, setCreating] = useState(false)
@@ -36,6 +39,7 @@ export function ProjectsPage() {
       />
       <PageBody wide>
         <PageTitle
+          id={PROJECTS_TITLE_ID}
           title="Projects"
           description="A project groups services that talk to each other over a private network."
         />

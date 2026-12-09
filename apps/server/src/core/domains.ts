@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { Resolver } from 'node:dns/promises'
 import { isIPv6 } from 'node:net'
-import { hostnameFor, isUnspecifiedIp, type ServiceSpec, sameIp } from '@space-station/shared'
+import { hostnameFor, type ServiceSpec, sameIp } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import {
   type DeploymentRow,
@@ -87,9 +87,7 @@ export function routeUses(app: App): RouteUse[] {
   const out: RouteUse[] = []
   const key = (port: number, domainId: string, sub: string) => `${port}|${domainId}|${sub}`
   const keys = (spec: ServiceSpec | null) =>
-    new Set(
-      (spec?.ports ?? []).flatMap((p) => p.proxy.map((r) => key(p.containerPort, r.domainId, r.subdomain))),
-    )
+    new Set((spec?.routes ?? []).map((r) => key(r.containerPort, r.domainId, r.subdomain)))
   for (const s of listAllServices(app)) {
     const project = getProject(app, s.projectId)
     if (!project) continue
@@ -100,28 +98,27 @@ export function routeUses(app: App): RouteUse[] {
     const staged = keys(next)
     const seen = new Set<string>()
     for (const spec of [liveSpec, s.spec, next]) {
-      for (const p of spec?.ports ?? [])
-        for (const r of p.proxy) {
-          const k = key(p.containerPort, r.domainId, r.subdomain)
-          if (seen.has(k)) continue
-          seen.add(k)
-          const domain = names.get(r.domainId)
-          if (!domain) continue
-          out.push({
-            hostname: hostnameFor(r.subdomain, domain),
-            domainId: r.domainId,
-            subdomain: r.subdomain,
-            projectSlug: project.slug,
-            serviceSlug: s.slug,
-            serviceId: s.id,
-            serviceName: s.name,
-            containerPort: p.containerPort,
-            live: live.has(k),
-            applied: applied.has(k),
-            staged: !applied.has(k) && !live.has(k),
-            removing: (applied.has(k) || live.has(k)) && !staged.has(k),
-          })
-        }
+      for (const r of spec?.routes ?? []) {
+        const k = key(r.containerPort, r.domainId, r.subdomain)
+        if (seen.has(k)) continue
+        seen.add(k)
+        const domain = names.get(r.domainId)
+        if (!domain) continue
+        out.push({
+          hostname: hostnameFor(r.subdomain, domain),
+          domainId: r.domainId,
+          subdomain: r.subdomain,
+          projectSlug: project.slug,
+          serviceSlug: s.slug,
+          serviceId: s.id,
+          serviceName: s.name,
+          containerPort: r.containerPort,
+          live: live.has(k),
+          applied: applied.has(k),
+          staged: !applied.has(k) && !live.has(k),
+          removing: (applied.has(k) || live.has(k)) && !staged.has(k),
+        })
+      }
     }
   }
   return out.sort((a, b) => a.hostname.localeCompare(b.hostname))
@@ -154,9 +151,7 @@ export interface DnsCheck {
  * one. While no LAN IP is set, it asks for both and reports what it finds.
  */
 export async function checkDomainDns(app: App, name: string): Promise<DnsCheck> {
-  const setting = app.settings.get('serverLanIp')
-  // 0.0.0.0 or :: (saved before settings.update refused them) names no address of the server
-  const lan = isUnspecifiedIp(setting) ? '' : setting
+  const lan = app.settings.get('serverLanIp')
   const families: (4 | 6)[] = !lan ? [4, 6] : isIPv6(lan) ? [6] : [4]
   const record = families.length === 2 ? 'record' : families[0] === 6 ? 'AAAA record' : 'A record'
   const probe = `space-station-check-${randomBytes(4).toString('hex')}.${name}`

@@ -1,5 +1,17 @@
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -12,7 +24,7 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { Bus, type Change } from '#/bus.ts'
-import { builtImageRepo } from '#/core/naming.ts'
+import { builtImageRepo, volumeName } from '#/core/naming.ts'
 import { type DeploymentRow, getService, type Service } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
 import { listAudit } from '#/db/audit.ts'
@@ -27,6 +39,31 @@ import { Semaphore } from '#/engine/locks.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
 import { BUILD_KEY_LABEL, buildFromGitHub, buildKey } from '#/github/build.ts'
 import { SecretBox } from '#/security/secretbox.ts'
+
+// The storage check's helper container, answered here the way Docker on this machine would: it reads the check file
+// from the folder it was given. `helperSees` stands in for a Docker that sees another folder there.
+const helper = vi.hoisted(() => ({ calls: [] as string[], sees: null as string | null }))
+vi.mock('#/docker/folder-helper.ts', async (importOriginal) => {
+  const real = await importOriginal<typeof import('#/docker/folder-helper.ts')>()
+  return {
+    ...real,
+    runFolderHelper: async (
+      _docker: unknown,
+      _instanceId: string,
+      o: { hostPath: string; script: string },
+    ) => {
+      helper.calls.push(`${o.hostPath}: ${o.script}`)
+      const file = join(o.hostPath, '.storage-check')
+      const stdout = helper.sees ?? (existsSync(file) ? readFileSync(file, 'utf8') : '')
+      return { code: 0, stdout, stderr: '' }
+    },
+  }
+})
+// where the data dir is for Docker: the data dir itself, as outside a container, wherever the tests run
+vi.mock('#/docker/self.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('#/docker/self.ts')>()),
+  inContainer: () => false,
+}))
 
 // ── a fake Docker daemon: just enough of dockerode, with Docker's answers for the cases that matter ──────────────
 
@@ -55,9 +92,17 @@ const matches = (labels: Labels | null | undefined, filters: string[] = []) =>
     return v === undefined ? !!labels && k in labels : labels?.[k] === v
   })
 
+/** A Docker volume's driver and options, as inspect reports them. */
+interface FakeVolumeOptions {
+  Driver: string
+  Options: Record<string, string> | null
+}
+
 class FakeDocker {
   calls: string[] = []
   volumes = new Map<string, Labels | null>()
+  /** By volume name; a volume missing here is a plain `local` volume without options. */
+  volumeOptions = new Map<string, FakeVolumeOptions>()
   containers: FakeContainer[] = []
   images: FakeImage[] = []
   networks = new Map<string, Labels>()
@@ -78,19 +123,32 @@ class FakeDocker {
     return {
       inspect: async () => {
         if (!this.volumes.has(name)) throw dockerError(404, 'no such volume')
-        return { Name: name, Labels: this.volumes.get(name) }
+        return {
+          Name: name,
+          Labels: this.volumes.get(name),
+          ...(this.volumeOptions.get(name) ?? { Driver: 'local', Options: null }),
+        }
       },
       remove: async () => {
         this.calls.push(`volume.remove ${name}`)
         this.volumes.delete(name)
+        this.volumeOptions.delete(name)
       },
     }
   }
 
   // like Docker: creating an existing volume hands back that volume
-  async createVolume(o: { Name: string; Labels: Labels }) {
+  async createVolume(o: {
+    Name: string
+    Labels: Labels
+    Driver?: string
+    DriverOpts?: Record<string, string>
+  }) {
     this.calls.push(`volume.create ${o.Name}`)
-    if (!this.volumes.has(o.Name)) this.volumes.set(o.Name, o.Labels)
+    if (!this.volumes.has(o.Name)) {
+      this.volumes.set(o.Name, o.Labels)
+      this.volumeOptions.set(o.Name, { Driver: o.Driver ?? 'local', Options: o.DriverOpts ?? null })
+    }
     return this.getVolume(o.Name)
   }
 
@@ -231,6 +289,8 @@ const quiet = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal(
 const cleanup: (() => void)[] = []
 afterEach(() => {
   for (const fn of cleanup.splice(0).reverse()) fn()
+  helper.calls = []
+  helper.sees = null
 })
 
 function setup() {
@@ -303,14 +363,15 @@ function addService(
   id: string,
   slug: string,
   spec: ServiceSpec,
-  o: { draft?: ServiceSpec; active?: string; nextSeq?: number } = {},
+  o: { draft?: ServiceSpec; active?: string; nextSeq?: number; project?: string } = {},
 ) {
   const t = Date.now()
   app.db.run(
     `INSERT INTO services (id, project_id, slug, name, spec, draft, active_deployment_id, next_seq, created_at, updated_at)
-     VALUES (:id, 'prj_shop', :slug, :slug, :spec, :draft, :active, :next, :t, :t)`,
+     VALUES (:id, :project, :slug, :slug, :spec, :draft, :active, :next, :t, :t)`,
     {
       id,
+      project: o.project ?? 'prj_shop',
       slug,
       spec: storeSpec(app.box, spec),
       draft: o.draft ? storeSpec(app.box, o.draft) : null,
@@ -350,59 +411,246 @@ const deployment = (app: App, id: string) =>
 
 // ── volumes ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-describe('a service volume Space station did not create', () => {
+describe('a service volume', () => {
   const spec = imageSpec('postgres:17', { mounts: [volumeMount('data')] })
+  const vol = volumeName('data')
+  /** The volume's folder: as Space station sees it, and as Docker does (the data dir, links resolved). */
+  const folders = (app: App) => ({
+    dir: join(app.cfg.dataDir, 'volumes', 'data'),
+    device: join(realpathSync(app.cfg.dataDir), 'volumes', 'data'),
+  })
+  /** A volume this install made for `data`, bound to its folder. */
+  const ownVolume = (app: App, docker: FakeDocker, device = folders(app).device) => {
+    docker.volumes.set(vol, { ...ours(app), [LABEL.role]: 'volume', [LABEL.volume]: 'data' })
+    docker.volumeOptions.set(vol, { Driver: 'local', Options: { type: 'none', o: 'bind', device } })
+  }
 
-  it('is refused on deploy instead of being mounted (a docker compose volume, another install)', async () => {
+  it('is created as a folder in the data dir and a Docker volume bound to it, once Docker sees that folder', async () => {
     const { app, docker } = setup()
-    docker.volumes.set('shop_data', {
-      'com.docker.compose.project': 'shop',
-      'com.docker.compose.volume': 'data',
+    const lines: string[] = []
+    const { dir, device } = folders(app)
+    await ensureServiceInfra(app, 'shop', 'db', spec, (l) => lines.push(l))
+    // labelled for the volume, not for a project: any project's services may mount it
+    expect(docker.volumes.get(vol)).toEqual({ ...ours(app), [LABEL.role]: 'volume', [LABEL.volume]: 'data' })
+    expect(docker.volumeOptions.get(vol)).toEqual({
+      Driver: 'local',
+      Options: { type: 'none', o: 'bind', device },
     })
+    // the folder is left empty, so Docker copies the image's files in when the container first mounts it
+    expect(readdirSync(dir)).toEqual([])
+    expect(lines).toEqual([`Created volume data (folder ${device})`])
+    // the storage check read its file back through the path Docker uses, and left nothing behind
+    expect(helper.calls).toEqual([
+      `${join(realpathSync(app.cfg.dataDir), 'volumes')}: cat /folder/.storage-check`,
+    ])
+    expect(readdirSync(join(app.cfg.dataDir, 'volumes'))).toEqual(['data'])
+
+    // the next deploy uses it as it is
+    await ensureServiceInfra(app, 'shop', 'db', spec, (l) => lines.push(l))
+    expect(docker.calls.filter((c) => c.startsWith('volume.'))).toEqual([`volume.create ${vol}`])
+    expect(lines).toHaveLength(1)
+  })
+
+  it('adopts a folder that is already there, with its files', async () => {
+    const { app, docker } = setup()
+    const { dir } = folders(app)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'PG_VERSION'), '17')
+    await ensureServiceInfra(app, 'shop', 'db', spec, () => {})
+    expect(docker.volumes.has(vol)).toBe(true)
+    expect(readFileSync(join(dir, 'PG_VERSION'), 'utf8')).toBe('17')
+  })
+
+  it('is not created while Docker sees another folder at the data dir path', async () => {
+    const { app, docker } = setup()
+    helper.sees = 'a check file written by someone else'
     await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
-      /volume named shop_data already exists and was not created by this Space station/,
+      /Volumes cannot be created: Docker finds another check file in .*Docker Desktop, add it .* File sharing/,
     )
-    docker.volumes.set('shop_data', { ...baseLabels('another-install', 'volume'), [LABEL.project]: 'shop' })
+    expect(docker.calls.filter((c) => c.startsWith('volume.'))).toEqual([])
+    expect(existsSync(folders(app).dir)).toBe(false)
+    // checked again next time: fixing the sharing is enough
+    helper.sees = null
+    await ensureServiceInfra(app, 'shop', 'db', spec, () => {})
+    expect(docker.volumes.has(vol)).toBe(true)
+  })
+
+  it('is refused on deploy instead of being mounted when Space station did not create it', async () => {
+    const { app, docker } = setup()
+    docker.volumes.set(vol, { 'com.docker.compose.project': 'shop', 'com.docker.compose.volume': 'data' })
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      new RegExp(`volume named ${vol} already exists and was not created by this Space station`),
+    )
+    docker.volumes.set(vol, { ...baseLabels('another-install', 'volume'), [LABEL.volume]: 'data' })
     await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
       /not created by this Space station/,
     )
     expect(docker.calls.filter((c) => c.startsWith('volume.'))).toEqual([])
   })
 
-  it('is refused when containers outside the project use Space station volume', async () => {
+  it('is refused when its Docker volume keeps the files in another folder, or in Docker', async () => {
+    const { app, docker } = setup()
+    mkdirSync(folders(app).dir, { recursive: true })
+    ownVolume(app, docker, '/srv/elsewhere/volumes/data')
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      `The Docker volume ${vol} keeps its files in /srv/elsewhere/volumes/data, not in the volume's folder ${folders(app).device}`,
+    )
+    docker.volumeOptions.delete(vol)
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      `The Docker volume ${vol} keeps its files in Docker, not in the volume's folder`,
+    )
+    expect(docker.calls.filter((c) => c.startsWith('volume.'))).toEqual([])
+  })
+
+  it('is refused when its folder is gone, rather than mounted empty', async () => {
+    const { app, docker } = setup()
+    ownVolume(app, docker)
+    // named as Docker and the server have it, where the files go back
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
+      `The folder of volume data (${folders(app).device}) is missing. Put its files back, or create it empty to start the volume over.`,
+    )
+    expect(existsSync(folders(app).dir)).toBe(false)
+  })
+
+  it('is refused when its folder is a symbolic link out of the volumes folder', async () => {
+    const { app, docker } = setup()
+    const elsewhere = join(app.cfg.dataDir, 'elsewhere')
+    mkdirSync(elsewhere)
+    mkdirSync(join(app.cfg.dataDir, 'volumes'))
+    symlinkSync(elsewhere, folders(app).dir)
+    await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(/is a symbolic link/)
+    expect(docker.calls.filter((c) => c.startsWith('volume.'))).toEqual([])
+  })
+
+  it('may be shared by services of any project, but never with containers Space station did not create', async () => {
     const { app, docker, mine } = setup()
-    docker.volumes.set(
-      'shop_data',
-      mine({ [LABEL.role]: 'volume', [LABEL.project]: 'shop', [LABEL.volume]: 'data' }),
-    )
+    mkdirSync(folders(app).dir, { recursive: true })
+    ownVolume(app, docker)
     const user = (Id: string, Labels: Labels, State = 'running') =>
-      ({ Id, Names: [`/${Id}`], State, Labels, Image: 'x', volumes: ['shop_data'] }) as FakeContainer
-    // the project's own services may share it, and a backup probe reads it
-    docker.containers.push(
-      user('shop-worker-3', mine({ [LABEL.role]: 'service', [LABEL.project]: 'shop' })),
-      user('backup-probe', mine({ [LABEL.role]: 'probe' })),
-    )
+      ({ Id, Names: [`/${Id}`], State, Labels, Image: 'x', volumes: [vol] }) as FakeContainer
+    // a service of another project (Space station's own helpers bind-mount the folder, never the Docker volume)
+    docker.containers.push(user('blog-pg-3', mine({ [LABEL.role]: 'service', [LABEL.project]: 'blog' })))
     await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).resolves.toBeUndefined()
     docker.containers.push(user('compose-db-1', { 'com.docker.compose.project': 'shop' }, 'exited'))
     await expect(ensureServiceInfra(app, 'shop', 'db', spec, () => {})).rejects.toThrow(
-      /shop_data is used by containers Space station does not run for this project \(compose-db-1\)/,
+      `The Docker volume ${vol} is used by containers Space station did not create (compose-db-1)`,
     )
   })
 
-  it('is created with Space station labels when missing, and a foreign one appearing meanwhile is refused', async () => {
-    const { app, docker } = setup()
-    const lines: string[] = []
-    await ensureServiceInfra(app, 'shop', 'db', spec, (l) => lines.push(l))
-    expect(docker.volumes.get('shop_data')).toMatchObject({
-      ...ours(app),
-      [LABEL.role]: 'volume',
-      [LABEL.project]: 'shop',
-      [LABEL.volume]: 'data',
+  it("is made again for a deploy's container create when a delete removed it after the deploy's infrastructure step", async () => {
+    const { app, docker, engine, mine } = setup()
+    /** A gate: `wait` resolves once `open` is called. */
+    const gate = () => {
+      let open!: () => void
+      const wait = new Promise<void>((r) => {
+        open = r
+      })
+      return { wait, open }
+    }
+    // the deployment running now does not mount the volume, so the delete is not refused for it; the next one does
+    const before = imageSpec('redis:7')
+    addService(app, 'svc_q', 'q', imageSpec('redis:7', { mounts: [volumeMount('data')] }), {
+      active: 'dep_1',
+      nextSeq: 2,
     })
-    expect(lines).toEqual(['Created volume shop_data'])
+    addDeployment(
+      app,
+      {
+        id: 'dep_1',
+        service_id: 'svc_q',
+        seq: 1,
+        status: 'active',
+        image_ref: 'redis:7',
+        image_id: 'sha256:redis',
+        container_id: 'c1',
+      },
+      before,
+    )
+    docker.images.push({ Id: 'sha256:redis', RepoTags: ['redis:7'], RepoDigests: [], Labels: {} })
+    const labels = mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_q' })
+    docker.containers.push({
+      Id: 'c1',
+      Names: ['/shop-q-1'],
+      State: 'running',
+      Labels: labels,
+      Image: 'sha256:redis',
+      volumes: [],
+    })
+    docker.next = {
+      Id: 'c2',
+      Names: ['/shop-q-2'],
+      State: 'created',
+      Labels: labels,
+      Image: 'sha256:redis',
+      volumes: [vol],
+    }
+    const createContainer = docker.createContainer.bind(docker)
+    docker.createContainer = async () => {
+      docker.calls.push('container.create')
+      return createContainer()
+    }
+    // the deploy is held after its infrastructure step (the volume made), while it stops the running container
+    const stopping = gate()
+    const stopHeld = gate()
+    const getContainer = docker.getContainer.bind(docker)
+    docker.getContainer = (id: string) => {
+      const c = getContainer(id)
+      if (id !== 'c1') return c
+      return {
+        ...c,
+        stop: async (o?: { t?: number }) => {
+          stopping.open()
+          await stopHeld.wait
+          return c.stop(o)
+        },
+      }
+    }
+    // and the delete at the Docker volume's removal, under the volume's lock
+    const removing = gate()
+    const removeHeld = gate()
+    const getVolume = docker.getVolume.bind(docker)
+    docker.getVolume = (name: string) => {
+      const v = getVolume(name)
+      return {
+        ...v,
+        remove: async () => {
+          removing.open()
+          await removeHeld.wait
+          return v.remove()
+        },
+      }
+    }
 
+    const id = engine.enqueue('svc_q', { trigger: 'apply', actor: 'admin' })
+    await stopping.wait
+    expect(docker.calls.filter((c) => c.startsWith('volume.'))).toEqual([`volume.create ${vol}`])
+    const deleting = engine.removeVolume('data')
+    await removing.wait
+    stopHeld.open()
+    // the create waits for the delete: it never lands between the Docker volume's removal and the folder's
+    await new Promise((r) => setTimeout(r, 20))
+    expect(docker.calls).not.toContain('container.create')
+    removeHeld.open()
+    await deleting
+    await engine.whenDone(id)
+    // made again, bound to a new empty folder, before the container that mounts it: never a plain volume of that
+    // name, without a folder, which Space station would refuse as not its own
+    expect(docker.calls.filter((c) => c.startsWith('volume.') || c === 'container.create')).toEqual([
+      `volume.create ${vol}`,
+      `volume.remove ${vol}`,
+      `volume.create ${vol}`,
+      'container.create',
+    ])
+    expect(docker.volumeOptions.get(vol)?.Options).toMatchObject({ device: folders(app).device })
+    expect(readdirSync(folders(app).dir)).toEqual([])
+    expect(readDeploymentLog(app, id).map((l) => l.m)).toContain(
+      `Created volume data (folder ${folders(app).device})`,
+    )
+  })
+
+  it('is refused when a foreign one appears between the check and the create', async () => {
+    const { app, docker } = setup()
     // Docker hands back a same-named volume someone else created between the check and the create
-    docker.volumes.clear()
     docker.createVolume = async (o) => {
       docker.volumes.set(o.Name, { 'com.docker.compose.project': 'shop' })
       return docker.getVolume(o.Name)
@@ -416,45 +664,153 @@ describe('a service volume Space station did not create', () => {
 // ── delete service ──────────────────────────────────────────────────────────────────────────────────────────────
 
 describe('deleting a service', () => {
-  it('keeps volumes Space station did not create, and staged-only ones', async () => {
-    const { app, docker, engine, mine } = setup()
+  const volume = (app: App, v: string) => {
+    const dir = join(app.cfg.dataDir, 'volumes', v)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'file'), v)
+    return {
+      [LABEL.managed]: 'true',
+      [LABEL.instance]: app.instanceId,
+      [LABEL.role]: 'volume',
+      [LABEL.volume]: v,
+    }
+  }
+
+  it('removes the volumes it was deployed with and their folders; keeps foreign and staged-only ones', async () => {
+    const { app, docker, engine } = setup()
     const spec = imageSpec('postgres:17', { mounts: [volumeMount('data'), volumeMount('cache')] })
     const draft = { ...spec, mounts: [...spec.mounts, volumeMount('staged')] }
     addService(app, 'svc_db', 'db', spec, { draft })
-    const volume = (v: string) => mine({ [LABEL.role]: 'volume', [LABEL.project]: 'shop', [LABEL.volume]: v })
-    docker.volumes.set('shop_data', {
+    docker.volumes.set(volumeName('data'), {
       'com.docker.compose.project': 'shop',
       'com.docker.compose.volume': 'data',
     })
-    docker.volumes.set('shop_cache', volume('cache'))
-    docker.volumes.set('shop_staged', volume('staged'))
+    docker.volumes.set(volumeName('cache'), volume(app, 'cache'))
+    docker.volumes.set(volumeName('staged'), volume(app, 'staged'))
 
-    await engine.deleteService('svc_db', true, 'admin')
+    const result = await engine.deleteService('svc_db', true, 'admin')
 
-    expect([...docker.volumes.keys()].sort()).toEqual(['shop_data', 'shop_staged'])
-    expect(docker.calls.filter((c) => c.startsWith('volume.remove'))).toEqual(['volume.remove shop_cache'])
-    expect(listAudit(app.db, 1)[0]?.detail).toBe(
-      'with volumes; kept shop_data (not created by Space station)',
-    )
+    expect([...docker.volumes.keys()].sort()).toEqual([volumeName('data'), volumeName('staged')])
+    expect(docker.calls.filter((c) => c.startsWith('volume.remove'))).toEqual([
+      `volume.remove ${volumeName('cache')}`,
+    ])
+    expect(readdirSync(join(app.cfg.dataDir, 'volumes'))).toEqual(['staged'])
+    expect(result).toEqual({ keptVolumes: ['data (not created by Space station)'], failedVolumes: [] })
+    expect(listAudit(app.db, 1)[0]?.detail).toBe('with volumes; kept data (not created by Space station)')
   })
 
-  it('keeps its volumes while another service of the project cannot be read (it may use them)', async () => {
-    const { app, docker, engine, mine } = setup()
+  it('keeps a volume a service of another project uses; the last one to go removes it', async () => {
+    const { app, docker, engine } = setup()
+    app.db.run(
+      `INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES ('prj_blog', 'blog', 'Blog', 1, 1)`,
+    )
+    const spec = imageSpec('postgres:17', { mounts: [volumeMount('data')] })
+    addService(app, 'svc_db', 'db', spec)
+    addService(app, 'svc_pg', 'pg', spec, { project: 'prj_blog' })
+    docker.volumes.set(volumeName('data'), volume(app, 'data'))
+
+    expect(await engine.deleteService('svc_db', true, 'admin')).toEqual({
+      keptVolumes: ['data (used by blog/pg)'],
+      failedVolumes: [],
+    })
+    expect(docker.volumes.has(volumeName('data'))).toBe(true)
+    expect(readFileSync(join(app.cfg.dataDir, 'volumes', 'data', 'file'), 'utf8')).toBe('data')
+
+    expect(await engine.deleteService('svc_pg', true, 'admin')).toEqual({
+      keptVolumes: [],
+      failedVolumes: [],
+    })
+    expect(docker.volumes.has(volumeName('data'))).toBe(false)
+    expect(existsSync(join(app.cfg.dataDir, 'volumes', 'data'))).toBe(false)
+  })
+
+  it('reports a volume it could not remove once the service is gone, instead of failing', async () => {
+    const { app, docker, engine } = setup()
+    addService(app, 'svc_db', 'db', imageSpec('postgres:17', { mounts: [volumeMount('data')] }))
+    docker.volumes.set(volumeName('data'), volume(app, 'data'))
+    // a container Space station did not create mounts it, so Docker would refuse
+    docker.containers.push({
+      Id: 'hand-made',
+      Names: ['/hand-made'],
+      State: 'exited',
+      Labels: {},
+      Image: 'x',
+      volumes: [volumeName('data')],
+    })
+
+    const result = await engine.deleteService('svc_db', true, 'admin')
+
+    expect(app.db.get(`SELECT id FROM services WHERE id = 'svc_db'`)).toBeUndefined()
+    expect(result.failedVolumes).toEqual([
+      'data (Still in use by the container hand-made, which Space station did not create for a service)',
+    ])
+    expect(docker.volumes.has(volumeName('data'))).toBe(true)
+    expect(existsSync(join(app.cfg.dataDir, 'volumes', 'data', 'file'))).toBe(true)
+    expect(listAudit(app.db, 1)[0]?.detail).toMatch(/^with volumes; could not remove data \(Still in use/)
+  })
+
+  it('removes a symbolic link in place of a volume folder, never what it points to', async () => {
+    const { app, docker, engine } = setup()
+    addService(app, 'svc_db', 'db', imageSpec('postgres:17', { mounts: [volumeMount('data')] }))
+    docker.volumes.set(volumeName('data'), {
+      ...baseLabels(app.instanceId, 'volume'),
+      [LABEL.volume]: 'data',
+    })
+    const precious = join(app.cfg.dataDir, 'precious')
+    mkdirSync(precious)
+    writeFileSync(join(precious, 'file'), 'keep me')
+    mkdirSync(join(app.cfg.dataDir, 'volumes'))
+    symlinkSync(precious, join(app.cfg.dataDir, 'volumes', 'data'))
+
+    expect(await engine.deleteService('svc_db', true, 'admin')).toEqual({
+      keptVolumes: [],
+      failedVolumes: [],
+    })
+    expect(docker.volumes.has(volumeName('data'))).toBe(false)
+    expect(readdirSync(join(app.cfg.dataDir, 'volumes'))).toEqual([])
+    expect(readFileSync(join(precious, 'file'), 'utf8')).toBe('keep me')
+  })
+
+  it.skipIf(process.getuid?.() === 0)(
+    'reports a volume whose folder it could not remove, once the Docker volume is gone',
+    async () => {
+      const { app, docker, engine } = setup()
+      addService(app, 'svc_db', 'db', imageSpec('postgres:17', { mounts: [volumeMount('data')] }))
+      docker.volumes.set(volumeName('data'), volume(app, 'data'))
+      // files a container wrote as another user, and a Docker that sees another folder: no helper may remove them
+      const locked = join(app.cfg.dataDir, 'volumes', 'data', 'locked')
+      mkdirSync(locked)
+      writeFileSync(join(locked, 'file'), 'x')
+      chmodSync(locked, 0o500)
+      cleanup.push(() => execFileSync('chmod', ['-R', 'u+rwx', app.cfg.dataDir]))
+      helper.sees = 'a check file written by someone else'
+
+      const result = await engine.deleteService('svc_db', true, 'admin')
+
+      expect(app.db.get(`SELECT id FROM services WHERE id = 'svc_db'`)).toBeUndefined()
+      expect(docker.volumes.has(volumeName('data'))).toBe(false)
+      expect(result.failedVolumes).toEqual([
+        expect.stringMatching(/^data \(its folder: Some files in .* belong to another user/),
+      ])
+      expect(listAudit(app.db, 1)[0]?.detail).toMatch(/^with volumes; could not remove data \(its folder: /)
+    },
+  )
+
+  it('keeps its volumes while another service cannot be read (it may use them)', async () => {
+    const { app, docker, engine } = setup()
     addService(app, 'svc_db', 'db', imageSpec('postgres:17', { mounts: [volumeMount('data')] }))
     addService(app, 'svc_api', 'api', imageSpec('nginx:1'))
     app.db.run(`UPDATE services SET spec = '{"source":42}' WHERE id = 'svc_api'`)
-    docker.volumes.set(
-      'shop_data',
-      mine({ [LABEL.role]: 'volume', [LABEL.project]: 'shop', [LABEL.volume]: 'data' }),
-    )
+    docker.volumes.set(volumeName('data'), volume(app, 'data'))
 
-    await engine.deleteService('svc_db', true, 'admin')
+    const result = await engine.deleteService('svc_db', true, 'admin')
 
     expect(app.db.get(`SELECT id FROM services WHERE id = 'svc_db'`)).toBeUndefined()
-    expect([...docker.volumes.keys()]).toEqual(['shop_data'])
+    expect([...docker.volumes.keys()]).toEqual([volumeName('data')])
     expect(docker.calls.filter((c) => c.startsWith('volume.remove'))).toEqual([])
+    expect(result.keptVolumes).toEqual(["data (another service's settings cannot be read)"])
     expect(listAudit(app.db, 1)[0]?.detail).toBe(
-      "with volumes; kept shop_data (another service's settings cannot be read)",
+      "with volumes; kept data (another service's settings cannot be read)",
     )
   })
 

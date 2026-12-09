@@ -49,8 +49,9 @@ export function isAlive(pid: number): boolean {
 
 /**
  * Removes the instance's containers, volumes, built images and networks (in that order, like the Docker test
- * harness), then its data dir. Only objects labelled space-station.managed=true with this instance id are touched,
- * and only a data dir the e2e server made in the temp dir is deleted. Returns what was removed; throws if anything
+ * harness), then its data dir with the volumes' folders in it. Only objects labelled space-station.managed=true with
+ * this instance id are touched, and only a data dir the e2e server made in the temp dir is deleted; files a container
+ * wrote as root there go through a helper container (removeLocalFolder). Returns what was removed; throws if anything
  * is left.
  */
 export async function removeInstance(state: InstanceState): Promise<string[]> {
@@ -87,8 +88,10 @@ export async function removeInstance(state: InstanceState): Promise<string[]> {
 
   const dir = resolve(state.dataDir)
   if (dirname(dir) === resolve(tmpdir()) && basename(dir).startsWith(DATA_DIR_PREFIX) && existsSync(dir)) {
-    rmSync(dir, { recursive: true, force: true })
-    removed.push(`data dir ${dir}`)
+    // Imported here, not at the top: the server module loads this file before it sets its Docker prefix, which the
+    // folder helper's imports read once, when they first load (and it calls this only after setting it).
+    const { removeLocalFolder } = await import('../apps/server/src/docker/folder-helper.ts')
+    await attempt(`data dir ${dir}`, () => removeLocalFolder(docker, id, dir))
   }
 
   if (failed.length) throw new Error(`Could not remove ${failed.join('; ')}`)

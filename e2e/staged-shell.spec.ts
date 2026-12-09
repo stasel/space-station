@@ -38,10 +38,7 @@ test.beforeAll(async ({ browser }) => {
       projectId: one,
       name: 'db',
       source: { type: 'image', image: 'postgres:18-alpine' },
-      ports: [
-        { containerPort: 5432, protocol: 'tcp' },
-        { containerPort: 9187, protocol: 'tcp', host: { hostPort: HOST_PORT, hostIp: '127.0.0.1' } },
-      ],
+      ports: [{ containerPort: 9187, protocol: 'tcp', hostPort: HOST_PORT, hostIp: '127.0.0.1' }],
       mounts: [
         { type: 'volume', volume: 'pgdata', target: '/var/lib/postgresql' },
         { type: 'bind', source: '/srv/initdb', target: '/docker-entrypoint-initdb.d', readOnly: true },
@@ -62,7 +59,6 @@ test.beforeAll(async ({ browser }) => {
           memoryReservationMb: null,
           allowSwap: false,
           pidsLimit: null,
-          nofile: null,
           shmSizeMb: null,
         },
       },
@@ -79,7 +75,8 @@ test.beforeAll(async ({ browser }) => {
 test.afterAll(async ({ browser }) => {
   await withPage(browser, async (page) => {
     for (const id of made.services) await call(page, 'services.discard', { id })
-    for (const id of made.projects) await call(page, 'projects.delete', { id })
+    for (const [i, id] of made.projects.entries())
+      await call(page, 'projects.delete', { id, confirm: [ONE, TWO][i]?.slug })
   })
 })
 
@@ -142,8 +139,7 @@ test('the pill counts what the bottom bar counts and opens the review, which sta
   const row = (label: string) =>
     review.getByRole('listitem').filter({ has: page.getByText(label, { exact: true }) })
   await expect(row('Source').filter({ hasText: 'postgres:18-alpine' })).toBeVisible()
-  await expect(row('Port 5432/tcp')).toContainText('private')
-  await expect(row('Port 9187/tcp')).toContainText(`host 127.0.0.1:${HOST_PORT}`)
+  await expect(row(`Host port 127.0.0.1:${HOST_PORT}/tcp`)).toContainText('container port 9187')
   await expect(row('Mount /var/lib/postgresql')).toContainText('volume pgdata → /var/lib/postgresql')
   await expect(row('Mount /docker-entrypoint-initdb.d')).toContainText(
     '/srv/initdb → /docker-entrypoint-initdb.d (read-only)',
@@ -397,7 +393,7 @@ test('a New service form of the palette, once closed, stops asking for its proje
   }
 })
 
-test('a card opens its sheet on General, and links to the old Settings and Variables tabs open what took them over', async ({
+test('a card opens its sheet on General, and a link opens the tab it names, or General for one it does not know', async ({
   page,
 }) => {
   await openProject(page, ONE)
@@ -423,10 +419,9 @@ test('a card opens its sheet on General, and links to the old Settings and Varia
 
   const db = serviceSheet(page, 'db')
   for (const [param, tab] of [
-    ['settings', 'General'],
     ['nonsense', 'General'],
     ['networking', 'Networking'],
-    ['variables', 'Environment'],
+    ['environment', 'Environment'],
   ] as const) {
     await page.goto(`/projects/${ONE.slug}?service=db&tab=${param}`)
     await expect(db.getByRole('tab', { name: tab, selected: true })).toBeVisible()

@@ -23,14 +23,14 @@ describe('addressDomains', () => {
 describe('pickAddressDomain', () => {
   it('shows a domain just added once the list has it, then the one picked, then the current one', () => {
     expect(pickAddressDomain(['a', 'b', 'c'], ['c', 'b', 'a'])).toBe('c')
-    // the new domain is not listed yet (the refetch is on its way), or it is plain HTTP: not shown
+    // the new domain is not listed yet (the refetch is on its way): not shown
     expect(pickAddressDomain(['a', 'b'], ['new', 'b', 'a'])).toBe('b')
     expect(pickAddressDomain(['a', 'b'], [null, null, 'b'])).toBe('b')
   })
 
   it('falls back to the first listed, and to none', () => {
-    // the current address is on a plain HTTP domain, which the select does not list
-    expect(pickAddressDomain(['a', 'b'], [null, undefined, 'plain'])).toBe('a')
+    // the current address's domain is not listed (another tab removed it): the first listed
+    expect(pickAddressDomain(['a', 'b'], [null, undefined, 'gone'])).toBe('a')
     expect(pickAddressDomain([], ['a'])).toBe('')
   })
 

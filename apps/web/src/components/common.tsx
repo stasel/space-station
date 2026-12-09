@@ -1,5 +1,5 @@
 import { Check, Copy, Info } from 'lucide-react'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type MouseEvent, type PointerEvent, type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   AlertDialog,
@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { errorMessage } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -111,6 +112,31 @@ export function CopyButton({
 }
 
 /**
+ * A Radix tooltip that a tap toggles too: spread `root` on the Tooltip and `trigger` on its trigger, a button that does
+ * nothing else on a click. Tooltips open on hover and keyboard focus, which a touch screen has neither of. What a click
+ * does is decided when the press begins (the tooltip's own pointerdown handler hides the text): a mouse shows it
+ * (hovering showed it already, a click must not hide it), a tap toggles it, and Enter or Space (detail 0) toggles it,
+ * as focus showed it.
+ */
+export function useTapTooltip() {
+  const [open, setOpen] = useState(false)
+  const clickShows = useRef(true)
+  return {
+    root: { open, onOpenChange: setOpen },
+    trigger: {
+      onPointerDown: (e: PointerEvent<HTMLElement>) => {
+        clickShows.current = e.pointerType === 'mouse' || !open
+      },
+      onClick: (e: MouseEvent<HTMLElement>) => {
+        // the tooltip would only hide on a click
+        e.preventDefault()
+        setOpen(e.detail === 0 ? !open : clickShows.current)
+      },
+    },
+  }
+}
+
+/**
  * An info icon next to a field's label that explains it in a tooltip. Tooltips open on hover and keyboard focus,
  * which a touch screen has neither of, so a tap toggles the text too (a click shows it, Enter toggles it). `label` is
  * the button's accessible name, e.g. "About Build target"; `text` becomes its description while shown. Code in the
@@ -119,14 +145,9 @@ export function CopyButton({
  */
 export function InfoTip({ label, text }: { label: string; text: string }) {
   const parts = text.split('`')
-  const [open, setOpen] = useState(false)
-  /**
-   * What a click does, decided when the press begins (the tooltip's own pointerdown handler hides the text): a mouse
-   * shows it (hovering showed it already, a click must not hide it), a tap toggles it.
-   */
-  const clickShows = useRef(true)
+  const tip = useTapTooltip()
   return (
-    <Tooltip open={open} onOpenChange={setOpen}>
+    <Tooltip {...tip.root}>
       <TooltipTrigger asChild>
         <Button
           type="button"
@@ -134,14 +155,7 @@ export function InfoTip({ label, text }: { label: string; text: string }) {
           size="icon-xs"
           aria-label={label}
           className="-my-1 text-muted-foreground"
-          onPointerDown={(e) => {
-            clickShows.current = e.pointerType === 'mouse' || !open
-          }}
-          onClick={(e) => {
-            // the tooltip would only hide on a click; Enter or Space (detail 0) toggles, as focus showed it
-            e.preventDefault()
-            setOpen(e.detail === 0 ? !open : clickShows.current)
-          }}
+          {...tip.trigger}
         >
           <Info />
         </Button>
@@ -174,7 +188,8 @@ export function Code({ children, className }: { children: ReactNode; className?:
 
 /**
  * A confirmation dialog for destructive actions. With `typeToConfirm`, the action stays disabled until the user
- * types that exact text.
+ * types that exact text. It has no trigger (state opens it), so the focus goes back to what had it when it opened
+ * (useReturnFocus), or to `focusFallback` when that is gone by then (the row of what was just deleted).
  */
 export function ConfirmDialog({
   open,
@@ -187,6 +202,7 @@ export function ConfirmDialog({
   confirmDisabled,
   destructive = true,
   onConfirm,
+  focusFallback,
   children,
 }: {
   open: boolean
@@ -200,16 +216,19 @@ export function ConfirmDialog({
   confirmDisabled?: boolean
   destructive?: boolean
   onConfirm: (typed: string) => void
+  focusFallback?: () => HTMLElement | null | undefined
   children?: ReactNode
 }) {
   const [typed, setTyped] = useState('')
+  const returnFocus = useReturnFocus(focusFallback)
   useEffect(() => {
     if (open) setTyped('')
   }, [open])
   const ok = (!typeToConfirm || typed === typeToConfirm) && !confirmDisabled
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      {/* a long list in it (a project's services) scrolls rather than push the buttons off a short screen */}
+      <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto" {...returnFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           {description && (

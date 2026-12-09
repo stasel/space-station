@@ -5,11 +5,8 @@ import {
   describeNewService,
   describeUlimit,
   diffSpecs,
-  resourcesSchema,
-  resourceUlimits,
   type ServiceSpec,
   sameSpec,
-  serviceSpecObject,
   serviceSpecSchema,
   specSectionSchema,
   specWarnings,
@@ -18,8 +15,7 @@ import {
   ulimitsSchema,
 } from '../src/index.ts'
 
-// Any of Docker's ulimits, soft and hard, -1 for unlimited except open files; specs with the old `nofile` field load
-// unchanged.
+// Any of Docker's ulimits, soft and hard, -1 for unlimited except open files.
 
 const source = { type: 'image', image: 'postgres:18' } as const
 const spec = (ulimits: Ulimit[], over: Partial<ServiceSpec['resources']> = {}): ServiceSpec => {
@@ -93,49 +89,6 @@ describe('the ulimits schema', () => {
       specSectionSchema.safeParse({ section: 'resources', value: { ulimits: [nproc(1), nproc(2)] } }).success,
     ).toBe(false)
     expect(defaultSpec(source).resources.ulimits).toEqual([])
-  })
-})
-
-describe('specs from before ulimits', () => {
-  const load = (resources: unknown) => serviceSpecObject.parse({ source, resources }).resources
-
-  it('turn the old open-files limit into the nofile ulimit', () => {
-    const r = load({ memoryMb: 512, nofile: 65536, shmSizeMb: 64 })
-    expect(r.ulimits).toEqual([nofile(65536)])
-    expect('nofile' in r).toBe(false)
-    expect(r).toMatchObject({ memoryMb: 512, shmSizeMb: 64 })
-    expect(load({ nofile: null }).ulimits).toEqual([])
-    expect(load({}).ulimits).toEqual([])
-  })
-
-  it('keep the old range for it', () => {
-    expect(serviceSpecObject.safeParse({ source, resources: { nofile: 10 } }).success).toBe(false)
-  })
-
-  it('add it to the list unless the list names nofile itself', () => {
-    expect(load({ nofile: 4096, ulimits: [nproc(100)] }).ulimits).toEqual([nproc(100), nofile(4096)])
-    expect(load({ nofile: 4096, ulimits: [nofile(1024, 8192)] }).ulimits).toEqual([nofile(1024, 8192)])
-  })
-
-  it('load the same each time', () => {
-    const once = serviceSpecObject.parse({ source, resources: { nofile: 65536, pidsLimit: 100 } })
-    expect(serviceSpecObject.parse(once)).toEqual(once)
-    expect(resourcesSchema.parse(once.resources)).toEqual(once.resources)
-    // a section as clients that never heard of ulimits send it
-    const section = specSectionSchema.parse({
-      section: 'resources',
-      value: { cpus: null, memoryMb: 512, allowSwap: false, pidsLimit: null, nofile: null, shmSizeMb: null },
-    })
-    expect(section.value).toMatchObject({ memoryMb: 512, ulimits: [] })
-  })
-
-  it('count the old field in a spec built without parsing', () => {
-    expect(resourceUlimits({ nofile: 2048, ulimits: [] })).toEqual([nofile(2048)])
-    expect(resourceUlimits({ nofile: 2048, ulimits: [nofile(64)] })).toEqual([nofile(64)])
-    expect(resourceUlimits({ ulimits: [memlock(-1)] })).toEqual([memlock(-1)])
-    // and the old field is the same as the ulimit it became
-    expect(sameSpec(spec([], { nofile: 4096 }), spec([nofile(4096)]))).toBe(true)
-    expect(diffSpecs(spec([], { nofile: 4096 }), spec([nofile(4096)]))).toEqual([])
   })
 })
 

@@ -94,26 +94,11 @@ function addStaged(projectId: string, slug: string, s: ServiceSpec): string {
 
 const summaryOf = (projectId: string) => stagedSummary(app, must(getProject(app, projectId)))
 
-/** Postgres with a private port, a proxied and a host port, a volume, a bind mount, variables and limits. */
+/** Postgres with an HTTP address and a host port, a volume, a bind mount, variables and limits. */
 const postgres: ServiceSpec = {
   ...base,
-  ports: [
-    { containerPort: 5432, protocol: 'tcp', name: '', proxy: [], host: null },
-    {
-      containerPort: 8080,
-      protocol: 'tcp',
-      name: '',
-      proxy: [{ domainId: DOMAIN, subdomain: 'db' }],
-      host: null,
-    },
-    {
-      containerPort: 9187,
-      protocol: 'tcp',
-      name: '',
-      proxy: [],
-      host: { hostPort: 19187, hostIp: '127.0.0.1' },
-    },
-  ],
+  ports: [{ containerPort: 9187, protocol: 'tcp', hostPort: 19187, hostIp: '127.0.0.1' }],
+  routes: [{ domainId: DOMAIN, subdomain: 'db', containerPort: 8080 }],
   mounts: [
     { type: 'volume', volume: 'pgdata', target: '/var/lib/postgresql', readOnly: false },
     { type: 'bind', source: '/srv/initdb', target: '/docker-entrypoint-initdb.d', readOnly: true },
@@ -126,7 +111,7 @@ const postgres: ServiceSpec = {
 }
 
 describe('a staged new service in the review', () => {
-  it('lists its ports with their exposure, mounts, the number of variables and its limits', async () => {
+  it('lists its port mappings, HTTP addresses, mounts, the number of variables and its limits', async () => {
     const shop = addProject('shop')
     const db = addStaged(shop, 'db', postgres)
     const summary = await summaryOf(shop)
@@ -136,10 +121,9 @@ describe('a staged new service in the review', () => {
       ['Memory limit', '1024 MB'],
       ['/dev/shm size', '256 MB'],
       ['Variables', '2 (1 secret)'],
-      ['Port 5432/tcp', 'private'],
+      ['Host port 127.0.0.1:19187/tcp', 'container port 9187'],
       // the domain's name, not its id
-      ['Port 8080/tcp', 'proxy db.example.com'],
-      ['Port 9187/tcp', 'host 127.0.0.1:19187'],
+      ['HTTP db.example.com', 'port 8080'],
       ['Mount /var/lib/postgresql', 'volume pgdata → /var/lib/postgresql'],
       ['Mount /docker-entrypoint-initdb.d', '/srv/initdb → /docker-entrypoint-initdb.d (read-only)'],
     ])
@@ -162,7 +146,7 @@ describe('a staged new service in the review', () => {
     })
     const summary = await summaryOf(shop)
     expect(summary.items.map((i) => [i.kind, i.slug, i.changes.length])).toEqual([
-      ['create', 'db', 9],
+      ['create', 'db', 8],
       ['update', 'web', 2],
     ])
     expect(summary.count).toBe(3)

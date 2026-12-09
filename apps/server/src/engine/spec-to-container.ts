@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { resourceUlimits, type ServiceSpec, stableStringify } from '@space-station/shared'
+import { type ServiceSpec, stableStringify } from '@space-station/shared'
 import type Docker from 'dockerode'
 import {
   containerName,
@@ -26,18 +26,19 @@ export interface ContainerInput {
   env: Record<string, string>
   /** Image ID (sha256:…) to run, so a re-tagged image can never sneak in between pull and create. */
   image: string
-  /** Default host IP for "expose on host" ports; '' = all interfaces. */
+  /** Default host IP for port mappings that name none; '' = all interfaces. */
   serverLanIp: string
 }
 
+/** Whether the container joins the edge network, where Caddy reaches it: bridge mode and an HTTP address. */
 export function needsEdge(spec: ServiceSpec): boolean {
-  return spec.networking.mode === 'bridge' && spec.ports.some((p) => p.proxy.length > 0)
+  return spec.networking.mode === 'bridge' && spec.routes.length > 0
 }
 
 /**
  * The networks a service container is created with, and its DNS aliases on each: the project network (`db`,
  * `db.shop.internal`), its shared networks (`db.shop.internal` only, so two projects' `db` never clash) and the edge
- * network when a port is proxied. A new container has them from the start, so it reaches its siblings by name before
+ * network when it has an HTTP address. A new container has them from the start, so it reaches its siblings by name before
  * it is active. Which container the names lead to is decided by the names networks (namesNetworksFor), which every
  * active container asks first.
  */
@@ -153,20 +154,25 @@ export function containerCreateOptions(i: ContainerInput): Docker.ContainerCreat
     [LABEL.seq]: String(i.seq),
   }
 
+  // Docker keeps the bindings of a container port in one list: several host ports can forward to one port. In host
+  // network mode there is nothing to publish (the mappings name ports the app opens on the server itself).
   const exposed: Record<string, object> = {}
   const bindings: Record<string, { HostIp: string; HostPort: string }[]> = {}
-  for (const p of spec.ports) {
-    const key = `${p.containerPort}/${p.protocol}`
-    exposed[key] = {}
-    if (p.host && bridge)
-      bindings[key] = [{ HostIp: p.host.hostIp || i.serverLanIp, HostPort: String(p.host.hostPort) }]
-  }
+  if (bridge)
+    for (const m of spec.ports) {
+      const key = `${m.containerPort}/${m.protocol}`
+      exposed[key] = {}
+      bindings[key] = [
+        ...(bindings[key] ?? []),
+        { HostIp: m.hostIp || i.serverLanIp, HostPort: String(m.hostPort) },
+      ]
+    }
 
   const mounts = spec.mounts.map((m) =>
     m.type === 'volume'
       ? {
           Type: 'volume' as const,
-          Source: volumeName(i.projectSlug, m.volume),
+          Source: volumeName(m.volume),
           Target: m.target,
           ReadOnly: m.readOnly,
         }
@@ -183,7 +189,7 @@ export function containerCreateOptions(i: ContainerInput): Docker.ContainerCreat
   for (const t of spec.advanced.tmpfs) tmpfs[t.target] = t.sizeMb ? `size=${t.sizeMb}m` : ''
 
   const r = spec.resources
-  const ulimits = resourceUlimits(r)
+  const ulimits = r.ulimits
   const hostConfig: Record<string, unknown> = {
     ...liveResources(spec),
     NetworkMode: bridge ? projectNetwork(i.projectSlug) : 'host',
@@ -259,13 +265,12 @@ const byKey =
 /**
  * A hash of everything that needs a new container to change. Two deployments with the same fingerprint differ
  * only in things `docker update`, network connect/disconnect or a Caddy reload can apply in place.
- * - Ports and mounts are hashed in a fixed order, as diffSpecs compares them: Docker keeps port bindings in a
- *   map and sorts mounts itself, so removing a row and adding it back is no change.
+ * - Port mappings and mounts are hashed in a fixed order, as diffSpecs compares them: Docker keeps port bindings in
+ *   a map and sorts mounts itself, so removing a row and adding it back is no change. Mappings only in bridge mode:
+ *   in host network mode they publish nothing. HTTP addresses are not hashed: they only change Caddy's routes.
  * - The hostname follows from the slugs (immutable) and the network mode, which is hashed.
- * - Networks are not hashed: the shared, edge and names networks are joined and left in place, so a container from
- *   before the names networks existed is never recreated for them (it joins them live).
- * - Ulimits hash as a set. The open-files limit with soft = hard is hashed as `nofile`, the only ulimit there was
- *   before, and the others only when there are any, so a container from before ulimits is not recreated for them.
+ * - Networks are not hashed: the shared, edge and names networks are joined and left in place.
+ * - Ulimits hash as a set.
  */
 export function containerFingerprint(
   spec: ServiceSpec,
@@ -274,9 +279,6 @@ export function containerFingerprint(
 ): string {
   const r = spec.resources
   const hc = spec.deploy.healthcheck
-  const ulimits = resourceUlimits(r)
-  const nofile = ulimits.find((u) => u.name === 'nofile' && u.soft === u.hard)
-  const others = ulimits.filter((u) => u !== nofile).sort(byKey((u) => u.name))
   const material = {
     imageId,
     env,
@@ -289,15 +291,11 @@ export function containerFingerprint(
       watchSeconds: null,
       healthcheck: hc.type === 'command' ? hc : null,
     },
-    resources: {
-      nofile: nofile?.soft ?? null,
-      shmSizeMb: r.shmSizeMb,
-      ...(others.length ? { ulimits: others } : {}),
-    },
-    hostPorts: spec.ports
-      .filter((p) => p.host)
-      .map((p) => ({ port: p.containerPort, protocol: p.protocol, host: p.host }))
-      .sort(byKey((p) => `${p.port}/${p.protocol}`)),
+    resources: { shmSizeMb: r.shmSizeMb, ulimits: [...r.ulimits].sort(byKey((u) => u.name)) },
+    hostPorts:
+      spec.networking.mode === 'bridge'
+        ? [...spec.ports].sort(byKey((m) => `${m.containerPort}/${m.protocol}|${m.hostIp}|${m.hostPort}`))
+        : [],
     mounts: [...spec.mounts].sort(byKey((m) => m.target)),
     mode: spec.networking.mode,
     advanced: spec.advanced,

@@ -17,7 +17,10 @@ export interface Crumb {
   label: ReactNode
   to?: string
   params?: Record<string, string>
-  /** Shown instead of the label or link: a crumb that is a control of its own, like the project switcher. */
+  /**
+   * Shown instead of the label or link: a crumb that is a control of its own, like the project switcher. On a narrow
+   * screen it is the crumb that gives way (its name truncates), wherever it is in the trail.
+   */
   control?: ReactNode
 }
 
@@ -34,6 +37,9 @@ export function PageHeader({
   status?: ReactNode
   actions?: ReactNode
 }) {
+  // the crumb that truncates when the trail is too long: the project switcher's where there is one, else the last
+  const control = crumbs.findLastIndex((c) => c.control)
+  const shrinking = control >= 0 ? control : crumbs.length - 1
   return (
     <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-2 border-b bg-background/80 px-3 backdrop-blur">
       <SidebarTrigger className="-ml-1" />
@@ -45,8 +51,13 @@ export function PageHeader({
         <Breadcrumb className="min-w-0">
           <BreadcrumbList className="flex-nowrap">
             {crumbs.map((c, i) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: a fixed trail per page, never reordered
-              <BreadcrumbFragment key={i} crumb={c} last={i === crumbs.length - 1} />
+              <BreadcrumbFragment
+                // biome-ignore lint/suspicious/noArrayIndexKey: a fixed trail per page, never reordered
+                key={i}
+                crumb={c}
+                last={i === crumbs.length - 1}
+                shrinks={i === shrinking}
+              />
             ))}
           </BreadcrumbList>
         </Breadcrumb>
@@ -58,11 +69,11 @@ export function PageHeader({
   )
 }
 
-function BreadcrumbFragment({ crumb, last }: { crumb: Crumb; last: boolean }) {
+function BreadcrumbFragment({ crumb, last, shrinks }: { crumb: Crumb; last: boolean; shrinks: boolean }) {
   return (
     <>
-      {/* the trail before the last crumb keeps its width; the last one (the project switcher) truncates */}
-      <BreadcrumbItem className={last ? 'min-w-0' : 'shrink-0'}>
+      {/* one crumb truncates (PageHeader picks it); the others keep their width */}
+      <BreadcrumbItem className={shrinks ? 'min-w-0' : 'shrink-0'}>
         {crumb.control ??
           (last || !crumb.to ? (
             <BreadcrumbPage className="truncate">{crumb.label}</BreadcrumbPage>
@@ -95,11 +106,23 @@ export function PageBody({
   )
 }
 
+/**
+ * The open page's main heading (PageTitle's, the project page's own), which can take the focus: where it goes after
+ * the command palette opened another page, so the next Tab goes on from the top of that page, not from the sidebar.
+ * Null while the page has none yet (still loading).
+ */
+export function pageHeading(): HTMLElement | null {
+  return document.querySelector<HTMLElement>('main h1[tabindex="-1"]')
+}
+
 export function PageTitle({
+  id,
   title,
   description,
   actions,
 }: {
+  /** For a page that something elsewhere sends the focus to by id (the projects page, after a project is deleted). */
+  id?: string
   title: ReactNode
   description?: ReactNode
   actions?: ReactNode
@@ -107,7 +130,11 @@ export function PageTitle({
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
       <div className="min-w-0">
-        <h1 className="font-semibold text-2xl tracking-tight">{title}</h1>
+        {/* it can take the focus (tabIndex -1, no ring), so the next Tab goes on from the top of the page: see
+            pageHeading */}
+        <h1 id={id} tabIndex={-1} className="font-semibold text-2xl tracking-tight outline-none">
+          {title}
+        </h1>
         {description && <p className="mt-1 text-muted-foreground text-sm">{description}</p>}
       </div>
       {actions && <div className="flex items-center gap-2">{actions}</div>}

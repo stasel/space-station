@@ -56,6 +56,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ChangeList } from '@/features/staged-changes'
 import { dateTime, duration, timeAgo } from '@/lib/format'
+import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 import { appendLines, LogViewer, type ViewLine } from './log-viewer'
@@ -342,9 +343,7 @@ function DeploymentRow({
 }) {
   const status = d.status as DeploymentStatus
   const running = IN_PROGRESS_DEPLOYMENT.has(status)
-  const cancel = useMutation(
-    trpc.deployments.cancel.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
+  const cancel = useMutation(trpc.deployments.cancel.mutationOptions({ onError: (e) => toastError(e) }))
   const rollbackable = !d.active && (status === 'superseded' || status === 'removed')
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: the row's buttons are keyboard reachable; the row click is a shortcut
@@ -439,7 +438,7 @@ function RollbackDialog({
         onClose()
         onDone(r.deploymentId)
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   // what reverts, compared with the current settings: always fresh, secrets may have been rotated a minute ago
@@ -571,9 +570,7 @@ function EnvDifferences({ env }: { env: RouterOutputs['deployments']['rollbackPr
 function DeploymentDetail({ id, hasDraft, onBack }: { id: string; hasDraft: boolean; onBack: () => void }) {
   const d = useQuery(trpc.deployments.get.queryOptions({ id }))
   const [rollback, setRollback] = useState(false)
-  const cancel = useMutation(
-    trpc.deployments.cancel.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
+  const cancel = useMutation(trpc.deployments.cancel.mutationOptions({ onError: (e) => toastError(e) }))
   if (d.isPending) return <Loading />
   if (d.error)
     return (

@@ -266,9 +266,7 @@ function spec(patch: Partial<ServiceSpec> = {}, deploy: Partial<ServiceSpec['dep
 const command = (v: string): Partial<ServiceSpec['deploy']> => ({ command: ['sh', '-c', v] })
 /** A published host port: deploys recreate the container (no start-first drain to wait for). */
 const hostPort: Partial<ServiceSpec> = {
-  ports: [
-    { containerPort: 80, protocol: 'tcp', name: 'http', proxy: [], host: { hostPort: 18080, hostIp: '' } },
-  ],
+  ports: [{ containerPort: 80, protocol: 'tcp', hostPort: 18080, hostIp: '' }],
 }
 
 /** Service web, running deployment #1 of `running` in container shop-web-1, with `next` applied. */
@@ -524,7 +522,7 @@ describe('recovering a deployment cut short while it stopped the previous contai
 // ── the names networks after a restart ──────────────────────────────────────────────────────────────────────────
 
 describe('the startup names sync of a service that was busy', () => {
-  /** shop-web-1 from before the names networks: its names on the project network only. */
+  /** shop-web-1 off its names networks: its names on the project network only. */
   const old = (s: Setup) => {
     const box = deployed(s, spec(), spec())
     box.networks.set('p-shop', { Aliases: ['web', 'web.shop.internal'] })

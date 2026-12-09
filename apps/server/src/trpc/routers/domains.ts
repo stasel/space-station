@@ -296,10 +296,9 @@ export const domainsRouter = router({
     .mutation(async ({ ctx, input, signal }) => {
       const { app } = ctx
       const d = getDomain(app, input.id) ?? fail('Domain not found', 'NOT_FOUND')
-      // Space station's own address stays on HTTPS (setPanelRoute's rule). An address saved on plain HTTP before that
-      // rule may stay there: only a switch to it is refused.
+      // Space station's own address stays on HTTPS (setPanelRoute's rule)
       const panel = app.settings.get('panelRoute')
-      if (panel?.domainId === d.id && input.certMode === 'http' && d.cert_mode !== 'http')
+      if (panel?.domainId === d.id && input.certMode === 'http')
         fail(
           `Space station's own address, ${hostnameFor(panel.subdomain, d.name)}, is on this domain and needs HTTPS. Move it to another domain or remove it (Domains → Space station address) first.`,
         )
@@ -430,8 +429,7 @@ export const domainsRouter = router({
   /**
    * The panel's own hostname through Caddy (Domains → Space station address). null removes it. HTTPS domains only:
    * on plain HTTP the password and the session cookie would cross the network in the clear. `update` keeps the
-   * domain on HTTPS and `delete` keeps the domain; an address saved on plain HTTP before this rule keeps working
-   * (Caddy serves it) until it is moved or removed.
+   * domain on HTTPS and `delete` keeps the domain.
    */
   setPanelRoute: protectedProcedure
     .input(z.object({ route: z.object({ domainId: idSchema, subdomain: subdomainSchema }).nullable() }))

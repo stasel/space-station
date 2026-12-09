@@ -996,15 +996,7 @@ describe('certificate status', () => {
     )
     const spec = {
       ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
-      ports: [
-        {
-          containerPort: 80,
-          protocol: 'tcp' as const,
-          name: '',
-          proxy: [{ domainId: nested, subdomain: '@' }],
-          host: null,
-        },
-      ],
+      routes: [{ domainId: nested, subdomain: '@', containerPort: 80 }],
     }
     app.db.run(
       `INSERT INTO services (id, project_id, slug, name, spec, created_at, updated_at)

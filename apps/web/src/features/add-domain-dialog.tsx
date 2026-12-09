@@ -1,10 +1,12 @@
 /**
  * The Add a domain dialog: certificate mode, the DNS key for DNS-01 (a new one can be added inline, see
  * `DnsKeyField`) and the name. Self-contained: it loads what it needs, so the Domains page and other places (a
- * service's HTTP addresses, Space station's address) can open it and learn the new domain's id from `onAdded`.
+ * service's HTTP addresses, Space station's address) can open it and learn the new domain's id from `onAdded`. It
+ * says the domain is added only once the domain list has it, so a caller that chooses it at once finds it there (an
+ * HTTP address on an id the list lacks reads as one whose domain was removed).
  */
 import { domainNameProblem } from '@space-station/shared'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -20,6 +22,7 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { DnsKeyField, ModePicker } from '@/features/dns-keys'
+import { useLeftField } from '@/hooks/use-left-field'
 import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { type CertMode, certModeNeedsKey } from '@/lib/dns-keys'
@@ -41,9 +44,12 @@ export function AddDomainDialog({
   /** Where the focus goes on close when what opened the dialog is gone by then (`useReturnFocus`). */
   returnFocusTo?: () => HTMLElement | null | undefined
 }) {
+  const queryClient = useQueryClient()
   const [name, setName] = useState('')
-  // the reason a name is invalid shows once the field was left or Enter pressed, not while the first letters go in
-  const [touched, setTouched] = useState(false)
+  // The reason a name is invalid shows once the field was left or Enter pressed, not while the first letters go in.
+  // Left with a click, once that click is over: the line would move Cancel and Add domain away from under the pointer
+  const nameLeft = useLeftField()
+  const { reset: resetLeft } = nameLeft
   const [mode, setMode] = useState<CertMode>('dns01')
   // empty until the key field picks the first key
   const [credentialId, setCredentialId] = useState('')
@@ -59,8 +65,10 @@ export function AddDomainDialog({
   })
   const create = useMutation(
     trpc.domains.create.mutationOptions({
-      onSuccess: (r) => {
+      onSuccess: async (r) => {
         toast.success(`${name} added`)
+        // the lists have it before the caller chooses it; the mutation (and Add domain's spinner) waits meanwhile
+        await queryClient.invalidateQueries({ queryKey: trpc.domains.list.queryKey() })
         onAdded?.(r.id)
         onOpenChange(false)
       },
@@ -70,7 +78,7 @@ export function AddDomainDialog({
   const returnFocus = useReturnFocus(returnFocusTo)
   useOnOpen(open, () => {
     setName('')
-    setTouched(false)
+    resetLeft()
     setMode('dns01')
     setCredentialId('')
     setAddingKey(false)
@@ -78,7 +86,7 @@ export function AddDomainDialog({
   })
   const problem = domainNameProblem(name)
   const nameOk = problem === null
-  const showProblem = touched && !!name && !nameOk
+  const showProblem = nameLeft.left && !!name && !nameOk
   const ok = nameOk && (!needsKey || keyChosen)
   // the key can only prove a domain in its account: one of its zones, or under one
   const keyZones = keyChosen ? zones.data : undefined
@@ -123,8 +131,8 @@ export function AddDomainDialog({
                 aria-describedby={showProblem ? 'dom-name-problem dom-name-hint' : 'dom-name-hint'}
                 value={name}
                 onChange={(e) => setName(e.target.value.trim().toLowerCase())}
-                onBlur={() => setTouched(true)}
-                onKeyDown={(e) => e.key === 'Enter' && setTouched(true)}
+                onBlur={nameLeft.onBlur}
+                onKeyDown={(e) => e.key === 'Enter' && nameLeft.mark()}
               />
               {showProblem && <FieldError id="dom-name-problem">{problem}</FieldError>}
               {keyZones && keyZones.length > 0 && (

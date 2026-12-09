@@ -7,6 +7,7 @@ import {
   hostnameFor,
   IN_PROGRESS_DEPLOYMENT,
   normalizeImageRef,
+  primaryRoute,
   type ServiceSpec,
   type ServiceStatus,
   serviceStatus,
@@ -28,11 +29,33 @@ import {
   type Service,
   updateDeployment,
 } from '#/core/records.ts'
+import {
+  mountedVolumes,
+  type ResourceUse,
+  UsageUnknownError,
+  usage,
+  volumeKeptBecause,
+  volumeUsers,
+} from '#/core/usage.ts'
+import {
+  type DetachedFolder,
+  detachVolumeFolder,
+  FileInPlaceError,
+  type FolderRemoval,
+  hostDataDir,
+  isOwnVolume,
+  removeDetachedFolder,
+  StorageError,
+  volumeFolders,
+  volumeMountHint,
+  volumePath,
+} from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
 import { dockerErrorMessage, isConflict, isNotFound } from '#/docker/client.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
 import { tailContainerLogs } from '#/docker/logs.ts'
 import type { ContainerStates } from '#/docker/state.ts'
+import { claimVolumeDelete, removeStaleHelpers } from '#/docker/volume-backup.ts'
 import { getCommit } from '#/github/api.ts'
 import { buildFromGitHub } from '#/github/build.ts'
 import { lsRemoteHeads } from '#/github/git.ts'
@@ -40,8 +63,16 @@ import { newId } from '#/ids.ts'
 import { createRedactor } from '#/security/redact.ts'
 import { DriftChecker, type DriftReport } from './drift.ts'
 import { healthGate } from './health.ts'
-import { type ImageInfo, inspectImage, pullImage } from './images.ts'
 import {
+  type ImageInfo,
+  inspectImage,
+  PullError,
+  type PulledImage,
+  pullImage,
+  pullOrLocal,
+} from './images.ts'
+import {
+  containersBinding,
   containersUsing,
   ensureNetwork,
   ensureServiceInfra,
@@ -49,8 +80,10 @@ import {
   retainedContainer,
   serviceLabel,
   syncNames,
+  VolumeRefusedError,
+  withServiceVolumes,
 } from './infra.ts'
-import { KeyedMutex, sleep } from './locks.ts'
+import { KeyedMutex, sleep, withVolumeLocks } from './locks.ts'
 import { DeploymentLogger, deploymentLogDir, removeDeploymentLogs, runtimeLogFile } from './logger.ts'
 import {
   containerCreateOptions,
@@ -96,6 +129,58 @@ export class DeployError extends Error {
   override name = 'DeployError'
 }
 
+/** Engine.exclusive refused: these services have a deployment, an action or a recovery in flight. */
+export class ServicesBusyError extends Error {
+  override name = 'ServicesBusyError'
+  readonly serviceIds: string[]
+
+  constructor(serviceIds: string[]) {
+    super(`Busy: ${serviceIds.join(', ')}`)
+    this.serviceIds = serviceIds
+  }
+}
+
+/** What deleting a service with its volumes left: `<volume> (<why>)` each. */
+export interface DeleteResult {
+  /** In use by another service, its user unknown, or not created by this install. */
+  keptVolumes: string[]
+  /** Docker or the file system refused (an earlier container of another service still mounts it, say). */
+  failedVolumes: string[]
+}
+
+/** What a delete with volumes did with one of them (Engine.removeUnusedVolumes). */
+export interface VolumeOutcome {
+  volume: string
+  /** Its Docker volume is gone, or, without one, its folder. */
+  removed: boolean
+  /** Why it stays, in a few words: `used by blog/pg`, `not created by Space station`, a download reads it. */
+  kept?: string
+  /** What Docker or the file system said: the volume, or only its folder (`its folder: …`), could not be removed. */
+  failed?: string
+  /**
+   * Removed, and something to know about it that went as it should: a file in its folder's place was left as it is
+   * (`the file at … was left as it is`).
+   */
+  note?: string
+}
+
+/**
+ * Outcomes as deletes report them: the volumes removed (`<volume> (<note>)` with a note), and those kept or not
+ * removed as `<volume> (<why>)`.
+ */
+export function reportVolumes(outcomes: Iterable<VolumeOutcome>): {
+  removed: string[]
+  kept: string[]
+  failed: string[]
+} {
+  const all = [...outcomes]
+  return {
+    removed: all.filter((o) => o.removed).map((o) => (o.note ? `${o.volume} (${o.note})` : o.volume)),
+    kept: all.flatMap((o) => (o.kept ? [`${o.volume} (${o.kept})`] : [])),
+    failed: all.flatMap((o) => (o.failed ? [`${o.volume} (${o.failed})`] : [])),
+  }
+}
+
 export interface EnqueueOptions {
   trigger: DeployTrigger
   /** Rollback: run this deployment's snapshot (spec, resolved env, image). */
@@ -125,6 +210,13 @@ const ignore304 = (err: unknown) => {
   if ((err as { statusCode?: number }).statusCode !== 304 && !isNotFound(err)) throw err
 }
 
+/** Docker's error as it is, or, when Docker could not mount a volume's folder, with what to fix (volumeMountHint). */
+const withMountHint = (err: unknown): unknown => {
+  const message = dockerErrorMessage(err)
+  const hint = volumeMountHint(message)
+  return hint ? new DeployError(`${message}. ${hint}`) : err
+}
+
 /** The previous container a recreate stopped, put back as it was when the deploy fails. */
 interface StoppedPrevious {
   container: Docker.Container
@@ -133,11 +225,11 @@ interface StoppedPrevious {
   wasRunning: boolean
 }
 
-/** Whether Caddy routes hostnames to the service's container: bridge mode, a proxied port on an existing domain. */
+/** Whether Caddy routes hostnames to the service's container: bridge mode, an HTTP address on an existing domain. */
 function proxiedByCaddy(app: App, spec: ServiceSpec): boolean {
   if (spec.networking.mode !== 'bridge') return false
   const domains = domainNames(app)
-  return spec.ports.some((p) => p.proxy.some((r) => domains.has(r.domainId)))
+  return spec.routes.some((r) => domains.has(r.domainId))
 }
 
 /**
@@ -206,6 +298,8 @@ export class Engine {
   readonly #done = new Map<string, Promise<void>>()
   /** Start/stop/restart/delete in flight, per service (deployments show through their own rows). */
   readonly #actions = new Map<string, number>()
+  /** Services whose locks exclusive() holds, with how many holds each: busy meanwhile, their status unchanged. */
+  readonly #exclusive = new Map<string, number>()
   /** Services whose interrupted deployments are being recovered, with how many recoveries each has queued. */
   readonly #recovering = new Map<string, number>()
   /** Interrupted deployments a recovery has taken (a reconnect while it runs does not take them again). */
@@ -252,6 +346,51 @@ export class Engine {
   /** A service with a deployment, an action or a recovery in flight in this process. */
   busy(serviceId: string): boolean {
     return this.#busyServices().has(serviceId)
+  }
+
+  /**
+   * Runs `fn` holding the locks of every service listed, for work on their containers that no deploy or action may
+   * cross (a network recreate, engine/network-recreate.ts). Refused at once with ServicesBusyError, before any lock is
+   * taken, when one of them is busy (a deployment queued or running, an action, a recovery): waiting behind a long
+   * deploy, or a deploy that waits for another service's, could take minutes or never end. The check and the claim of
+   * every lock happen in the same tick, in sorted id order (KeyedMutex.run takes its place in a queue before its
+   * first await), so a deploy or action asked for afterwards waits for `fn`, and two callers never claim the same
+   * locks in a different order. Meanwhile the services read as busy (their status does not change), so the drift check,
+   * a project delete and another exclusive leave them alone.
+   *
+   * The lock order is project locks, then these, then network locks (engine/locks.ts). Not reentrant: nothing `fn`
+   * calls may take one of these services' locks again (a deploy's enqueue is fine: it waits until `fn` is done, but
+   * awaiting it inside `fn` would never end; start, stop, restart, delete and releaseVolume must not be called).
+   */
+  async exclusive<T>(serviceIds: readonly string[], fn: () => Promise<T>): Promise<T> {
+    const ids = [...new Set(serviceIds)].sort()
+    const busy = ids.filter((id) => this.busy(id))
+    if (busy.length) throw new ServicesBusyError(busy)
+    for (const id of ids) this.#exclusive.set(id, (this.#exclusive.get(id) ?? 0) + 1)
+    const release = Promise.withResolvers<void>()
+    // every place is taken now, in this tick; each lock is held until `fn` is done
+    const held = ids.map((id) => {
+      const got = Promise.withResolvers<void>()
+      const done = this.#locks.run(id, async () => {
+        got.resolve()
+        await release.promise
+      })
+      return { got: got.promise, done }
+    })
+    try {
+      await Promise.all(held.map((h) => h.got))
+      return await fn()
+    } finally {
+      release.resolve()
+      await Promise.all(held.map((h) => h.done))
+      for (const id of ids) {
+        const n = (this.#exclusive.get(id) ?? 1) - 1
+        if (n > 0) this.#exclusive.set(id, n)
+        else this.#exclusive.delete(id)
+        this.#forgetDrift(id)
+        this.#syncPendingNames(id)
+      }
+    }
   }
 
   /**
@@ -592,7 +731,17 @@ export class Engine {
           // a stopped service's container never starts by itself (after a reboot either), as stop() leaves it
           if (stayStopped) options.HostConfig = { ...options.HostConfig, RestartPolicy: { Name: 'no' } }
           log.sys(`Creating container ${options.name}`)
-          return docker.createContainer(options)
+          // Docker mounts a volume already here when it copies the image's files into it (an empty volume); under the
+          // volumes' locks, so a delete of one never lands between their check and this
+          return withServiceVolumes(
+            app,
+            spec,
+            (l) => log.sys(l),
+            () =>
+              docker.createContainer(options).catch((err) => {
+                throw withMountHint(err)
+              }),
+          )
         })
         newContainer = created
         updateDeployment(app, id, {
@@ -602,11 +751,13 @@ export class Engine {
         checkpoint()
         if (!stayStopped) {
           await steps.run('start', async () => {
-            await created.start()
+            await created.start().catch((err) => {
+              throw withMountHint(err)
+            })
             log.sys('Container started')
           })
           const domains = domainNames(app)
-          const route = spec.ports.flatMap((p) => p.proxy)[0]
+          const route = primaryRoute(spec)
           const probeHost =
             route && domains.get(route.domainId)
               ? hostnameFor(route.subdomain, domains.get(route.domainId) ?? '')
@@ -904,7 +1055,7 @@ export class Engine {
       }
       if (opts.from.repo_digest) {
         log.sys(`The image is gone; pulling ${opts.from.repo_digest}`)
-        await pullImage(docker, opts.from.repo_digest, (l) => log.out(l), signal)
+        await pullImage(docker, opts.from.repo_digest, { onLine: (l) => log.out(l), signal })
         info = await inspectImage(docker, opts.from.repo_digest)
         if (info) return info
       }
@@ -921,16 +1072,19 @@ export class Engine {
       }
     }
     log.sys(`Pulling ${ref}`)
+    // the same rule as the New service dialog's pull (images.pull): the local copy when the registry fails
+    let pulled: PulledImage
     try {
-      await pullImage(docker, ref, (l) => log.out(l), signal)
+      pulled = await pullOrLocal(docker, ref, { onLine: (l) => log.out(l), signal })
     } catch (err) {
-      const local = await inspectImage(docker, ref)
-      if (!local || signal.aborted) throw new DeployError(`Pull failed: ${(err as Error).message}`)
-      log.err(`Pull failed (${(err as Error).message}); using the local image ${short(local.id)}`)
-      return local
+      if (!(err instanceof PullError)) throw err
+      throw new DeployError(err.kind === 'missing' ? err.message : `Pull failed: ${err.message}`)
     }
-    const info = await inspectImage(docker, ref)
-    if (!info) throw new DeployError(`Image ${ref} is missing after the pull`)
+    const { info, fallback } = pulled
+    if (fallback !== null) {
+      log.err(`Pull failed (${fallback}); using the local image ${short(info.id)}`)
+      return info
+    }
     log.sys(`Image ${short(info.id)}${info.repoDigest ? ` · ${info.repoDigest}` : ''}`)
     return info
   }
@@ -964,7 +1118,7 @@ export class Engine {
       await docker.getNetwork(net).disconnect({ Container: prev.id, Force: false })
       log.sys(`Left network ${net}`)
     }
-    // also how a container from before the names networks gets onto them
+    // also puts a container that is missing from its names networks back on them
     this.#logNames(
       log,
       'The container',
@@ -1085,6 +1239,133 @@ export class Engine {
         }
       })
     return removed
+  }
+
+  /**
+   * Deletes a volume: its Docker volume, then its folder `<data dir>/volumes/<volume>` with every file in it; a folder
+   * without a Docker volume (the Volumes page's "folder only") is deleted alone. In that order: the download helpers a
+   * restart left behind (they name the folder in their mounts), the stopped containers of earlier deployments that
+   * still mount it (releaseVolume: refused with a DeployError, before anything is removed, while another container
+   * uses it), the Docker volume, the folder (detachVolumeFolder, removeDetachedFolder: a link in its place is only
+   * removed, never followed; a file there is left as it is, which `folderNote` says; files a container wrote as
+   * another user go through a helper).
+   *
+   * Refused with VolumeRefusedError, and nothing is removed: while this process prepares or streams a download of it
+   * (the archive would be cut short; a download asked for while the delete runs is refused in turn, claimVolumeDelete),
+   * when a same-named Docker volume was not created by this install, while a container has a host folder mount of the
+   * folder or of a folder inside it (containersBinding: the current container of a service, running or not, a
+   * deployment in progress, or a container Space station did not create for a service; Docker would let the folder go
+   * from under it. A stopped container of an earlier deployment does not hold it back: nothing starts that again), and
+   * when `keep` gives a reason. Whether a service's settings still use the volume is the caller's question
+   * (core/usage.ts volumeUsers), asked before and once more as `keep`, under the volume's lock (withVolumeLocks) like
+   * the last checks of Docker and the removal up to the folder leaving the volume's name, so a deploy never creates a
+   * container with it in between (withServiceVolumes). A folder that cannot leave the name (a mount point of its own)
+   * is emptied under the lock too, so a deploy never adopts it half deleted. Throws StorageError when it cannot tell
+   * where Docker sees the folder.
+   *
+   * Returns how many stopped containers were removed, whether anything was removed (a Docker volume, or a folder whose
+   * deletion began), why not every file of the folder could be deleted, and, when a file stood in the folder's place,
+   * that it was left. Once anything is gone that is reported, not thrown, so the caller still records the delete: what
+   * is left of a folder renamed out of the volume's name goes at the next start (removeLeftoverFolders).
+   */
+  async removeVolume(
+    volume: string,
+    opts: { keep?: () => string | null } = {},
+  ): Promise<{ released: number; removed: boolean; folderError: string | null; folderNote?: string }> {
+    const app = this.#app
+    // validates the name before anything is removed; what is at the path is detachVolumeFolder's to handle
+    volumePath(app, volume)
+    // claimed before the first await: a download cannot start between this check and the folder's removal
+    const release = claimVolumeDelete(volume)
+    if (!release)
+      throw new VolumeRefusedError(
+        `A backup of volume ${volume} is downloading: try again once the download is done`,
+        'a backup of it is downloading',
+      )
+    try {
+      const name = volumeName(volume)
+      const { docker } = app.docker.get()
+      const vol = docker.getVolume(name)
+      /** Whether the Docker volume is there; refused when it is someone else's. */
+      const exists = async (): Promise<boolean> => {
+        try {
+          if (!isOwnVolume(await vol.inspect(), app.instanceId, volume))
+            throw new VolumeRefusedError(
+              `The Docker volume ${name} was not created by this Space station`,
+              'not created by Space station',
+            )
+          return true
+        } catch (err) {
+          if (!isNotFound(err)) throw err
+          return false
+        }
+      }
+      const host = await hostDataDir(app).catch((err: unknown) => {
+        throw new StorageError(
+          `Cannot tell whether a container mounts the folder of volume ${volume}: ${(err as Error).message}`,
+        )
+      })
+      const folders = volumeFolders(app, host, volume)
+      const refuseHostFolderMounts = async () => {
+        const { blocking } = await containersBinding(app, docker, folders)
+        if (blocking.length)
+          throw new VolumeRefusedError(
+            `The folder of volume ${volume} is mounted as a host folder by ${blocking.join('; ')}: remove that mount (or the container) first`,
+            'its folder is mounted as a host folder',
+          )
+      }
+      await refuseHostFolderMounts()
+      const first = await exists()
+      await removeStaleHelpers(app, docker, { minAgeSeconds: 0, volume })
+      const released = first ? await this.releaseVolume(name) : 0
+      type Removed = { released: number; removed: boolean; folderError: string | null; folderNote?: string }
+      type Detached = { there: boolean; detached: DetachedFolder; folder: FolderRemoval | null }
+      const done = await withVolumeLocks([volume], async (): Promise<Removed | Detached> => {
+        const why = opts.keep?.() ?? null
+        if (why) throw new VolumeRefusedError(why, why)
+        await refuseHostFolderMounts()
+        // asked again: a deploy may have created it since the first look
+        const there = await exists()
+        if (there) {
+          // a container that started to use it since releaseVolume, which Docker would refuse the removal for
+          const { blocking } = await containersUsing(app, docker, { volume: name })
+          if (blocking.length) throw new DeployError(`Still in use by ${blocking.join('; ')}`)
+          await vol.remove().catch((err) => {
+            if (!isNotFound(err)) throw err
+          })
+        }
+        let detached: DetachedFolder
+        try {
+          detached = detachVolumeFolder(app, volume)
+        } catch (err) {
+          // nothing of the folder was removed: without a Docker volume nothing else was either, so the caller reports
+          // it like Docker's refusals
+          if (!there) throw err
+          // a file in the folder's place is left, as the Volumes page promises for a volume without a folder
+          if (err instanceof FileInPlaceError)
+            return {
+              released,
+              removed: true,
+              folderError: null,
+              folderNote: `the file at ${err.path} was left as it is`,
+            }
+          return { released, removed: true, folderError: (err as Error).message }
+        }
+        // A folder renamed out of the volume's name is deleted once the lock is free: a deploy meanwhile gets a new,
+        // empty folder. One deleted where it is (a mount point of its own) is deleted before: a deploy would adopt it
+        // half deleted, and the files the deploy's container writes would go with the rest.
+        return {
+          there,
+          detached,
+          folder: detached.inPlace ? await removeDetachedFolder(app, detached) : null,
+        }
+      })
+      if (!('detached' in done)) return done
+      const folder = done.folder ?? (await removeDetachedFolder(app, done.detached))
+      return { released, removed: done.there || folder.removed, folderError: folder.error }
+    } finally {
+      release()
+    }
   }
 
   /**
@@ -1216,7 +1497,12 @@ export class Engine {
       const { container, spec } = this.#activeContainer(svc)
       this.#app.db.run(`UPDATE services SET desired_state = 'running' WHERE id = :id`, { id: serviceId })
       await this.#setRestartPolicy(container, restartPolicyFor(spec))
-      await container.start().catch(ignore304)
+      await container
+        .start()
+        .catch(ignore304)
+        .catch((err) => {
+          throw withMountHint(err)
+        })
       await this.states.inspect(container.id)
       audit(this.#app.db, { actor, action: 'service.start', target: svc.slug })
       this.#changed(svc)
@@ -1245,7 +1531,9 @@ export class Engine {
       const { container, spec } = this.#activeContainer(svc)
       this.#app.db.run(`UPDATE services SET desired_state = 'running' WHERE id = :id`, { id: serviceId })
       await this.#setRestartPolicy(container, restartPolicyFor(spec))
-      await container.restart({ t: spec.deploy.stopTimeoutSeconds })
+      await container.restart({ t: spec.deploy.stopTimeoutSeconds }).catch((err) => {
+        throw withMountHint(err)
+      })
       await this.states.inspect(container.id)
       audit(this.#app.db, { actor, action: 'service.restart', target: svc.slug })
       this.#changed(svc)
@@ -1253,12 +1541,88 @@ export class Engine {
   }
 
   /**
-   * Removes the service's containers (stopped gracefully first), the tags of the images built for it, and, when
-   * asked, the volumes it was deployed with that no other service uses. Only objects this install labelled are
-   * touched: a same-named volume the panel did not create for the project is kept.
+   * Removes each of these volumes that no service of any project uses (core/usage.ts volumeUsers: their settings,
+   * staged changes or current deployment mount it or its folder, read afresh for each volume and once more under its
+   * lock), with its folder (removeVolume): what deleting services with their volumes does once the services' rows are
+   * gone, so they no longer count as users. Kept: one a service uses, every one while a service's settings cannot be
+   * read (it may use them), one this install did not create, one a download reads, one whose folder a container mounts
+   * as a host folder. What goes wrong with one volume is logged and reported, never thrown, as the services it
+   * belonged to are already deleted. Returns what became of each volume, in order (reportVolumes words it as the
+   * deletes report it).
    */
-  async deleteService(serviceId: string, withVolumes: boolean, actor: string): Promise<void> {
+  async removeUnusedVolumes(volumes: Iterable<string>): Promise<VolumeOutcome[]> {
     const app = this.#app
+    const mine = [...new Set(volumes)]
+    const out: VolumeOutcome[] = []
+    if (!mine.length) return out
+    // where Docker sees the volumes' folders, for the services with a host folder mount of one; unknown, removeVolume
+    // refuses each volume anyway
+    const host = await hostDataDir(app).catch(() => null)
+    /**
+     * Why the volume stays, read afresh for each volume: the folder of an earlier one can take minutes to delete, and
+     * a service of another project may start to use a later one meanwhile.
+     */
+    const keptBecause = (volume: string): string | null => {
+      let users: ResourceUse[] | null = null
+      try {
+        users = volumeUsers(
+          usage(app, { strict: true }),
+          volume,
+          host ? volumeFolders(app, host, volume) : [],
+        )
+      } catch (err) {
+        if (!(err instanceof UsageUnknownError)) throw err
+        app.log.warn({ err, volume }, 'keeping a volume of deleted services: another service may use it')
+      }
+      return volumeKeptBecause(users)
+    }
+    for (const volume of mine) {
+      // before anything of it is removed (releaseVolume removes stopped containers), then again right before the
+      // removal, under the volume's lock (removeVolume)
+      const because = keptBecause(volume)
+      if (because) {
+        out.push({ volume, removed: false, kept: because })
+        continue
+      }
+      try {
+        const { removed, folderError, folderNote } = await this.removeVolume(volume, {
+          keep: () => keptBecause(volume),
+        })
+        if (folderError) app.log.warn({ volume, error: folderError }, 'cannot remove the folder of a volume')
+        if (folderNote) app.log.info({ volume, note: folderNote }, 'removed a volume without a folder')
+        out.push({
+          volume,
+          removed,
+          ...(folderError ? { failed: `its folder: ${folderError}` } : {}),
+          ...(folderNote ? { note: folderNote } : {}),
+        })
+      } catch (err) {
+        if (err instanceof VolumeRefusedError) {
+          // why in a few words: not its own, or a download of it runs
+          out.push({ volume, removed: false, kept: err.reason })
+          app.log.warn({ volume, reason: err.message }, 'kept a volume of a deleted service')
+          continue
+        }
+        out.push({ volume, removed: false, failed: dockerErrorMessage(err) })
+        app.log.warn({ err, volume }, 'cannot remove volume')
+      }
+    }
+    return out
+  }
+
+  /**
+   * Removes the service's containers (stopped gracefully first), the tags of the images built for it, and, when
+   * asked, the volumes it was deployed with that no other service uses, with their folders (removeUnusedVolumes).
+   * Volumes are server-wide, so a service of any project that uses one keeps it (core/usage.ts); so does a service
+   * whose settings cannot be read, as it may. Only objects this install labelled are touched: a same-named volume it
+   * did not create is kept. Once the service's row is gone, a volume that cannot be removed is logged and reported in
+   * the result and the audit entry, never thrown. Returns the volumes kept and those that could not be removed, each
+   * as `<volume> (<why>)`. Takes the service's own lock: never call it under that lock (KeyedMutex is not reentrant);
+   * the project delete (engine/projects.ts) calls it under the project's lock only.
+   */
+  async deleteService(serviceId: string, withVolumes: boolean, actor: string): Promise<DeleteResult> {
+    const app = this.#app
+    let result: DeleteResult = { keptVolumes: [], failedVolumes: [] }
     await this.#action(serviceId, async () => {
       const svc = getService(app, serviceId)
       if (!svc) return
@@ -1314,56 +1678,11 @@ export class Engine {
       for (const d of deploymentIds) removeDeploymentLogs(app, d.id)
       if (project)
         await this.#untagBuiltImages(docker, serviceId, builtImageRepo(project.slug, svc.slug), refs)
-      const kept: string[] = []
-      /** Kept because a service of the project whose settings cannot be read may use them. */
-      const unchecked: string[] = []
-      /** Docker refused (e.g. an earlier container of another service that used it still mounts it). */
-      const failed: string[] = []
-      if (withVolumes && project) {
-        let others: Service[] | null = null
-        try {
-          others = listServices(app, project.id, { strict: true })
-        } catch (err) {
-          app.log.warn({ err }, 'keeping the volumes of the deleted service: another service may use them')
-        }
-        const inUse = new Set(
-          (others ?? [])
-            .flatMap((o) => [...(o.spec?.mounts ?? []), ...(o.draft?.mounts ?? [])])
-            .flatMap((m) => (m.type === 'volume' ? [m.volume] : [])),
-        )
-        // only volumes it was deployed with: a mount that was only staged never held its data
-        const mine = (svc.spec?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : []))
-        for (const v of new Set(mine)) {
-          if (inUse.has(v)) continue
-          const name = volumeName(project.slug, v)
-          if (!others) {
-            unchecked.push(name)
-            continue
-          }
-          const vol = docker.getVolume(name)
-          let labels: Record<string, string> | null | undefined
-          try {
-            labels = ((await vol.inspect()) as { Labels?: Record<string, string> | null }).Labels
-          } catch (err) {
-            if (!isNotFound(err)) app.log.warn({ err, volume: name }, 'cannot inspect volume')
-            continue
-          }
-          // e.g. a docker compose volume, which is named the same way: never the panel's to delete
-          if (
-            !isOurs(labels, app.instanceId) ||
-            labels?.[LABEL.project] !== project.slug ||
-            labels[LABEL.volume] !== v
-          ) {
-            kept.push(name)
-            app.log.warn({ volume: name }, 'kept a volume Space station did not create')
-            continue
-          }
-          await vol.remove().catch((err) => {
-            failed.push(`${name} (${dockerErrorMessage(err)})`)
-            app.log.warn({ err, volume: name }, 'cannot remove volume')
-          })
-        }
-      }
+      // only volumes it was deployed with: a mount that was only staged never held its data. The service's row is
+      // gone, so it no longer counts as a user of them.
+      const { kept, failed } = reportVolumes(
+        withVolumes ? await this.removeUnusedVolumes(mountedVolumes(svc.spec)) : [],
+      )
       audit(app.db, {
         actor,
         action: 'service.delete',
@@ -1371,20 +1690,19 @@ export class Engine {
         detail: withVolumes
           ? [
               'with volumes',
-              kept.length ? `kept ${kept.join(', ')} (not created by Space station)` : '',
-              unchecked.length
-                ? `kept ${unchecked.join(', ')} (another service's settings cannot be read)`
-                : '',
+              kept.length ? `kept ${kept.join(', ')}` : '',
               failed.length ? `could not remove ${failed.join(', ')}` : '',
             ]
               .filter(Boolean)
               .join('; ')
           : '',
       })
+      result = { keptVolumes: kept, failedVolumes: failed }
       app.bus.change({ kind: 'project', projectId: svc.projectId })
       app.bus.change({ kind: 'volumes' })
       await this.routesChanged()
     })
+    return result
   }
 
   /**
@@ -1577,9 +1895,12 @@ export class Engine {
     )
   }
 
-  /** Services with a deployment, a start/stop/restart/delete or a recovery in flight in this process. */
+  /**
+   * Services with a deployment, a start/stop/restart/delete, a recovery or an exclusive() hold in flight in this
+   * process.
+   */
   #busyServices(): Set<string> {
-    const busy = new Set([...this.#actions.keys(), ...this.#recovering.keys()])
+    const busy = new Set([...this.#actions.keys(), ...this.#recovering.keys(), ...this.#exclusive.keys()])
     for (const id of this.#done.keys()) {
       const serviceId = getDeployment(this.#app, id)?.service_id
       if (serviceId) busy.add(serviceId)
@@ -1588,9 +1909,9 @@ export class Engine {
   }
 
   /**
-   * Puts every service's active container on its names networks: a container from before they existed joins them
-   * here (live, nothing restarts), as does one whose activation a panel restart cut short. Each under its service's
-   * lock; a service with a deployment, action or recovery in flight is synced once that is done (#syncPendingNames).
+   * Puts every service's active container on its names networks (live, nothing restarts): one whose activation a
+   * panel restart cut short joins them here. Each under its service's lock; a service with a deployment, action or
+   * recovery in flight is synced once that is done (#syncPendingNames).
    */
   async #syncActiveNames(): Promise<void> {
     const rows = this.#app.db.all<{ service_id: string; id: string }>(

@@ -51,7 +51,8 @@ sudo systemctl restart docker
 ```
 
 The pool applies to new networks only. Space station sets the log driver and its limits (10 MB × 5 files) on every
-container it creates, so you don't need to set log defaults here.
+container it creates, so you don't need to set log defaults here. To choose the addresses of one project or shared
+network yourself instead, see [Network addresses](#network-addresses).
 
 ### Build cache
 
@@ -110,8 +111,15 @@ sudo git clone <this repository> /opt/space-station
 cd /opt/space-station
 sudo cp deploy/.env.example deploy/.env
 sudo nano deploy/.env            # set SPACE_STATION_BIND_IP to the server's LAN IP
+sudo install -d -m 700 /srv/space-station     # the data folder (SPACE_STATION_HOST_DATA_DIR)
 sudo docker compose -f deploy/docker-compose.yml up -d --build
 ```
+
+Space station keeps everything in one folder of the server, `/srv/space-station` unless `SPACE_STATION_HOST_DATA_DIR`
+says otherwise: its database, the master key, logs and the files of your services' volumes (see
+[The data folder and volumes](#the-data-folder-and-volumes)). Put it on a disk with room for your services' data.
+Docker would create a missing folder itself, readable by every user of the server; made beforehand as above, only root
+can read it.
 
 The image builds on the server, so it matches the server's CPU architecture. The first build takes a few minutes.
 
@@ -132,6 +140,73 @@ Settings in `deploy/.env`:
 | `SPACE_STATION_ALLOWED_HOSTS`                                     | Host names you type to reach port 3000 (e.g. `myserver.lan`). IP addresses always work. Space station rejects unknown `Host` headers, which protects against DNS rebinding. |
 | `SPACE_STATION_ACME_CA`                                           | ACME directory URL. Set it to Let's Encrypt staging while you try things out (see below).                                                                                   |
 | `SPACE_STATION_CADDY_HTTP_PORT`, `SPACE_STATION_CADDY_HTTPS_PORT` | Host ports of the proxy, default 80 and 443.                                                                                                                                |
+| `SPACE_STATION_HOST_DATA_DIR`                                     | The data folder on the server, default `/srv/space-station`. An absolute path. Compose mounts it at `/data`, and Space station creates the volumes' folders in it.          |
+| `SPACE_STATION_LOG_LEVEL`                                         | How much Space station logs: `trace`, `debug`, `info` (default), `warn` or `error`.                                                                                         |
+
+### The data folder and volumes
+
+A volume is a folder in the data folder, `volumes/<name>`, that services mount, for example at a database's data
+directory. Its files outlive deploys, rollbacks and the service itself, and you can read, copy or back them up like any
+folder (as root: services write them as their own users). Volumes are the server's, not a project's: a service of any
+project that mounts `pg-data` gets the same folder, and the review before a deploy warns when a service starts to
+share a volume another service mounts.
+
+For Docker, each volume is a Docker volume named `space-station_<name>` (`<SPACE_STATION_DOCKER_PREFIX>_<name>`)
+bound to its folder. Space station creates it the first time a service mounts the volume. When the folder is new and
+empty, Docker copies in what the image has at that path, with its owners, as it does for any volume. A folder that is
+already there is used as it is: to bring data along, put it in `volumes/<name>` before the first deploy.
+
+The **Volumes** page lists every volume with its folder on the server (with a copy button), its size, the services
+that use it (staged ones and those on their way out marked), and its state: _ready_; _created on deploy_ (a service
+mounts it, nothing exists yet); _folder only_ (a folder without a Docker volume: put there by hand, or left when its
+Docker volume was removed; the next deploy that mounts it uses the folder with its files); _folder missing_ and _bound
+elsewhere_, which deploys refuse (what to do is below, and on the page); _name taken_: a Docker volume of that name
+exists that this Space station did not create, which deploys refuse to use (use another volume name, or remove that
+Docker volume). Sizes are measured by Space station itself, as `du` counts them, within 10 seconds and kept for a
+minute; a folder it cannot finish, or with parts it may not read, shows _at least_ that much, and the page shows a
+total only when every size is exact. Above the list, "Stored in" names the volumes folder as Docker sees it; when the
+storage check fails, a banner says why and what to change, and backups wait until it passes.
+
+- **Deleting.** Deleting a service keeps its volumes unless you tick "also delete its volumes", and even then keeps any
+  volume another service, of any project, still mounts: after the deploy, a message says which were kept and why (the
+  audit log has it too). Deleting a project (its settings page, Danger zone) works the same way for the volumes its
+  services were deployed with: two of its services that share a volume do not keep it for each other, a service of
+  another project does, and the delete dialog lists beforehand which volumes go and which stay. The Volumes page
+  deletes a volume nothing uses anymore, a folder without a Docker volume too.
+  Either way the Docker volume and the folder are removed, with every file in it. A service that mounts the volume's
+  folder, or a folder in it, as a host folder uses the volume too: the Volumes page lists it as a user (marked "host
+  folder") and the delete waits until that mount is gone. So does a container that mounts the folder that way and is
+  a service's current one (running or not), a deploy in progress, or a container Space station did not create for a
+  service; a stopped container of an earlier deployment does not hold the delete back, as nothing starts it again.
+  A file in the folder's place is left where it is: the delete removes the Docker volume and says the file was left.
+  A deploy that mounts the volume while it is being deleted waits for the delete, then gets a new, empty folder. A
+  delete and a backup download of one volume never run at once: the delete is refused while a backup of the volume
+  downloads, and the download while the volume is being deleted. The folder is first renamed to
+  `volumes/.deleting-<name>-…`, so a deploy that mounts the name again gets a new, empty folder; when Space station
+  stops before the files are gone, it removes the rest the next time it starts. A folder that is a mount point of its
+  own (a disk mounted at `volumes/<name>`) cannot be renamed: its files are deleted where they are, and a deploy that
+  mounts the volume meanwhile waits until they are gone.
+- **The storage check.** Before it creates the first volume, Space station writes a file in `volumes/` and reads it back
+  through a short-lived helper container (busybox) that mounts the folder by its path on the server. This proves Docker
+  finds the very folder Space station writes to. When it does not (`SPACE_STATION_HOST_DATA_DIR` names another
+  folder), deploys that need a new volume fail with "Volumes cannot be created" and say what to change; nothing is
+  created anywhere else.
+- **A missing folder.** When the folder of a volume that exists is gone (a disk that is not mounted, a folder moved
+  away), the deploy fails instead of starting the service on an empty folder: "The folder of volume pg
+  (/srv/space-station/volumes/pg) is missing". Put its files back, or create it empty to start the volume over
+  (`sudo install -d /srv/space-station/volumes/pg`): Docker copies the image's files into an empty folder. Starting a
+  service whose folder is gone fails the same way ("Docker finds no folder for the volume at …").
+- **Host folders.** A host folder mount names a path on the server itself, such as `/srv/media`, not one inside
+  Space station's container. The field suggests the server's folders as you type: a short-lived busybox helper
+  container mounts the folder read-only and lists its sub-folders (at most two at a time), so it needs the helper
+  image as the storage check does, and on Docker Desktop it lists only what File sharing shares. A folder that is not
+  there is created by Docker, owned by root, when the service starts; the field warns of that.
+- **Moving the data folder.** The Docker volumes remember their folder's path, so keep the path: to move the data to
+  another disk, stop Space station and the services with volumes, copy the folder to the disk and mount the disk (or
+  the folder on it) at `/srv/space-station`. Under a new path, a deploy refuses each existing volume ("keeps its files
+  in …, not in the volume's folder"): remove its Docker volume, `sudo docker volume rm space-station_<name>`, which
+  keeps the files, and deploy again. Docker refuses that while containers use the volume, stopped ones included
+  (`sudo docker ps -a --filter volume=space-station_<name>` lists them).
 
 ## 5. First steps in Space station
 
@@ -197,8 +272,7 @@ press **Use**. **Remove** goes back to the port only.
   station's password and session cookie would cross the network in the clear. The section lists only those
   domains, and with none it says so and offers **Add a domain**. Space station refuses a plain HTTP domain for the
   address, and the domain that carries it can neither switch to Plain HTTP (its certificate settings say why) nor be
-  removed: move the address to another domain, or remove it, first. An address an older Space station saved on a
-  plain HTTP domain keeps working, and the section warns about it until you move it.
+  removed: move the address to another domain, or remove it, first.
 - **LAN DNS.** The wildcard record from section 2 already covers `station.example.com`. The bare domain (`@`) needs
   a record of its own on your LAN DNS, and a certificate of its own, which the proxy requests once the address uses
   it; the section says so under your choice before you press **Use**.
@@ -254,15 +328,17 @@ while that one runs:
   new one during its health check and crash watch, even one that then fails.
 - Docker's DNS lists a container until a moment after its process has ended. So while the old container shuts down, a
   new connection to it can be refused (for its whole shutdown, if the app stops accepting connections when it gets
-  the stop signal), and one made just as Docker takes its address away goes unanswered until the client's connect
-  timeout; clients that retry reach the new one. Taking a running container off a network first would avoid that,
+  the stop signal), one it accepted but had not answered when Docker kills it at the end of its stop timeout is
+  reset, and one made just as Docker takes its address away goes unanswered until the client's connect timeout;
+  clients that retry reach the new one. Taking a running container off a network first would avoid that,
   but it cuts the container's open connections without telling the other side, so they would hang instead.
-- The names networks are internal (no gateway), so they never change how a container reaches the outside.
+- The names networks are internal (no route out), so they never change how a container reaches the outside.
 - Services talk to each other over the names networks: a name leads to the service's address there, and its clients
   connect from their own address there. So a service must listen on all its addresses (`0.0.0.0`, the default of most
   images), not on one only, and an allow-list by address (a `pg_hba.conf` line, a MySQL user's host) must include the
   names networks. The same already holds for clients on a shared network and for the proxy.
-- Containers created before the names networks existed join them when Space station starts; nothing restarts.
+- When Space station starts, it puts an active container that is missing from its names networks back on them (one
+  whose activation a restart of Space station cut short, say); nothing restarts.
 
 Why not move the names themselves: Docker can't change a container's aliases on a network in place, and taking it off
 the network and back gives it a new address there and leaves its open connections hanging. A container's hostname
@@ -270,6 +346,77 @@ the network and back gives it a new address there and leaves its open connection
 hostname the same way. The Docker test `apps/server/test/docker/private-dns.test.ts` checks this behaviour of Docker
 Engine 29.10. The endpoint priority needs Docker Engine 28 or newer; with an older Engine, both containers answer the
 private names during a start-first deploy.
+
+## Network addresses
+
+By default Docker picks a network's addresses from its pools (see
+[Network address pools](#network-address-pools-recommended)). A project's settings page (section Network) and a
+shared network's Edit sheet on the Networks page take a subnet of your own instead, such as `10.20.0.0/24`:
+
+- It is one IPv4 block, from /8 to /26, starting at its first address. Space station splits it in two: the lower half
+  (`10.20.0.0/25`) is the network's, where containers get their addresses; the upper half (`10.20.0.128/25`) is its
+  private names network's, where the names lead (see [Private DNS names](#private-dns-names)). A /26 leaves 32
+  addresses for each, so about 30 containers.
+- Pick a private block (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) that your LAN, your VPNs and Docker's own
+  address pools don't use: while a Docker network holds addresses, the server sends traffic for them to that network,
+  not to your LAN. Space station refuses a block that overlaps another Docker network (its own or not), another
+  network's settings, or the server's LAN IP, and warns about one outside the private ranges. It cannot know your
+  VPNs' routes: check those yourself.
+- The gateway (optional) is an address of the containers' half, by default its first one. A shared network also takes
+  an IP range, a block inside the containers' half that Docker gives containers addresses from, so the rest stays free
+  for addresses you hand out yourself.
+- **Internal**, for a shared network: Docker gives it no route out (its containers get no default route through it),
+  so traffic on it stays between the containers on it. Docker still gives it its gateway address. It does not cut a
+  service off the internet: every service is also on its project's network and goes out through that one.
+
+Set the subnet before the first deploy: the first deploy that needs the network creates both with these settings.
+Docker cannot change the addresses of a network it has, so a change saved afterwards is stored, the section reads
+"Differs from Docker" with what differs, and the networks keep the addresses they were created with until you
+recreate them (a private names network created later gets Docker's addresses too, so the two never mix old and new).
+That includes clearing the subnet or the gateway: the networks remember the addresses their settings gave them, so
+"leave it to Docker" or "the first address" reads as a difference until a recreate applies it.
+The section shows the addresses Docker's networks have now, the ones Docker picked included, so you can choose a
+block that doesn't overlap them. "Name taken in Docker" means a Docker network of that name exists that Space station
+did not create: deploys that need it fail until you remove or rename it. The section also lists the network's
+members: each service that uses it (staged ones and ones leaving it marked), its status and its addresses on the
+network and on its names network, with a link to its Networking tab, and any other container Docker has on it, which
+Space station never touches.
+
+### Recreating a network
+
+While the section reads "Differs from Docker", **Recreate network** applies the saved settings (save or reset what
+you typed first: the button is off while the form has unsaved changes): Space station removes the network and its
+private names network, creates them again with the new halves, and puts every container that was on them back, in
+place. Its dialog lists those containers first. What it does to them:
+
+- Nothing restarts: the same containers keep running (or stay stopped), with their data, their processes and their
+  other networks. A stopped one gets its new addresses when it starts.
+- Each container is off the two networks for a moment, while they are removed and created again, and comes back
+  with a new address on each. Open connections over them drop: a database client, a WebSocket or a long download
+  between two services has to reconnect. Connections from Caddy to a service's HTTP address go over Caddy's own
+  network and stay up.
+- Port mappings keep working: Docker maps each to the container's new address (open connections through one drop).
+  On Docker Desktop, the Mac's own forward of a mapped port goes on to the old address, so the port stops answering
+  from the Mac until the service restarts.
+- The private names lead to the new addresses as soon as a container is back. A service that looked up another's
+  address once and keeps it (some proxies, connection pools and caches do) goes on using the old one until it looks it
+  up again: restart it if it doesn't recover by itself.
+
+It is refused, and nothing changes, while a container Space station did not create is on either network (take it off
+first: Space station never disconnects it), while a service on it is deploying or busy, or while a container on it is
+paused or restarting; the dialog says which. Deploys and actions of the services on the network wait while it runs,
+and the section says it is being recreated. If Docker refuses the new block (another network took it meanwhile), the
+networks are put back with their old addresses and every container on them, and the section still reads "Differs from
+Docker". If Space station stops halfway, it finishes the recreate, or puts the old networks back if that fails, at its
+next start. If Docker goes away halfway, so that the networks can neither be recreated nor put back, the section says
+the recreate did not finish: until then the containers are off the two networks. Space station tries it again at its
+next start, and **Recreate network** tries it now; both apply the settings saved by then (a subnet you changed after
+the recreate began included) and put the old networks back only if that fails again. Deleting the project meanwhile
+waits for that to finish, then removes the networks. If the server or Docker restarts halfway, Docker cannot start the containers while their networks
+are missing: once the networks are back, Space station starts again those that were running when the recreate began,
+when the service should run (one you stopped since stays stopped); **Recreate network** says which it started, and
+warns of one Docker would not start (a host port taken meanwhile, say), which stays stopped. Each run is in the audit
+log (`network.recreate`), with the containers started again and those that would not start.
 
 ## Limits and ulimits
 
@@ -293,8 +440,6 @@ refuses more than `fs.nr_open` (1048576 unless raised on the host). Names withou
 - The review lists each ulimit added, changed or removed (`Ulimit nproc: 1024 soft, 2048 hard → unlimited`), and
   warns about an open-files limit below 1024 or a `memlock` below 64 KB (it counts bytes). The Compose export writes
   them under `ulimits:`, and drift detection compares them with the container's.
-- Services created before ulimits existed kept their open-files limit in a field of its own. It loads as the `nofile`
-  ulimit with the same soft and hard limit, and their containers are not recreated for it after an upgrade.
 
 ## Drift detection
 
@@ -331,12 +476,12 @@ sudo docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
 Your services and the proxy keep running while Space station restarts: they are separate containers. Before a database
-migration, Space station copies its database to `backups/pre-migrate-<time>.db` in the `space-station-data` volume (see
+migration, Space station copies its database to `backups/pre-migrate-<time>.db` in the data folder (see
 [Backups](#backups)).
 
 ## Backups
 
-Everything Space station knows lives in the `space-station-data` volume:
+Everything Space station knows lives in its data folder, `/srv/space-station` (`SPACE_STATION_HOST_DATA_DIR`):
 
 | Path                                      | What                                                                                                                                       |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -346,49 +491,49 @@ Everything Space station knows lives in the `space-station-data` volume:
 | `backups/space-station-<date>T<time>Z.db` | A copy made with **Back up now** on the System page, e.g. before a risky change. The newest 7 are kept, counted apart from the daily ones. |
 | `backups/pre-migrate-<time>.db`           | A copy made before each database migration (see [Upgrades](#upgrades)). Never removed by Space station.                                    |
 | `deployments/`                            | Build and deploy logs.                                                                                                                     |
+| `volumes/<name>`                          | The files of each service volume (see [The data folder and volumes](#the-data-folder-and-volumes)).                                        |
 
-The System page lists the copies in `backups/`. It shows Space station's own path to them, `/data/backups`, which exists
-only inside Space station's container. To copy them off the server, use the archive command below.
+The System page lists the copies in `backups/`. It shows Space station's own path to them, `/data/backups`, which is
+`/srv/space-station/backups` on the server. To copy them off the server, use the archive command below.
 
 - **Store a copy of `master.key` apart from your backups**, for example in your password manager. The database
   copies contain the secrets encrypted with this key, so a stolen backup without the key reveals no secret values.
   But without the key, nobody (you included) can restore those secrets.
 
   ```bash
-  sudo docker exec space-station cat /data/master.key
+  sudo cat /srv/space-station/master.key
   ```
 
-- To copy the volume, the database copies in `backups/` included, into a dated archive that only root can read. It
-  leaves out `master.key`: an archive with the key in it would open every secret, so the key only goes in its own
-  copy (above). Space station's live `space-station.db` keeps changing while it runs; the copies in `backups/` are consistent
-  either way.
+- To copy the data folder, the database copies in `backups/` included, into a dated archive that only root can read.
+  It leaves out `master.key`: an archive with the key in it would open every secret, so the key only goes in its own
+  copy (above). It also leaves out `volumes/`, your services' data (next point). Space station's live
+  `space-station.db` keeps changing while it runs; the copies in `backups/` are consistent either way.
 
   ```bash
-  sudo docker run --rm -v space-station-data:/data:ro -v "$PWD":/backup busybox \
-    sh -c "umask 077 && tar czf /backup/space-station-data-$(date +%F).tgz --exclude=./master.key -C /data ."
+  sudo sh -c 'umask 077 && tar czf space-station-data-$(date +%F).tgz --exclude=./master.key --exclude=./volumes \
+    -C /srv/space-station .'
   ```
 
-- Your services' data lives in their own Docker volumes, named `<project>_<volume>`. Back these up with your usual
-  tooling: Space station doesn't back up service data on its own. A rollback restores a service's image and settings,
-  never its volume data.
+- Your services' data lives in `volumes/<name>` in the same folder. Back it up with your usual tooling, like any
+  folder, but stop a database first or use its own dump tool: files copied while it writes can be inconsistent. Space
+  station doesn't back up service data on its own. A rollback restores a service's image and settings, never its
+  volume data.
 
-- To take a copy by hand, use **Volumes → Download backup**: a `.tar.gz` of every file in the volume, with paths
-  relative to its root. It is read while the services keep running, so for a consistent copy of a database, stop the
-  services that use the volume first. Secrets stored in the volume end up in the file, and every download is
-  recorded in the audit log. To restore one, stop those services, then empty the volume and unpack the backup into
-  it. This replaces everything in the volume, files newer than the backup included, so download a fresh backup first
-  if you may want the current state back. Unpacked over the current files instead, the backup would leave every newer
-  file in place, such as a database's newer log or data files, and the mix can be corrupt. The command reads the
-  whole archive before it empties the volume, so a wrong file name or a damaged download leaves the volume as it is.
-  Restore only into a volume Space station created: on a new server, create and deploy the service first, then stop it
-  and restore. The command checks that the volume exists, because `docker run -v` would otherwise create an
-  unlabelled volume of that name, which Space station then refuses to use.
+- To take a copy by hand, use the download button of the volume's row on the **Volumes** page: a `.tar.gz` of every
+  file in the volume's folder, whoever owns it, with paths relative to the folder, named after the volume
+  (`<name>-<date>-<time>.tar.gz`, UTC). It is read while the services keep running, so for a consistent copy of a
+  database, stop the services that use the volume first. Secrets stored in the volume end up in the file, and every
+  download is recorded in the audit log. To restore one, stop those services, then empty the volume and unpack the
+  backup into it. This replaces everything in the volume, files newer than the backup included, so download a fresh
+  backup first if you may want the current state back. Unpacked over the current files instead, the backup would leave
+  every newer file in place, such as a database's newer log or data files, and the mix can be corrupt. The command
+  reads the whole archive before it empties the folder, so a wrong file name or a damaged download leaves the volume
+  as it is. On a new server, unpack it into `volumes/<name>` before the first deploy of the service that mounts it: a
+  deploy uses a folder that is already there as it is. The command creates the folder when there is none yet.
 
   ```bash
-  sudo docker volume inspect <project>_<volume> >/dev/null &&
-  sudo docker run --rm -v <project>_<volume>:/data -v "$PWD":/backup busybox sh -c \
-    'tar tzf /backup/<file>.tar.gz >/dev/null && find /data -mindepth 1 -delete &&
-     tar xzf /backup/<file>.tar.gz -C /data'
+  sudo sh -c 'mkdir -p /srv/space-station/volumes/<name> && cd /srv/space-station/volumes/<name> &&
+    tar tzf "$OLDPWD/<file>.tar.gz" >/dev/null && find . -mindepth 1 -delete && tar xzf "$OLDPWD/<file>.tar.gz"'
   ```
 
 To restore Space station itself from one of the copies in `backups/`, stop it, put the copy in place of `space-station.db`, and
@@ -396,18 +541,17 @@ start it again. This works the same for a daily copy, one made with Back up now 
 `<file>.db` is the copy's name, as the System page lists it (e.g. `space-station-2026-12-06.db`).
 
 ```bash
-cd /opt/space-station
-sudo docker compose -f deploy/docker-compose.yml stop panel
-sudo docker run --rm -v space-station-data:/data busybox sh -c 'cd /data && test -f backups/<file>.db &&
+sudo docker stop space-station
+sudo sh -c 'cd /srv/space-station && test -f backups/<file>.db &&
   d=before-restore-$(date +%F-%H%M%S) && mkdir "$d" && mv space-station.db* "$d"/ && cp -p backups/<file>.db space-station.db'
-sudo docker compose -f deploy/docker-compose.yml start panel
+sudo docker start space-station
 ```
 
 This moves the current `space-station.db` aside into a new `before-restore-<time>/` folder, together with its `space-station.db-wal`
 and `space-station.db-shm`; when the copy's name is wrong, it changes nothing. The WAL and SHM files belong only to the
 database they were written with: left next to the restored copy, SQLite would apply them to it and corrupt it. The
-copies all use the same `master.key`, so leave the key as it is. On a new `space-station-data` volume, put your copy of the
-key back as well (see Troubleshooting).
+copies all use the same `master.key`, so leave the key as it is. In a new data folder, put your copy of the key back as
+well (see Troubleshooting).
 
 A copy doesn't know the deployments made after it, nor the services added after it. When Space station starts, it leaves
 their containers as they are, since one of them may be what serves its service now. Of a service the copy knows, it
@@ -432,18 +576,34 @@ service the copy doesn't know before you add that service again: a deploy of it 
   Docker Engine is 29 or newer (API 1.44 is the minimum).
 - **New networks fail with "could not find an available, non-overlapping IPv4 address pool".** Configure the address
   pools from section 1.
+- **A deploy fails with "Cannot create the network … with the addresses …".** Another network took that block after
+  the subnet was saved, or Docker refuses it: pick another one in the project's settings or on the Networks page
+  ([Network addresses](#network-addresses)). A private names network is created later, when a container is
+  activated: when that fails, the deploy goes on and the service reads Drifted. When the network was to get the upper
+  half of the subnet, the message names those addresses and where the subnet is set: change it there, then recreate
+  the network.
 - **Space station doesn't start: "The master key … is missing" or "… does not belong to this database".** At every start
   Space station checks that `master.key` is the key its database was encrypted with. It refuses to start rather than
   create a new key, which would leave the stored secrets unreadable. Save your copy of the key (see Backups) as
   `master.key` in the current directory, put it back and restart Space station:
 
   ```bash
-  sudo docker run --rm -i -v space-station-data:/data busybox sh -c 'umask 077 && cat > /data/master.key' < master.key
+  sudo sh -c 'umask 077 && cat > /srv/space-station/master.key' < master.key
   sudo docker restart space-station
   ```
 
   If `SPACE_STATION_MASTER_KEY_FILE` points elsewhere, copy the key there. If the key is lost, the secrets stored with it are
-  lost too: restore a database copy made with a key you still have, or start over with a new `space-station-data` volume.
+  lost too: restore a database copy made with a key you still have, or start over with a new data folder.
+- **"Volumes cannot be created: Docker finds no check file in …"** (or "another check file"). Docker does not find
+  Space station's data folder at the path Space station gives it for volumes. Set `SPACE_STATION_HOST_DATA_DIR` in
+  `deploy/.env` to the folder Compose mounts at `/data` (they are the same variable in `deploy/docker-compose.yml`,
+  unless you changed the mount), then `up -d` again. See [The data folder and volumes](#the-data-folder-and-volumes).
+- **"Volumes cannot be created: /data is the Docker volume …, not a folder of the server".** The compose file mounts a
+  named Docker volume at `/data`. Mount the data folder of the server there instead, as `deploy/docker-compose.yml`
+  does, and set `SPACE_STATION_HOST_DATA_DIR` to it. See [The data folder and volumes](#the-data-folder-and-volumes).
+- **"The Docker volume … keeps its files in …, not in the volume's folder".** The volume was created for another path
+  of the data folder (it was moved), or by hand. See "Moving the data folder" in
+  [The data folder and volumes](#the-data-folder-and-volumes).
 - **Objects Space station doesn't know about.** Space station only touches Docker objects labelled with its own
   instance id (`space-station.managed=true`, `space-station.instance=…`). Everything else on the host is left alone, so you can run
   other containers next to it. Docker's build cache is shared by every build on the host, so Space station leaves it to

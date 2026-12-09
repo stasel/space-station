@@ -12,10 +12,12 @@ import {
   parseShellWords,
   resolveServiceEnv,
   type ServiceSpec,
+  SLUG_RE,
   serializeDotenv,
   serviceSpecSchema,
   serviceStatus,
   specWarnings,
+  uniqueVolumeName,
 } from '../src/index.ts'
 
 describe('dotenv', () => {
@@ -166,9 +168,7 @@ describe('spec diff and strategy', () => {
     expect(
       canStartFirst({
         ...a,
-        ports: [
-          { containerPort: 5432, protocol: 'tcp', name: '', proxy: [], host: { hostPort: 5432, hostIp: '' } },
-        ],
+        ports: [{ containerPort: 5432, protocol: 'tcp', hostPort: 5432, hostIp: '' }],
       }),
     ).toBe(false)
     expect(
@@ -205,8 +205,8 @@ describe('spec diff and strategy', () => {
     const dup = serviceSpecSchema.safeParse({
       ...a,
       ports: [
-        { containerPort: 80, protocol: 'tcp', name: '', proxy: [], host: null },
-        { containerPort: 80, protocol: 'tcp', name: '', proxy: [], host: null },
+        { containerPort: 80, protocol: 'tcp', hostPort: 8080, hostIp: '' },
+        { containerPort: 81, protocol: 'tcp', hostPort: 8080, hostIp: '' },
       ],
     })
     expect(dup.success).toBe(false)
@@ -215,15 +215,8 @@ describe('spec diff and strategy', () => {
       mounts: [
         { type: 'bind', source: '/var/run/docker.sock', target: '/var/run/docker.sock', readOnly: false },
       ],
-      ports: [
-        {
-          containerPort: 5432,
-          protocol: 'tcp',
-          name: '',
-          proxy: [{ domainId: 'dom_12345678', subdomain: 'db' }],
-          host: { hostPort: 5432, hostIp: '0.0.0.0' },
-        },
-      ],
+      ports: [{ containerPort: 5432, protocol: 'tcp', hostPort: 5432, hostIp: '0.0.0.0' }],
+      routes: [{ domainId: 'dom_12345678', subdomain: 'db', containerPort: 5432 }],
     }
     const w = specWarnings(risky).map((x) => x.message)
     expect(w.some((m) => m.includes('Docker socket'))).toBe(true)
@@ -260,6 +253,22 @@ describe('status and helpers', () => {
     expect(s({ container: { ...c, state: 'exited', exitCode: 1 } })).toBe('crashed')
     expect(s({ container: { ...c, state: 'restarting' } })).toBe('crashing')
     expect(s({ hasActiveDeployment: false, latestFailed: true })).toBe('failed')
+  })
+  it('makes a default volume name unique on the server, as a slug', () => {
+    expect(uniqueVolumeName('postgres-data', new Set())).toBe('postgres-data')
+    expect(uniqueVolumeName('postgres-data', new Set(['postgres-data']))).toBe('postgres-data-2')
+    expect(uniqueVolumeName('postgres-data', new Set(['postgres-data', 'postgres-data-2']))).toBe(
+      'postgres-data-3',
+    )
+    // shortened to stay within 32 characters, never ending in a dash before the number
+    const long = 'a-very-long-service-name-data-xy'
+    expect(long).toHaveLength(32)
+    const name = uniqueVolumeName(long, new Set([long]))
+    expect(name).toBe('a-very-long-service-name-data-2')
+    expect(name).toMatch(SLUG_RE)
+    expect(
+      uniqueVolumeName('abcdefghijklmnopqrstuvwxyz-abcde', new Set(['abcdefghijklmnopqrstuvwxyz-abcde'])),
+    ).toBe('abcdefghijklmnopqrstuvwxyz-abc-2')
   })
   it('normalizes image references', () => {
     expect(normalizeImageRef('nginx')).toBe('nginx:latest')

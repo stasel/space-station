@@ -163,6 +163,9 @@ export function AutocompleteInput({
   onOpenChange,
   onEnter,
   inputProps,
+  continues,
+  className,
+  listClassName,
 }: {
   id: string
   value: string
@@ -191,6 +194,15 @@ export function AutocompleteInput({
    */
   onEnter?: (e: KeyboardEvent<HTMLInputElement>) => void
   inputProps?: Omit<ComponentProps<'input'>, 'id' | 'value' | 'onChange' | 'role'>
+  /**
+   * Whether a picked value goes on with suggestions of its own, e.g. a folder whose sub-folders follow: the list then
+   * stays open for them, with nothing highlighted, instead of closing.
+   */
+  continues?: (value: string) => boolean
+  /** For the field's box, e.g. its place in a grid. */
+  className?: string
+  /** For the list, which is as wide as the field: e.g. a minimum width for suggestions of two lines. */
+  listClassName?: string
 }) {
   const anchor = useRef<HTMLDivElement>(null)
   const hasEmpty = empty !== undefined && empty !== null && empty !== false
@@ -204,13 +216,14 @@ export function AutocompleteInput({
       const o = options[i]
       if (!o) return
       onPick(o.value)
-      ac.close()
+      if (continues?.(o.value)) ac.show()
+      else ac.close()
     },
   })
   return (
     <Popover open={ac.shown} onOpenChange={(o) => !o && ac.close()}>
       <PopoverAnchor asChild>
-        <InputGroup ref={anchor}>
+        <InputGroup ref={anchor} className={className}>
           {startAddon && <InputGroupAddon>{startAddon}</InputGroupAddon>}
           <InputGroupInput
             spellCheck={false}
@@ -248,7 +261,10 @@ export function AutocompleteInput({
       </span>
       <PopoverContent
         align="start"
-        className="max-h-[min(18rem,var(--radix-popover-content-available-height))] w-(--radix-popover-trigger-width) gap-0 overflow-y-auto p-1"
+        className={cn(
+          'max-h-[min(18rem,var(--radix-popover-content-available-height))] w-(--radix-popover-trigger-width) gap-0 overflow-y-auto p-1',
+          listClassName,
+        )}
         // the input keeps the focus while the list is open, also when the list is clicked (between options, its
         // scrollbar): the popover itself could take it
         onOpenAutoFocus={(e) => e.preventDefault()}

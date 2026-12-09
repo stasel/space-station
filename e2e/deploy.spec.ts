@@ -37,12 +37,17 @@ test('stages nginx from its image, with a variable', async ({ page }) => {
   await expect(sheet.getByRole('row').filter({ hasText: 'GREETING' })).toContainText('hello')
 })
 
-test('stages busybox with a named volume and a start command', async ({ page }) => {
+test('stages busybox with a volume and a start command', async ({ page }) => {
   const sheet = await stageImageService(page, PROJECT, 'busybox:1.37', 'busybox', async (dialog) => {
     await dialog.getByRole('button', { name: 'Volume', exact: true }).click()
-    await dialog.getByLabel('Volume name').fill('data')
+    await dialog.getByLabel('Volume name').fill(DATA_VOLUME.name)
     await dialog.getByLabel('Path in the container').fill('/data')
-    await expect(dialog.getByText(`volume ${DATA_VOLUME}`)).toBeVisible()
+    // a new volume: a folder of the server's data folder, not of the project
+    await expect(
+      dialog.getByText(
+        `New volume · folder volumes/${DATA_VOLUME.name} in Space station's data folder, created on deploy`,
+      ),
+    ).toBeVisible()
   })
 
   await sheet.getByRole('tab', { name: 'Advanced' }).click()

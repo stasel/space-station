@@ -1,263 +1,457 @@
-import { idSchema, normalizeImageRef, type ServiceSpec, slugSchema } from '@space-station/shared'
+import {
+  idSchema,
+  imageRefSchema,
+  type NetworkSettings,
+  networkSettingsSchema,
+  normalizeImageRef,
+  SLUG_RE,
+  slugSchema,
+} from '@space-station/shared'
+import { TRPCError } from '@trpc/server'
+import type Docker from 'dockerode'
 import { z } from 'zod'
-import type { App } from '#/app.ts'
-import { liveDeployment } from '#/core/domains.ts'
-import { sharedNamesNetwork, sharedNetwork, volumeName } from '#/core/naming.ts'
-import { getProject, listAllServices, type Service } from '#/core/records.ts'
+import { type App, DockerUnavailableError } from '#/app.ts'
+import { channel } from '#/bus.ts'
+import { sharedNamesNetwork, sharedNetwork } from '#/core/naming.ts'
+import { type ResourceUse, type Usage, UsageUnknownError, usage, volumeUsers } from '#/core/usage.ts'
+import { listVolumes } from '#/core/volume-list.ts'
+import { volumeSizes } from '#/core/volume-sizes.ts'
+import { checkedStorage, hostDataDir, StorageError, volumeFolders } from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
 import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
 import { HubError, listHubTags } from '#/docker/hub.ts'
-import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
-import {
-  BackupRefusedError,
-  backupFilename,
-  prepareVolumeBackup,
-  removeStaleHelpers,
-} from '#/docker/volume-backup.ts'
+import { isOurs } from '#/docker/labels.ts'
+import { BackupRefusedError, backupFilename, prepareVolumeBackup } from '#/docker/volume-backup.ts'
 import { DeployError } from '#/engine/engine.ts'
-import { ensureImage, inspectImage } from '#/engine/images.ts'
-import { containersUsing } from '#/engine/infra.ts'
+import { type ImageInfo, type PullLayer, pullOrLocal } from '#/engine/images.ts'
+import { containersUsing, VolumeRefusedError } from '#/engine/infra.ts'
+import { withNetworkLocks } from '#/engine/locks.ts'
+import {
+  forgetNetworkRecreate,
+  RecreateError,
+  recreateNetwork,
+  recreatePreview,
+} from '#/engine/network-recreate.ts'
+import {
+  checkNetworkProblems,
+  createSharedNetwork,
+  listDockerNetworks,
+  NetworkSettingsError,
+  type NetworkTarget,
+  parseNetworkSettings,
+  reportContext,
+  reportFor,
+  SAVES,
+  saveNetworkSettings,
+} from '#/engine/networks.ts'
 import { createBackupToken } from '#/http/backup-download.ts'
-import { newId } from '#/ids.ts'
 import { fail, protectedProcedure, router } from '../init.ts'
 
 /**
- * Which services use each shared network / volume: in their applied or staged settings, or in their current
- * deployment (after a failed deploy of settings without it, its container still uses it). Strict before a removal: a
- * service whose settings cannot be read may use it, so that fails instead.
+ * A service that uses a network or a volume as the pages and messages name it: `project/service`, with what sets its
+ * use apart: `(current deployment)` when only its current deployment still uses it, `(host folder)` when it mounts a
+ * volume's folder as a host folder.
  */
-function usage(app: App, strict = false) {
-  const nets = new Map<string, string[]>()
-  const vols = new Map<string, string[]>()
-  let services: Service[]
+function useName(u: ResourceUse): string {
+  const marks = [
+    u.hostFolder ? 'host folder' : '',
+    u.via === 'deployment' ? 'current deployment' : '',
+  ].filter(Boolean)
+  return marks.length ? `${u.label} (${marks.join(', ')})` : u.label
+}
+
+/** usage(), with a service whose settings or current deployment cannot be read (strict) refused in its words. */
+function readUsage(app: App, strict: boolean): Usage {
   try {
-    services = listAllServices(app, { strict })
+    return usage(app, { strict })
   } catch (err) {
-    fail((err as Error).message)
+    if (err instanceof UsageUnknownError) fail(err.message)
+    throw err
   }
-  const add = (map: Map<string, string[]>, key: string, label: string) =>
-    map.set(key, [...new Set([...(map.get(key) ?? []), label])])
-  for (const s of services) {
-    const project = getProject(app, s.projectId)
-    if (!project) continue
-    const label = `${project.slug}/${s.slug}`
-    let live: ServiceSpec | null = null
-    try {
-      live = liveDeployment(app, s)?.spec ?? null
-    } catch {
-      if (strict)
-        fail(`The current deployment of ${label} cannot be read, so Space station cannot tell what it uses`)
-    }
-    const listed = { nets: new Set<string>(), vols: new Set<string>() }
-    for (const spec of [s.spec, s.draft, live]) {
-      if (!spec) continue
-      const who = spec === live ? `${label} (current deployment)` : label
-      for (const n of spec.networking.shared) {
-        if (spec === live && listed.nets.has(n)) continue
-        listed.nets.add(n)
-        add(nets, n, who)
-      }
-      for (const m of spec.mounts) {
-        if (m.type !== 'volume') continue
-        const name = volumeName(project.slug, m.volume)
-        if (spec === live && listed.vols.has(name)) continue
-        listed.vols.add(name)
-        add(vols, name, who)
-      }
-    }
+}
+
+/**
+ * The services that use each shared network (core/usage.ts), as the pages and messages name them (useName). Strict
+ * before a removal: a service whose settings or current deployment cannot be read may use it, so that fails.
+ */
+function usedBy(app: App, strict = false): { nets: Map<string, string[]> } {
+  const found = readUsage(app, strict)
+  return { nets: new Map([...found.networks].map(([key, uses]) => [key, uses.map(useName)])) }
+}
+
+/** Runs a network settings change, turning a refusal into the API's error with its message and code. */
+async function settingsCall<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (err) {
+    if (err instanceof NetworkSettingsError) fail(err.message, err.code)
+    throw err
   }
-  return { nets, vols }
+}
+
+/** Runs a network recreate or its preview, turning a refusal into the API's error with its message and code. */
+async function recreateCall<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (err) {
+    if (err instanceof RecreateError) fail(err.message, err.code)
+    throw err
+  }
+}
+
+/** The network a recreate is about: a project's own (`id` of the project) or a shared one (`id` of the network). */
+function networkTarget(app: App, input: { kind: 'project' | 'shared'; id: string }): NetworkTarget {
+  const row =
+    input.kind === 'project'
+      ? app.db.get<{ slug: string }>('SELECT slug FROM projects WHERE id = :id', { id: input.id })
+      : app.db.get<{ slug: string }>('SELECT slug FROM networks WHERE id = :id', { id: input.id })
+  if (!row) fail(input.kind === 'project' ? 'Project not found' : 'Network not found', 'NOT_FOUND')
+  return { kind: input.kind, id: input.id, slug: row.slug }
 }
 
 export const networksRouter = router({
+  /**
+   * The shared networks, each with the services that use it (as names, `services`, for the delete check's words),
+   * whether its Docker network exists (`created`), and its settings report (engine/networks.ts reportFor): the
+   * settings and their halves, whether Docker's networks match them (`state`), the members with their addresses, and
+   * the containers on it that are no member's (`others`). What is wrong with settings is networks.check's: the form
+   * asks it as the user types.
+   */
   list: protectedProcedure.query(async ({ ctx }) => {
     const { app } = ctx
-    const rows = app.db.all<{ id: string; slug: string; description: string; created_at: number }>(
-      'SELECT * FROM networks ORDER BY slug',
-    )
-    const { nets } = usage(app)
-    const existing = new Set<string>()
-    const conn = app.docker.conn
-    if (conn)
-      for (const n of await conn.docker.listNetworks({ filters: instanceFilter(app.instanceId) }))
-        existing.add(n.Name)
-    return rows.map((r) => ({
-      id: r.id,
-      slug: r.slug,
-      dockerName: sharedNetwork(r.slug),
-      description: r.description,
-      createdAt: r.created_at,
-      services: nets.get(r.slug) ?? [],
-      created: existing.has(sharedNetwork(r.slug)),
-    }))
+    const rows = app.db.all<{
+      id: string
+      slug: string
+      description: string
+      settings: string
+      created_at: number
+    }>('SELECT * FROM networks ORDER BY slug')
+    const { nets } = usedBy(app)
+    const targets: NetworkTarget[] = rows.map((r) => ({ kind: 'shared', id: r.id, slug: r.slug }))
+    const context = await reportContext(app, targets)
+    return rows.map((r, i) => {
+      const target = targets[i] as NetworkTarget
+      let settings: NetworkSettings = {}
+      let unreadable: string | null = null
+      try {
+        settings = parseNetworkSettings(r.settings, 'shared', `the shared network ${r.slug}`)
+      } catch (err) {
+        unreadable = err instanceof Error ? err.message : String(err)
+      }
+      const report = reportFor(app, target, settings, context)
+      return {
+        id: r.id,
+        slug: r.slug,
+        dockerName: sharedNetwork(r.slug),
+        description: r.description,
+        createdAt: r.created_at,
+        services: nets.get(r.slug) ?? [],
+        created: !!report.state.docker.network?.ours,
+        unreadable,
+        ...report,
+      }
+    })
   }),
 
+  /**
+   * A shared network's record, with address settings when given (checked as networks.update checks them). Its Docker
+   * networks come with the first deploy of a service that uses it.
+   */
   create: protectedProcedure
-    .input(z.object({ slug: slugSchema, description: z.string().max(300).default('') }))
-    .mutation(({ ctx, input }) => {
-      if (ctx.app.db.get('SELECT 1 FROM networks WHERE slug = :s', { s: input.slug }))
-        fail(`Network ${input.slug} already exists`)
-      ctx.app.db.run('INSERT INTO networks (id, slug, description, created_at) VALUES (:id, :s, :d, :t)', {
-        id: newId(),
-        s: input.slug,
-        d: input.description,
-        t: Date.now(),
-      })
-      audit(ctx.app.db, {
-        actor: ctx.user.username,
-        action: 'network.create',
-        target: input.slug,
-        ip: ctx.ip,
-      })
-      ctx.app.bus.change({ kind: 'networks' })
-      return { ok: true }
+    .input(
+      z.object({
+        slug: slugSchema,
+        description: z.string().max(300).default(''),
+        settings: networkSettingsSchema.default({}),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const result = await settingsCall(() =>
+        createSharedNetwork(ctx.app, input, { actor: ctx.user.username, ip: ctx.ip }),
+      )
+      return { ok: true, ...result }
     }),
 
+  /**
+   * Changes a shared network's description and, when given, its address settings (engine/networks.ts
+   * saveNetworkSettings: checked, saved under the locks of the projects that use it). Saved settings take effect when
+   * Docker creates the networks; while they exist, the answer's `outcome` is `pending` and Docker keeps their
+   * addresses. Nothing is recreated.
+   */
+  update: protectedProcedure
+    .input(
+      z.object({
+        id: idSchema,
+        description: z.string().max(300).optional(),
+        settings: networkSettingsSchema.optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { app } = ctx
+      const row = app.db.get<{ slug: string; description: string }>(
+        'SELECT slug, description FROM networks WHERE id = :id',
+        { id: input.id },
+      )
+      if (!row) fail('Network not found', 'NOT_FOUND')
+      // the settings first: a refused change leaves the description as it was too
+      const saved = input.settings
+        ? await settingsCall(() =>
+            saveNetworkSettings(app, { kind: 'shared', id: input.id, slug: row.slug }, input.settings ?? {}, {
+              actor: ctx.user.username,
+              ip: ctx.ip,
+            }),
+          )
+        : null
+      if (input.description !== undefined && input.description !== row.description) {
+        app.db.run('UPDATE networks SET description = :d WHERE id = :id', {
+          d: input.description,
+          id: input.id,
+        })
+        audit(app.db, {
+          actor: ctx.user.username,
+          action: 'network.update',
+          target: row.slug,
+          detail: 'description',
+          ip: ctx.ip,
+        })
+        app.bus.change({ kind: 'networks' })
+      }
+      return { ok: true, saved }
+    }),
+
+  /**
+   * What is wrong with network settings being typed, before they are saved (engine/networks.ts
+   * checkNetworkProblems): their own rules, overlaps with Docker's networks and other networks' settings, the server's
+   * LAN IP. `id` names the network being edited (a project's for `project`, a shared network's for `shared`), whose
+   * own settings and Docker networks are no overlap; `slug` a shared network not created yet.
+   */
+  check: protectedProcedure
+    .input(
+      z.object({
+        kind: z.enum(['project', 'shared']),
+        id: idSchema.optional(),
+        slug: z.string().max(64).optional(),
+        settings: networkSettingsSchema,
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      const { app } = ctx
+      let slug = input.slug && SLUG_RE.test(input.slug) ? input.slug : undefined
+      if (input.id) {
+        const row =
+          input.kind === 'project'
+            ? app.db.get<{ slug: string }>('SELECT slug FROM projects WHERE id = :id', { id: input.id })
+            : app.db.get<{ slug: string }>('SELECT slug FROM networks WHERE id = :id', { id: input.id })
+        if (!row) fail(input.kind === 'project' ? 'Project not found' : 'Network not found', 'NOT_FOUND')
+        slug = row.slug
+      }
+      const docker = input.settings.subnet?.trim() ? await listDockerNetworks(app) : { networks: [] }
+      return checkNetworkProblems(app, { kind: input.kind, id: input.id, slug }, input.settings, docker)
+    }),
+
+  /**
+   * What recreating a network pair with its stored settings would do (engine/network-recreate.ts recreatePreview),
+   * for the confirm dialog: the containers it takes off the networks and puts back, with their addresses now, and why
+   * it would be refused now (a container Space station did not create, a busy service, a paused or restarting
+   * container, problems with the settings, nothing to recreate). `kind` and `id` name a project's network or a shared
+   * one, as in networks.check.
+   */
+  recreatePreview: protectedProcedure
+    .input(z.object({ kind: z.enum(['project', 'shared']), id: idSchema }))
+    .query(async ({ ctx, input }) =>
+      recreateCall(() => recreatePreview(ctx.app, networkTarget(ctx.app, input))),
+    ),
+
+  /**
+   * Recreates a network and its private names network with the stored settings and reconnects their containers in
+   * place, nothing restarted (engine/network-recreate.ts recreateNetwork): the confirmed action for a network whose
+   * state reads "differs from Docker". Refused with the reasons the preview gives; when Docker refuses the new
+   * networks, they are put back as they were and the error says why. Audited as `network.recreate`.
+   */
+  recreate: protectedProcedure
+    .input(z.object({ kind: z.enum(['project', 'shared']), id: idSchema }))
+    .mutation(async ({ ctx, input }) => {
+      const result = await recreateCall(() =>
+        recreateNetwork(ctx.app, networkTarget(ctx.app, input), { actor: ctx.user.username, ip: ctx.ip }),
+      )
+      return { ok: true, ...result }
+    }),
+
+  /**
+   * Deletes a shared network that no service uses, with its Docker networks when they are this install's. Under the
+   * network locks of both and the settings key, as a save and a recreate take them: a recreate running waits until the
+   * delete is done (and then finds the network gone), or the delete waits until the recreate is.
+   */
   delete: protectedProcedure.input(z.object({ id: idSchema })).mutation(async ({ ctx, input }) => {
     const { app } = ctx
-    const row = app.db.get<{ slug: string }>('SELECT slug FROM networks WHERE id = :id', { id: input.id })
-    if (!row) fail('Network not found')
-    const users = usage(app, true).nets.get(row.slug) ?? []
-    if (users.length) fail(`Detach it first from: ${users.join(', ')}`)
-    const conn = app.docker.conn
-    if (conn) {
-      // the network and the one that carries its private DNS names (see sharedNamesNetwork), when they are ours
-      const ours: string[] = []
-      for (const name of [sharedNetwork(row.slug), sharedNamesNetwork(row.slug)]) {
-        try {
-          const info = (await conn.docker.getNetwork(name).inspect()) as { Labels?: Record<string, string> }
-          if (isOurs(info.Labels, app.instanceId)) ours.push(name)
-        } catch (err) {
-          if (!isNotFound(err)) fail(dockerErrorMessage(err))
+    const found = app.db.get<{ slug: string }>('SELECT slug FROM networks WHERE id = :id', { id: input.id })
+    if (!found) fail('Network not found')
+    const { slug } = found
+    await withNetworkLocks([sharedNetwork(slug), sharedNamesNetwork(slug), SAVES], async () => {
+      if (!app.db.get('SELECT 1 AS x FROM networks WHERE id = :id', { id: input.id }))
+        fail('Network not found')
+      const users = usedBy(app, true).nets.get(slug) ?? []
+      if (users.length) fail(`Detach it first from: ${users.join(', ')}`)
+      const conn = app.docker.conn
+      if (conn) {
+        // the network and the one that carries its private DNS names (see sharedNamesNetwork), when they are ours
+        const ours: string[] = []
+        for (const name of [sharedNetwork(slug), sharedNamesNetwork(slug)]) {
+          try {
+            const info = (await conn.docker.getNetwork(name).inspect()) as { Labels?: Record<string, string> }
+            if (isOurs(info.Labels, app.instanceId)) ours.push(name)
+          } catch (err) {
+            if (!isNotFound(err)) fail(dockerErrorMessage(err))
+          }
+        }
+        // Docker removes a network stopped containers are on, and they cannot start again: refused while the current
+        // container of a service is on it, stopped or not. Containers of earlier deployments never start again.
+        const blocking = new Set<string>()
+        for (const name of ours) {
+          try {
+            for (const b of (await containersUsing(app, conn.docker, { network: name })).blocking)
+              blocking.add(b)
+          } catch (err) {
+            fail(dockerErrorMessage(err))
+          }
+        }
+        if (blocking.size) fail(`Still in use by ${[...blocking].join('; ')}`)
+        for (const name of ours) {
+          try {
+            await conn.docker.getNetwork(name).remove()
+          } catch (err) {
+            if (!isNotFound(err)) fail(dockerErrorMessage(err))
+          }
         }
       }
-      // Docker removes a network stopped containers are on, and they cannot start again: refused while the current
-      // container of a service is on it, stopped or not. Containers of earlier deployments never start again.
-      const blocking = new Set<string>()
-      for (const name of ours) {
-        try {
-          for (const b of (await containersUsing(app, conn.docker, { network: name })).blocking)
-            blocking.add(b)
-        } catch (err) {
-          fail(dockerErrorMessage(err))
-        }
-      }
-      if (blocking.size) fail(`Still in use by ${[...blocking].join('; ')}`)
-      for (const name of ours) {
-        try {
-          await conn.docker.getNetwork(name).remove()
-        } catch (err) {
-          if (!isNotFound(err)) fail(dockerErrorMessage(err))
-        }
-      }
-    }
-    app.db.run('DELETE FROM networks WHERE id = :id', { id: input.id })
-    audit(app.db, { actor: ctx.user.username, action: 'network.delete', target: row.slug, ip: ctx.ip })
+      app.db.run('DELETE FROM networks WHERE id = :id', { id: input.id })
+      // a recreate of it that did not finish must not create its networks again at the next start
+      forgetNetworkRecreate(app, sharedNetwork(slug))
+    })
+    audit(app.db, { actor: ctx.user.username, action: 'network.delete', target: slug, ip: ctx.ip })
     app.bus.change({ kind: 'networks' })
     return { ok: true }
   }),
 })
 
 export const volumesRouter = router({
-  list: protectedProcedure.query(async ({ ctx }) => {
+  /**
+   * The server's volumes, by the name mounts use (core/volume-list.ts): each with its state (ready, pending,
+   * folder-only, missing-folder, elsewhere, taken) and what to fix, its folder and whether it is there, its Docker
+   * volume's name, and the services that use it, with their project and service slugs for links, and whether each is
+   * applied, staged or leaving.
+   */
+  list: protectedProcedure.query(({ ctx }) => listVolumes(ctx.app)),
+
+  /**
+   * How much disk each volume's folder takes, by volume name (core/volume-sizes.ts): measured in this process within
+   * 10 s and kept for a minute. A size that is not `complete` is a lower bound, and says why; a volume without a folder
+   * has none. Loaded apart from the list, which it never holds up.
+   */
+  sizes: protectedProcedure.query(({ ctx }) => volumeSizes(ctx.app)),
+
+  /**
+   * Where volumes are stored, for the page's "Stored in" line and its banner: the volumes folder as Docker sees it and
+   * as Space station does, how the data folder's path for Docker was found, and the storage check's answer (null, or
+   * what is wrong and what to fix). A passed check is kept for the process, so no helper container starts per page
+   * load once it passed; a failed one is checked again on each call.
+   */
+  storage: protectedProcedure.query(async ({ ctx }) => {
     const { app } = ctx
-    const { docker } = app.docker.get()
-    const { vols } = usage(app)
-    const res = await docker.listVolumes({ filters: instanceFilter(app.instanceId) })
-    const out = (res.Volumes ?? [])
-      .filter((v) => v.Labels?.[LABEL.role] !== 'caddy')
-      .map((v) => ({
-        name: v.Name,
-        project: v.Labels?.[LABEL.project] ?? '',
-        volume: v.Labels?.[LABEL.volume] ?? '',
-        createdAt: Date.parse((v as { CreatedAt?: string }).CreatedAt ?? '') || null,
-        exists: true,
-        services: vols.get(v.Name) ?? [],
-      }))
-    // volumes referenced by staged services that will be created on apply
-    for (const [name, services] of vols)
-      if (!out.some((v) => v.name === name))
-        out.push({
-          name,
-          project: name.split('_')[0] ?? '',
-          volume: name.split('_')[1] ?? '',
-          createdAt: null,
-          exists: false,
-          services,
-        })
-    return out.sort((a, b) => a.name.localeCompare(b.name))
-  }),
-
-  /** Sizes need `docker system df`, which can take a while on big hosts, so they load separately. */
-  sizes: protectedProcedure.query(async ({ ctx }) => {
-    const { docker } = ctx.app.docker.get()
-    const df = (await docker.df()) as {
-      Volumes?: { Name: string; UsageData?: { Size: number; RefCount: number } }[]
+    // a check without Docker would blame the folder: say Docker is unavailable instead (PRECONDITION_FAILED)
+    app.docker.get()
+    const [check, host] = await Promise.all([checkedStorage(app), hostDataDir(app).catch(() => null)])
+    return {
+      folder: check.hostRoot,
+      ownFolder: check.root,
+      from: host?.from ?? null,
+      error: check.error,
     }
-    return Object.fromEntries(
-      (df.Volumes ?? []).map((v) => [
-        v.Name,
-        { size: v.UsageData?.Size ?? -1, refs: v.UsageData?.RefCount ?? 0 },
-      ]),
-    )
   }),
 
+  /**
+   * Deletes a volume: its Docker volume and its folder (Engine.removeVolume), or its folder alone when it has no
+   * Docker volume, by the volume's name, as mounts and the Volumes page name it; `confirm` is that name typed again.
+   * Refused while a service of any project uses it, or may (its settings cannot be read), the volume or its folder (or
+   * a folder in it) as a host folder (volumeUsers, the users the Volumes page lists), while any container mounts its
+   * folder as a host folder, while a download of it runs, and when a Docker volume of that name is not this install's.
+   * When the Docker volume is gone but its folder could not be removed, the delete is still recorded and `folderError`
+   * says why; a file in the folder's place is never removed, and `folderNote` says it was left.
+   */
   delete: protectedProcedure
-    .input(z.object({ name: z.string(), confirm: z.string() }))
+    .input(z.object({ volume: slugSchema, confirm: z.string() }))
     .mutation(async ({ ctx, input }) => {
       const { app } = ctx
-      if (input.confirm !== input.name) fail(`Type ${input.name} to confirm`)
-      const users = usage(app, true).vols.get(input.name) ?? []
-      if (users.length) fail(`Detach it first from: ${users.join(', ')}`)
-      const { docker } = app.docker.get()
-      const vol = docker.getVolume(input.name)
-      const info = (await vol.inspect()) as { Labels?: Record<string, string> | null }
-      if (!isOurs(info.Labels ?? undefined, app.instanceId))
-        fail('This volume was not created by Space station')
-      let released = 0
-      try {
-        // a download helper left behind by a restart would still pin the volume
-        await removeStaleHelpers(app, docker, { minAgeSeconds: 0, volume: input.name })
-        // and so would the stopped containers of earlier deployments that mounted it (retention keeps a few)
-        released = await app.engine.releaseVolume(input.name)
-        await vol.remove()
-      } catch (err) {
-        fail(err instanceof DeployError ? err.message : dockerErrorMessage(err))
+      const { volume } = input
+      if (input.confirm !== volume) fail(`Type ${volume} to confirm`)
+      // where Docker sees its folder, for the services with a host folder mount of it: unknown, the delete is refused
+      // anyway (Engine.removeVolume cannot tell which containers mount it)
+      const host = await hostDataDir(app).catch(() => null)
+      const folders = host ? volumeFolders(app, host, volume) : []
+      /** Why it stays: the services that use it, asked before anything is removed and once more right before. */
+      const users = () => {
+        const using = volumeUsers(readUsage(app, true), volume, folders).map(useName)
+        return using.length ? `Detach it first from: ${using.join(', ')}` : null
       }
+      const inUse = users()
+      if (inUse) fail(inUse)
+      let result: Awaited<ReturnType<typeof app.engine.removeVolume>>
+      try {
+        result = await app.engine.removeVolume(volume, { keep: users })
+      } catch (err) {
+        if (err instanceof TRPCError) throw err
+        if (err instanceof DeployError || err instanceof VolumeRefusedError || err instanceof StorageError)
+          fail(err.message)
+        fail(dockerErrorMessage(err))
+      }
+      if (!result.removed) fail(`Volume ${volume} not found`, 'NOT_FOUND')
       audit(app.db, {
         actor: ctx.user.username,
         action: 'volume.delete',
-        target: input.name,
-        detail: released
-          ? `removed ${released} stopped container(s) of earlier deployments that mounted it`
-          : '',
+        target: volume,
+        detail: [
+          result.released
+            ? `removed ${result.released} stopped container(s) of earlier deployments that mounted it`
+            : '',
+          result.folderError ? `its folder was not removed: ${result.folderError}` : '',
+          result.folderNote ?? '',
+        ]
+          .filter(Boolean)
+          .join('; '),
         ip: ctx.ip,
       })
       app.bus.change({ kind: 'volumes' })
-      return { ok: true }
+      return {
+        ok: true,
+        folderError: result.folderError,
+        ...(result.folderNote ? { folderNote: result.folderNote } : {}),
+      }
     }),
 
   /**
-   * A link to download the volume as .tar.gz: single-use, valid for 60 s, and only with this user's session. The
-   * browser fetches it with a plain GET (http/backup-download.ts), so the archive never passes through the page.
+   * A link to download a volume's folder as .tar.gz, by the volume's name (docker/volume-backup.ts), named
+   * `<volume>-<UTC time>.tar.gz`: single-use, valid for 60 s, and only with this user's session. The browser fetches
+   * it with a plain GET (http/backup-download.ts), so the archive never passes through the page. Refused for a volume
+   * without a folder (one a deploy has yet to create, or whose folder is gone) and while the storage check fails.
    */
   prepareBackup: protectedProcedure
-    .input(z.object({ name: z.string().min(1).max(255) }))
+    .input(z.object({ volume: slugSchema }))
     .mutation(async ({ ctx, input }) => {
       const { app } = ctx
+      const { volume } = input
       try {
-        await prepareVolumeBackup(app, input.name)
+        await prepareVolumeBackup(app, volume)
       } catch (err) {
         if (err instanceof BackupRefusedError)
           fail(err.message, err.status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST')
         throw err
       }
-      const filename = backupFilename(input.name)
-      const token = createBackupToken(app, { userId: ctx.user.userId, volume: input.name, filename })
+      const filename = backupFilename(volume)
+      const token = createBackupToken(app, { userId: ctx.user.userId, volume, filename })
       audit(app.db, {
         actor: ctx.user.username,
         action: 'volume.backup',
-        target: input.name,
+        target: volume,
         detail: filename,
         ip: ctx.ip,
       })
@@ -265,27 +459,99 @@ export const volumesRouter = router({
     }),
 })
 
+/** The most often a pull's progress goes to the browser: Docker reports every few kilobytes of every layer. */
+export const PULL_PROGRESS_MS = 250
+
+/** What the New service dialog pre-fills from: the image's exposed ports, volumes, health check and user. */
+export interface PulledImageSummary {
+  /** The reference as pulled, with :latest added when it had no tag. */
+  ref: string
+  id: string
+  exposedPorts: ImageInfo['exposedPorts']
+  volumes: string[]
+  hasHealthcheck: boolean
+  user: string
+}
+
+/**
+ * One message of `images.pull`: the layers as Docker last reported them, or the end with the image and, when the
+ * registry failed and Docker's own copy is used, the registry's message.
+ */
+export type PullUpdate =
+  | { type: 'progress'; layers: PullLayer[] }
+  | { type: 'done'; image: PulledImageSummary; fallback: string | null }
+
 export const imagesRouter = router({
-  /** Pulls the image if needed and reports its exposed ports, volumes and health check, to pre-fill a new service. */
-  inspect: protectedProcedure
-    .input(z.object({ ref: z.string().min(1).max(512) }))
-    .mutation(async ({ ctx, input }) => {
-      const { docker } = ctx.app.docker.get()
-      const ref = normalizeImageRef(input.ref)
-      try {
-        const info = (await inspectImage(docker, ref)) ?? (await ensureImage(docker, ref))
-        return {
+  /**
+   * Pulls an image for the New service dialog, by the rule deploys follow (`pullOrLocal`): progress at most every
+   * PULL_PROGRESS_MS, then what the dialog pre-fills from. A failed pull uses the local copy with a warning, and fails
+   * ("Cannot pull <ref>: <reason>") only without one. Unsubscribing (Cancel pull, the dialog closes) stops the pull,
+   * which then never falls back. Nothing is recorded: the pull only changes Docker's image cache, as a deploy's does.
+   */
+  pull: protectedProcedure.input(z.object({ ref: imageRefSchema })).subscription(async function* ({
+    ctx,
+    input,
+    signal,
+  }): AsyncGenerator<PullUpdate> {
+    let docker: Docker
+    try {
+      docker = ctx.app.docker.get().docker
+    } catch (err) {
+      if (err instanceof DockerUnavailableError)
+        fail(`Docker is unavailable: ${err.message}`, 'PRECONDITION_FAILED')
+      throw err
+    }
+    const ref = normalizeImageRef(input.ref)
+    // ends the pull when the browser unsubscribes, and when this stream ends for any other reason
+    const abort = new AbortController()
+    const stop = () => abort.abort()
+    if (signal?.aborted) stop()
+    signal?.addEventListener('abort', stop, { once: true })
+    const ch = channel<PullLayer[]>(abort.signal)
+    const layers = new Map<string, PullLayer>()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let sentAt = Number.NEGATIVE_INFINITY
+    const send = () => {
+      timer = undefined
+      sentAt = Date.now()
+      ch.push([...layers.values()])
+    }
+    const onLayer = (layer: PullLayer) => {
+      layers.set(layer.id, layer)
+      timer ??= setTimeout(send, Math.max(0, sentAt + PULL_PROGRESS_MS - Date.now()))
+    }
+    // settles either way: a pull that rejects after the browser left must not become an unhandled rejection
+    const outcome = pullOrLocal(docker, ref, { onLayer, signal: abort.signal })
+      .then(
+        (pulled) => ({ pulled }),
+        (error: unknown) => ({ error }),
+      )
+      .finally(() => ch.close())
+    try {
+      for await (const snapshot of ch.iterator) yield { type: 'progress', layers: snapshot }
+      if (abort.signal.aborted) return
+      const result = await outcome
+      // the registry's message (PullError), or Docker's when it could not even say what it has
+      if ('error' in result) fail(`Cannot pull ${ref}: ${dockerErrorMessage(result.error)}`)
+      const { info, fallback } = result.pulled
+      yield {
+        type: 'done',
+        image: {
           ref,
           id: info.id,
           exposedPorts: info.exposedPorts,
           volumes: info.volumes,
           hasHealthcheck: info.hasHealthcheck,
           user: info.user,
-        }
-      } catch (err) {
-        fail(`Cannot pull ${ref}: ${dockerErrorMessage(err)}`)
+        },
+        fallback,
       }
-    }),
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stop)
+      abort.abort()
+    }
+  }),
 
   search: protectedProcedure
     .input(z.object({ term: z.string().trim().min(2).max(100) }))

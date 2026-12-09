@@ -6,8 +6,9 @@ import { AUTH_FILE, BASE_URL } from './e2e/fixtures.ts'
  * End-to-end tests against a throwaway panel (e2e/server.ts) and the local Docker daemon, in the installed Google
  * Chrome. `npm run test:e2e` builds the web app first. The specs depend on each other through projects:
  * auth → deploy → rollback → delete, deploy → palette and deploy → volumes, auth → github, auth → staged-shell,
- * auth → dialog-forms, auth → tests-coverage → domains-cards (which needs no domain: tests-coverage removes its own
- * at the end), auth → lan-ip, auth → ui-coverage and auth → appearance. lan-ip clears the server LAN IP while it
+ * auth → dialog-forms, auth → project-settings, auth → tests-coverage → domains-cards (which needs no domain:
+ * tests-coverage removes its own at the end, and ui-coverage, which may run before it, the one it creates), auth →
+ * lan-ip, auth → ui-coverage and auth → appearance. lan-ip clears the server LAN IP while it
  * runs and puts it back, and appearance does the same with the accent colour; with one worker no other spec runs
  * meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses to load while one has none, as
  * Playwright would skip it without a word.
@@ -70,6 +71,12 @@ const config = defineConfig({
     {
       name: 'dialog-forms',
       testMatch: 'dialog-forms.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'project-settings',
+      testMatch: 'project-settings.spec.ts',
       dependencies: ['auth'],
       use: { storageState: AUTH_FILE },
     },

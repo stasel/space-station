@@ -1,8 +1,8 @@
 /**
  * What the service sheet's settings tabs hold (lib/service-tabs.ts lists the tabs): General (the controls, name and
- * icon, source, Danger zone), Networking (ports and HTTP addresses, networks), Environment (variables), Volumes and
- * Advanced (deploy, resources, low-level options). The sections themselves are in service-settings.tsx; each tab
- * starts with the staged-deletion lock and the risky settings that belong on it.
+ * icon, source, Danger zone), Networking (exposed ports, port mappings, HTTP addresses, networks), Environment
+ * (variables), Volumes and Advanced (deploy, resources, low-level options). The sections themselves are in
+ * service-settings.tsx; each tab starts with the staged-deletion lock and the risky settings that belong on it.
  */
 import { stableStringify } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
@@ -19,7 +19,7 @@ import {
   GeneralSection,
   MountsSection,
   NetworkingSection,
-  PortsSection,
+  PortsSections,
   ResourcesSection,
   type ServiceDetail,
   SourceSection,
@@ -213,11 +213,12 @@ export function NetworkingTab({ service }: { service: ServiceDetail }) {
       <TabAlerts service={service} tab="networking" />
       {eff && !locked(service) && (
         <>
-          <PortsSection
-            key={`ports-${stableStringify(eff.ports)}`}
+          {/* the port mappings and the HTTP addresses start again on their own when their settings change */}
+          <PortsSections
             service={service}
-            initial={eff.ports}
-            domains={(domains.data ?? []).map((d) => ({ id: d.id, name: d.name, scheme: d.scheme }))}
+            mappings={eff.ports}
+            routes={eff.routes}
+            domains={domains.data?.map((d) => ({ id: d.id, name: d.name, scheme: d.scheme }))}
             serverLanIp={settings.data?.serverLanIp ?? ''}
             hostMode={eff.networking.mode === 'host'}
           />

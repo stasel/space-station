@@ -193,3 +193,30 @@
   background-image: radial-gradient(oklch(1 0 0 / 7%) 1px, transparent 1px);
   background-size: 18px 18px;
 }
+
+/*
+ * A progress bar whose share is not known yet (the New service dialog's pull before Docker has said every layer's
+ * size): a segment a third of the track wide sweeps across it. With reduced motion it is a striped bar that only
+ * fades (animate-pulse changes the opacity, nothing moves); the stripes keep it from reading as a full, finished bar.
+ */
+@theme {
+  --animate-progress-sweep: progress-sweep 1.4s ease-in-out infinite;
+
+  @keyframes progress-sweep {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(300%);
+    }
+  }
+}
+
+@utility progress-stripes {
+  background-color: transparent;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--color-primary) 0 4px,
+    color-mix(in oklch, var(--color-primary) 35%, transparent) 4px 8px
+  );
+}

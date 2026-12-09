@@ -1,5 +1,5 @@
 /**
- * Renders the managed Caddy's JSON config from the Domains data and every proxied port. It is a pure function (unit
+ * Renders the managed Caddy's JSON config from the Domains data and every HTTP address. It is a pure function (unit
  * tested); the manager uploads the result into the Caddy container, validates it there and reloads.
  *
  * Choices worth knowing:

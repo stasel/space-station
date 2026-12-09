@@ -8,10 +8,11 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/common'
 import { Checkbox } from '@/components/ui/checkbox'
-import { errorMessage, trpc } from '@/lib/trpc'
+import { toastError } from '@/lib/toast-error'
+import { trpc } from '@/lib/trpc'
 
 export function useServiceActions(opts: { onDeployment?: (deploymentId: string) => void } = {}) {
-  const onError = (e: unknown) => toast.error(errorMessage(e))
+  const onError = (e: unknown) => toastError(e)
   const redeploy = useMutation(
     trpc.services.redeploy.mutationOptions({
       onSuccess: (r) => {
@@ -61,7 +62,7 @@ export function DeleteServiceDialog({
         })
         onDeleted?.()
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   // Deleting the service removes the volumes its applied settings mount, not a staged edit's: a volume only staged
@@ -100,11 +101,10 @@ export function DeleteServiceDialog({
           />
           <span>
             Also delete its volumes
-            <span className="block font-mono text-xs">
-              {appliedVolumes.map((v) => `${service.projectSlug}_${v}`).join(', ')}
-            </span>
+            <span className="block font-mono text-xs">{appliedVolumes.join(', ')}</span>
             <span className="block text-muted-foreground text-xs">
-              The data in them is gone for good. A volume another service also mounts is kept.
+              Their folders are deleted, and the data in them is gone for good. A volume another service
+              mounts, of this project or another, is kept.
             </span>
           </span>
         </label>

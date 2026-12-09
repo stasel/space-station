@@ -3,6 +3,7 @@ import {
   ACTION_MIN_SCORE,
   type PaletteEntry,
   type PaletteGroup,
+  PROJECT_SETTINGS_WORDS,
   paletteScore,
   rankGroups,
 } from '../../../web/src/lib/palette-score.ts'
@@ -37,6 +38,11 @@ function palette(here: string | null, staged = false, loaded = true): PaletteGro
         value: 'action:shared-variables',
         action: true,
         keywords: ['Shared variables', 'environment env', here],
+      },
+      {
+        value: 'action:project-settings',
+        action: true,
+        keywords: ['Project settings', PROJECT_SETTINGS_WORDS, here],
       },
     )
   }
@@ -111,6 +117,34 @@ describe('rankGroups', () => {
       'action:new-project',
       'page:/networks',
     ])
+  })
+
+  it("finds the project's settings by their name and by what they hold, after the pages named so", () => {
+    for (const search of ['project settings', 'project set', 'rename', 'export', 'compose', 'delete'])
+      expect(first(rankGroups(palette('Beta'), search)), search).toBe('action:project-settings')
+    // the Settings page by its own name first, the project's settings after it
+    expect(values(rankGroups(palette('Beta'), 'settings'))).toEqual([
+      'page:/settings',
+      'action:project-settings',
+    ])
+    expect(first(rankGroups(palette('Beta', true), 'set'))).toBe('page:/settings')
+    expect(first(rankGroups(palette('Beta'), 'projects'))).toBe('page:/projects')
+    // only on a project's page: elsewhere there is no project to open the settings of
+    expect(values(rankGroups(palette(null), 'project settings'))).not.toContain('action:project-settings')
+  })
+
+  it("finds the project's network settings, after the Networks page when the search names it", () => {
+    for (const search of ['subnet', 'gateway', 'project network', 'project subnet'])
+      expect(first(rankGroups(palette('Beta'), search)), search).toBe('action:project-settings')
+    // the Networks page lists shared networks only: the project's own network is on its settings page
+    expect(values(rankGroups(palette('Beta'), 'network')).slice(0, 2)).toEqual([
+      'page:/networks',
+      'action:project-settings',
+    ])
+    expect(first(rankGroups(palette(null), 'net'))).toBe('page:/networks')
+    // the shared variables have their own action, which comes first
+    expect(first(rankGroups(palette('Beta'), 'shared variables'))).toBe('action:shared-variables')
+    expect(first(rankGroups(palette('Beta'), 'env'))).toBe('action:shared-variables')
   })
 
   it('leaves out an action the search only matches by stray letters, even when nothing else matches', () => {

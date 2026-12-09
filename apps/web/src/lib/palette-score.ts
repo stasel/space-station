@@ -20,6 +20,14 @@ export interface PaletteGroup<E extends PaletteEntry> {
 }
 
 /**
+ * The words the palette's Project settings action is found by besides its name: what the project's settings page
+ * holds, as people look for it (its name and description, its network's subnet and gateway, the shared variables,
+ * the compose export and the delete). The palette and its unit test share them.
+ */
+export const PROJECT_SETTINGS_WORDS =
+  'rename description network subnet gateway shared variables export compose delete'
+
+/**
  * The least an action needs to score. cmdk's score drops below it once a letter of the search is found inside a word
  * rather than at its start, so actions match on their words ("sign", "new serv", "env") but not on letters strewn
  * across them: Sign out scores 0.026 for "logto", Shared variables 0.005 for "redis".

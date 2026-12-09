@@ -44,13 +44,23 @@ const dockerError = (statusCode: number, message: string) => Object.assign(new E
 /** Just enough of dockerode for a deploy of an image service. */
 class FakeDocker {
   readonly calls: string[] = []
+  /** Pulls and image inspections, apart from `calls` (the containers and networks). */
+  readonly imageCalls: string[] = []
   readonly containers = new Map<string, Box>()
   readonly networks = new Map<string, Labels>()
   /** Networks created with Internal: true. */
   readonly internal = new Set<string>()
-  readonly modem = {}
+  /** Image references Docker has no copy of (inspect answers 404). */
+  readonly missingImages = new Set<string>()
+  /** Pulls go through (an empty progress stream); by default the registry is offline. */
+  pullOk = false
+  readonly modem = {
+    followProgress: (_stream: unknown, onFinished: (err: Error | null, output: unknown[]) => void) =>
+      queueMicrotask(() => onFinished(null, [])),
+  }
   /** Run inside the named call before it goes through, e.g. to cancel while it takes its time. */
   readonly hooks: {
+    pull?: (ref: string) => void
     stop?: (name: string) => void
     create?: (name: string) => void
     update?: (name: string, o: object) => void
@@ -149,16 +159,19 @@ class FakeDocker {
 
   getImage(ref: string) {
     return {
-      inspect: async () => ({
-        Id: ref.startsWith('sha256:') ? ref : 'sha256:img',
-        RepoDigests: [],
-        Config: {},
-      }),
+      inspect: async () => {
+        this.imageCalls.push(`inspect ${ref}`)
+        if (this.missingImages.has(ref)) throw dockerError(404, `No such image: ${ref}`)
+        return { Id: ref.startsWith('sha256:') ? ref : 'sha256:img', RepoDigests: [], Config: {} }
+      },
     }
   }
 
-  pull(_ref: string, _o: unknown, cb: (err: Error | null) => void) {
-    cb(new Error('offline'))
+  pull(ref: string, _o: unknown, cb: (err: Error | null, stream?: object) => void) {
+    this.imageCalls.push(`pull ${ref}`)
+    this.hooks.pull?.(ref)
+    if (this.pullOk) cb(null, {})
+    else cb(new Error('offline'))
   }
 
   getNetwork(name: string) {
@@ -277,20 +290,11 @@ function spec(patch: Partial<ServiceSpec> = {}, deploy: Partial<ServiceSpec['dep
 }
 
 const hostPort: Partial<ServiceSpec> = {
-  ports: [
-    { containerPort: 80, protocol: 'tcp', name: 'http', proxy: [], host: { hostPort: 18080, hostIp: '' } },
-  ],
+  ports: [{ containerPort: 80, protocol: 'tcp', hostPort: 18080, hostIp: '' }],
 }
 const proxied = (host: boolean): Partial<ServiceSpec> => ({
-  ports: [
-    {
-      containerPort: 80,
-      protocol: 'tcp',
-      name: 'http',
-      proxy: [{ domainId: DOMAIN, subdomain: 'web' }],
-      host: host ? { hostPort: 18080, hostIp: '' } : null,
-    },
-  ],
+  ports: host ? [{ containerPort: 80, protocol: 'tcp', hostPort: 18080, hostIp: '' }] : [],
+  routes: [{ domainId: DOMAIN, subdomain: 'web', containerPort: 80 }],
 })
 
 /**
@@ -385,6 +389,72 @@ describe('a failed health check', () => {
       { step: 'start', status: 'done', detail: null },
       { step: 'health', status: 'failed', detail: 'The container ran out of memory (OOM killed)' },
     ])
+  })
+})
+
+describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull follows too)', () => {
+  const fallbackLine = 'Pull failed (offline); using the local image img'
+
+  it('logs the image a pull that goes through got', async () => {
+    const s = setup()
+    fresh(s, spec())
+    s.docker.pullOk = true
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id)).toMatchObject({ status: 'active', image_id: 'sha256:img' })
+    expect(logOf(s, id)).toEqual(expect.arrayContaining(['Pulling nginx:alpine', 'Image img']))
+    expect(logOf(s, id)).not.toContain(fallbackLine)
+  })
+
+  it("uses the server's copy when the registry fails, with a line saying why", async () => {
+    const s = setup()
+    fresh(s, spec())
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id)).toMatchObject({ status: 'active', image_id: 'sha256:img' })
+    expect(logOf(s, id)).toEqual(expect.arrayContaining(['Pulling nginx:alpine', fallbackLine]))
+  })
+
+  it("fails with the registry's message when the server has no copy", async () => {
+    const s = setup()
+    fresh(s, spec())
+    s.docker.missingImages.add('nginx:alpine')
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id)).toMatchObject({ status: 'failed', error: 'Pull failed: offline' })
+    expect(stepsOf(s, id)).toEqual([{ step: 'source', status: 'failed', detail: 'Pull failed: offline' }])
+    expect(s.docker.calls.filter((c) => c.startsWith('create'))).toEqual([])
+  })
+
+  it('fails when the pull goes through but leaves no image behind', async () => {
+    const s = setup()
+    fresh(s, spec())
+    s.docker.pullOk = true
+    s.docker.missingImages.add('nginx:alpine')
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id)).toMatchObject({
+      status: 'failed',
+      error: 'Image nginx:alpine is missing after the pull',
+    })
+  })
+
+  it("is cancelled when the deployment is, and never falls back to the server's copy then", async () => {
+    const s = setup()
+    fresh(s, spec())
+    const { id, done } = deploy(s)
+    let cancelled: boolean | null = null
+    // the cancel arrives while Docker pulls; the registry's failure that follows must not count as one
+    s.docker.hooks.pull = () => {
+      cancelled = s.engine.cancel(id)
+    }
+    await done
+    expect(cancelled).toBe(true)
+    expect(row(s, id).status).toBe('cancelled')
+    expect(logOf(s, id)).not.toContain(fallbackLine)
+    expect(s.docker.imageCalls).toContain('pull nginx:alpine')
+    expect(s.docker.imageCalls).not.toContain('inspect nginx:alpine')
+    expect(s.docker.calls.filter((c) => c.startsWith('create'))).toEqual([])
   })
 })
 
@@ -665,13 +735,13 @@ describe('the private names (names networks)', () => {
     expect(networkCalls(f)).toEqual([])
   })
 
-  it('a live update puts a container from before them on the names networks, and follows its shared networks', async () => {
+  it('a live update puts a container off them on the names networks, and follows its shared networks', async () => {
     const s = setup()
     const running = spec()
     const withData: ServiceSpec = { ...running, networking: { mode: 'bridge', shared: ['data'] } }
     s.app.db.run(`INSERT INTO networks (id, slug, created_at) VALUES ('net_0000000001', 'data', 1)`)
     deployed(s, running, withData)
-    // from before the names networks: its names on the project network only
+    // off the names networks: its names on the project network only
     s.docker.byName('shop-web-1').networks.set('p-shop', { Aliases: ALIASES })
     const first = deploy(s)
     await first.done
@@ -721,7 +791,7 @@ describe('the private names (names networks)', () => {
   it('after a Space station restart: the active container joins them, a cut-short deployment leaves them', async () => {
     const s = setup()
     deployed(s, spec(), spec())
-    // from before the names networks
+    // off the names networks
     s.docker.byName('shop-web-1').networks.set('p-shop', { Aliases: ALIASES })
     // a start-first deploy cut short by the restart, its container already on the names network
     const cut = s.docker.add('shop-web-2', true, { 'space-station.service-id': SERVICE })

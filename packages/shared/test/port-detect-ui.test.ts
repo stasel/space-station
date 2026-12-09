@@ -4,7 +4,8 @@ import {
   HTTP_PORT_PREFERENCE,
   isLikelyHttpPort,
   NON_HTTP_PORTS,
-  portOffers,
+  type PortReference,
+  portReference,
   suggestHttpPort,
 } from '../src/index.ts'
 
@@ -80,8 +81,19 @@ describe('suggestHttpPort', () => {
   })
 })
 
-describe('portOffers', () => {
+describe('portReference', () => {
   const none = { ports: [], exposed: [] }
+  const unused = { ports: [], routes: [] }
+  const ref = (port: number, protocol: 'tcp' | 'udp', more: Partial<PortReference> = {}): PortReference => ({
+    port,
+    protocol,
+    listening: false,
+    exposed: false,
+    loopbackOnly: false,
+    forwarded: false,
+    routed: false,
+    ...more,
+  })
 
   it('merges listening and exposed ports and marks which is which', () => {
     const found = {
@@ -91,37 +103,35 @@ describe('portOffers', () => {
       ],
       exposed: tcp(8080, 80),
     }
-    expect(portOffers(found, [])).toEqual([
-      { port: 80, protocol: 'tcp', listening: false, exposed: true, loopbackOnly: false },
-      { port: 8080, protocol: 'tcp', listening: true, exposed: true, loopbackOnly: false },
-      { port: 9090, protocol: 'tcp', listening: true, exposed: false, loopbackOnly: true },
+    expect(portReference(found, unused)).toEqual([
+      ref(80, 'tcp', { exposed: true }),
+      ref(8080, 'tcp', { listening: true, exposed: true }),
+      ref(9090, 'tcp', { listening: true, loopbackOnly: true }),
     ])
   })
 
-  it('leaves out what the table lists, matching port and protocol', () => {
+  it('keeps the ports mappings and HTTP addresses use, and says which, matching the protocol', () => {
     const found = {
       ports: [
         { port: 53, protocol: 'udp' as const, loopbackOnly: false },
         { port: 53, protocol: 'tcp' as const, loopbackOnly: false },
       ],
-      exposed: tcp(80),
+      exposed: tcp(80, 443),
     }
-    const table = [
-      { containerPort: 53, protocol: 'tcp' as const },
-      { containerPort: 80, protocol: 'udp' as const },
-      { containerPort: null, protocol: 'tcp' as const },
-    ]
-    expect(portOffers(found, table)).toEqual([
-      { port: 53, protocol: 'udp', listening: true, exposed: false, loopbackOnly: false },
-      { port: 80, protocol: 'tcp', listening: false, exposed: true, loopbackOnly: false },
+    const used = {
+      ports: [
+        { containerPort: 53, protocol: 'tcp' as const },
+        { containerPort: 443, protocol: 'udp' as const },
+        { containerPort: null, protocol: 'tcp' as const },
+      ],
+      routes: [{ containerPort: 80 }, { containerPort: 53 }, { containerPort: null }],
+    }
+    expect(portReference(found, used)).toEqual([
+      ref(53, 'tcp', { listening: true, forwarded: true, routed: true }),
+      ref(53, 'udp', { listening: true }),
+      ref(80, 'tcp', { exposed: true, routed: true }),
+      ref(443, 'tcp', { exposed: true }),
     ])
-    expect(
-      portOffers(found, [
-        ...table,
-        { containerPort: 53, protocol: 'udp' },
-        { containerPort: 80, protocol: 'tcp' },
-      ]),
-    ).toEqual([])
   })
 
   it('sorts by port with TCP before UDP, and is loopback-only only if every socket is', () => {
@@ -134,26 +144,44 @@ describe('portOffers', () => {
       ],
       exposed: [],
     }
-    expect(portOffers(found, []).map((o) => [`${o.port}/${o.protocol}`, o.loopbackOnly])).toEqual([
+    expect(portReference(found, unused).map((o) => [`${o.port}/${o.protocol}`, o.loopbackOnly])).toEqual([
       ['22/tcp', true],
       ['5353/tcp', false],
       ['5353/udp', false],
     ])
   })
 
-  it('offers single exposed ports but not the ports of an exposed range nobody listens on', () => {
+  it('lists single exposed ports but not the ports of an exposed range nobody listens on', () => {
     const range = udp(...Array.from({ length: 100 }, (_, i) => 50000 + i))
     const found = {
       ports: [{ port: 50042, protocol: 'udp' as const, loopbackOnly: false }],
       exposed: [...range, ...tcp(8080, 8080)],
     }
-    expect(portOffers(found, [])).toEqual([
-      { port: 8080, protocol: 'tcp', listening: false, exposed: true, loopbackOnly: false },
-      { port: 50042, protocol: 'udp', listening: true, exposed: true, loopbackOnly: false },
+    expect(portReference(found, unused)).toEqual([
+      ref(8080, 'tcp', { exposed: true }),
+      ref(50042, 'udp', { listening: true, exposed: true }),
+    ])
+  })
+
+  it('takes ranges already grouped (as ports.exposed sends them) as exposed too', () => {
+    const found = {
+      ports: [
+        { port: 50042, protocol: 'udp' as const, loopbackOnly: false },
+        { port: 50043, protocol: 'tcp' as const, loopbackOnly: false },
+      ],
+      exposed: tcp(8080),
+      ranges: [{ start: 50000, end: 50099, protocol: 'udp' as const }],
+    }
+    expect(portReference(found, unused)).toEqual([
+      ref(8080, 'tcp', { exposed: true }),
+      ref(50042, 'udp', { listening: true, exposed: true }),
+      // the range is UDP only
+      ref(50043, 'tcp', { listening: true }),
     ])
   })
 
   it('is empty when nothing was found', () => {
-    expect(portOffers(none, [])).toEqual([])
+    expect(portReference(none, unused)).toEqual([])
+    expect(portReference(none, { ports: [{ containerPort: 80, protocol: 'tcp' }], routes: [] })).toEqual([])
   })
 })

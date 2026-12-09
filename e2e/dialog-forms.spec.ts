@@ -1,13 +1,15 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
 import { RUN } from './fixtures.ts'
-import { failQuery, openProject, serviceSheet, stubQuery } from './helpers.ts'
+import { call, failQuery, openProject, query, serviceSheet, stubImagePull, stubQuery } from './helpers.ts'
 
 /**
  * The forms of the New project and New service dialogs: the dialog's size and tabs, the image combobox (suggestions,
- * keyboard, Escape), the tag picker, the GitHub repository suggestions and build fields, the accessible names of the
- * ports editor and the variable rows. Nothing here needs the network: Docker Hub's search and tag lists and GitHub's
- * answers are given in the browser, a registry image is refused by the panel before it asks anyone, and "Skip the
- * check" stages without pulling.
+ * keyboard, Escape), the tag picker, the pull behind Continue (progress, Cancel pull, the local copy, a refusal), the
+ * GitHub repository suggestions and build fields, the port mappings and HTTP addresses (accessible names, focus,
+ * what blocks staging, the Add a domain dialog they open) and the variable rows.
+ * Nothing here needs the network: Docker Hub's search and tag lists, GitHub's answers and the image pulls are given
+ * in the browser, and a registry image's tags are refused by the panel before it asks anyone. Domains are listed and
+ * added in the browser too, so the proxy never starts.
  */
 const PROJECT = { name: `Forms ${RUN}`, slug: `forms-${RUN}` }
 
@@ -114,27 +116,54 @@ async function stubDockerHub(page: Page): Promise<void> {
   })
 }
 
-/** Lists one domain, so the ports editor offers subdomains (adding a real one would start Caddy). */
-async function stubDomains(page: Page): Promise<void> {
-  const domain = {
-    id: 'formsdomain',
-    name: DOMAIN,
-    certMode: 'http',
-    credentialId: null,
-    credentialLabel: null,
-    provider: null,
-    certStatus: 'pending',
-    certExpiresAt: null,
-    certError: null,
-    dnsCheckAt: null,
-    dnsCheckOk: null,
-    dnsCheckMessage: null,
-    createdAt: Date.now(),
-    scheme: 'http',
-    routes: [],
-    panel: null,
-  }
-  await stubQuery(page, 'domains.list', [domain])
+/** A domain as domains.list lists it, on plain HTTP. */
+const domainRow = (id: string, name: string) => ({
+  id,
+  name,
+  certMode: 'http',
+  credentialId: null,
+  credentialLabel: null,
+  provider: null,
+  certStatus: 'pending',
+  certExpiresAt: null,
+  certError: null,
+  dnsCheckAt: null,
+  dnsCheckOk: null,
+  dnsCheckMessage: null,
+  createdAt: Date.now(),
+  scheme: 'http',
+  routes: [],
+  panel: null,
+})
+
+/**
+ * Lists one domain (none with `none`), so HTTP addresses can be added, and adds the domain of the Add a domain dialog
+ * to the list in the browser too: adding a real domain would start Caddy. Returns the ids the dialog added.
+ */
+async function stubDomains(page: Page, opts: { none?: boolean } = {}): Promise<string[]> {
+  const listed = opts.none ? [] : [domainRow('formsdomain', DOMAIN)]
+  const added: string[] = []
+  await stubQuery(page, 'domains.list', listed)
+  await stubQuery(page, 'domains.create', () => {
+    const id = `formsadded${added.length + 1}`
+    added.push(id)
+    listed.push(domainRow(id, NEW_DOMAIN))
+    return { id }
+  })
+  return added
+}
+
+/** The domain the Add a domain dialog adds in these tests. */
+const NEW_DOMAIN = 'added.forms.localhost'
+
+/** Adds NEW_DOMAIN in the Add a domain dialog, on the local certificate authority (no DNS key to give). */
+async function addDomainInDialog(page: Page): Promise<void> {
+  const dialog = page.getByRole('dialog', { name: 'Add a domain' })
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('radio', { name: /^Local certificate authority/ }).click()
+  await dialog.getByRole('textbox', { name: 'Domain', exact: true }).fill(NEW_DOMAIN)
+  await dialog.getByRole('button', { name: 'Add domain', exact: true }).click()
+  await expect(dialog).toBeHidden()
 }
 
 const GH_OWNER = 'octo-e2e'
@@ -383,49 +412,370 @@ test('filtering a long tag list keeps the highlighted tag, the one Enter picks, 
   await expect(input).toHaveValue('nginx:alpine')
 })
 
-test('the ports editor names its controls and flags an empty subdomain only once it was left', async ({
+test('Continue pulls the image with its progress, and Cancel pull stops it with the text and the focus kept', async ({
   page,
 }) => {
-  await stubDomains(page)
+  let release = () => {}
+  const held = new Promise<void>((done) => {
+    release = done
+  })
+  const nginx = await stubImagePull(page, 'nginx:alpine', {
+    progress: [
+      [
+        { id: 'a1', status: 'Downloading', current: 6_000_000, total: 10_000_000 },
+        { id: 'b2', status: 'Pull complete', current: null, total: 2_000_000 },
+      ],
+    ],
+    until: held,
+    image: { exposedPorts: [{ port: 80, protocol: 'tcp' }] },
+  })
+  // a pull that never ends
+  const redis = await stubImagePull(page, 'redis:7', { until: new Promise(() => {}) })
+  const dialog = await openNewService(page)
+  const input = dialog.getByRole('combobox', { name: 'Docker image' })
+  await expect(input).toHaveAccessibleDescription(
+    /^Continue pulls the image\. Space station pulls without signing in, so pulls from Docker Hub fall under its limit for anonymous pulls, which is low\./,
+  )
+  await input.fill('nginx:alpine')
+
+  // from the keyboard: Continue turns into Cancel pull and back, and the focus stays on it
+  const button = dialog.getByRole('button', { name: 'Continue' })
+  await button.focus()
+  await page.keyboard.press('Enter')
+  const cancel = dialog.getByRole('button', { name: 'Cancel pull' })
+  await expect(cancel).toBeFocused()
+  // 8 of 12 MB: the layer already pulled counts as downloaded
+  const bar = dialog.getByRole('progressbar', { name: 'Pulling nginx:alpine · 1 of 2 layers' })
+  await expect(bar).toHaveAttribute('aria-valuenow', '66')
+  await expect(dialog.getByText('66%', { exact: true })).toBeVisible()
+  // a screen reader hears the quarters, not every tick
+  const said = dialog.getByRole('status').filter({ hasText: /Pull/ })
+  await expect(said).toHaveText('Pulling nginx:alpine, 50% downloaded')
+  // the text stays as it is while the pull runs
+  await expect(input).toHaveAttribute('readonly', '')
+  await page.keyboard.press('Enter')
+  await expect(button).toBeFocused()
+  await expect(bar).toBeHidden()
+  await expect(said).toHaveText('Pull cancelled')
+  await expect(input).toHaveValue('nginx:alpine')
+  await expect(input).not.toHaveAttribute('readonly')
+  await expect.poll(() => nginx.stopped).toBe(1)
+  // still the first step
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveCount(0)
+
+  // before Docker has said how big the layers are, the bar has no value
+  await input.fill('redis:7')
+  await button.click()
+  const waiting = dialog.getByRole('progressbar', { name: 'Pulling redis:7' })
+  await expect(waiting).toBeVisible()
+  await expect(waiting).not.toHaveAttribute('aria-valuenow')
+  // and it does not look full (finished): a segment sweeps across, or with reduced motion a striped bar fades
+  const sweep = waiting.locator('[data-state=indeterminate]')
+  const look = () =>
+    sweep.evaluate((el) => {
+      const s = el.ownerDocument.defaultView?.getComputedStyle(el)
+      return {
+        share: Math.round((el.getBoundingClientRect().width / (el.parentElement?.clientWidth ?? 1)) * 100),
+        animation: s?.animationName,
+        stripes: s?.backgroundImage.includes('repeating-linear-gradient'),
+      }
+    })
+  expect(await look()).toEqual({ share: 33, animation: 'progress-sweep', stripes: false })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  expect(await look()).toEqual({ share: 100, animation: 'pulse', stripes: true })
+  await page.emulateMedia({ reducedMotion: null })
+  // the GitHub tab stops the pull, and so does closing the dialog
+  await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
+  await expect.poll(() => redis.stopped).toBe(1)
+  await dialog.getByRole('tab', { name: 'Docker image' }).click()
+  await expect(waiting).toBeHidden()
+  await expect(input).toHaveValue('redis:7')
+  await button.click()
+  await expect(waiting).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect.poll(() => redis.stopped).toBe(2)
+  expect(redis.started).toBe(2)
+
+  // a pull that ends: the next step, filled in from the image
+  await page.getByRole('button', { name: 'New service' }).first().click()
+  await input.fill('nginx:alpine')
+  await button.click()
+  await expect(bar).toBeVisible()
+  release()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
+  // the image's ports are listed for reference, not made into mappings
+  await expect(dialog.getByRole('list', { name: 'Exposed ports' })).toContainText('80/tcp')
+  await expect(dialog.getByRole('group', { name: /^Port mapping/ })).toHaveCount(0)
+  await expect(dialog.getByText("Using this server's copy", { exact: false })).toHaveCount(0)
+  expect(nginx).toEqual({ started: 2, stopped: 1 })
+})
+
+test('a double-click on Continue does what its first click does, and no more', async ({ page }) => {
+  const nginx = await stubImagePull(page, 'nginx:alpine', { until: new Promise(() => {}) })
+  await stubGithub(page)
+  const creates: string[] = []
+  page.on('request', (r) => {
+    if (r.url().includes('services.create')) creates.push(r.url())
+  })
   const dialog = await openNewService(page)
   await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
-  await dialog.getByRole('button', { name: 'Skip the check' }).click()
-  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
+  const bar = dialog.getByRole('progressbar', { name: 'Pulling nginx:alpine' })
 
-  await dialog.getByRole('button', { name: 'Add port' }).click()
+  // its second click lands on Cancel pull, which the first click made of it: the pull goes on
+  await dialog.getByRole('button', { name: 'Continue' }).dblclick()
+  const cancel = dialog.getByRole('button', { name: 'Cancel pull' })
+  await expect(cancel).toBeVisible()
+  await expect(bar).toBeVisible()
+  await expect.poll(() => nginx.started).toBe(1)
+  // and a double-click on Cancel pull does not start the pull again
+  await cancel.dblclick()
+  await expect(bar).toBeHidden()
+  await expect(dialog.getByRole('button', { name: 'Continue' })).toBeVisible()
+  await expect.poll(() => nginx.stopped).toBe(1)
+
+  // the GitHub tab's Continue turns into Stage service at once: its second click stages nothing
+  await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
+  const repo = dialog.getByRole('combobox', { name: 'Repository' })
+  await repo.fill(`${GH_OWNER}/awesome-repo`)
+  await repo.press('Enter')
+  await expect(dialog.getByRole('combobox', { name: 'Branch' })).toHaveText(/main/)
+  await dialog.getByRole('button', { name: 'Continue' }).dblclick()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('awesome-repo')
+  // a staging would have disabled it at once, then closed the dialog
+  await expect(dialog.getByRole('button', { name: 'Stage service' })).toBeEnabled()
+  expect(creates).toEqual([])
+  expect(nginx).toEqual({ started: 1, stopped: 1 })
+})
+
+test('Cancel pull held down as the pull answers does nothing when let go: the answer stands', async ({
+  page,
+}) => {
+  let answerNope = () => {}
+  const nopeAnswers = new Promise<void>((done) => {
+    answerNope = done
+  })
+  let answerNginx = () => {}
+  const nginxAnswers = new Promise<void>((done) => {
+    answerNginx = done
+  })
+  const REFUSED = 'Cannot pull nope:latest: pull access denied for nope, repository does not exist'
+  const nope = await stubImagePull(page, 'nope', { error: REFUSED, until: nopeAnswers })
+  const nginx = await stubImagePull(page, 'nginx:alpine', { until: nginxAnswers })
+  let answerMissing = () => {}
+  const missingAnswers = new Promise<void>((done) => {
+    answerMissing = done
+  })
+  const MISSING = 'Cannot pull missing:1: manifest for missing:1 not found'
+  const missing = await stubImagePull(page, 'missing:1', { error: MISSING, until: missingAnswers })
+  const creates: string[] = []
+  page.on('request', (r) => {
+    if (r.url().includes('services.create')) creates.push(r.url())
+  })
+  const dialog = await openNewService(page)
+  const input = dialog.getByRole('combobox', { name: 'Docker image' })
+  const button = dialog.getByRole('button', { name: 'Continue' })
+  const cancel = dialog.getByRole('button', { name: 'Cancel pull' })
+  /** Presses the mouse button down on `target`, without letting go. */
+  const pressOn = async (target: Locator) => {
+    const box = await target.boundingBox()
+    if (!box) throw new Error('not on screen')
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+  }
+
+  // the pull fails while Cancel pull is held: the button is Continue again under the pointer, and letting go does
+  // not start the pull again
+  await input.fill('nope')
+  await button.click()
+  await pressOn(cancel)
+  answerNope()
+  await expect(dialog.getByRole('alert')).toHaveText(REFUSED)
+  await expect(button).toBeEnabled()
+  await page.mouse.up()
+  await expect(dialog.getByRole('progressbar')).toHaveCount(0)
+  await expect(dialog.getByRole('alert')).toHaveText(REFUSED)
+  expect(nope).toEqual({ started: 1, stopped: 0 })
+  // a click of its own does
+  await button.click()
+  await expect.poll(() => nope.started).toBe(2)
+  await expect(dialog.getByRole('alert')).toHaveText(REFUSED)
+
+  // the same from the keyboard: Space clicks as it comes up, and the pull failed while it was down. The button that
+  // has the focus is Continue by then, and the key coming up does not start the pull again
+  await input.fill('missing:1')
+  await button.click()
+  await cancel.focus()
+  await page.keyboard.down('Space')
+  answerMissing()
+  await expect(dialog.getByRole('alert')).toHaveText(MISSING)
+  await expect(button).toBeFocused()
+  await page.keyboard.up('Space')
+  await expect(dialog.getByRole('progressbar')).toHaveCount(0)
+  await expect(dialog.getByRole('alert')).toHaveText(MISSING)
+  expect(missing).toEqual({ started: 1, stopped: 0 })
+  // a press of its own does
+  await page.keyboard.press('Space')
+  await expect.poll(() => missing.started).toBe(2)
+  await expect(dialog.getByRole('alert')).toHaveText(MISSING)
+
+  // the pull ends while Cancel pull is held: Stage service takes its place under the pointer, and letting go stages
+  // nothing (a staging would disable it at once, then close the dialog)
+  await input.fill('nginx:alpine')
+  await button.click()
+  await pressOn(cancel)
+  answerNginx()
+  const stage = dialog.getByRole('button', { name: 'Stage service' })
+  await expect(stage).toBeEnabled()
+  await page.mouse.up()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
+  await expect(stage).toBeEnabled()
+  expect(creates).toEqual([])
+  expect(nginx).toEqual({ started: 1, stopped: 0 })
+  // nor did it say the pull was cancelled
+  await expect(dialog.getByRole('status').filter({ hasText: 'Pull cancelled' })).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test("a failed pull goes on with the server's copy and a warning, or says why on the first step", async ({
+  page,
+}) => {
+  const RATE_LIMIT = 'toomanyrequests: You have reached your pull rate limit'
+  const REFUSED = 'Cannot pull nope:latest: pull access denied for nope, repository does not exist'
+  await stubImagePull(page, 'nginx:alpine', { fallback: RATE_LIMIT })
+  await stubImagePull(page, 'nope', { error: REFUSED })
+  const typo = await stubImagePull(page, 'postgres 17', { error: 'asked the server' })
+  const dialog = await openNewService(page)
+  const input = dialog.getByRole('combobox', { name: 'Docker image' })
+  const button = dialog.getByRole('button', { name: 'Continue' })
+
+  // no reference Docker could pull: said at the field, and never sent (checked once the next pull has answered,
+  // which goes over the same WebSocket)
+  await input.fill('postgres 17')
+  await expect(input).toHaveAttribute('aria-invalid', 'true')
+  await expect(input).toHaveAccessibleDescription(/^Not a valid image reference: write it like postgres:17/)
+  await expect(button).toBeDisabled()
+  await input.press('Enter')
+  await expect(dialog.getByRole('progressbar')).toHaveCount(0)
+
+  // neither the registry nor the server has it: the reason, on the first step
+  await input.fill('nope')
+  await button.click()
+  await expect(dialog.getByRole('alert')).toHaveText(REFUSED)
+  expect(typo.started).toBe(0)
+  await expect(input).not.toHaveAttribute('aria-invalid', 'true')
+  await expect(input).toHaveValue('nope')
+  await expect(button).toBeEnabled()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveCount(0)
+
+  // the registry fails, the server has a copy: the next step, with the registry's reason
+  await input.fill('nginx:alpine')
+  await button.click()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
+  const warning = dialog.getByRole('alert').filter({ hasText: "Using this server's copy of nginx:alpine" })
+  await expect(warning).toContainText(`The pull failed: ${RATE_LIMIT}`)
+  // the earlier refusal is gone
+  await expect(dialog.getByText(REFUSED)).toHaveCount(0)
+})
+
+test('the port mappings name their controls and flag a host port used twice', async ({ page }) => {
+  await stubImagePull(page, 'nginx:alpine')
+  const dialog = await openNewService(page)
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
+  await expect(dialog.getByText('The image exposes no ports.', { exact: false })).toBeVisible()
+  const stage = dialog.getByRole('button', { name: 'Stage service' })
+
+  // one line per mapping; the host port follows the container port while they are the same
+  await dialog.getByRole('button', { name: 'Add port mapping' }).click()
   await dialog
-    .getByRole('group', { name: 'New port' })
+    .getByRole('group', { name: 'New port mapping' })
     .getByRole('textbox', { name: 'Container port' })
     .fill('8080')
-  const port = dialog.getByRole('group', { name: 'Port 8080/tcp' })
-  await expect(port.getByRole('combobox', { name: 'Protocol' })).toHaveText('TCP')
-  await expect(port.getByRole('textbox', { name: 'Label' })).toBeVisible()
-  await expect(port.getByRole('button', { name: 'Remove port' })).toBeVisible()
+  const first = dialog.getByRole('group', { name: 'Port mapping 8080 to 8080/tcp' })
+  await expect(first.getByRole('textbox', { name: 'Host port' })).toHaveValue('8080')
+  await expect(first.getByRole('combobox', { name: 'Protocol' })).toHaveText('TCP')
+  await expect(first.getByRole('combobox', { name: 'Host IP', exact: true })).toBeVisible()
+  await expect(first.getByRole('button', { name: 'Remove port mapping' })).toBeVisible()
+  // no label and no private line: a line is a mapping
+  await expect(first.getByRole('textbox', { name: 'Label' })).toHaveCount(0)
+  await expect(stage).toBeEnabled()
 
-  // host binding
-  const expose = port.getByRole('switch', { name: 'Expose on host', exact: true })
-  await expect(expose).toHaveAccessibleDescription('For non-HTTP clients such as a database tool on your LAN')
-  await expose.click()
-  await expect(port.getByRole('textbox', { name: 'Host port' })).toHaveValue('8080')
-  await port.getByRole('combobox', { name: 'Host IP', exact: true }).click()
+  // the fields are named above the lines too, for the eye
+  await expect(dialog.getByText('Container port', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('Host port', { exact: true })).toBeVisible()
+
+  // the same container port again, typed at once: a blank line takes the focus on its container port, the first
+  // field; its host port follows, and is taken by the first line
+  await dialog.getByRole('button', { name: 'Add port mapping' }).click()
+  const second = dialog.getByRole('group', { name: 'New port mapping' })
+  await expect(second.getByRole('textbox', { name: 'Container port' })).toBeFocused()
+  await page.keyboard.type('8080')
+  const twice = dialog.getByRole('group', { name: 'Port mapping 8080 to 8080/tcp' }).last()
+  const hostPort = twice.getByRole('textbox', { name: 'Host port' })
+  await expect(hostPort).toHaveAttribute('aria-invalid', 'true')
+  await expect(hostPort).toHaveAccessibleDescription('Host port 8080/tcp is used twice')
+  await expect(stage).toBeDisabled()
+  // a second host port for one container port is fine
+  await hostPort.fill('18080')
+  const moved = dialog.getByRole('group', { name: 'Port mapping 8080 to 18080/tcp' })
+  await expect(moved.getByRole('textbox', { name: 'Host port' })).toHaveAttribute('aria-invalid', 'false')
+  await expect(stage).toBeEnabled()
+
+  await moved.getByRole('combobox', { name: 'Host IP', exact: true }).click()
   await page.getByRole('option', { name: 'Specific address…' }).click()
-  const ip = port.getByRole('textbox', { name: 'Host IP address' })
+  const ip = moved.getByRole('textbox', { name: 'Host IP address' })
   await expect(ip).toHaveValue('127.0.0.1')
   await expect(ip).toHaveAttribute('aria-invalid', 'false')
   await ip.fill('not-an-ip')
   await expect(ip).toHaveAttribute('aria-invalid', 'true')
   await expect(ip).toHaveAccessibleDescription('Enter an IPv4 or IPv6 address')
+  await expect(stage).toBeDisabled()
   await ip.fill('127.0.0.1')
+  await expect(stage).toBeEnabled()
+  // every interface: why that is open wider than ufw says is written out, and the address select says it too
+  const hostIp = moved.getByRole('combobox', { name: 'Host IP', exact: true })
+  await hostIp.click()
+  await page.getByRole('option', { name: 'All interfaces (0.0.0.0)' }).click()
+  await expect(hostIp).toHaveAccessibleDescription(
+    'Open on every network the server is on, past ufw: Docker writes its own firewall rules.',
+  )
+  await expect(moved.getByText(/^Open on every network the server is on/)).toBeVisible()
 
-  // a new subdomain takes the focus, and says nothing until it is left empty
-  await port.getByRole('button', { name: 'Add subdomain' }).click()
-  const sub = port.getByRole('textbox', { name: 'Subdomain' })
+  // a removed line hands the focus to the line that takes its place, or the one before it
+  await moved.getByRole('button', { name: 'Remove port mapping' }).click()
+  await expect(dialog.getByRole('group', { name: /^Port mapping/ })).toHaveCount(1)
+  await expect(first.getByRole('textbox', { name: 'Container port' })).toBeFocused()
+  await first.getByRole('button', { name: 'Remove port mapping' }).click()
+  await expect(dialog.getByRole('button', { name: 'Add port mapping' })).toBeFocused()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test('the HTTP addresses name their controls and flag an empty subdomain only once it was left', async ({
+  page,
+}) => {
+  await stubDomains(page)
+  await stubImagePull(page, 'nginx:alpine', { image: { exposedPorts: [{ port: 8080, protocol: 'tcp' }] } })
+  const dialog = await openNewService(page)
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
+  const stage = dialog.getByRole('button', { name: 'Stage service' })
+
+  // a new address takes the focus, points at the image's port, and says nothing until it is left empty
+  await dialog.getByRole('button', { name: 'Add HTTP address' }).click()
+  const address = dialog.getByRole('group', { name: 'New HTTP address' })
+  const sub = address.getByRole('textbox', { name: 'Subdomain' })
   await expect(sub).toBeFocused()
   await expect(sub).toHaveAttribute('aria-invalid', 'false')
-  await expect(port.getByText('Enter a subdomain')).toHaveCount(0)
-  await expect(port.getByRole('combobox', { name: 'Domain' })).toHaveText(DOMAIN)
-  await expect(port.getByRole('button', { name: 'Remove subdomain' })).toBeVisible()
-  await expect(dialog.getByRole('button', { name: 'Stage service' })).toBeDisabled()
+  await expect(address.getByText('Enter a subdomain')).toHaveCount(0)
+  await expect(address.getByRole('combobox', { name: 'Domain' })).toHaveText(DOMAIN)
+  await expect(address.getByRole('textbox', { name: 'Container port' })).toHaveValue('8080')
+  await expect(address.getByRole('button', { name: 'Remove HTTP address' })).toBeVisible()
+  await expect(stage).toBeDisabled()
   await sub.press('Tab')
   await expect(sub).toHaveAttribute('aria-invalid', 'true')
   await expect(sub).toHaveAccessibleDescription('Enter a subdomain, or @ for the domain itself')
@@ -436,20 +786,239 @@ test('the ports editor names its controls and flags an empty subdomain only once
     'One DNS label (letters, digits, dashes), or @ for the domain itself',
   )
   await sub.fill('app')
-  await expect(sub).toHaveAttribute('aria-invalid', 'false')
-  await expect(sub).toHaveAccessibleDescription(`http://app.${DOMAIN} → :8080`)
-  await expect(dialog.getByRole('button', { name: 'Stage service' })).toBeEnabled()
+  const app = dialog.getByRole('group', { name: `HTTP address app.${DOMAIN}` })
+  const appSub = app.getByRole('textbox', { name: 'Subdomain' })
+  await expect(appSub).toHaveAttribute('aria-invalid', 'false')
+  await expect(appSub).toHaveAccessibleDescription(`http://app.${DOMAIN} → :8080`)
+  await expect(stage).toBeEnabled()
 
-  await port.getByRole('button', { name: 'Remove subdomain' }).click()
-  await expect(sub).toHaveCount(0)
+  // the Domain list also adds a domain
+  await app.getByRole('combobox', { name: 'Domain' }).click()
+  await expect(page.getByRole('option', { name: 'Add a domain…' })).toBeVisible()
+  await page.keyboard.press('Escape')
+
+  // the proxy sends a hostname to one port only; an empty port says it is missing once it was left
+  await dialog.getByRole('button', { name: 'Add HTTP address' }).click()
+  const again = dialog.getByRole('group', { name: 'New HTTP address' })
+  const againPort = again.getByRole('textbox', { name: 'Container port' })
+  await againPort.fill('')
+  await againPort.press('Tab')
+  await expect(againPort).toHaveAttribute('aria-invalid', 'true')
+  await expect(againPort).toHaveAccessibleDescription('Enter the container port')
+  await againPort.fill('9000')
+  await expect(againPort).toHaveAttribute('aria-invalid', 'false')
+  await again.getByRole('textbox', { name: 'Subdomain' }).fill('app')
+  const clash = dialog.getByRole('group', { name: `HTTP address app.${DOMAIN}` }).last()
+  await expect(clash.getByRole('textbox', { name: 'Subdomain' })).toHaveAccessibleDescription(
+    'This hostname already goes to port 8080',
+  )
+  await expect(stage).toBeDisabled()
+  await clash.getByRole('button', { name: 'Remove HTTP address' }).click()
+  await expect(stage).toBeEnabled()
+
+  // the last one removed: the focus goes to the button under the list, not back to the top of the dialog
+  await app.getByRole('button', { name: 'Remove HTTP address' }).click()
+  await expect(dialog.getByRole('group', { name: /HTTP address/ })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Add HTTP address' })).toBeFocused()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test('with no domain, adding an HTTP address asks for a domain first, and the address goes on it', async ({
+  page,
+}) => {
+  await stubDomains(page, { none: true })
+  await stubImagePull(page, 'nginx:alpine', { image: { exposedPorts: [{ port: 80, protocol: 'tcp' }] } })
+  let dialog = await configureImage(page, 'nginx:alpine', 'nginx')
+  const addresses = () => dialog.getByRole('group', { name: /HTTP address/ })
+  const add = page.getByRole('dialog', { name: 'Add a domain' })
+  const forPort = dialog
+    .getByRole('list', { name: 'Exposed ports' })
+    .getByRole('button', { name: 'Add an HTTP address for 80/tcp' })
+
+  // the image's port: the Add a domain dialog first. Cancelled, no address, and the focus back on the button
+  await forPort.click()
+  await expect(add).toBeVisible()
+  await add.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(add).toBeHidden()
+  await expect(addresses()).toHaveCount(0)
+  await expect(forPort).toBeFocused()
+
+  // a domain added: the address goes on it, on port 80, with its subdomain to fill in
+  await forPort.click()
+  await addDomainInDialog(page)
+  const address = dialog.getByRole('group', { name: 'New HTTP address' })
+  await expect(addresses()).toHaveCount(1)
+  const domain = address.getByRole('combobox', { name: 'Domain' })
+  await expect(domain).toHaveText(NEW_DOMAIN)
+  await expect(domain).toHaveAttribute('aria-invalid', 'false')
+  await expect(address.getByRole('textbox', { name: 'Container port' })).toHaveValue('80')
+  const sub = address.getByRole('textbox', { name: 'Subdomain' })
+  await expect(sub).toBeFocused()
+  await sub.fill('web')
+  await expect(dialog.getByRole('group', { name: `HTTP address web.${NEW_DOMAIN}` })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Stage service' })).toBeEnabled()
+  // there is a domain now: the button under the list adds an address at once
+  await expect(dialog.getByRole('button', { name: 'Add HTTP address' })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+
+  // the button under the list, with no domain either: the same, on the likeliest HTTP port
+  await stubDomains(page, { none: true })
+  dialog = await configureImage(page, 'nginx:alpine', 'nginx')
+  await dialog.getByRole('button', { name: 'Add a domain', exact: true }).click()
+  await addDomainInDialog(page)
+  const added = dialog.getByRole('group', { name: 'New HTTP address' })
+  await expect(addresses()).toHaveCount(1)
+  await expect(added.getByRole('combobox', { name: 'Domain' })).toHaveText(NEW_DOMAIN)
+  await expect(added.getByRole('textbox', { name: 'Container port' })).toHaveValue('80')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test("an HTTP address added while the domains load, when there are none, gets the domain the list's Add a domain adds", async ({
+  page,
+}) => {
+  // the list is held back until the address is added, and then there is none
+  let answer = () => {}
+  const loaded = new Promise<void>((done) => {
+    answer = done
+  })
+  const listed: ReturnType<typeof domainRow>[] = []
+  await stubQuery(page, 'domains.list', async () => {
+    await loaded
+    return listed
+  })
+  await stubQuery(page, 'domains.create', () => {
+    listed.push(domainRow('formsadded', NEW_DOMAIN))
+    return { id: 'formsadded' }
+  })
+  await stubImagePull(page, 'nginx:alpine', { image: { exposedPorts: [{ port: 80, protocol: 'tcp' }] } })
+  const dialog = await configureImage(page, 'nginx:alpine', 'nginx')
+  const stage = dialog.getByRole('button', { name: 'Stage service' })
+
+  // while they load, the button under the list adds an address at once: on no domain yet
+  await dialog.getByRole('button', { name: 'Add HTTP address' }).click()
+  const address = dialog.getByRole('group', { name: 'New HTTP address' })
+  await address.getByRole('textbox', { name: 'Subdomain' }).fill('web')
+  const domain = address.getByRole('combobox', { name: 'Domain' })
+  await expect(domain).toHaveAttribute('aria-invalid', 'true')
+  await expect(domain).toHaveAccessibleDescription('Choose a domain')
+  await expect(stage).toBeDisabled()
+
+  // none, it turns out: the address says how to get one, and the button under the list asks for one
+  answer()
+  await expect(domain).toHaveAccessibleDescription(
+    'Add a domain first: choose "Add a domain…" in the Domain list',
+  )
+  await expect(stage).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Add a domain', exact: true }).click()
+  await addDomainInDialog(page)
+  // the address that had none gets it, rather than a second address
+  const web = dialog.getByRole('group', { name: `HTTP address web.${NEW_DOMAIN}` })
+  await expect(web.getByRole('combobox', { name: 'Domain' })).toHaveAttribute('aria-invalid', 'false')
+  await expect(dialog.getByRole('group', { name: /HTTP address/ })).toHaveCount(1)
+  await expect(stage).toBeEnabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test('an HTTP address whose domain was removed meanwhile says so, and Stage service waits for another', async ({
+  page,
+}) => {
+  const OTHER = 'other.forms.localhost'
+  const listed = [domainRow('formsdomain', DOMAIN), domainRow('formsother', OTHER)]
+  await stubQuery(page, 'domains.list', listed)
+  await stubQuery(page, 'domains.create', () => {
+    listed.push(domainRow('formsadded', NEW_DOMAIN))
+    return { id: 'formsadded' }
+  })
+  await stubImagePull(page, 'nginx:alpine', { image: { exposedPorts: [{ port: 80, protocol: 'tcp' }] } })
+  const dialog = await configureImage(page, 'nginx:alpine', 'nginx')
+  const stage = dialog.getByRole('button', { name: 'Stage service' })
+  for (const sub of ['web', 'api']) {
+    await dialog.getByRole('button', { name: 'Add HTTP address' }).click()
+    await dialog
+      .getByRole('group', { name: 'New HTTP address' })
+      .getByRole('textbox', { name: 'Subdomain' })
+      .fill(sub)
+  }
+  await expect(dialog.getByRole('group', { name: `HTTP address web.${DOMAIN}` })).toBeVisible()
+  await expect(stage).toBeEnabled()
+
+  // DOMAIN is removed elsewhere (another tab): this tab learns it with the next list, here the one a domain added for
+  // the second address brings
+  listed.splice(0, 1)
+  await dialog
+    .getByRole('group', { name: `HTTP address api.${DOMAIN}` })
+    .getByRole('combobox', { name: 'Domain' })
+    .click()
+  await page.getByRole('option', { name: 'Add a domain…' }).click()
+  await addDomainInDialog(page)
+  await expect(dialog.getByRole('group', { name: `HTTP address api.${NEW_DOMAIN}` })).toBeVisible()
+  // the first one is on a domain the server no longer has: said, and not offered to stage (the server refuses it)
+  const web = dialog.getByRole('group', { name: 'New HTTP address' })
+  const domain = web.getByRole('combobox', { name: 'Domain' })
+  await expect(web.getByRole('textbox', { name: 'Subdomain' })).toHaveValue('web')
+  await expect(domain).toHaveAttribute('aria-invalid', 'true')
+  await expect(domain).toHaveAccessibleDescription('Domain removed: pick another')
+  await expect(domain).toHaveText('removed')
+  await expect(stage).toBeDisabled()
+
+  // another domain picked: whole again
+  await domain.click()
+  await page.getByRole('option', { name: OTHER, exact: true }).click()
+  await expect(dialog.getByRole('group', { name: `HTTP address web.${OTHER}` })).toBeVisible()
+  await expect(stage).toBeEnabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test("Add a domain… in an address's Domain list gives that address the new domain and the focus back", async ({
+  page,
+}) => {
+  await stubDomains(page)
+  await stubImagePull(page, 'nginx:alpine', { image: { exposedPorts: [{ port: 80, protocol: 'tcp' }] } })
+  const dialog = await openNewService(page)
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
+  for (const sub of ['one', 'two']) {
+    await dialog.getByRole('button', { name: 'Add HTTP address' }).click()
+    await dialog
+      .getByRole('group', { name: 'New HTTP address' })
+      .getByRole('textbox', { name: 'Subdomain' })
+      .fill(sub)
+  }
+  const two = dialog.getByRole('group', { name: `HTTP address two.${DOMAIN}` })
+  const twoDomain = two.getByRole('combobox', { name: 'Domain' })
+
+  // cancelled: the focus goes back to the list it was opened from
+  await twoDomain.click()
+  await page.getByRole('option', { name: 'Add a domain…' }).click()
+  const add = page.getByRole('dialog', { name: 'Add a domain' })
+  await add.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(add).toBeHidden()
+  await expect(twoDomain).toBeFocused()
+
+  // added: only that address goes on the new domain, and its list has the focus
+  await twoDomain.click()
+  await page.getByRole('option', { name: 'Add a domain…' }).click()
+  await addDomainInDialog(page)
+  const moved = dialog.getByRole('group', { name: `HTTP address two.${NEW_DOMAIN}` })
+  await expect(moved.getByRole('combobox', { name: 'Domain' })).toHaveText(NEW_DOMAIN)
+  await expect(moved.getByRole('combobox', { name: 'Domain' })).toBeFocused()
+  await expect(dialog.getByRole('group', { name: `HTTP address one.${DOMAIN}` })).toBeVisible()
+  await expect(dialog.getByRole('group', { name: /HTTP address/ })).toHaveCount(2)
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(dialog).toBeHidden()
 })
 
 test('the variable rows name their buttons after the variable', async ({ page }) => {
+  await stubImagePull(page, 'nginx:alpine')
   const dialog = await openNewService(page)
   await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
-  await dialog.getByRole('button', { name: 'Skip the check' }).click()
+  await dialog.getByRole('button', { name: 'Continue' }).click()
   const env = dialog.getByRole('textbox', { name: 'Variables' })
   await env.fill('GREETING=hello\nAPI_TOKEN=s3cret')
   await expect(env).toHaveAccessibleDescription(/^2 variables\s*· stored as secrets:\s*API_TOKEN$/)
@@ -468,17 +1037,19 @@ test('the variable rows name their buttons after the variable', async ({ page })
   await expect(page.getByRole('dialog', { name: 'Edit GREETING' })).toBeVisible()
 })
 
-test('a Ports edit that only reorders the ports is no change, so the section stays clean', async ({
+test('a Port mappings edit that only reorders the mappings is no change, so the section stays clean', async ({
   page,
 }) => {
+  await stubImagePull(page, 'nginx:alpine')
   const dialog = await openNewService(page)
   await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
-  await dialog.getByRole('button', { name: 'Skip the check' }).click()
+  await dialog.getByRole('button', { name: 'Continue' }).click()
   await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('ports-order')
-  for (const p of ['80', '8080']) {
-    await dialog.getByRole('button', { name: 'Add port' }).click()
+  // staged only: nothing ever binds these host ports
+  for (const p of ['18080', '18081']) {
+    await dialog.getByRole('button', { name: 'Add port mapping' }).click()
     await dialog
-      .getByRole('group', { name: 'New port' })
+      .getByRole('group', { name: 'New port mapping' })
       .getByRole('textbox', { name: 'Container port' })
       .fill(p)
   }
@@ -488,20 +1059,23 @@ test('a Ports edit that only reorders the ports is no change, so the section sta
   const sheet = serviceSheet(page, 'ports-order')
   await sheet.getByRole('tab', { name: 'Networking' }).click()
   const unstaged = sheet.getByText('Not staged yet')
-  // port 80 removed and added again: now after 8080, which runs the same
-  await sheet.getByRole('group', { name: 'Port 80/tcp' }).getByRole('button', { name: 'Remove port' }).click()
-  await sheet.getByRole('button', { name: 'Add port' }).click()
+  // the first mapping removed and added again: now after the other, which runs the same
   await sheet
-    .getByRole('group', { name: 'New port' })
+    .getByRole('group', { name: 'Port mapping 18080 to 18080/tcp' })
+    .getByRole('button', { name: 'Remove port mapping' })
+    .click()
+  await sheet.getByRole('button', { name: 'Add port mapping' }).click()
+  await sheet
+    .getByRole('group', { name: 'New port mapping' })
     .getByRole('textbox', { name: 'Container port' })
-    .fill('80')
-  const ports = sheet.getByRole('group', { name: /^Port / })
-  await expect(ports).toHaveCount(2)
-  await expect(ports.first()).toHaveAccessibleName('Port 8080/tcp')
-  await expect(ports.last()).toHaveAccessibleName('Port 80/tcp')
+    .fill('18080')
+  const mappings = sheet.getByRole('group', { name: /^Port mapping / })
+  await expect(mappings).toHaveCount(2)
+  await expect(mappings.first()).toHaveAccessibleName('Port mapping 18081 to 18081/tcp')
+  await expect(mappings.last()).toHaveAccessibleName('Port mapping 18080 to 18080/tcp')
   await expect(unstaged).toHaveCount(0)
   // a real edit still counts
-  await sheet.getByRole('group', { name: 'Port 80/tcp' }).getByRole('textbox', { name: 'Label' }).fill('web')
+  await mappings.last().getByRole('textbox', { name: 'Host port' }).fill('18090')
   await expect(unstaged).toBeVisible()
 })
 
@@ -731,6 +1305,305 @@ test('with a token, the Repository field lists its repositories on focus, adds t
   expect(new Set(asked)).toEqual(
     new Set(['github.status', 'github.repos', 'github.ownerRepos', 'github.repo', 'github.branches']),
   )
+})
+
+/** A user of a volume, as volumes.list gives it. */
+const volumeUser = (project: string, service: string) => ({
+  serviceId: `svc-${project}-${service}`,
+  projectId: `p-${project}`,
+  projectSlug: project,
+  serviceSlug: service,
+  label: `${project}/${service}`,
+  via: 'applied',
+  leaving: false,
+})
+/** A row of volumes.list. */
+const volumeRow = (volume: string, state: string, users: ReturnType<typeof volumeUser>[]) => ({
+  volume,
+  dockerName: `space-station_${volume}`,
+  state,
+  problem: null,
+  hasFolder: state !== 'pending',
+  boundTo: null,
+  folder: `/srv/space-station/volumes/${volume}`,
+  ownFolder: null,
+  createdAt: Date.now() - DAY,
+  users,
+})
+/** The server's volumes for the volume field: one another project's database mounts, one folder nobody uses. */
+const VOLUMES = [
+  volumeRow('shop-db', 'ready', [volumeUser('shop', 'db')]),
+  volumeRow('loose', 'folder-only', []),
+]
+const VOLUME_SIZES = {
+  'shop-db': { bytes: 3 * 1024 * 1024, complete: true, incomplete: null, measuredAt: Date.now() },
+  loose: { bytes: 4096, complete: true, incomplete: null, measuredAt: Date.now() },
+}
+
+/** Pulls `image` (answered in the browser) and goes on to the dialog's settings step. */
+async function configureImage(page: Page, image: string, name: string): Promise<Locator> {
+  const dialog = await openNewService(page)
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill(image)
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue(name)
+  return dialog
+}
+
+test("the volume field offers the server's volumes, takes one from the keyboard and creates one by name", async ({
+  page,
+}) => {
+  await stubQuery(page, 'volumes.list', VOLUMES)
+  await stubQuery(page, 'volumes.sizes', VOLUME_SIZES)
+  await stubImagePull(page, 'postgres:17', { image: { volumes: ['/var/lib/postgresql/data'] } })
+  const dialog = await configureImage(page, 'postgres:17', 'postgres')
+  const stage = dialog.getByRole('button', { name: 'Stage service' })
+
+  // the image's data folder gets a new volume, named after the service
+  const field = dialog.getByRole('combobox', { name: 'Volume name' })
+  await expect(field).toHaveValue('postgres-data')
+  await expect(
+    dialog.getByText(
+      "New volume · folder volumes/postgres-data in Space station's data folder, created on deploy",
+    ),
+  ).toBeVisible()
+
+  // on focus, every volume of the server, whatever the field holds, after the new one it names
+  await field.focus()
+  const list = page.getByRole('listbox', { name: 'Volumes on this server' })
+  await expect(list.getByRole('option')).toHaveText([
+    /^Create volume postgres-data/,
+    /^loose\s*folder only/,
+    /^shop-db/,
+  ])
+  const shopDb = list.getByRole('option', { name: /^shop-db/ })
+  await expect(shopDb).toContainText('used by shop/db')
+  await expect(shopDb).toContainText('3.0 MB')
+  await expect(list.getByRole('option', { name: /^loose/ })).toContainText('not used by another service')
+
+  // picked from the keyboard: the focus stays in the field, and the row says it is shared
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await expect(shopDb).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Enter')
+  await expect(field).toHaveValue('shop-db')
+  await expect(field).toBeFocused()
+  await expect(list).toBeHidden()
+  await expect(
+    dialog.getByText("Existing volume · folder volumes/shop-db in Space station's data folder · 3.0 MB"),
+  ).toBeVisible()
+  await expect(dialog.getByText('Already used by shop/db: both read and write the same files')).toBeVisible()
+  // the lines under the row describe the field
+  await expect(field).toHaveAccessibleDescription(
+    /^Existing volume · .* Already used by shop\/db: both read and write the same files$/,
+  )
+  await expect(stage).toBeEnabled()
+
+  // a new name: typing narrows the list, and "Create volume" takes it
+  await field.fill('pg-fresh')
+  await expect(list.getByRole('option')).toHaveText([/^Create volume pg-fresh/])
+  await list.getByRole('option', { name: /^Create volume pg-fresh/ }).click()
+  await expect(field).toHaveValue('pg-fresh')
+  await expect(field).toBeFocused()
+  await expect(dialog.getByText(/^New volume · folder volumes\/pg-fresh/)).toBeVisible()
+  await expect(dialog.getByText(/^Already used by/)).toHaveCount(0)
+
+  // a name that is no volume name offers nothing to create, and cannot be staged
+  await field.fill('pg_data')
+  await expect(field).toHaveAttribute('aria-invalid', 'true')
+  await expect(list.getByRole('option')).toHaveCount(0)
+  await expectSaid(
+    page,
+    dialog,
+    'Not a volume name: 1–32 lowercase letters, digits or dashes; no dash at the start or end',
+  )
+  await expect(stage).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+/** A folder listing as hostFolders.list gives it. */
+const folderList = (path: string, folders: string[]) => ({
+  path,
+  state: 'folder',
+  exists: true,
+  folders,
+  truncated: false,
+  problem: null,
+})
+const SERVER_FOLDERS: Record<string, ReturnType<typeof folderList>> = {
+  '/': folderList('/', ['etc', 'home', 'srv']),
+  '/srv': folderList('/srv', ['.snapshots', 'backups', 'media']),
+  '/srv/media': folderList('/srv/media', ['movies', 'music']),
+}
+
+test("the host folder field suggests the server's folders as you type, and says when one is missing", async ({
+  page,
+}) => {
+  const asked: string[] = []
+  await stubQuery(page, 'hostFolders.list', (input: { path: string }) => {
+    asked.push(input.path)
+    return (
+      SERVER_FOLDERS[input.path] ?? {
+        ...folderList(input.path, []),
+        state: 'missing',
+        exists: false,
+      }
+    )
+  })
+  // not nginx: an earlier test staged one, so its name is taken and Stage service would be off for that
+  await stubImagePull(page, 'httpd:2.4')
+  const dialog = await configureImage(page, 'httpd:2.4', 'httpd')
+  await dialog.getByRole('button', { name: 'Host folder', exact: true }).click()
+  const field = dialog.getByRole('combobox', { name: 'Host folder' })
+  const list = page.getByRole('listbox', { name: 'Folders on the server' })
+
+  // a relative path is looked up nowhere
+  await field.fill('srv')
+  await expectSaid(page, dialog, 'A host folder is an absolute path, starting with /')
+
+  // the folders of / that start with what is typed; a pick goes on to the folder's own
+  await field.fill('/s')
+  await expect(list.getByRole('option')).toHaveText(['srv'])
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  await expect(field).toHaveValue('/srv/')
+  await expect(field).toBeFocused()
+  // hidden folders only once a dot is typed
+  await expect(list.getByRole('option')).toHaveText(['backups', 'media'])
+  await page.keyboard.type('m')
+  await expect(list.getByRole('option')).toHaveText(['media'])
+  await list.getByRole('option', { name: 'media' }).click()
+  await expect(field).toHaveValue('/srv/media/')
+  await expect(field).toBeFocused()
+  await expect(list.getByRole('option')).toHaveText(['movies', 'music'])
+
+  // leaving the field drops the last /; the folder is there, so nothing is said under the row
+  const target = dialog.getByRole('textbox', { name: 'Path in the container' })
+  await target.focus()
+  await expect(field).toHaveValue('/srv/media')
+  await target.fill('/media')
+
+  // a folder that is not there: Docker creates it, as root, when the service starts. Said while the field still has
+  // the focus, so leaving it moves nothing below the row
+  await field.fill('/srv/new-share')
+  await expectSaid(page, dialog, 'No folders starting with new-share in /srv')
+  const missing = dialog.getByText('Missing: Docker creates it when the service starts, owned by root')
+  await expect(missing).toBeVisible()
+  await expect(field).toBeFocused()
+  await expect(field).toHaveAccessibleDescription(
+    'Missing: Docker creates it when the service starts, owned by root',
+  )
+  await target.focus()
+  await expect(missing).toBeVisible()
+  // a warning, not an error: it can be staged
+  await expect(dialog.getByRole('button', { name: 'Stage service' })).toBeEnabled()
+  // the folders the field listed, and the one it checked; /s and /srv/m, the start of a suggestion, were not
+  // checked, and /srv/media was known from /srv's listing
+  expect(new Set(asked)).toEqual(new Set(['/', '/srv', '/srv/media', '/srv/new-share']))
+
+  // typing on, key by key: the line stays until the answer for the new name comes, so nothing below it moves. The
+  // caret goes to the end by script: End does not move it on macOS
+  await field.focus()
+  await field.evaluate((el) => {
+    const input = el as unknown as { value: string; setSelectionRange(start: number, end: number): void }
+    input.setSelectionRange(input.value.length, input.value.length)
+  })
+  for (const key of ['-', '2']) {
+    await field.press(key)
+    expect(await missing.isVisible()).toBe(true)
+  }
+  await expect(field).toHaveValue('/srv/new-share-2')
+  await expect.poll(() => asked).toContain('/srv/new-share-2')
+  await expect(missing).toBeVisible()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test('leaving the host folder field keeps what was typed, and leaving a stored path untouched changes nothing', async ({
+  page,
+}) => {
+  await stubQuery(
+    page,
+    'hostFolders.list',
+    (input: { path: string }) =>
+      SERVER_FOLDERS[input.path] ?? { ...folderList(input.path, []), state: 'missing', exists: false },
+  )
+  await stubImagePull(page, 'httpd:2.4')
+  const dialog = await configureImage(page, 'httpd:2.4', 'httpd')
+  await dialog.getByRole('button', { name: 'Host folder', exact: true }).click()
+  const field = dialog.getByRole('combobox', { name: 'Host folder' })
+  const list = page.getByRole('listbox', { name: 'Folders on the server' })
+  const target = dialog.getByRole('textbox', { name: 'Path in the container' })
+
+  // the start of a suggestion, left with Tab or a click elsewhere: what was typed stays, nothing is completed
+  await field.fill('/srv/me')
+  await expect(list.getByRole('option')).toHaveText(['media'])
+  await field.press('Tab')
+  await expect(field).toHaveValue('/srv/me')
+  await field.fill('/srv/b')
+  await expect(list.getByRole('option')).toHaveText(['backups'])
+  await target.click()
+  await expect(field).toHaveValue('/srv/b')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+
+  // A service whose host folder is stored with a trailing slash, which leaving the field would tidy away after an
+  // edit (staged only, never deployed). Tabbing through it, or clicking in and out, is no edit: nothing to stage.
+  const project = await query<{ id: string }>(page, 'projects.get', { slug: PROJECT.slug })
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: project.id,
+    name: 'folders',
+    source: { type: 'image', image: 'httpd:2.4' },
+    mounts: [{ type: 'bind', source: '/srv/media/', target: '/media', readOnly: false }],
+  })
+  try {
+    await page.goto(`/projects/${PROJECT.slug}?service=folders`)
+    const sheet = serviceSheet(page, 'folders')
+    await sheet.getByRole('tab', { name: 'Volumes' }).click()
+    const stored = sheet.getByRole('combobox', { name: 'Host folder' })
+    await expect(stored).toHaveValue('/srv/media/')
+    await stored.focus()
+    await stored.press('Tab')
+    await stored.click()
+    await sheet.getByRole('textbox', { name: 'Path in the container' }).click()
+    await expect(stored).toHaveValue('/srv/media/')
+    await expect(sheet.getByText('Not staged yet')).toHaveCount(0)
+    await expect(sheet.getByRole('button', { name: 'Reset' })).toHaveCount(0)
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('How volumes work opens from the keyboard, explains volumes and host folders, and Escape closes it', async ({
+  page,
+}) => {
+  await stubImagePull(page, 'nginx:alpine')
+  const dialog = await configureImage(page, 'nginx:alpine', 'nginx')
+  const help = dialog.getByRole('button', { name: 'How volumes work' })
+  await help.focus()
+  await page.keyboard.press('Enter')
+  const popover = page.getByRole('dialog', { name: 'Volumes and host folders' })
+  await expect(popover).toBeVisible()
+  await expect(popover).toContainText(
+    "A volume is a folder on the server: volumes/<name> in Space station's data folder",
+  )
+  // deleted on the Volumes page, or with its service or its project when their delete dialog's box is ticked
+  await expect(popover).toContainText(
+    'kept across deploys until you delete it: on the Volumes page, or with its service or its project by ticking Also delete its volumes',
+  )
+  await expect(popover).toContainText('Any service of any project can mount it')
+  await expect(popover).toContainText('Docker copies in the files the image has at that path')
+  await expect(popover).toContainText(
+    "A host folder is a path on the server itself, not inside Space station's container",
+  )
+  // the first Escape closes the explanation only, and the focus goes back to its button
+  await page.keyboard.press('Escape')
+  await expect(popover).toBeHidden()
+  await expect(dialog).toBeVisible()
+  await expect(help).toBeFocused()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
 })
 
 const TARGET_TIP =

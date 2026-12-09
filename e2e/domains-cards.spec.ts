@@ -370,7 +370,7 @@ test('with no HTTPS domain, the Space station address section says what it needs
   // with no domain the section is there all the same (this is where people find it), saying what comes first; the
   // empty state's button stays the one "Add domain", the section's is a link in its sentence
   await expect(empty).toBeVisible()
-  await expect(page.getByText(/^Add a domain, then give services subdomains\b/)).toBeVisible()
+  await expect(page.getByText(/^Add a domain, then give services HTTP addresses\b/)).toBeVisible()
   await expect(addressHeading(page)).toBeVisible()
   await expect(section).toContainText('It needs a domain with HTTPS.')
   await expect(addDomainButtons(page)).toHaveCount(1)
@@ -591,63 +591,14 @@ test('Settings, the Networks page and a fresh load land on the section at /domai
   )
 })
 
-test('an address saved on plain HTTP before the rule keeps working, marked everywhere, with a way off it', async ({
+test('an address on the bare name of a subdomain domain is another route than the same hostname on its parent', async ({
   page,
 }) => {
-  // The e2e panel cannot get there any more (setPanelRoute refuses a plain HTTP domain), so the browser is told so:
-  // the real settings and domains, with the address on PLAIN.
+  // The browser is told of a domain lan.DOMAIN that carries the address: the real settings and domains, plus that one.
   await page.goto('/domains')
   const real = await query<(Domain & { panel: string | null })[]>(page, 'domains.list')
-  const plain = real.find((d) => d.name === PLAIN)
-  if (!plain) throw new Error(`${PLAIN} is missing`)
-  const legacyHost = `station.${PLAIN}`
   const settingsNow = await query<Record<string, unknown>>(page, 'settings.get')
-  await stubQuery(page, 'settings.get', {
-    ...settingsNow,
-    panelRoute: { domainId: plain.id, subdomain: 'station' },
-  })
-  await stubQuery(
-    page,
-    'domains.list',
-    real.map((d) => (d.id === plain.id ? { ...d, panel: legacyHost } : d)),
-  )
-  await page.reload()
-
-  // the section: the address, marked, and why it should move; the HTTPS domain is offered to move it to
   const section = addressSection(page)
-  const legacyUrl = new RegExp(`^http://${legacyHost.replaceAll('.', '\\.')}(:\\d+)?$`)
-  await expect(section.getByRole('link', { name: legacyUrl })).toBeVisible()
-  await expect(section.getByText('plain HTTP', { exact: true })).toBeVisible()
-  await expect(section.getByText("Space station's address is on plain HTTP", { exact: true })).toBeVisible()
-  await expect(section.getByRole('combobox', { name: 'Space station domain' })).toHaveText(DOMAIN)
-  await expect(section.getByRole('button', { name: `Use ${STATION_HOST}`, exact: true })).toBeEnabled()
-  // Routes lists it first, marked, and the card names it
-  const row = routesSection(page).getByRole('listitem').first()
-  await expect(row.getByRole('link', { name: legacyHost, exact: true })).toBeVisible()
-  await expect(row.getByText('plain HTTP', { exact: true })).toBeVisible()
-  await expect(page.getByText(`Space station at ${legacyHost}`)).toBeVisible()
-  // its domain may stay on plain HTTP, so its certificate settings save unchanged: the option is on
-  await page.getByRole('button', { name: `Actions for ${PLAIN}`, exact: true }).click()
-  await page.getByRole('menuitem', { name: 'Certificate settings' }).click()
-  const certs = page.getByRole('dialog', { name: `Certificates for ${PLAIN}` })
-  await expect(certs.getByRole('radio', { name: /^Plain HTTP/ })).toBeChecked()
-  await expect(certs.getByRole('radio', { name: /^Plain HTTP/ })).toBeEnabled()
-  await certs.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await expect(certs).toBeHidden()
-  // Settings and the Networks pointer mark it too
-  await page.goto('/settings')
-  await expect(
-    page
-      .locator('section')
-      .filter({ has: addressHeading(page) })
-      .getByText('plain HTTP', { exact: true }),
-  ).toBeVisible()
-  await page.goto('/networks')
-  await expect(
-    page
-      .getByRole('complementary', { name: "Space station's own address" })
-      .getByText('plain HTTP', { exact: true }),
-  ).toBeVisible()
 
   // An address on the bare name of a domain that is itself a subdomain of another (lan.DOMAIN as @ of lan.DOMAIN):
   // the same hostname as lan of DOMAIN, but another route, on DOMAIN's wildcard certificate. Use takes it.
@@ -666,6 +617,74 @@ test('an address saved on plain HTTP before the rule keeps working, marked every
   await page.getByRole('option', { name: DOMAIN, exact: true }).click()
   await section.getByRole('textbox', { name: 'Space station subdomain' }).fill('lan')
   await expect(section.getByRole('button', { name: `Use ${lan.name}`, exact: true })).toBeEnabled()
+  await endStubs(page)
+})
+
+test('under the address row, what may keep a new address from loading: the certificate, the bare name, the DNS check', async ({
+  page,
+}) => {
+  // The browser is told that DOMAIN's certificate is still pending, that its last DNS check failed, and that the
+  // address is station.DOMAIN (the test above removed it); nothing is used.
+  await page.goto('/domains')
+  const real = await query<(Domain & { panel: string | null })[]>(page, 'domains.list')
+  const settingsNow = await query<Record<string, unknown>>(page, 'settings.get')
+  const https = real.find((d) => d.name === DOMAIN)
+  if (!https) throw new Error(`${DOMAIN} is missing`)
+  await stubQuery(page, 'settings.get', {
+    ...settingsNow,
+    panelRoute: { domainId: https.id, subdomain: 'station' },
+  })
+  const pending = {
+    ...https,
+    certStatus: 'pending',
+    certError: 'the CA is busy',
+    dnsCheckOk: false,
+    dnsCheckMessage: `${DOMAIN} has no A record`,
+  }
+  await stubQuery(
+    page,
+    'domains.list',
+    real.map((d) => (d.id === https.id ? pending : d)),
+  )
+  await page.goto('/domains')
+  const section = addressSection(page)
+  const sub = section.getByRole('textbox', { name: 'Space station subdomain' })
+  await expect(sub).toHaveValue('station')
+  const cert = section.getByText(
+    `The certificate for ${DOMAIN} is not issued yet (the CA is busy), so the new address may not load.`,
+    { exact: true },
+  )
+  const bare = section.getByText(`${DOMAIN} needs a certificate of its own, separate from *.${DOMAIN}.`)
+  const dns = section.getByText(`The last DNS check of ${DOMAIN} failed: ${DOMAIN} has no A record`, {
+    exact: true,
+  })
+  // the address as it is: nothing to say about a change
+  for (const line of [cert, bare, dns]) await expect(line).toHaveCount(0)
+
+  // another subdomain on it: the certificate and the DNS check, under the row, before Use
+  await sub.fill('other')
+  const use = section.getByRole('button', { name: `Use other.${DOMAIN}`, exact: true })
+  await expect(use).toBeEnabled()
+  await expect(cert).toBeVisible()
+  await expect(dns).toBeVisible()
+  await expect(bare).toHaveCount(0)
+  for (const line of [cert, dns]) {
+    const below = await line.boundingBox()
+    const row = await use.boundingBox()
+    expect(below && row && below.y > row.y + row.height - 1).toBe(true)
+  }
+
+  // the bare name needs a certificate of its own, and DNS for the name itself
+  await sub.fill('@')
+  await expect(section.getByRole('button', { name: `Use ${DOMAIN}`, exact: true })).toBeEnabled()
+  await expect(bare).toBeVisible()
+  await expect(bare).toContainText(`Your LAN DNS must also answer for ${DOMAIN} itself`)
+  await expect(cert).toBeVisible()
+  await expect(dns).toBeVisible()
+
+  // back to the address as it is: the lines go
+  await sub.fill('station')
+  for (const line of [cert, bare, dns]) await expect(line).toHaveCount(0)
   await endStubs(page)
 })
 
