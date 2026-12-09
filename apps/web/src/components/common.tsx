@@ -1,5 +1,5 @@
-import { Check, Copy } from 'lucide-react'
-import { type ReactNode, useEffect, useState } from 'react'
+import { Check, Copy, Info } from 'lucide-react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   AlertDialog,
@@ -106,6 +106,61 @@ export function CopyButton({
         </Button>
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+/**
+ * An info icon next to a field's label that explains it in a tooltip. Tooltips open on hover and keyboard focus,
+ * which a touch screen has neither of, so a tap toggles the text too (a click shows it, Enter toggles it). `label` is
+ * the button's accessible name, e.g. "About Build target"; `text` becomes its description while shown. Code in the
+ * text is marked with backticks: it shows in monospace and never breaks across lines (`--target` would break after
+ * its dashes).
+ */
+export function InfoTip({ label, text }: { label: string; text: string }) {
+  const parts = text.split('`')
+  const [open, setOpen] = useState(false)
+  /**
+   * What a click does, decided when the press begins (the tooltip's own pointerdown handler hides the text): a mouse
+   * shows it (hovering showed it already, a click must not hide it), a tap toggles it.
+   */
+  const clickShows = useRef(true)
+  return (
+    <Tooltip open={open} onOpenChange={setOpen}>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={label}
+          className="-my-1 text-muted-foreground"
+          onPointerDown={(e) => {
+            clickShows.current = e.pointerType === 'mouse' || !open
+          }}
+          onClick={(e) => {
+            // the tooltip would only hide on a click; Enter or Space (detail 0) toggles, as focus showed it
+            e.preventDefault()
+            setOpen(e.detail === 0 ? !open : clickShows.current)
+          }}
+        >
+          <Info />
+        </Button>
+      </TooltipTrigger>
+      {/* the plain text for screen readers; one span, as the content lays out its children as flex items */}
+      <TooltipContent className="max-w-xs" aria-label={parts.join('')}>
+        <span>
+          {parts.map((part, i) =>
+            i % 2 === 1 ? (
+              // biome-ignore lint/suspicious/noArrayIndexKey: the parts of a fixed text
+              <span key={i} className="whitespace-nowrap font-mono">
+                {part}
+              </span>
+            ) : (
+              part
+            ),
+          )}
+        </span>
+      </TooltipContent>
     </Tooltip>
   )
 }

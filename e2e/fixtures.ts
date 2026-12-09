@@ -45,6 +45,8 @@ export const AUTH_FILE = fileURLToPath(new URL('../test-results/.auth/admin.json
 export const PULL_TIMEOUT = 180_000
 /** A deploy pulls the image, waits for the health check (5 s) and then watches for crashes (30 s). */
 export const DEPLOY_TIMEOUT = 240_000
+/** Stopping, starting or restarting a container waits on Docker, which a busy machine slows to well past 15 s. */
+export const CONTAINER_TIMEOUT = 60_000
 
 /** A TCP port nothing listens on right now: the kernel's pick for 127.0.0.1:0 (so never 80, 443 or 5432). */
 export function freePort(): Promise<number> {

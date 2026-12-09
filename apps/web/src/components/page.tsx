@@ -115,24 +115,37 @@ export function PageTitle({
   )
 }
 
+/** The id of the heading of the Section with this `id`: what a link to the section focuses. */
+export const sectionTitleId = (id: string) => `${id}-title`
+
 export function Section({
+  id,
   title,
   description,
   actions,
   children,
   className,
 }: {
+  /**
+   * For links to the section (`/page#id`). It names the section after its heading, and the heading can take the
+   * focus (tabIndex -1, no ring): a link to the section moves the focus there, so the next Tab goes on from it.
+   */
+  id?: string
   title: ReactNode
   description?: ReactNode
   actions?: ReactNode
   children: ReactNode
   className?: string
 }) {
+  const titleId = id && sectionTitleId(id)
   return (
-    <section className={cn('mb-10', className)}>
+    // a section scrolled to stops below the sticky top bar (h-12), not under it
+    <section id={id} aria-labelledby={titleId} className={cn('mb-10 scroll-mt-16', className)}>
       <div className="mb-3 flex items-end justify-between gap-4">
         <div>
-          <h2 className="font-medium text-base">{title}</h2>
+          <h2 id={titleId} tabIndex={id ? -1 : undefined} className="font-medium text-base outline-none">
+            {title}
+          </h2>
           {description && <p className="mt-0.5 text-muted-foreground text-sm">{description}</p>}
         </div>
         {actions}

@@ -45,7 +45,7 @@ test('stages busybox with a named volume and a start command', async ({ page }) 
     await expect(dialog.getByText(`volume ${DATA_VOLUME}`)).toBeVisible()
   })
 
-  await sheet.getByRole('tab', { name: 'Settings' }).click()
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
   await sheet.getByLabel('Start command').fill(COMMAND)
   await sheet.getByRole('button', { name: 'Stage changes' }).click()
   await expect(sheet.getByRole('button', { name: 'Stage changes' })).toBeHidden()

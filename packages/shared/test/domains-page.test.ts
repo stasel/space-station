@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { DOMAIN_HINT, DOMAIN_RE, domainNameProblem, domainNameSchema } from '../src/index.ts'
+import {
+  DOMAIN_HINT,
+  DOMAIN_RE,
+  domainNameProblem,
+  domainNameSchema,
+  subdomainProblem,
+  subdomainSchema,
+} from '../src/index.ts'
 
 const label63 = 'a'.repeat(63)
 // the longest name DOMAIN_RE takes (253 characters), and one character more
@@ -70,5 +77,25 @@ describe('domainNameProblem', () => {
       expect(parsed.success, s).toBe(domainNameProblem(s.trim().toLowerCase()) === null)
       if (!parsed.success) expect(parsed.error.issues[0]?.message).toBe(DOMAIN_HINT)
     }
+  })
+})
+
+describe('subdomainProblem', () => {
+  it('says why a subdomain field is refused, and nothing for one the schema takes', () => {
+    for (const sub of ['station', '@', 'my-app', 'a1', label63]) {
+      expect(subdomainProblem(sub, true), sub).toBeNull()
+      expect(subdomainSchema.safeParse(sub).success, sub).toBe(true)
+    }
+    for (const sub of ['my_station', 'station.lab', '-a', 'a-', 'a'.repeat(64), '@@']) {
+      expect(subdomainProblem(sub, false), sub).toBe(
+        'One DNS label (letters, digits, dashes), or @ for the domain itself',
+      )
+      expect(subdomainSchema.safeParse(sub).success, sub).toBe(false)
+    }
+  })
+
+  it('flags an empty field only once it was left', () => {
+    expect(subdomainProblem('', false)).toBeNull()
+    expect(subdomainProblem('', true)).toBe('Enter a subdomain, or @ for the domain itself')
   })
 })

@@ -6,7 +6,11 @@ export interface PaletteEntry {
   value: string
   /** What the search matches: names, slugs, the project. */
   keywords: readonly string[]
-  /** It does something (signs out, opens a dialog) rather than going to a project, service or page. */
+  /**
+   * Matched on its words only (`ACTION_MIN_SCORE`): it does something (signs out, opens a dialog) rather than going
+   * to a project, service or page, or it has many keywords (a section of a page), whose letters a search would
+   * otherwise find strewn across them.
+   */
   action?: boolean
 }
 

@@ -112,7 +112,9 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
 - **A new service setting**: the schema in `packages/shared/src/spec.ts` (with a default, as old specs lack it); the
   diff label and whether it applies live in `packages/shared/src/diff.ts`; the container in
   `apps/server/src/engine/spec-to-container.ts`; what drift compares in `engine/drift.ts`; the compose export in
-  `engine/compose.ts`; the form in `apps/web/src/features/service-settings.tsx`; and tests for each.
+  `engine/compose.ts`; the form in `apps/web/src/features/service-settings.tsx`, placed on a tab in
+  `features/service-tabs.tsx` (a new section also needs its tab in `CHANGE_TAB`, `lib/service-tabs.ts`); and tests
+  for each.
 - **A schema change**: a new `apps/server/src/db/migrations/NNN_name.sql` with the next number. Never edit a
   migration that has run somewhere.
 - **A new e2e spec**: `e2e/<name>.spec.ts` plus a project for it in `playwright.config.ts` with its dependencies
@@ -136,7 +138,15 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   account (`e2e/fixtures.ts`; they exist only on that instance). Specs depend on each other through Playwright
   projects (auth → deploy → rollback → delete, and so on; see the comment in `playwright.config.ts`). They run with
   one worker. The fixed port means one e2e run at a time; a busy port means an earlier run is still going or was cut
-  short. `e2e/global-teardown.ts` and `e2e/instance.ts` remove what a run created.
+  short. `e2e/global-teardown.ts` and `e2e/instance.ts` remove what a run created. The instance answers the DNS
+  providers' APIs itself and refuses every token, so no run saves a DNS key (one would also build the proxy image
+  with the DNS modules); a spec that needs a key in a list answers that query in the browser (`stubQuery` in
+  `e2e/helpers.ts`; `failQuery` for a list that does not load, or with `'NOT_FOUND'` for a lookup that finds
+  nothing; `endStubs` before reading the server's own data), and `domains-cards` answers the key's save there too.
+  A request with only stubbed queries never reaches the server, so a stubbed `github.*` query asks GitHub nothing:
+  `dialog-forms` answers the repository suggestions and lookups that way (with and without a token connected), and
+  the specs that use the real GitHub (`github` lists a public repository's branches, the GitHub test of
+  `ui-coverage` builds one) stub `github.ownerRepos`, so they ask GitHub only about that repository.
 - Tests must never bind host ports 80, 443 or 5432, which other software on a developer's machine may use.
 
 Which tests to run:

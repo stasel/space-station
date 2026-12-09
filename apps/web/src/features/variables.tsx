@@ -47,6 +47,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useReportUnstaged } from '@/features/unstaged-edits'
 import { plural } from '@/lib/format'
 import { errorCode, errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
@@ -528,6 +529,9 @@ function RawEditor({ target, onDone }: { target: VariableTarget; onDone: () => v
   // the snapshot the text was loaded from: saving sends its base, and the server refuses a stale one
   const [loaded, setLoaded] = useState<RawSnapshot | null>(null)
   const [text, setText] = useState<string | null>(null)
+  // in the service sheet, a pasted .env file not staged yet marks the Environment tab and is asked about before the
+  // sheet closes and throws it away
+  useReportUnstaged('Raw editor', loaded !== null && text !== null && text !== loaded.text)
   const save = useMutation(
     trpc.variables.saveRaw.mutationOptions({
       onSuccess: (r) => {

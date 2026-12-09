@@ -190,7 +190,12 @@ start, the old one is put back (`#kept`) and keeps serving.
 
 `caddy/certs.ts` reads the stored certificates for the Domains page. DNS providers (DigitalOcean, Cloudflare) are in
 `dns/providers.ts`: the Caddy module, the token test and the zone list. Space station's own hostname (`panelRoute`
-setting) is routed over `<prefix>-internal` and added to the allowed hosts (`core/domains.ts`).
+setting, Domains → Space station address) is routed first, over `<prefix>-internal`, and added to the allowed hosts
+(`core/domains.ts`). It goes on HTTPS domains only, since on plain HTTP the password and session cookie would cross
+the network in the clear: `domains.setPanelRoute` refuses a plain HTTP domain, `domains.update` refuses to switch the
+domain that carries it to Plain HTTP, and `domains.delete` to remove that domain. Nothing else writes it (domains are
+never renamed, and a new one carries nothing). An address saved on plain HTTP before the rule, or brought back with an
+old database, is still served, with a warning on the Domains page to move it; there is no migration.
 
 ### Variables and secrets
 
@@ -211,6 +216,19 @@ setting) is routed over `<prefix>-internal` and added to the allowed hosts (`cor
 its output as the build log (`k: 'build'`), and skips the build when an image with the same build key (commit,
 build settings, build-time values) exists. Every child process runs through `security/spawn.ts`: argv only, no
 shell, an explicit environment, stdin closed.
+
+The Repository field (`features/github-source.tsx`, in the New service dialog and General's "Change source")
+suggests repositories: the token's (`github.repos`, cached for a minute) and, once `owner/` is typed, that owner's
+public ones (`github.ownerRepos`: `listOwnerRepos`, `/users/{owner}/repos`, at most two pages of 100, with the
+token when there is one). Anonymous calls are limited to 60 an hour, so the browser asks once per owner (300 ms
+after the owner part stops changing, only while the field is in use) and filters the name itself, and the server
+keeps each owner's answer for 5 minutes, for at most 50 owners (the oldest goes first), keyed by the owner in lower
+case and whether a token asked; connecting or disconnecting a token clears it. An unknown owner has no
+repositories; a rate limit (403 or 429) is a message in place of the suggestions. `lib/repo-suggest.ts` parses
+what is typed (`owner/prefix`, also from a github.com address) and ranks the matches: names starting with the
+prefix, then names containing it, the most recently pushed first. Typing the repository by hand always works: it is
+looked up when the field is left or on Enter. While the text is no repository yet (`awe`, `stasel/`), the best
+suggestion is highlighted and Enter takes it.
 
 ### Status, logs, metrics, drift
 
@@ -256,8 +274,61 @@ changed. Docker's build cache is shared by every build on the host, so Space sta
 
 - `apps/web/src/router.tsx`: the routes. `/setup`, `/login`, then inside `AppLayout`: `/projects`,
   `/projects/$projectSlug`, `/domains`, `/networks`, `/volumes`, `/settings`, `/system`. The project page opens a
-  service sheet through search parameters: `?service=<slug>&tab=deployments|variables|metrics|logs|settings`,
-  plus `deployment`, `review` (the staged changes) and `shared` (shared variables).
+  service sheet through search parameters:
+  `?service=<slug>&tab=general|networking|environment|volumes|deployments|metrics|logs|advanced` (General when
+  there is none, Deployments when there is a `deployment`; the old `variables` and `settings` open Environment and
+  General), plus `deployment`, `review` (the staged changes) and `shared` (shared variables).
+- The service sheet (`features/service-sheet.tsx`): the header (name, status, source, private hostname, URLs, the
+  deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. General has the controls (stop or
+  start, restart, pull or build and redeploy), the name and icon, the source and the Danger zone; Networking the
+  ports, HTTP addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources
+  and low-level settings (`features/service-tabs.tsx` puts the sections of `features/service-settings.tsx` on
+  them). A GitHub source shows as a summary until "Change source", so opening General asks GitHub nothing. The
+  settings tabs mount on their first visit and then stay mounted, so edits not staged yet survive a tab switch (each
+  keeps its scroll position too); the sections and the raw variables editor report those edits
+  (`features/unstaged-edits.ts`), their tabs show a dot, and closing the sheet asks first.
+  Tabs also mark staged changes (`stagedTabs`, from the service's `changes`) and risky settings (`warningTab`, from
+  `specWarnings`).
+- The New service dialog (`features/new-service-dialog.tsx`) has one height on both tabs (Docker image, GitHub
+  repository) and both steps, so switching never resizes it; the header and footer stay and the body scrolls. The
+  image field suggests Docker Hub images and tags (`components/autocomplete-input.tsx`, `components/combobox.tsx`);
+  the GitHub tab is `features/github-source.tsx` (see GitHub builds). Its build fields each take a row, and Build
+  target explains itself in an info tooltip (`InfoTip` in `components/common.tsx`) that a tap or a click shows too.
+  The line an autocomplete field shows in place of suggestions (a hint, "looking up", an error) is also in a status
+  region next to the field, so a screen reader says it. The tab panels are no Tab stop of their own: Tab goes from
+  the tabs to the panel's field. The source field takes the focus when the dialog opens and after Change, not when
+  a tab is chosen.
+- The Domains page (`pages/domains.tsx`): with no domain it shows one "Add domain" button; the header's button
+  joins once there is a domain, and the DNS API keys section once there is a key (a list that does not load says
+  why instead). The Add a domain dialog
+  (`features/add-domain-dialog.tsx`) loads its own DNS keys and reports the new domain's id (`onAdded`), so other
+  places can open it. Its key select, and the certificate dialog's, has "New DNS key…", which opens the key form in
+  the select's place ("Check and save key"); with no key at all and a mode that needs one, the form shows at once.
+  A saved key is chosen only once the refreshed key list has it (`pickKey` in `lib/dns-keys.ts`, with the
+  certificate modes), and the form cannot save it twice meanwhile. The key field stays mounted, hidden, for a mode
+  that needs no key, so the mode picker's arrow keys do not wipe what was typed. The key form (`useKeyForm`, `KeyFields`) and `KeyDialog`, for a key card's "Rename or rotate",
+  are in `features/dns-keys.tsx`.
+- Space station's own address (`features/space-station-address.tsx`) is a section of the Domains page, under the
+  domains, with the id `space-station-address`: Settings (a short section with the address now) and a pointer card on
+  the Networks page (`AddressSummary`, `AddressPointer`), the Domains page's Routes and the command palette link to
+  `/domains#space-station-address`. Arriving there scrolls to the section and focuses its heading
+  (`showAddressSection`; a `Section` with an `id` gives its heading `tabIndex` -1), as a link to an anchor does. The
+  router scrolls to a hash only as the page renders, while the Domains page may still show its spinner, so the section
+  does it itself once the page above it has loaded, once per navigation: the history keys it was shown for are module
+  state, so Back or Forward to one keeps the scroll the router restores and the focus where it is (`scroll-mt-16` on
+  `Section` keeps it clear of the sticky top bar). The router ignores a link to the URL it is at, so from
+  `/domains#space-station-address` itself a link (`AddressSectionLink`) shows the section directly, and the command
+  palette once it has closed (`choose`'s `then`, after Radix gives the focus back). Its domain select lists the HTTPS
+  domains only (`addressDomains` and `pickAddressDomain` in `lib/space-station-address.ts`); with none it says why and
+  opens the Add a domain dialog with Plain HTTP turned off (its `disabledModes`), whose new domain it then chooses,
+  the focus moving on to Use (the link that opened the dialog goes with its sentence; `useReturnFocus`'s fallback when
+  the dialog is still closing). The section is there with no domain too, as a sentence with a link-styled "Add a
+  domain", so the empty state keeps its one "Add domain" button. The subdomain field says what it takes and why it
+  refuses a value (`subdomainProblem` in `packages/shared`, as a service's subdomain fields do), and the reasons the
+  chosen address may not load at once (certificate not issued, the bare domain's own certificate and DNS record, a
+  failed DNS check) show under the choice, before Use. Use stays off only for the route that is set now, not for the
+  same hostname on another domain. Routes lists the address first, as Space station's, and the certificate dialog
+  turns Plain HTTP off, with the reason, for the domain that carries it (`ModePicker`'s `disabled`).
 - `lib/trpc.ts`: the tRPC client (queries and mutations over HTTP, subscriptions over the WebSocket) and the
   TanStack Query client. `lib/live.ts`: refetches on bus changes.
 - The accent colour is a server setting (`themeColor`, presets in `packages/shared/src/theme.ts`). The server writes
@@ -265,9 +336,9 @@ changed. Docker's build cache is shared by every build on the host, so Space sta
   it and the CSP needs no inline script; `auth.state` (public) carries it for the sign-in page and other tabs, and
   `components/theme-sync.tsx` applies it. `styles.css` has one `[data-theme]` block per preset; the neutrals take a
   faint tint of the accent through `--tint-h` and `--tint`.
-- `pages/`: one file per page. `features/`: the larger parts (service sheet and settings, staged changes, variables,
-  deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts. `components/ui/` is
-  shadcn/ui, kept as generated and excluded from Biome.
+- `pages/`: one file per page. `features/`: the larger parts (service sheet, its tabs and settings sections, staged
+  changes, variables, deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts.
+  `components/ui/` is shadcn/ui, kept as generated and excluded from Biome.
 
 ## Design decisions
 
@@ -284,8 +355,11 @@ changed. Docker's build cache is shared by every build on the host, so Space sta
 - An image that declares `VOLUME`s with no mount in the spec gets anonymous volumes; the deploy log warns about it.
   Explicit, labelled mounts for them are an open product decision.
 - `feedback-1.md` at the repository root holds the owner's first product review. Done: the accent colour, the
-  station mark and dropping the certificate email. Agreed with the owner but not built yet: service sheet tabs, the
-  ports split (host mappings and HTTP addresses), server-wide volumes as folders under `/data/volumes`, project
+  station mark, dropping the certificate email, the service sheet's tabs, the Domains page's empty state with
+  the DNS key form inside the domain dialogs, the New service dialog's look (fixed size, tabs, the GitHub
+  mark, stacked build fields) with repository suggestions after `owner/`, and Space station's address on the
+  Domains page, on HTTPS domains only. Agreed with the owner but not built yet:
+  the ports split (host mappings and HTTP addresses), server-wide volumes as folders under `/data/volumes`, project
   settings, network settings, context menus.
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.
 - Drift detection has no way to ignore a difference. A service on a shared network Space station has no record of still

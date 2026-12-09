@@ -138,18 +138,23 @@ Settings in `deploy/.env`:
 1. **Settings → Server.** Press **Detect** next to "Server LAN IP" (or type it in). Ports you expose on the host
    bind to this address, and the DNS check compares against it. Let's Encrypt needs no email address, so Space
    station does not ask for one.
-2. **Domains → DNS API keys.** Add your DigitalOcean token. **Test** checks it right away. The first key makes
-   Space station build its proxy image: Caddy plus the DNS modules, built once on the server, which takes a few
-   minutes. The proxy card on the System page shows the progress.
-3. **Domains → Add domain.** Pick the token and keep the certificate mode **DNS-01**. If the proxy image is still
-   being built, the proxy card on the Domains page shows the progress, and the proxy starts once it is done. The
-   wildcard certificate then usually arrives within a minute or two.
-4. **Settings → Space station address.** Give Space station its own name, e.g. `station.example.com`. From then on you
-   use Space station over HTTPS, and its session cookie is no longer shared with other services on the same IP. To
-   close port 3000 afterwards, set `SPACE_STATION_BIND_IP=127.0.0.1` and run the `up -d` command again. To reach Space station
-   without the proxy, use an SSH tunnel: `ssh -L 3000:127.0.0.1:3000 <server>`.
-5. **Settings → GitHub** (optional). Add a fine-grained token with _Contents: Read-only_ to build private repositories
-   and to pick repositories from a list. Public repositories work without one.
+2. **Domains → Add domain.** Keep the certificate mode **Let's Encrypt via DNS**. With no DNS key yet, the dialog
+   asks for one: pick DigitalOcean, give the key a label, paste your token and press **Check and save key**. Space
+   station checks the token with DigitalOcean before it saves it; a refused token says why and stays in the field.
+   Later domains pick the key from the list, or add another with **New DNS key…**. The first key makes Space station
+   build its proxy image: Caddy plus the DNS modules, built once on the server, which takes a few minutes. Then type
+   the domain and press **Add domain**. While the proxy image is being built, the proxy card on the Domains page
+   shows the progress, and the proxy starts once it is done. The wildcard certificate then usually arrives within a
+   minute or two. Your keys are listed under **DNS API keys** on the Domains page, where **Test** checks one again.
+3. **Domains → Space station address.** Give Space station its own name, e.g. `station.example.com`: type the
+   subdomain, pick the domain and press **Use**. From then on you use Space station over HTTPS, and its session
+   cookie is no longer shared with other services on the same IP. Settings and the Networks page link there too. See
+   [Reaching Space station by name](#reaching-space-station-by-name) for the rules, closing port 3000 and what to do
+   when the name does not load.
+4. **Settings → GitHub** (optional). Add a fine-grained token with _Contents: Read-only_ to build private repositories.
+   Public repositories work without one, and typing `owner/` in the Repository field suggests that owner's
+   repositories. A token also lists your own repositories as soon as you click the field, and raises GitHub's rate
+   limit.
 
 ### The proxy image
 
@@ -179,6 +184,37 @@ SPACE_STATION_ACME_CA=https://acme-staging-v02.api.letsencrypt.org/directory
 
 Staging certificates aren't trusted by browsers, but issuing one proves that the token and DNS work. Remove the line
 and run `up -d` once more to get real certificates.
+
+## Reaching Space station by name
+
+Until you give it a name, Space station answers on `http://<server LAN IP>:3000` only. Its own name, such as
+`station.example.com`, goes through the proxy like a service's subdomain. Set it on the Domains page under **Space
+station address** (`/domains#space-station-address`; Settings, the Networks page and the command palette link
+there): the subdomain is yours to choose (`station` at first, `@` for the bare domain), then pick the domain and
+press **Use**. **Remove** goes back to the port only.
+
+- **HTTPS only.** The domain must get its certificates from Let's Encrypt or the local CA: on plain HTTP, Space
+  station's password and session cookie would cross the network in the clear. The section lists only those
+  domains, and with none it says so and offers **Add a domain**. Space station refuses a plain HTTP domain for the
+  address, and the domain that carries it can neither switch to Plain HTTP (its certificate settings say why) nor be
+  removed: move the address to another domain, or remove it, first. An address an older Space station saved on a
+  plain HTTP domain keeps working, and the section warns about it until you move it.
+- **LAN DNS.** The wildcard record from section 2 already covers `station.example.com`. The bare domain (`@`) needs
+  a record of its own on your LAN DNS, and a certificate of its own, which the proxy requests once the address uses
+  it; the section says so under your choice before you press **Use**.
+- **No other setting.** Space station accepts its name in the `Host` header as soon as it is set; it does not go in
+  `SPACE_STATION_ALLOWED_HOSTS`. The proxy reaches Space station over Docker's internal network, not over port 3000.
+- **Closing port 3000.** Once the name works, set `SPACE_STATION_BIND_IP=127.0.0.1` in `deploy/.env` and run the
+  `up -d` command again: port 3000 then answers on the server itself only. When the proxy is down, reach Space
+  station through an SSH tunnel: `ssh -L 3000:127.0.0.1:3000 <server>`, then open `http://localhost:3000`.
+- **When the name does not load.** The proxy serves it only while it runs (the proxy card on the Domains page) and
+  once the domain's certificate is issued (the domain's card, a line under your choice before **Use**, and a line
+  under the address while it is not). With the local CA, browsers warn until you install its root certificate
+  (**Root certificate** on the proxy card). A failed DNS check on the domain's card means your LAN DNS does not send
+  the name to the server. Meanwhile Space station is still on port 3000, or through the SSH tunnel once that port is
+  closed.
+- **Moving or removing it from a tab that uses the name** asks first: Space station stops answering on the old name
+  at once, so the tab moves to the new one, where you sign in again (a session belongs to one name).
 
 ## Ports
 

@@ -1,12 +1,13 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
 import { RUN } from './fixtures.ts'
-import { openProject, serviceSheet } from './helpers.ts'
+import { failQuery, openProject, serviceSheet, stubQuery } from './helpers.ts'
 
 /**
- * The forms of the New project and New service dialogs: the image combobox (suggestions, keyboard, Escape), the tag
- * picker, the accessible names of the ports editor and the variable rows. Nothing here needs the network: Docker
- * Hub's search and tag lists are answered in the browser, a registry image is refused by the panel before it asks
- * anyone, and "Skip the check" stages without pulling.
+ * The forms of the New project and New service dialogs: the dialog's size and tabs, the image combobox (suggestions,
+ * keyboard, Escape), the tag picker, the GitHub repository suggestions and build fields, the accessible names of the
+ * ports editor and the variable rows. Nothing here needs the network: Docker Hub's search and tag lists and GitHub's
+ * answers are given in the browser, a registry image is refused by the panel before it asks anyone, and "Skip the
+ * check" stages without pulling.
  */
 const PROJECT = { name: `Forms ${RUN}`, slug: `forms-${RUN}` }
 
@@ -133,16 +134,59 @@ async function stubDomains(page: Page): Promise<void> {
     routes: [],
     panel: null,
   }
-  await page.route(/\/api\/trpc\/[^?]*domains\.list/, async (route) => {
-    // usually batched with other queries: only the answer for domains.list changes
-    const url = new URL(route.request().url())
-    const paths = decodeURIComponent(url.pathname.replace('/api/trpc/', '')).split(',')
-    const response = await route.fetch()
-    const batched = url.searchParams.has('batch')
-    const answers = batched ? await response.json() : [await response.json()]
-    answers[paths.indexOf('domains.list')] = { result: { data: [domain] } }
-    await route.fulfill({ response, json: batched ? answers : answers[0] })
+  await stubQuery(page, 'domains.list', [domain])
+}
+
+const GH_OWNER = 'octo-e2e'
+/** The owner's repositories, as github.ownerRepos answers: most recently pushed first. */
+const OWNER_REPOS = (
+  [
+    ['website', 1],
+    ['another', 2],
+    ['data-api', 3],
+    ['zeta', 5],
+    ['alpha', 10],
+    ['awesome-repo', 20],
+  ] as const
+).map(([name, days]) => ({
+  fullName: `${GH_OWNER}/${name}`,
+  private: false,
+  defaultBranch: 'main',
+  description: null,
+  pushedAt: Date.now() - days * DAY,
+}))
+const RATE_LIMITED = "GitHub's rate limit is used up for about 12 more minutes."
+
+/**
+ * Answers GitHub's lookups in the browser: an owner's repositories with OWNER_REPOS, any repository as a public one
+ * whose default branch is main, its branches with main alone. Stubbed requests never reach the server, so none asks
+ * GitHub. Returns the GitHub procedures the page asks for, in order.
+ */
+async function stubGithub(page: Page): Promise<string[]> {
+  const asked: string[] = []
+  page.on('request', (r) => {
+    const m = /\/api\/trpc\/([^?]+)/.exec(r.url())
+    for (const p of decodeURIComponent(m?.[1] ?? '').split(',')) if (p.startsWith('github.')) asked.push(p)
   })
+  await stubQuery(page, 'github.ownerRepos', OWNER_REPOS)
+  await stubQuery(page, 'github.repo', {
+    fullName: `${GH_OWNER}/awesome-repo`,
+    private: false,
+    defaultBranch: 'main',
+    description: 'Answered in the browser',
+    pushedAt: Date.now() - DAY,
+  })
+  await stubQuery(page, 'github.branches', [{ name: 'main', sha: 'a'.repeat(40) }])
+  return asked
+}
+
+/**
+ * The line a field with suggestions shows in place of them (a hint, an error): in the list's popover, which is
+ * outside the dialog, and in the field's status region, which a screen reader reads out (the list only has options).
+ */
+async function expectSaid(page: Page, dialog: Locator, text: string): Promise<void> {
+  await expect(page.locator('[data-slot=popover-content]')).toContainText(text)
+  await expect(dialog.getByRole('status').filter({ hasText: text })).toHaveCount(1)
 }
 
 async function openNewService(page: Page): Promise<Locator> {
@@ -442,7 +486,7 @@ test('a Ports edit that only reorders the ports is no change, so the section sta
   await expect(dialog).toBeHidden()
 
   const sheet = serviceSheet(page, 'ports-order')
-  await sheet.getByRole('tab', { name: 'Settings' }).click()
+  await sheet.getByRole('tab', { name: 'Networking' }).click()
   const unstaged = sheet.getByText('Not staged yet')
   // port 80 removed and added again: now after 8080, which runs the same
   await sheet.getByRole('group', { name: 'Port 80/tcp' }).getByRole('button', { name: 'Remove port' }).click()
@@ -459,4 +503,282 @@ test('a Ports edit that only reorders the ports is no change, so the section sta
   // a real edit still counts
   await sheet.getByRole('group', { name: 'Port 80/tcp' }).getByRole('textbox', { name: 'Label' }).fill('web')
   await expect(unstaged).toBeVisible()
+})
+
+test('the New service dialog keeps its size on both tabs and the next step, and its tabs work from the keyboard', async ({
+  page,
+}) => {
+  await stubGithub(page)
+  const dialog = await openNewService(page)
+  const size = async () => {
+    const box = await dialog.boundingBox()
+    return box && { width: Math.round(box.width), height: Math.round(box.height) }
+  }
+  // the size it opens at, once its opening animation is over
+  const full = { width: 672, height: 720 }
+  await expect.poll(size).toEqual(full)
+  // no example images under the field any more
+  await expect(dialog.getByRole('button', { name: /alpine|postgres|vaultwarden/ })).toHaveCount(0)
+
+  const imageTab = dialog.getByRole('tab', { name: 'Docker image' })
+  const githubTab = dialog.getByRole('tab', { name: 'GitHub repository' })
+  const imagePanel = dialog.getByRole('tabpanel', { name: 'Docker image' })
+  await expect(imageTab).toHaveAttribute('aria-selected', 'true')
+  await expect(imagePanel).toBeVisible()
+  await expect(imageTab).toHaveAttribute('aria-controls', (await imagePanel.getAttribute('id')) ?? 'none')
+  await githubTab.click()
+  await expect(dialog.getByRole('tabpanel', { name: 'GitHub repository' })).toBeVisible()
+  expect(await size()).toEqual(full)
+  // the arrow keys move between the tabs, and the focus stays on the tabs (the image field does not take it back)
+  await githubTab.press('ArrowLeft')
+  await expect(imageTab).toBeFocused()
+  await expect(imageTab).toHaveAttribute('aria-selected', 'true')
+  await expect(imagePanel).toBeVisible()
+  await imageTab.press('ArrowRight')
+  await expect(githubTab).toBeFocused()
+  await expect(githubTab).toHaveAttribute('aria-selected', 'true')
+  // Tab goes from the tabs straight to the panel's field: the panel is no stop of its own
+  const repo = dialog.getByRole('combobox', { name: 'Repository' })
+  await page.keyboard.press('Tab')
+  await expect(repo).toBeFocused()
+
+  // the next step: a typed repository is looked up on Enter, and starts from its default branch
+  await repo.fill(`${GH_OWNER}/awesome-repo`)
+  await repo.press('Enter')
+  await expect(dialog.getByRole('combobox', { name: 'Branch' })).toHaveText(/main/)
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('awesome-repo')
+  expect(await size()).toEqual(full)
+
+  // a short window: smaller, inside the window, and still the same on every step
+  await page.setViewportSize({ width: 1280, height: 560 })
+  const short = { width: 672, height: Math.round(560 * 0.92) }
+  await expect.poll(size).toEqual(short)
+  await expect(dialog.getByRole('button', { name: 'Stage service' })).toBeInViewport({ ratio: 1 })
+  // Change goes back to the source, with the focus in its field (the button it was on is gone)
+  await dialog.getByRole('button', { name: 'Change', exact: true }).click()
+  await expect(githubTab).toHaveAttribute('aria-selected', 'true')
+  await expect(repo).toBeFocused()
+  expect(await size()).toEqual(short)
+  await imageTab.click()
+  expect(await size()).toEqual(short)
+  await expect(dialog.getByRole('button', { name: 'Continue' })).toBeInViewport({ ratio: 1 })
+  // a chosen tab keeps the focus; the image field takes it only when the dialog opens, whichever tab was left
+  // last, and also after the tabs were switched back and forth
+  const image = dialog.getByRole('combobox', { name: 'Docker image' })
+  await expect(imageTab).toBeFocused()
+  const reopen = async () => {
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toBeHidden()
+    await page.getByRole('button', { name: 'New service' }).first().click()
+    await expect(imageTab).toHaveAttribute('aria-selected', 'true')
+    await expect(image).toBeFocused()
+  }
+  await reopen()
+  await githubTab.click()
+  await imageTab.click()
+  await expect(imageTab).toBeFocused()
+  await reopen()
+  await githubTab.click()
+  await reopen()
+  // from the Docker image tab too, Tab goes straight to the field
+  await imageTab.focus()
+  await page.keyboard.press('Tab')
+  await expect(image).toBeFocused()
+})
+
+test('the Repository field suggests the repositories of the owner typed, best first, and takes one from the keyboard', async ({
+  page,
+}) => {
+  const asked = await stubGithub(page)
+  await failQuery(page, 'github.ownerRepos', RATE_LIMITED)
+  const dialog = await openNewService(page)
+  await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
+  const repo = dialog.getByRole('combobox', { name: 'Repository' })
+  const list = page.getByRole('listbox', { name: 'GitHub repositories' })
+  const owners = () => asked.filter((p) => p === 'github.ownerRepos')
+  const noAccount = /^Public repositories work as they are/
+
+  // before the slash there is no owner to ask about
+  await repo.pressSequentially('limited')
+  await expectSaid(page, dialog, 'Type the owner and a slash')
+  // a list that fails says why in place of the suggestions, not as an error of the field
+  await repo.pressSequentially('/')
+  await expectSaid(page, dialog, RATE_LIMITED)
+  await expect(repo).toHaveAccessibleDescription(noAccount)
+  await expect(repo).not.toHaveAttribute('aria-invalid', 'true')
+  expect(owners()).toHaveLength(1)
+  // text that is no repository, with nothing to suggest, is taken as typed when the field is left, and flagged
+  await repo.blur()
+  await expect(repo).toHaveAttribute('aria-invalid', 'true')
+  await expect(repo).toHaveAccessibleDescription('Use owner/name, for example caddyserver/caddy')
+
+  await stubQuery(page, 'github.ownerRepos', OWNER_REPOS)
+  await repo.fill('')
+  await repo.pressSequentially(`${GH_OWNER}/a`, { delay: 20 })
+  // names starting with "a" first, then those containing it; the most recently pushed first in each
+  const options = list.getByRole('option')
+  await expect(options).toHaveText([
+    /^octo-e2e\/another, pushed 2 days ago$/,
+    /^octo-e2e\/alpha, pushed 10 days ago$/,
+    /^octo-e2e\/awesome-repo, pushed 20 days ago$/,
+    /^octo-e2e\/data-api, pushed 3 days ago$/,
+    /^octo-e2e\/zeta, pushed 5 days ago$/,
+  ])
+  // more of the name only filters what the browser has: GitHub is asked once per owner, not per key
+  await repo.press('w')
+  await expect(options).toHaveText([/^octo-e2e\/awesome-repo\b/])
+  expect(owners()).toHaveLength(2)
+
+  // picked with the keyboard: taken at once, with its default branch, and Enter does not submit the step
+  await repo.press('ArrowDown')
+  await expect(options.first()).toHaveAttribute('aria-selected', 'true')
+  await expect(repo).toBeFocused()
+  await repo.press('Enter')
+  await expect(repo).toHaveValue(`${GH_OWNER}/awesome-repo`)
+  await expect(list).toBeHidden()
+  await expect(dialog.getByRole('combobox', { name: 'Branch' })).toHaveText(/main/)
+  await expect(dialog.getByText('Answered in the browser')).toBeVisible()
+  await expect(repo).toHaveAccessibleDescription(/^Public.*Answered in the browser$/)
+  await expect(repo).not.toHaveAttribute('aria-invalid', 'true')
+  await expect(dialog.getByRole('button', { name: 'Continue' })).toBeEnabled()
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveCount(0)
+  // every GitHub question was answered in the browser, but the connection status, which stays on the server
+  expect(new Set(asked)).toEqual(
+    new Set(['github.status', 'github.ownerRepos', 'github.repo', 'github.branches']),
+  )
+
+  // a repository GitHub does not know is an error of the field, read out with it
+  const notFound = 'Not found. For a private repository, connect a token in Settings.'
+  await failQuery(page, 'github.repo', notFound, 'NOT_FOUND')
+  await repo.fill(`${GH_OWNER}/gone`)
+  await repo.blur()
+  await expect(repo).toHaveAccessibleDescription(notFound)
+  await expect(repo).toHaveAttribute('aria-invalid', 'true')
+})
+
+/**
+ * The connected token's repositories, as github.repos answers: a private one with its own default branch, the
+ * owner's website again in other case (GitHub ignores case: one repository), and another owner's.
+ */
+const TOKEN_REPOS = [
+  { fullName: `${GH_OWNER}/secret`, private: true, defaultBranch: 'develop', ago: 4 * 3_600_000 },
+  { fullName: 'Octo-E2E/Website', private: false, defaultBranch: 'main', ago: DAY + 60_000 },
+  { fullName: 'someone-e2e/tool', private: false, defaultBranch: 'trunk', ago: 6 * DAY },
+].map(({ ago, ...r }) => ({ ...r, description: null, pushedAt: Date.now() - ago }))
+
+test('with a token, the Repository field lists its repositories on focus, adds the owner typed, and Enter takes the best match of a partial name', async ({
+  page,
+}) => {
+  const asked = await stubGithub(page)
+  await stubQuery(page, 'github.status', { connected: true, login: GH_OWNER })
+  await stubQuery(page, 'github.repos', TOKEN_REPOS)
+  const dialog = await openNewService(page)
+  await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
+  const repo = dialog.getByRole('combobox', { name: 'Repository' })
+  const list = page.getByRole('listbox', { name: 'GitHub repositories' })
+  const options = list.getByRole('option')
+  const highlighted = list.locator('[aria-selected=true]')
+  const branch = dialog.getByRole('combobox', { name: 'Branch' })
+
+  // the token's repositories before anything is typed, the most recently pushed first, and the first highlighted
+  await repo.focus()
+  await expect(options).toHaveText([
+    /^octo-e2e\/secret, private, pushed /,
+    /^Octo-E2E\/Website, pushed /,
+    /^someone-e2e\/tool, pushed /,
+  ])
+  await expect(options.first()).toHaveAttribute('aria-selected', 'true')
+  await expect(repo).toHaveAttribute(
+    'aria-activedescendant',
+    (await options.first().getAttribute('id')) ?? '',
+  )
+
+  // part of a name is no repository: Enter takes the best match, with the default branch the token knows
+  await repo.pressSequentially('tool')
+  await expect(options).toHaveText([/^someone-e2e\/tool\b/])
+  await expect(highlighted).toHaveText(/^someone-e2e\/tool\b/)
+  await repo.press('Enter')
+  await expect(repo).toHaveValue('someone-e2e/tool')
+  await expect(branch).toHaveText(/trunk/)
+
+  // owner/: the token's repositories of that owner and the owner's own, each once, the most recently pushed first
+  await repo.fill('')
+  await repo.pressSequentially(`${GH_OWNER}/`)
+  await expect(options).toHaveText([
+    /^octo-e2e\/secret, private, pushed /,
+    /^Octo-E2E\/Website, pushed /,
+    /^octo-e2e\/another\b/,
+    /^octo-e2e\/data-api\b/,
+    /^octo-e2e\/zeta\b/,
+    /^octo-e2e\/alpha\b/,
+    /^octo-e2e\/awesome-repo\b/,
+  ])
+  await expect(highlighted).toHaveText(/^octo-e2e\/secret\b/)
+  // a repository typed in full is taken as typed: nothing is highlighted then
+  await repo.press('a')
+  await expect(options.first()).toHaveText(/^octo-e2e\/another\b/)
+  await expect(highlighted).toHaveCount(0)
+  await repo.press('Backspace')
+  await expect(highlighted).toHaveText(/^octo-e2e\/secret\b/)
+  // the private one comes from the token's list, with its default branch (not the main the lookup answers)
+  await repo.press('Enter')
+  await expect(repo).toHaveValue(`${GH_OWNER}/secret`)
+  await expect(list).toBeHidden()
+  // once the lookup has answered too
+  await expect(dialog.getByText('Answered in the browser')).toBeVisible()
+  await expect(branch).toHaveText(/develop/)
+  expect(new Set(asked)).toEqual(
+    new Set(['github.status', 'github.repos', 'github.ownerRepos', 'github.repo', 'github.branches']),
+  )
+})
+
+const TARGET_TIP =
+  'Only for a Dockerfile with several stages (FROM … AS name): the stage to build, as with docker build --target. Leave it empty to build the last stage.'
+
+test('Root directory, Dockerfile and Build target each take a row and say what they are', async ({
+  page,
+}) => {
+  const dialog = await openNewService(page)
+  await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
+  const root = dialog.getByRole('textbox', { name: 'Root directory' })
+  const dockerfile = dialog.getByRole('textbox', { name: 'Dockerfile' })
+  const target = dialog.getByRole('textbox', { name: 'Build target' })
+  await expect(root).toHaveAccessibleDescription(/build context/)
+  await expect(dockerfile).toHaveAccessibleDescription(/relative to the root directory/)
+  await expect(target).toHaveAccessibleDescription(/stage .* to build/)
+  // one under the other, each as wide as the form
+  const [a, b, c] = await Promise.all([root, dockerfile, target].map((f) => f.boundingBox()))
+  const form = await dialog.getByRole('tabpanel', { name: 'GitHub repository' }).boundingBox()
+  for (const box of [a, b, c]) {
+    expect(box?.x).toBe(a?.x)
+    expect(box?.width).toBeGreaterThan((form?.width ?? 0) - 50)
+  }
+  expect((a?.y ?? 0) < (b?.y ?? 0) && (b?.y ?? 0) < (c?.y ?? 0)).toBe(true)
+
+  // the info button explains Build target on focus, and Enter toggles it
+  const info = dialog.getByRole('button', { name: 'About Build target' })
+  const tip = page.getByRole('tooltip')
+  await info.focus()
+  await expect(tip).toHaveText(TARGET_TIP)
+  await expect(info).toHaveAccessibleDescription(TARGET_TIP)
+  await info.press('Enter')
+  await expect(tip).toBeHidden()
+  await info.press('Enter')
+  await expect(tip).toHaveText(TARGET_TIP)
+})
+
+test.describe('on a touch screen', () => {
+  test.use({ hasTouch: true })
+
+  test('a tap on the info button shows what Build target is, and the next one hides it', async ({ page }) => {
+    const dialog = await openNewService(page)
+    await dialog.getByRole('tab', { name: 'GitHub repository' }).tap()
+    const info = dialog.getByRole('button', { name: 'About Build target' })
+    const tip = page.getByRole('tooltip')
+    await info.tap()
+    await expect(tip).toHaveText(TARGET_TIP)
+    await info.tap()
+    await expect(tip).toBeHidden()
+  })
 })

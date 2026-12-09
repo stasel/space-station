@@ -1,6 +1,6 @@
 /**
  * What a service's actions may do now, from what the service card and the service sheet both carry. One rule for
- * the sheet's header, its General tab and the cards' menus. Pure, so the unit tests import it.
+ * the controls on the sheet's General tab and the cards' menus. Pure, so the unit tests import it.
  */
 import type { ServiceStatus } from '@space-station/shared'
 

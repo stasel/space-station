@@ -76,7 +76,7 @@ export function VolumesPage() {
               </EmptyMedia>
               <EmptyTitle>No volumes</EmptyTitle>
               <EmptyDescription>
-                Add a volume to a service in its Settings → Volumes; it is created on deploy.
+                Add a volume to a service on its Volumes tab; it is created on deploy.
               </EmptyDescription>
             </EmptyHeader>
           </Empty>

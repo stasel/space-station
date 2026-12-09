@@ -560,7 +560,7 @@ export class Engine {
         const unkept = unkeptImageVolumes(image.volumes, spec)
         if (unkept.length)
           log.err(
-            `The image keeps data in ${unkept.join(', ')}, which no volume covers: every new container starts with ${unkept.length === 1 ? 'it' : 'them'} empty. Add a volume there in Settings → Volumes to keep that data across deploys.`,
+            `The image keeps data in ${unkept.join(', ')}, which no volume covers: every new container starts with ${unkept.length === 1 ? 'it' : 'them'} empty. Add a volume there on the service's Volumes tab to keep that data across deploys.`,
           )
         if (strategy === 'recreate' && prevInfo && prevSpec) {
           await steps.run('stop-previous', async () => {

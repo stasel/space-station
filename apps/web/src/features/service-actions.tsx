@@ -1,7 +1,7 @@
 /**
- * A service's actions, shared by the service sheet (its header and Danger zone) and, later, the service cards'
- * menus: the mutations with their toasts, and the delete dialog. serviceActionState (lib/service-actions.ts) says
- * which of them apply.
+ * A service's actions, shared by the service sheet (the controls and the Danger zone of its General tab) and, later,
+ * the service cards' menus: the mutations with their toasts, and the delete dialog. serviceActionState
+ * (lib/service-actions.ts) says which of them apply.
  */
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'

@@ -44,6 +44,7 @@ import { ServiceSheet } from '@/features/service-sheet'
 import { ReviewDialog, StagedBar } from '@/features/staged-changes'
 import { VariablesEditor } from '@/features/variables'
 import { useReturnFocus } from '@/hooks/use-return-focus'
+import { sheetTab } from '@/lib/service-tabs'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import { downloadText } from '@/lib/utils'
 
@@ -189,7 +190,15 @@ export function ProjectPage() {
                     key={s.id}
                     s={s}
                     selected={s.slug === search.service}
-                    onOpen={() => setSearch((prev) => ({ ...prev, service: s.slug, deployment: undefined }))}
+                    // on the General tab, whichever tab was open before
+                    onOpen={() =>
+                      setSearch((prev) => ({
+                        ...prev,
+                        service: s.slug,
+                        tab: undefined,
+                        deployment: undefined,
+                      }))
+                    }
                   />
                 ))}
               </div>
@@ -217,14 +226,19 @@ export function ProjectPage() {
             onCreated={async (slug) => {
               // the effect above closes the sheet of a service the list doesn't have yet: refetch the list first
               await qc.invalidateQueries({ queryKey: trpc.projects.get.queryKey({ slug: p.slug }) })
-              await setSearch((prev) => ({ ...prev, service: slug, tab: 'variables', deployment: undefined }))
+              await setSearch((prev) => ({
+                ...prev,
+                service: slug,
+                tab: 'environment',
+                deployment: undefined,
+              }))
             }}
           />
           {selected && (
             <ServiceSheet
               key={selected.id}
               serviceId={selected.id}
-              tab={search.tab ?? 'deployments'}
+              tab={sheetTab(search)}
               deploymentId={search.deployment}
               onClose={() =>
                 setSearch((prev) => ({ ...prev, service: undefined, tab: undefined, deployment: undefined }))
@@ -236,7 +250,11 @@ export function ProjectPage() {
                   deployment: tab === 'deployments' ? prev.deployment : undefined,
                 }))
               }
-              onDeployment={(deployment) => setSearch((prev) => ({ ...prev, deployment }))}
+              // writes down the tab shown too: an old link to a deployment has none and shows Deployments
+              // (sheetTab), which must stay open once the deployment is closed
+              onDeployment={(deployment) =>
+                setSearch((prev) => ({ ...prev, tab: sheetTab(prev), deployment }))
+              }
               onReview={() => setSearch((prev) => ({ ...prev, review: true }))}
             />
           )}

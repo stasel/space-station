@@ -1,7 +1,7 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
 import { connectDocker } from '../apps/server/src/docker/client.ts'
 import { isOurs, LABEL } from '../apps/server/src/docker/labels.ts'
-import { DEPLOY_TIMEOUT, RUN } from './fixtures.ts'
+import { CONTAINER_TIMEOUT, DEPLOY_TIMEOUT, RUN } from './fixtures.ts'
 import {
   call,
   createProject,
@@ -14,13 +14,15 @@ import {
   query,
   serviceCard,
   stageImageService,
+  stubQuery,
   withSignedInPage,
 } from './helpers.ts'
 import { readState } from './instance.ts'
 
 /**
  * Back up now on the System page, and parts of the UI that only had server-side tests: Detect ports in a service's
- * settings, the drift badge and banner with their fixes, and the build log of a GitHub deployment. Its own project;
+ * settings, the drift badge and banner with their fixes, the controls on a service's General tab, and the build log
+ * of a GitHub deployment. Its own project;
  * the services, the project and their containers are removed at the end (the e2e panel removes the rest).
  */
 test.describe.configure({ mode: 'serial' })
@@ -170,7 +172,7 @@ test('stages and deploys nginx serving a port its table lacks', async ({ page })
   await createProject(page, PROJECT)
   // the image exposes 80, which the dialog lists as a private port
   const sheet = await stageImageService(page, PROJECT, 'nginx:alpine', 'nginx')
-  await sheet.getByRole('tab', { name: 'Settings' }).click()
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
   await sheet.getByLabel('Start command').fill(NGINX_COMMAND)
   await sheet.getByRole('button', { name: 'Stage changes' }).click()
   await expect(sheet.getByRole('button', { name: 'Stage changes' })).toBeHidden()
@@ -187,7 +189,7 @@ test('Detect ports lists what nginx listens on beyond the table, and Add makes i
   page,
 }) => {
   const sheet = await openService(page, PROJECT, 'nginx')
-  await sheet.getByRole('tab', { name: 'Settings' }).click()
+  await sheet.getByRole('tab', { name: 'Networking' }).click()
   const ports = settingsSection(sheet, 'Ports')
   await expect(ports.getByRole('group', { name: 'Port 80/tcp' })).toBeVisible()
 
@@ -276,7 +278,63 @@ test('Check again clears the drift once the container matches its deployment aga
   await expect(card).not.toContainText('Drifted')
 })
 
-test('a GitHub deployment shows its build output in the Build log, apart from the deploy log', async ({
+test("General's controls stop, start and restart the container, and pull and redeploy it", async ({
+  page,
+}) => {
+  const sheet = await openService(page, PROJECT, 'nginx')
+  const title = sheet.getByRole('heading', { level: 2, name: /^nginx\b/ })
+  await expect(title).toContainText('Online')
+  // a deploy still watching its container holds the service, and Stop would wait for it: start from a settled one
+  const { serviceId } = await activeContainer(page, 'nginx')
+  await expect
+    .poll(
+      async () =>
+        (await query<{ latestDeployment: { status: string } }>(page, 'services.get', { id: serviceId }))
+          .latestDeployment.status,
+      { timeout: DEPLOY_TIMEOUT },
+    )
+    .toBe('active')
+  const controls = settingsSection(sheet, 'Controls')
+  await expect(controls).toContainText(/Deployment #\d+, deployed /)
+
+  // what Stop and the redeploy do beyond their names is written out, for keyboards and touch screens too
+  await expect(controls).toContainText(
+    'Stop keeps the service stopped, across reboots too, until you start it again.',
+  )
+  // pressed from the keyboard: the focus stays on the button while it works, and once it has become Start
+  await controls.getByRole('button', { name: 'Stop', exact: true }).press('Enter')
+  await expect(title).toContainText('Stopped', { timeout: CONTAINER_TIMEOUT })
+  await expect(controls.getByRole('button', { name: 'Start', exact: true })).toBeFocused()
+  await expect(controls).toContainText(
+    'Stopped: the service stays stopped, across reboots too, until you start it.',
+  )
+  await expect(controls.getByRole('button', { name: 'Pull and redeploy' })).toHaveAccessibleDescription(
+    'Pull and redeploy pulls the image again and deploys it, which starts the service.',
+  )
+  await controls.getByRole('button', { name: 'Start', exact: true }).click()
+  await expect(title).toContainText('Online', { timeout: CONTAINER_TIMEOUT })
+  await controls.getByRole('button', { name: 'Restart', exact: true }).click()
+  await expect(toast(page, 'Restarted')).toBeVisible({ timeout: CONTAINER_TIMEOUT })
+  await expect(title).toContainText('Online')
+
+  // the deployment it starts opens on the Deployments tab
+  const latest = (await query<{ latestDeployment: { seq: number } }>(page, 'services.get', { id: serviceId }))
+    .latestDeployment.seq
+  await expect(controls.getByRole('button', { name: 'Pull and redeploy' })).toHaveAccessibleDescription(
+    'Pull and redeploy pulls the image again and deploys it.',
+  )
+  // pressed from the keyboard: the button hides with General, and the focus moves on to the Deployments tab
+  await controls.getByRole('button', { name: 'Pull and redeploy' }).press('Enter')
+  await expect(toast(page, 'Redeploying')).toBeVisible()
+  const deployments = sheet.getByRole('tab', { name: 'Deployments', selected: true })
+  await expect(deployments).toBeVisible()
+  await expect(deployments).toBeFocused()
+  await sheet.getByRole('button', { name: 'All deployments' }).click()
+  await expect(deploymentRow(sheet, latest + 1)).toContainText('Redeploy')
+  await expect(deploymentRow(sheet, latest + 1)).toContainText('Active', { timeout: DEPLOY_TIMEOUT })
+})
+
+test('a GitHub service shows its source on General without asking GitHub, and its build output in the Build log', async ({
   page,
 }) => {
   test.setTimeout(10 * 60_000)
@@ -288,11 +346,14 @@ test('a GitHub deployment shows its build output in the Build log, apart from th
   )
   test.skip(unreachable !== null, `GitHub is unreachable (${unreachable}); the build needs ${REPO}`)
 
+  // the Repository field's suggestions are tested in dialog-forms: answered here in the browser, so only the
+  // repository's own lookups reach GitHub
+  await stubQuery(page, 'github.ownerRepos', [])
   await openProject(page, PROJECT)
   await page.getByRole('button', { name: 'New service' }).first().click()
   const dialog = page.getByRole('dialog', { name: 'New service' })
   await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
-  const repo = dialog.getByLabel('Repository')
+  const repo = dialog.getByLabel('Repository', { exact: true })
   await repo.fill(REPO)
   // the repository is looked up when the field is left
   await repo.blur()
@@ -316,7 +377,27 @@ test('a GitHub deployment shows its build output in the Build log, apart from th
   // cloning, building and the health gate
   await expectOnline(page, REPO_SERVICE)
 
+  // General shows the source as it is stored: opening the sheet asks GitHub nothing, until Change source
+  const askedGithub: string[] = []
+  page.on('request', (r) => {
+    if (/\/api\/trpc\/[^?]*\bgithub\./.test(r.url())) askedGithub.push(r.url())
+  })
   const sheet = await openService(page, PROJECT, REPO_SERVICE)
+  const source = settingsSection(sheet, 'Source')
+  await expect(source).toContainText(REPO)
+  await expect(source).toContainText('The newest of the branch')
+  expect(askedGithub).toEqual([])
+  // from the keyboard: the button turns into Cancel and back, and the focus stays on it
+  const change = source.getByRole('button', { name: 'Change source' })
+  await change.press('Enter')
+  await expect(source.getByText('Pin a commit')).toBeVisible()
+  await expect(source.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused()
+  await expect.poll(() => askedGithub.length).toBeGreaterThan(0)
+  await source.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  await expect(change).toBeFocused()
+  await expect(source.getByText('Pin a commit')).toBeHidden()
+
+  await sheet.getByRole('tab', { name: 'Deployments' }).click()
   await deploymentRow(sheet, 1).getByText('#1', { exact: true }).click()
   await expect(sheet.getByText('Build image', { exact: true })).toBeVisible()
   await expect(sheet.getByRole('tab', { name: 'Deploy log', selected: true })).toBeVisible()

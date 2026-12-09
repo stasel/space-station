@@ -94,6 +94,18 @@ export const subdomainSchema = z.union([
   z.string().regex(LABEL_RE, 'One DNS label: letters, digits and dashes'),
 ])
 
+/**
+ * Why a subdomain field's value is not one subdomainSchema takes, in words for the person typing it, or null. Both
+ * subdomain fields show it (a service's HTTP addresses, Space station's own address), so neither turns red without
+ * saying why. An empty field is only flagged once it was left (`touched`).
+ */
+export function subdomainProblem(subdomain: string, touched: boolean): string | null {
+  if (subdomain === '') return touched ? 'Enter a subdomain, or @ for the domain itself' : null
+  if (subdomain !== APEX && !LABEL_RE.test(subdomain))
+    return 'One DNS label (letters, digits, dashes), or @ for the domain itself'
+  return null
+}
+
 export function hostnameFor(subdomain: string, domain: string): string {
   return subdomain === APEX ? domain : `${subdomain}.${domain}`
 }

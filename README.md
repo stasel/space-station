@@ -5,7 +5,8 @@ Docker image or a GitHub repository with a Dockerfile, edit their variables, por
 staged changes, and deploy. Deploys are health-checked and roll back on their own when the new version fails.
 
 - **Services** from a Docker image or a GitHub repository (a branch, or a pinned commit; private repositories through
-  a token). Builds run with `docker buildx`, and their logs stream live.
+  a token). Typing `owner/` suggests that owner's repositories. Builds run with `docker buildx`, and their logs
+  stream live.
 - **Staged changes**: every edit is a draft until you deploy it, shown as a diff with secrets masked. Each change is
   tagged as live (no restart), start-first or recreate.
 - **Deploys** come with a health gate and automatic rollback. Proxied services switch over with zero downtime. You can
@@ -32,7 +33,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 - **Ports**: each container port is private, tunnelled through the proxy on subdomains of your domains (HTTPS), and/or
   exposed on the host (TCP/UDP, e.g. Postgres for LAN clients).
 - **Domains**: Space station runs its own Caddy, with one wildcard certificate per domain through DNS-01 (DigitalOcean
-  or Cloudflare). This works on a LAN-only server, and service names stay out of certificate logs.
+  or Cloudflare). This works on a LAN-only server, and service names stay out of certificate logs. Space station
+  itself can have a name there too, such as `station.example.com`, over HTTPS only
+  ([details](docs/server-setup.md#reaching-space-station-by-name)).
 - **Networking and storage**: a private network and DNS names per project (`db.myproject.internal`) that lead active
   containers only to each service's active container while it runs, shared networks, named volumes and bind mounts.
 - **Limits**: CPU, memory, swap, processes and `/dev/shm`, plus any of Docker's ulimits with a soft and a hard limit

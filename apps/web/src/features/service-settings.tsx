@@ -1,9 +1,15 @@
+/**
+ * The settings sections of the service sheet. Each edits one part of the service's spec and stages it on its own
+ * ("Stage changes"); the General section saves the name and icon at once. features/service-tabs.tsx puts them on the
+ * sheet's tabs.
+ */
 import {
   type Advanced,
   type DeploySettings,
   deepEqual,
   deployIssues,
   formatShellWords,
+  type GithubSource,
   type Healthcheck,
   type Mount,
   type Networking,
@@ -16,18 +22,17 @@ import {
   type ServiceSpec,
   type Source,
   sameSpec,
-  stableStringify,
+  shortSha,
   suggestHttpPort,
 } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Check, Play, Square, Trash2, TriangleAlert } from 'lucide-react'
-import { createContext, type ReactNode, useContext, useEffect, useState } from 'react'
+import { Check, ExternalLink, Pencil, Trash2 } from 'lucide-react'
+import { type ReactNode, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Code, CopyButton } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { TonePill } from '@/components/status'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -58,9 +63,9 @@ import {
 } from '@/features/ports-editor'
 import { DeleteServiceDialog, useServiceActions } from '@/features/service-actions'
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
+import { useReportUnstaged } from '@/features/unstaged-edits'
 import { dateTime } from '@/lib/format'
 import { SERVICE_ICONS, ServiceIcon } from '@/lib/icons'
-import { serviceActionState } from '@/lib/service-actions'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -93,12 +98,6 @@ function useStage(edits: unknown) {
   return stage
 }
 
-/**
- * Settings sections report here whether they hold edits that are not staged (or saved) yet, so the sheet can ask
- * before it closes and throws them away.
- */
-export const UnstagedEditsContext = createContext<((section: string, dirty: boolean) => void) | null>(null)
-
 /** The settings a service shows (its variables have their own tab and endpoint). */
 type SpecView = Omit<ServiceSpec, 'variables'>
 
@@ -130,6 +129,7 @@ function SectionCard({
   onReset,
   children,
   saveLabel = 'Stage changes',
+  actions,
 }: {
   title: string
   description?: ReactNode
@@ -142,18 +142,18 @@ function SectionCard({
   onReset?: () => void
   children: ReactNode
   saveLabel?: string
+  /** Buttons at the right of the title. */
+  actions?: ReactNode
 }) {
-  const report = useContext(UnstagedEditsContext)
-  useEffect(() => {
-    report?.(title, !!dirty)
-    return () => report?.(title, false)
-  }, [report, title, dirty])
+  // the sheet marks the tab of a section with edits not staged yet, and asks before it throws them away
+  useReportUnstaged(title, !!dirty)
   return (
     <section className={cn('rounded-xl border bg-card/40', dirty && 'border-primary/40')}>
       <header className="px-5 pt-4">
         <div className="flex items-center gap-2">
           <h3 className="font-medium">{title}</h3>
           {staged && <TonePill tone="staged">Staged</TonePill>}
+          {actions && <div className="ml-auto flex items-center gap-2">{actions}</div>}
         </div>
         {description && <p className="mt-0.5 text-muted-foreground text-sm">{description}</p>}
       </header>
@@ -181,80 +181,7 @@ function SectionCard({
   )
 }
 
-export function SettingsTab({
-  service,
-  domains,
-  serverLanIp,
-  onDeleted,
-}: {
-  service: ServiceDetail
-  domains: DomainOption[]
-  serverLanIp: string
-  onDeleted: () => void
-}) {
-  const eff = service.effective
-  const locked = service.pendingDelete > 0
-  return (
-    <div className="space-y-5">
-      {locked && (
-        <Alert variant="destructive">
-          <Trash2 />
-          <AlertTitle>Staged for deletion</AlertTitle>
-          <AlertDescription>
-            Settings cannot change until the deletion is deployed or discarded.
-          </AlertDescription>
-        </Alert>
-      )}
-      {service.warnings.length > 0 && (
-        <Alert variant="warning">
-          <TriangleAlert />
-          <AlertTitle>Risky settings</AlertTitle>
-          <AlertDescription>
-            <ul className="list-disc pl-4">
-              {service.warnings.map((w) => (
-                <li key={w.message}>{w.message}</li>
-              ))}
-            </ul>
-          </AlertDescription>
-        </Alert>
-      )}
-      <GeneralSection service={service} />
-      {eff && !locked && (
-        <>
-          <SourceSection key={`src-${stableStringify(eff.source)}`} service={service} initial={eff.source} />
-          <PortsSection
-            key={`ports-${stableStringify(eff.ports)}`}
-            service={service}
-            initial={eff.ports}
-            domains={domains}
-            serverLanIp={serverLanIp}
-            hostMode={eff.networking.mode === 'host'}
-          />
-          <NetworkingSection
-            key={`net-${stableStringify(eff.networking)}`}
-            service={service}
-            initial={eff.networking}
-          />
-          <MountsSection key={`mnt-${stableStringify(eff.mounts)}`} service={service} initial={eff.mounts} />
-          <DeploySection key={`dep-${stableStringify(eff.deploy)}`} service={service} initial={eff.deploy} />
-          <ResourcesSection
-            key={`res-${stableStringify(eff.resources)}`}
-            service={service}
-            initial={eff.resources}
-          />
-          <AdvancedSection
-            key={`adv-${stableStringify(eff.advanced)}`}
-            service={service}
-            initial={eff.advanced}
-          />
-        </>
-      )}
-      <DangerZone service={service} onDeleted={onDeleted} />
-    </div>
-  )
-}
-
-function GeneralSection({ service }: { service: ServiceDetail }) {
+export function GeneralSection({ service }: { service: ServiceDetail }) {
   const [name, setName] = useState(service.name)
   const [icon, setIcon] = useState(service.icon)
   const rename = useMutation(
@@ -351,8 +278,15 @@ export function IconPicker({
   )
 }
 
-function SourceSection({ service, initial }: { service: ServiceDetail; initial: Source }) {
+/**
+ * The image, or the GitHub repository, branch and build settings. A GitHub source shows as a summary until "Change
+ * source": its editor looks up the repository, branches and commits on GitHub, which opening the General tab must
+ * not do. An image is a plain field with nothing to look up, so it is edited in place.
+ */
+export function SourceSection({ service, initial }: { service: ServiceDetail; initial: Source }) {
   const [source, setSource] = useState<Source>(initial)
+  // staging remounts the section (its key is the source): it opens as a summary of the staged source again
+  const [editing, setEditing] = useState(initial.type === 'image')
   /** "Pin a commit" is on but no commit is chosen yet. */
   const [pinPending, setPinPending] = useState(false)
   const stage = useStage(source)
@@ -364,8 +298,8 @@ function SourceSection({ service, initial }: { service: ServiceDetail; initial: 
       title="Source"
       description={
         source.type === 'image'
-          ? 'Redeploy pulls the image again, so a moving tag like latest picks up new versions.'
-          : 'Redeploy builds the newest commit of the branch, unless a commit is pinned.'
+          ? 'Pull and redeploy pulls the image again, so a moving tag like latest picks up new versions.'
+          : 'Build and redeploy builds the newest commit of the branch, unless a commit is pinned.'
       }
       staged={isStaged(service, 'source')}
       dirty={dirty}
@@ -374,6 +308,22 @@ function SourceSection({ service, initial }: { service: ServiceDetail; initial: 
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'source', value: source } })}
       onReset={() => setSource(initial)}
+      actions={
+        // one button that turns into Cancel and back, so the keyboard's focus stays on it
+        initial.type === 'github' && (
+          <Button
+            size="sm"
+            variant={editing ? 'ghost' : 'outline'}
+            onClick={() => {
+              if (editing) setSource(initial)
+              setEditing(!editing)
+            }}
+          >
+            {!editing && <Pencil />}
+            {editing ? 'Cancel' : 'Change source'}
+          </Button>
+        )
+      }
     >
       {source.type === 'image' ? (
         <Field>
@@ -389,19 +339,55 @@ function SourceSection({ service, initial }: { service: ServiceDetail; initial: 
             Docker Hub names (postgres:17) or full registry paths. Pin a version tag to control upgrades.
           </FieldDescription>
         </Field>
-      ) : (
+      ) : editing ? (
         <GithubSourceFields
           value={source}
           onChange={setSource}
           onPinPendingChange={setPinPending}
           idPrefix="src-gh"
         />
+      ) : (
+        <GithubSourceSummary source={source} />
       )}
     </SectionCard>
   )
 }
 
-function PortsSection({
+/** A GitHub source as it is stored, without asking GitHub anything. */
+function GithubSourceSummary({ source }: { source: GithubSource }) {
+  const item = (label: string, value: ReactNode, empty: string) => (
+    <div>
+      <dt className="text-muted-foreground text-xs">{label}</dt>
+      <dd className={cn('break-all font-mono text-[13px]', !value && 'font-sans text-muted-foreground')}>
+        {value || empty}
+      </dd>
+    </div>
+  )
+  return (
+    <dl className="grid gap-3 text-sm sm:grid-cols-2">
+      {item(
+        'Repository',
+        <a
+          href={`https://github.com/${source.repo}`}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1 hover:underline"
+        >
+          {source.repo}
+          <ExternalLink className="size-3 text-muted-foreground" />
+        </a>,
+        '',
+      )}
+      {item('Branch', source.branch, '')}
+      {item('Commit', source.commit && `${shortSha(source.commit)} (pinned)`, 'The newest of the branch')}
+      {item('Root directory', source.rootDir, 'The repository root')}
+      {item('Dockerfile', source.dockerfile, 'Dockerfile')}
+      {item('Build target', source.target, 'The last stage')}
+    </dl>
+  )
+}
+
+export function PortsSection({
   service,
   initial,
   domains,
@@ -446,7 +432,7 @@ function PortsSection({
   )
 }
 
-function NetworkingSection({ service, initial }: { service: ServiceDetail; initial: Networking }) {
+export function NetworkingSection({ service, initial }: { service: ServiceDetail; initial: Networking }) {
   const [net, setNet] = useState<Networking>(initial)
   const networks = useQuery(trpc.networks.list.queryOptions())
   const stage = useStage(net)
@@ -526,7 +512,7 @@ function NetworkingSection({ service, initial }: { service: ServiceDetail; initi
   )
 }
 
-function MountsSection({ service, initial }: { service: ServiceDetail; initial: Mount[] }) {
+export function MountsSection({ service, initial }: { service: ServiceDetail; initial: Mount[] }) {
   const [mounts, setMounts] = useState<Mount[]>(initial)
   const stage = useStage(mounts)
   const dirty = differs(service, { mounts })
@@ -575,7 +561,7 @@ function healthcheckHttpPort(ports: readonly PortSpec[]): number {
   )
 }
 
-function DeploySection({ service, initial }: { service: ServiceDetail; initial: DeploySettings }) {
+export function DeploySection({ service, initial }: { service: ServiceDetail; initial: DeploySettings }) {
   const [d, setD] = useState<DeploySettings>(initial)
   const [cmd, setCmd] = useState(words(initial.command))
   const [entry, setEntry] = useState(words(initial.entrypoint))
@@ -845,7 +831,7 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
   )
 }
 
-function ResourcesSection({ service, initial }: { service: ServiceDetail; initial: Resources }) {
+export function ResourcesSection({ service, initial }: { service: ServiceDetail; initial: Resources }) {
   const [r, setR] = useState<Resources>(initial)
   const stage = useStage(r)
   /** No number field holds invalid text (NaN), and every ulimit is valid. */
@@ -955,7 +941,7 @@ function parseTmpfs(text: string): { value: Advanced['tmpfs']; invalid: string[]
   return { value, invalid }
 }
 
-function AdvancedSection({ service, initial }: { service: ServiceDetail; initial: Advanced }) {
+export function AdvancedSection({ service, initial }: { service: ServiceDetail; initial: Advanced }) {
   const [privileged, setPrivileged] = useState(initial.privileged)
   const [capAdd, setCapAdd] = useState(initial.capAdd.join(', '))
   const [capDrop, setCapDrop] = useState(initial.capDrop.join(', '))
@@ -1107,75 +1093,43 @@ function AdvancedSection({ service, initial }: { service: ServiceDetail; initial
   )
 }
 
-function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted: () => void }) {
+/**
+ * Deleting the service, staged like any change (a never-deployed one goes at once), or taking a staged deletion back.
+ * Stop and start are not here: they are everyday controls, at the top of the General tab.
+ */
+export function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted: () => void }) {
   const [open, setOpen] = useState(false)
-  const { start, stop, keep } = useServiceActions()
-  const { running, canControl } = serviceActionState(service)
+  const { keep } = useServiceActions()
   return (
     <section className="rounded-xl border border-destructive/30">
       <header className="px-5 pt-4">
         <h3 className="font-medium text-destructive">Danger zone</h3>
       </header>
-      <div className="divide-y px-5 py-2">
-        {canControl && (
-          <div className="flex items-center gap-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="font-medium text-sm">{running ? 'Stop the service' : 'Start the service'}</div>
-              <div className="text-muted-foreground text-xs">
-                {running
-                  ? 'Stops the container now. It stays stopped across reboots until started.'
-                  : 'Starts the active deployment again.'}
-              </div>
-            </div>
-            {running ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={stop.isPending}
-                onClick={() => stop.mutate({ id: service.id })}
-              >
-                {stop.isPending ? <Spinner /> : <Square />}
-                Stop
-              </Button>
-            ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={start.isPending}
-                onClick={() => start.mutate({ id: service.id })}
-              >
-                {start.isPending ? <Spinner /> : <Play />}
-                Start
-              </Button>
-            )}
+      <div className="flex items-center gap-4 px-5 py-4">
+        <div className="min-w-0 flex-1">
+          <div className="font-medium text-sm">Delete service</div>
+          <div className="text-muted-foreground text-xs">
+            {service.pendingDelete
+              ? 'Deletion is staged.'
+              : 'Staged like any change. Removes its containers and subdomains; volumes are kept unless you choose otherwise.'}
           </div>
-        )}
-        <div className="flex items-center gap-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="font-medium text-sm">Delete service</div>
-            <div className="text-muted-foreground text-xs">
-              {service.pendingDelete
-                ? 'Deletion is staged.'
-                : 'Staged like any change. Removes its containers and subdomains; volumes are kept unless you choose otherwise.'}
-            </div>
-          </div>
-          {service.pendingDelete ? (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={keep.isPending}
-              onClick={() => keep.mutate({ id: service.id })}
-            >
-              <Check />
-              Keep service
-            </Button>
-          ) : (
-            <Button variant="destructive" size="sm" onClick={() => setOpen(true)}>
-              <Trash2 />
-              Delete…
-            </Button>
-          )}
         </div>
+        {service.pendingDelete ? (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={keep.isPending}
+            onClick={() => keep.mutate({ id: service.id })}
+          >
+            <Check />
+            Keep service
+          </Button>
+        ) : (
+          <Button variant="destructive" size="sm" onClick={() => setOpen(true)}>
+            <Trash2 />
+            Delete…
+          </Button>
+        )}
       </div>
       <DeleteServiceDialog service={service} open={open} onOpenChange={setOpen} onDeleted={onDeleted} />
     </section>

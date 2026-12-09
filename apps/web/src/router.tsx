@@ -13,6 +13,7 @@ import { z } from 'zod'
 import { AppLayout } from '@/components/app-layout'
 import { ThemeSync } from '@/components/theme-sync'
 import { Button } from '@/components/ui/button'
+import { SERVICE_TABS, serviceTabParam } from '@/lib/service-tabs'
 import { errorCode, errorMessage, trpc } from '@/lib/trpc'
 import { LoginPage, SetupPage } from '@/pages/auth'
 import { DomainsPage } from '@/pages/domains'
@@ -116,9 +117,6 @@ const projectsRoute = createRoute({
   component: ProjectsPage,
 })
 
-export const serviceTabs = ['deployments', 'variables', 'metrics', 'logs', 'settings'] as const
-export type ServiceTab = (typeof serviceTabs)[number]
-
 export const projectRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/projects/$projectSlug',
@@ -126,7 +124,11 @@ export const projectRoute = createRoute({
   // an outdated or hand-edited link (?tab=log, ?review=1) drops the parameter instead of failing the page
   validateSearch: z.object({
     service: z.string().optional().catch(undefined),
-    tab: z.enum(serviceTabs).optional().catch(undefined),
+    // links made before the tabs were renamed (?tab=variables, ?tab=settings) open the tab that took over
+    tab: z
+      .enum(SERVICE_TABS)
+      .optional()
+      .catch((ctx) => serviceTabParam(ctx.value)),
     deployment: z.string().optional().catch(undefined),
     review: z.boolean().optional().catch(undefined),
     shared: z.boolean().optional().catch(undefined),

@@ -1,18 +1,13 @@
 import {
-  APEX,
-  hostnameFor,
   isUnspecifiedIp,
-  LABEL_RE,
   parseThemeColor,
   THEME_COLORS,
   THEME_LABELS,
   unspecifiedIpMessage,
 } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
 import {
   ExternalLink,
-  FolderGit2,
   KeyRound,
   Laptop,
   LocateFixed,
@@ -21,7 +16,7 @@ import {
   Save,
   TriangleAlert,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
@@ -32,10 +27,10 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
+import { AddressSummary } from '@/features/space-station-address'
 import { dateTime, plural, timeAgo } from '@/lib/format'
-import { publicUrl } from '@/lib/public-url'
+import { GithubIcon } from '@/lib/icons'
 import { applyTheme } from '@/lib/theme'
 import { errorMessage, trpc, trpcClient } from '@/lib/trpc'
 
@@ -53,11 +48,7 @@ export function SettingsPage() {
         ) : (
           <>
             <ServerSection lanIp={settings.data.serverLanIp} />
-            <PanelAddressSection
-              current={settings.data.panelRoute}
-              port={settings.data.panelPort}
-              lanIp={settings.data.serverLanIp}
-            />
+            <AddressSection />
             <AppearanceSection />
             <GithubSection />
             <PasswordSection />
@@ -243,8 +234,9 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
               {running.map((s) => `${s.projectSlug}/${s.slug}`).join(', ')}.
             </p>
             <p>
-              As with Redeploy on a service: its applied settings, a fresh pull of its image (or the newest
-              commit of its branch), and a short restart.
+              As with Pull and redeploy (Build and redeploy for a GitHub service) on a service's General tab:
+              its applied settings, a fresh pull of its image (or a new build of its branch or pinned commit),
+              and a short restart.
             </p>
           </>
         }
@@ -257,236 +249,27 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
   )
 }
 
-/** The panel's own hostname through the proxy. The Domains page shows it too. */
-export function PanelAddressSection({
-  current,
-  port,
-  lanIp,
-}: {
-  current: { domainId: string; subdomain: string } | null
-  port: number
-  lanIp: string
-}) {
-  const domains = useQuery(trpc.domains.list.queryOptions())
-  // the proxy's ports, for its addresses when they are not 443 and 80
-  const caddy = useQuery(trpc.domains.caddy.queryOptions())
-  const [domainId, setDomainId] = useState(current?.domainId ?? '')
-  const [sub, setSub] = useState(current?.subdomain ?? 'station')
-  const [confirm, setConfirm] = useState<'use' | 'remove' | null>(null)
-  useEffect(() => {
-    if (!domainId && domains.data?.[0]) setDomainId(domains.data[0].id)
-  }, [domains.data, domainId])
-  const set = useMutation(
-    trpc.domains.setPanelRoute.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const domain = domains.data?.find((d) => d.id === domainId)
-  const currentDomain = domains.data?.find((d) => d.id === current?.domainId)
-  const subOk = sub === APEX || LABEL_RE.test(sub)
-  const currentHost = current && currentDomain ? hostnameFor(current.subdomain, currentDomain.name) : null
-  const nextHost = domain && subOk ? hostnameFor(sub, domain.name) : null
-  // The panel and the proxy stop answering on the old hostname at once, so a tab that uses it is cut off.
-  const viaPanelHost = currentHost !== null && window.location.hostname === currentHost
-  const direct = `http://${lanIp || '<server-ip>'}:${port}`
-
-  const apply = (route: { domainId: string; subdomain: string } | null) => {
-    const scheme = route ? (domains.data?.find((d) => d.id === route.domainId)?.scheme ?? 'https') : null
-    // decided now: once the route changes, the settings refetch (if it still gets through) says otherwise
-    const moveTab = viaPanelHost
-    set.mutate(
-      { route },
-      {
-        onSuccess: (r) => {
-          setConfirm(null)
-          if (!r.hostname) {
-            toast.success('Space station hostname removed', {
-              description: moveTab ? `Space station is on ${direct}.` : undefined,
-            })
-            return
-          }
-          if (moveTab && r.hostname !== window.location.hostname) {
-            toast.success(`Space station answers on ${r.hostname}`, {
-              description: 'Opening it in this tab…',
-            })
-            // the proxy takes its new config in the background: give it a moment. The same page, on the new host.
-            const page = window.location.pathname
-            const to = `${publicUrl(scheme ?? 'https', r.hostname, caddy.data)}${page}`
-            window.setTimeout(() => window.location.assign(to), 2000)
-            return
-          }
-          toast.success(`Space station answers on ${r.hostname}`)
-        },
-      },
-    )
-  }
-  const onUse = () =>
-    viaPanelHost && nextHost !== currentHost ? setConfirm('use') : apply({ domainId, subdomain: sub })
-  const onRemove = () => (viaPanelHost ? setConfirm('remove') : apply(null))
-
-  const fallback = (
-    <p>
-      If it does not load, Space station is still on <span className="font-mono">{direct}</span>. When
-      SPACE_STATION_BIND_IP keeps that port to the server itself, use an SSH tunnel:{' '}
-      <span className="font-mono">
-        ssh -L {port}:127.0.0.1:{port} {'<server>'}
-      </span>
-      , then <span className="font-mono">http://localhost:{port}</span>.
-    </p>
-  )
-  const notReady: string[] = []
-  if (domain && domain.certMode !== 'http' && domain.certStatus !== 'issued')
-    notReady.push(
-      `The certificate for ${domain.name} is not issued yet${domain.certError ? ` (${domain.certError})` : ''}, so the new address may not load.`,
-    )
-  // the bare domain is not covered by *.domain: the proxy requests its own certificate once a route uses it
-  if (
-    domain &&
-    domain.certMode !== 'http' &&
-    nextHost === domain.name &&
-    currentHost !== domain.name &&
-    !domain.routes.some((r) => r.hostname === domain.name && r.live)
-  )
-    notReady.push(
-      `${domain.name} needs a certificate of its own, separate from *.${domain.name}. The proxy requests it only after the move, so the new address may not load for a minute or so. Your LAN DNS must also answer for ${domain.name} itself, not only for its subdomains.`,
-    )
-  if (domain?.dnsCheckOk === false)
-    notReady.push(`The last DNS check of ${domain.name} failed: ${domain.dnsCheckMessage ?? 'no answer'}`)
-
+/**
+ * Space station's own address, in short: it is set on the Domains page, next to the domains it can use, and this
+ * links there.
+ */
+function AddressSection() {
   return (
     <Section
       title="Space station address"
-      description="Give Space station its own hostname through the proxy, with HTTPS. Until then it is reachable on its port only."
+      description="Space station's own name through the proxy, with HTTPS, e.g. station.example.com."
     >
       <Card>
-        <CardContent className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="text-muted-foreground">Now:</span>
-            {currentHost && currentDomain ? (
-              <a
-                className="font-mono text-primary hover:underline"
-                href={publicUrl(currentDomain.scheme, currentHost, caddy.data)}
-              >
-                {publicUrl(currentDomain.scheme, currentHost, caddy.data)}
-              </a>
-            ) : (
-              <span className="font-mono">
-                http://{'<server-ip>'}:{port}
-              </span>
-            )}
-          </div>
-          {domains.data?.length === 0 ? (
-            <p className="text-muted-foreground text-sm">
-              <Link to="/domains" className="text-primary hover:underline">
-                Add a domain
-              </Link>{' '}
-              first.
-            </p>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                className="h-8 w-36 font-mono"
-                aria-label="Space station subdomain"
-                value={sub}
-                aria-invalid={!subOk}
-                onChange={(e) => setSub(e.target.value.trim().toLowerCase())}
-              />
-              <span className="text-muted-foreground">.</span>
-              <Select value={domainId} onValueChange={setDomainId}>
-                <SelectTrigger size="sm" className="min-w-44 font-mono" aria-label="Space station domain">
-                  <SelectValue placeholder="domain" />
-                </SelectTrigger>
-                <SelectContent>
-                  {domains.data?.map((d) => (
-                    <SelectItem key={d.id} value={d.id} className="font-mono">
-                      {d.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <Button size="sm" disabled={!domain || !subOk || set.isPending} onClick={onUse}>
-                {set.isPending && <Spinner />}
-                Use {domain ? hostnameFor(sub || '…', domain.name) : ''}
-              </Button>
-              {current && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  // until the domains are known, it cannot tell whether this tab uses the hostname
-                  disabled={set.isPending || !domains.data}
-                  onClick={onRemove}
-                >
-                  Remove
-                </Button>
-              )}
-            </div>
-          )}
-          {!lanIp && (
-            <p className="flex items-start gap-1.5 text-warning text-xs">
-              <TriangleAlert className="mt-px size-3.5 shrink-0" />
-              No server LAN IP is set in Settings, so the proxy, and Space station's hostname with it, answers
-              on every interface of the server, past ufw.
-            </p>
-          )}
-          <p className="text-muted-foreground text-xs">
-            Browsers share cookies between ports of one address, so on http://ip:{port} other services on the
-            same IP could read Space station's session. Space station's own HTTPS hostname keeps its session
-            cookie to itself.
-          </p>
+        <CardContent>
+          <AddressSummary />
         </CardContent>
       </Card>
-      <ConfirmDialog
-        open={confirm === 'use'}
-        onOpenChange={(open) => !open && setConfirm(null)}
-        title={`Move Space station to ${nextHost ?? 'the new hostname'}?`}
-        description={
-          <>
-            <p>
-              This tab uses <span className="font-mono">{currentHost}</span>. Once you confirm, Space station
-              stops answering there, and this tab moves to{' '}
-              <span className="font-mono">
-                {domain && nextHost && publicUrl(domain.scheme, nextHost, caddy.data)}
-              </span>
-              , where you sign in again.
-            </p>
-            {notReady.map((n) => (
-              <p key={n} className="text-warning">
-                {n}
-              </p>
-            ))}
-            {fallback}
-          </>
-        }
-        confirmLabel="Move"
-        destructive={false}
-        pending={set.isPending}
-        onConfirm={() => apply({ domainId, subdomain: sub })}
-      />
-      <ConfirmDialog
-        open={confirm === 'remove'}
-        onOpenChange={(open) => !open && setConfirm(null)}
-        title="Remove Space station's hostname?"
-        description={
-          <>
-            <p>
-              This tab uses <span className="font-mono">{currentHost}</span>, which stops working once you
-              confirm: the proxy drops it and Space station refuses it.
-            </p>
-            {fallback}
-          </>
-        }
-        confirmLabel="Remove"
-        pending={set.isPending}
-        onConfirm={() => apply(null)}
-      />
     </Section>
   )
 }
 
 const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new'
 
-/**
- * A fine-grained token (Contents: read, Metadata: read) for private repositories and the repository picker.
- * It goes to the server once and is stored encrypted; no API returns it.
- */
 /**
  * The accent colour, for the whole server (the sign-in page included). Applied at once; a failed save puts the
  * previous one back.
@@ -544,6 +327,12 @@ function AppearanceSection() {
   )
 }
 
+/**
+ * A fine-grained token (Contents: read, Metadata: read) for private repositories. Without one, public repositories
+ * work and typing owner/ suggests that owner's repositories; a token adds its own repositories to the suggestions
+ * (shown as soon as the Repository field is clicked) and GitHub's higher rate limit. It goes to the server once and
+ * is stored encrypted; no API returns it.
+ */
 function GithubSection() {
   const status = useQuery(trpc.github.status.queryOptions())
   const [token, setToken] = useState('')
@@ -636,7 +425,7 @@ function GithubSection() {
   return (
     <Section
       title="GitHub"
-      description="Build services from GitHub repositories. Public ones work without a token; a token adds private repositories and the repository picker."
+      description="Build services from GitHub repositories. Public repositories work without a token, and typing owner/ suggests that owner's repositories. A token adds private repositories, lists yours as soon as you click the Repository field, and raises GitHub's rate limit."
     >
       <Card>
         <CardContent className="space-y-4">
@@ -645,7 +434,7 @@ function GithubSection() {
           ) : connected ? (
             <>
               <div className="flex flex-wrap items-center gap-3 text-sm">
-                <FolderGit2 className="size-4 text-muted-foreground" />
+                <GithubIcon className="size-4 text-muted-foreground" />
                 <span>
                   Connected as <span className="font-mono">{status.data?.login ?? 'unknown'}</span>
                 </span>

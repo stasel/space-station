@@ -1,4 +1,3 @@
-import { domainNameProblem } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
@@ -16,9 +15,10 @@ import {
   Trash2,
   TriangleAlert,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, Loading } from '@/components/common'
+import { StationMark } from '@/components/brand'
+import { ConfirmDialog, LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
@@ -46,56 +46,53 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from '@/components/ui/empty'
-import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
-import { Input } from '@/components/ui/input'
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { FieldError, FieldGroup } from '@/components/ui/field'
 import { Spinner } from '@/components/ui/spinner'
+import { AddDomainDialog } from '@/features/add-domain-dialog'
+import { type Credential, DnsKeyField, KeyDialog, ModePicker } from '@/features/dns-keys'
 import { ProxyStatusCard } from '@/features/proxy-status'
+import { AddressSectionLink, SpaceStationAddressSection } from '@/features/space-station-address'
+import { useOnOpen } from '@/hooks/use-on-open'
+import { CERT_MODES, type CertMode, certModeNeedsKey } from '@/lib/dns-keys'
 import { dateTime, timeAgo } from '@/lib/format'
 import { publicUrl } from '@/lib/public-url'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
-import { PanelAddressSection } from '@/pages/settings'
 
 type Domain = RouterOutputs['domains']['list'][number]
-type Credential = RouterOutputs['domains']['credentials'][number]
-type CertMode = Domain['certMode']
 type ProxyState = RouterOutputs['domains']['caddy']['state']
 
-const CERT_MODES: { value: CertMode; label: string; hint: string }[] = [
-  {
-    value: 'dns01',
-    label: "Let's Encrypt via DNS (recommended)",
-    hint: 'One wildcard certificate per domain, proven through your DNS provider. Works on a LAN-only server; subdomains never appear in public certificate logs.',
-  },
-  {
-    value: 'internal',
-    label: 'Local certificate authority',
-    hint: "Caddy's own CA. Browsers warn until you trust its root certificate. For LAN-only or test domains.",
-  },
-  { value: 'http', label: 'Plain HTTP', hint: 'No TLS at all. Only for trusted networks.' },
-]
-
+/**
+ * The Domains page. With no domain it offers one thing, "Add domain" (the dialog takes a DNS key too); the header's
+ * button joins once there is a domain, and the DNS API keys section once there is a key. A list that does not load
+ * says why, with a Retry, rather than look empty. Space station's own address has its section here, under the
+ * domains (/domains#space-station-address); it shows with no domain too, saying what it needs, since this is where
+ * people find it. Routes lists every hostname the proxy serves, Space station's own first.
+ */
 export function DomainsPage() {
   const domains = useQuery(trpc.domains.list.queryOptions())
   const creds = useQuery(trpc.domains.credentials.queryOptions())
   // the same query as the proxy card's, so one request; certificates are only requested while the proxy runs
   const caddy = useQuery(trpc.domains.caddy.queryOptions())
-  // the panel's hostname, also on the Settings page
+  // Space station's own address (its section, and its row in Routes)
   const settings = useQuery(trpc.settings.get.queryOptions())
   const [addDomain, setAddDomain] = useState(false)
   const [addKey, setAddKey] = useState(false)
   const routes = (domains.data ?? []).flatMap((d) => d.routes.map((r) => ({ ...r, scheme: d.scheme })))
+  const panel = domains.data?.find((d) => d.panel)
+  const hasDomains = !!domains.data?.length
   return (
     <>
       <PageHeader
         crumbs={[{ label: 'Domains' }]}
         actions={
-          <Button size="sm" onClick={() => setAddDomain(true)}>
-            <Plus />
-            Add domain
-          </Button>
+          // with no domain, the empty state's button is the one way in
+          hasDomains && (
+            <Button size="sm" onClick={() => setAddDomain(true)}>
+              <Plus />
+              Add domain
+            </Button>
+          )
         }
       />
       <PageBody>
@@ -108,7 +105,14 @@ export function DomainsPage() {
         ) : (
           <>
             <Section title="Domains">
-              {domains.data?.length === 0 ? (
+              {!domains.data ? (
+                // failed before it ever loaded (a failed refetch keeps what is on screen): not "No domains yet"
+                <LoadError
+                  error={domains.error}
+                  retrying={domains.isFetching}
+                  onRetry={() => void domains.refetch()}
+                />
+              ) : !hasDomains ? (
                 <Empty className="border border-dashed">
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
@@ -116,15 +120,15 @@ export function DomainsPage() {
                     </EmptyMedia>
                     <EmptyTitle>No domains yet</EmptyTitle>
                     <EmptyDescription>
-                      {creds.data?.length === 0
-                        ? 'Add a DNS API key first (DigitalOcean or Cloudflare), then the domain it manages.'
-                        : 'Add a domain, then give services subdomains in their Settings → Ports.'}
+                      Add a domain, then give services subdomains on their Networking tab.
+                      {creds.data?.length === 0 &&
+                        " For Let's Encrypt certificates, the dialog also asks for your DNS provider's API key (DigitalOcean or Cloudflare)."}
                     </EmptyDescription>
                   </EmptyHeader>
                   <EmptyContent>
-                    <Button onClick={() => (creds.data?.length === 0 ? setAddKey(true) : setAddDomain(true))}>
+                    <Button onClick={() => setAddDomain(true)}>
                       <Plus />
-                      {creds.data?.length === 0 ? 'Add DNS key' : 'Add domain'}
+                      Add domain
                     </Button>
                   </EmptyContent>
                 </Empty>
@@ -132,19 +136,48 @@ export function DomainsPage() {
                 <div className="space-y-3">
                   <ProxyStatusCard hasInternalCa={!!domains.data?.some((d) => d.certMode === 'internal')} />
                   {domains.data?.map((d) => (
-                    <DomainCard key={d.id} d={d} creds={creds.data ?? []} proxy={caddy.data?.state} />
+                    <DomainCard key={d.id} d={d} proxy={caddy.data?.state} />
                   ))}
                 </div>
               )}
             </Section>
 
-            {routes.length > 0 && (
+            {/* the domains it can use are listed above it; with none, it says what it needs */}
+            {settings.data && domains.data && (
+              <SpaceStationAddressSection
+                current={settings.data.panelRoute}
+                port={settings.data.panelPort}
+                lanIp={settings.data.serverLanIp}
+              />
+            )}
+
+            {(routes.length > 0 || panel?.panel) && (
               <Section
                 title="Routes"
                 description="Every hostname the proxy serves, and where it sends the traffic."
               >
                 <Card className="py-0">
                   <ul className="divide-y">
+                    {/* the proxy routes Space station's own hostname first: it wins over a service's */}
+                    {panel?.panel && (
+                      <li className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-sm">
+                        <a
+                          href={publicUrl(panel.scheme, panel.panel, caddy.data)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-mono hover:underline"
+                        >
+                          {panel.panel}
+                          <ExternalLink className="size-3 text-muted-foreground" />
+                        </a>
+                        <ArrowRight className="size-3.5 text-muted-foreground" />
+                        <AddressSectionLink className="inline-flex items-center gap-1.5 text-muted-foreground hover:text-foreground">
+                          <StationMark className="size-3.5 text-primary" />
+                          Space station
+                        </AddressSectionLink>
+                        {panel.scheme === 'http' && <TonePill tone="warning">plain HTTP</TonePill>}
+                      </li>
+                    )}
                     {routes.map((r) => (
                       <li
                         key={`${r.hostname}-${r.serviceId}-${r.containerPort}`}
@@ -166,7 +199,7 @@ export function DomainsPage() {
                         <Link
                           to="/projects/$projectSlug"
                           params={{ projectSlug: r.projectSlug }}
-                          search={{ service: r.serviceSlug, tab: 'settings' }}
+                          search={{ service: r.serviceSlug, tab: 'networking' }}
                           className="font-mono text-muted-foreground hover:text-foreground"
                         >
                           {r.projectSlug}/{r.serviceSlug}:{r.containerPort}
@@ -188,52 +221,46 @@ export function DomainsPage() {
               </Section>
             )}
 
-            {/* with no domain yet there is nothing to pick: the empty state above says what comes first */}
-            {settings.data && !!domains.data?.length && (
-              <PanelAddressSection
-                current={settings.data.panelRoute}
-                port={settings.data.panelPort}
-                lanIp={settings.data.serverLanIp}
-              />
+            {/* the first key comes with a domain: the domain dialogs' "New DNS key…". A list that failed to load
+                may hold keys, so it says why. */}
+            {(!creds.data || creds.data.length > 0) && (
+              <Section
+                title="DNS API keys"
+                description="Used to prove you own a domain (ACME DNS-01) by writing a short-lived TXT record. Stored encrypted."
+                actions={
+                  creds.data && (
+                    <Button size="sm" variant="outline" onClick={() => setAddKey(true)}>
+                      <KeyRound />
+                      Add key
+                    </Button>
+                  )
+                }
+              >
+                {creds.data ? (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {creds.data.map((c) => (
+                      <CredentialCard key={c.id} c={c} />
+                    ))}
+                  </div>
+                ) : (
+                  <LoadError
+                    error={creds.error}
+                    retrying={creds.isFetching}
+                    onRetry={() => void creds.refetch()}
+                  />
+                )}
+              </Section>
             )}
-
-            <Section
-              title="DNS API keys"
-              description="Used to prove you own a domain (ACME DNS-01) by writing a short-lived TXT record. Stored encrypted."
-              actions={
-                <Button size="sm" variant="outline" onClick={() => setAddKey(true)}>
-                  <KeyRound />
-                  Add key
-                </Button>
-              }
-            >
-              {creds.data?.length === 0 ? (
-                <p className="rounded-lg border border-dashed px-4 py-6 text-center text-muted-foreground text-sm">
-                  No keys yet.
-                </p>
-              ) : (
-                <div className="grid gap-3 md:grid-cols-2">
-                  {creds.data?.map((c) => (
-                    <CredentialCard key={c.id} c={c} />
-                  ))}
-                </div>
-              )}
-            </Section>
           </>
         )}
       </PageBody>
-      <AddDomainDialog
-        open={addDomain}
-        onOpenChange={setAddDomain}
-        creds={creds.data ?? []}
-        onAddKey={() => setAddKey(true)}
-      />
+      <AddDomainDialog open={addDomain} onOpenChange={setAddDomain} />
       <KeyDialog open={addKey} onOpenChange={setAddKey} />
     </>
   )
 }
 
-function DomainCard({ d, creds, proxy }: { d: Domain; creds: Credential[]; proxy: ProxyState | undefined }) {
+function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) {
   const [editing, setEditing] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const check = useMutation(
@@ -325,7 +352,7 @@ function DomainCard({ d, creds, proxy }: { d: Domain; creds: Credential[]; proxy
           {d.certError}
         </div>
       )}
-      <EditDomainDialog d={d} creds={creds} open={editing} onOpenChange={setEditing} />
+      <EditDomainDialog d={d} open={editing} onOpenChange={setEditing} />
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -373,239 +400,21 @@ function CertBadge({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) {
   )
 }
 
-/**
- * Runs `reset` when a dialog opens, and not again while it stays open: a live refetch gives the data it starts from
- * a new identity, which must not wipe what is being typed.
- */
-function useOnOpen(open: boolean, reset: () => void): void {
-  const wasOpen = useRef(false)
-  useEffect(() => {
-    if (open && !wasOpen.current) reset()
-    wasOpen.current = open
-  }, [open, reset])
-}
-
-function ModePicker({ value, onChange }: { value: CertMode; onChange: (m: CertMode) => void }) {
-  return (
-    <RadioGroup value={value} onValueChange={(v) => onChange(v as CertMode)} className="gap-2">
-      {CERT_MODES.map((m) => (
-        <label
-          key={m.value}
-          className={cn(
-            'flex cursor-pointer items-start gap-3 rounded-lg border p-3 hover:bg-muted/30',
-            value === m.value && 'border-primary/50 bg-primary/5',
-          )}
-        >
-          <RadioGroupItem value={m.value} className="mt-0.5" />
-          <span>
-            <span className="block font-medium text-sm">{m.label}</span>
-            <span className="block text-muted-foreground text-xs">{m.hint}</span>
-          </span>
-        </label>
-      ))}
-    </RadioGroup>
-  )
-}
-
-function KeySelect({
-  creds,
-  value,
-  onChange,
-  onAddKey,
-}: {
-  creds: Credential[]
-  value: string
-  onChange: (id: string) => void
-  onAddKey?: () => void
-}) {
-  if (creds.length === 0)
-    return (
-      <p className="text-muted-foreground text-sm">
-        No DNS keys yet.{' '}
-        {onAddKey && (
-          <button type="button" className="text-primary hover:underline" onClick={onAddKey}>
-            Add one
-          </button>
-        )}
-      </p>
-    )
-  return (
-    <Select value={value} onValueChange={onChange}>
-      <SelectTrigger className="w-full">
-        <SelectValue placeholder="Choose a key" />
-      </SelectTrigger>
-      <SelectContent>
-        {creds.map((c) => (
-          <SelectItem key={c.id} value={c.id}>
-            {c.label} <span className="text-muted-foreground">({c.providerName})</span>
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  )
-}
-
-function AddDomainDialog({
-  open,
-  onOpenChange,
-  creds,
-  onAddKey,
-}: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
-  creds: Credential[]
-  onAddKey: () => void
-}) {
-  const [name, setName] = useState('')
-  // the reason a name is invalid shows once the field was left or Enter pressed, not while the first letters go in
-  const [touched, setTouched] = useState(false)
-  const [mode, setMode] = useState<CertMode>('dns01')
-  const [credentialId, setCredentialId] = useState('')
-  // a key once one exists (one added through "Add one"), or another one when the chosen key is deleted
-  useEffect(() => {
-    if (open && !creds.some((c) => c.id === credentialId)) setCredentialId(creds[0]?.id ?? '')
-  }, [open, creds, credentialId])
-  const zones = useQuery({
-    ...trpc.domains.providerZones.queryOptions({ credentialId }),
-    enabled: open && mode === 'dns01' && !!credentialId,
-    staleTime: 60_000,
-    retry: false,
-  })
-  const create = useMutation(
-    trpc.domains.create.mutationOptions({
-      onSuccess: () => {
-        toast.success(`${name} added`)
-        onOpenChange(false)
-      },
-    }),
-  )
-  useOnOpen(open, () => {
-    setName('')
-    setTouched(false)
-    setMode('dns01')
-    setCredentialId(creds[0]?.id ?? '')
-    create.reset()
-  })
-  const problem = domainNameProblem(name)
-  const nameOk = problem === null
-  const showProblem = touched && !!name && !nameOk
-  const ok = nameOk && (mode !== 'dns01' || !!credentialId)
-  // the key can only prove a domain in its account: one of its zones, or under one
-  const notInZones =
-    mode === 'dns01' &&
-    nameOk &&
-    !!zones.data &&
-    !zones.data.some((z) => name === z || name.endsWith(`.${z}`))
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (ok)
-              create.mutate({ name, certMode: mode, credentialId: mode === 'dns01' ? credentialId : null })
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>Add a domain</DialogTitle>
-            <DialogDescription>
-              Services get subdomains of it (app.example.com). One level deep, covered by one wildcard
-              certificate.
-            </DialogDescription>
-          </DialogHeader>
-          <FieldGroup className="py-5">
-            <Field>
-              <FieldLabel>Certificates</FieldLabel>
-              <ModePicker value={mode} onChange={setMode} />
-            </Field>
-            {mode === 'dns01' && (
-              <Field>
-                <FieldLabel>DNS key</FieldLabel>
-                <KeySelect
-                  creds={creds}
-                  value={credentialId}
-                  onChange={setCredentialId}
-                  onAddKey={onAddKey}
-                />
-              </Field>
-            )}
-            <Field data-invalid={showProblem}>
-              <FieldLabel htmlFor="dom-name">Domain</FieldLabel>
-              <Input
-                id="dom-name"
-                className="font-mono"
-                placeholder="example.com"
-                aria-invalid={showProblem}
-                aria-describedby={showProblem ? 'dom-name-problem dom-name-hint' : 'dom-name-hint'}
-                value={name}
-                onChange={(e) => setName(e.target.value.trim().toLowerCase())}
-                onBlur={() => setTouched(true)}
-                onKeyDown={(e) => e.key === 'Enter' && setTouched(true)}
-              />
-              {showProblem && <FieldError id="dom-name-problem">{problem}</FieldError>}
-              {mode === 'dns01' && zones.data && zones.data.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {zones.data.map((z) => (
-                    <button
-                      key={z}
-                      type="button"
-                      className={cn(
-                        'rounded-full border px-2.5 py-0.5 font-mono text-xs hover:bg-muted',
-                        name === z && 'border-primary bg-primary/10',
-                      )}
-                      onClick={() => setName(z)}
-                    >
-                      {z}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {zones.error && (
-                <FieldDescription className="text-warning">{errorMessage(zones.error)}</FieldDescription>
-              )}
-              {notInZones && (
-                <FieldDescription className="text-warning">
-                  {name} is not one of this key's domains or under one, so the key cannot get its certificate.
-                </FieldDescription>
-              )}
-              <FieldDescription id="dom-name-hint">
-                Then add *.{name || 'example.com'} → the server's LAN IP on your LAN DNS (router, Pi-hole,
-                AdGuard…).
-              </FieldDescription>
-            </Field>
-            {create.error && (
-              <FieldError className="whitespace-pre-line">{errorMessage(create.error)}</FieldError>
-            )}
-          </FieldGroup>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!ok || create.isPending}>
-              {create.isPending && <Spinner />}
-              Add domain
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 function EditDomainDialog({
   d,
-  creds,
   open,
   onOpenChange,
 }: {
   d: Domain
-  creds: Credential[]
   open: boolean
   onOpenChange: (o: boolean) => void
 }) {
   const [mode, setMode] = useState<CertMode>(d.certMode)
-  const [credentialId, setCredentialId] = useState(d.credentialId ?? creds[0]?.id ?? '')
+  // empty: the key field picks the first key
+  const [credentialId, setCredentialId] = useState(d.credentialId ?? '')
+  const [addingKey, setAddingKey] = useState(false)
   const [confirm, setConfirm] = useState(false)
+  const needsKey = certModeNeedsKey(mode)
   // the direct address, for when the panel's hostname does not load
   const settings = useQuery({ ...trpc.settings.get.queryOptions(), enabled: open && !!d.panel })
   // the proxy's ports: the panel's new address has the one for its new scheme, when it is not 443 or 80
@@ -620,13 +429,17 @@ function EditDomainDialog({
   )
   useOnOpen(open, () => {
     setMode(d.certMode)
-    setCredentialId(d.credentialId ?? creds[0]?.id ?? '')
+    setCredentialId(d.credentialId ?? '')
+    setAddingKey(false)
     setConfirm(false)
     update.reset()
   })
-  // This tab uses the panel's own hostname on this domain. To or from Plain HTTP, the panel's address changes scheme
-  // (a TLS domain's :80 only redirects, and :443 drops a plain HTTP one); the internal CA's certificate is one this
-  // browser does not trust yet. Either way the tab's requests fail once the proxy reloads.
+  // Space station's own address needs HTTPS: the server refuses to switch its domain to Plain HTTP (one saved on
+  // plain HTTP before that rule may stay there), so the option says why up front.
+  const keepsHttps = !!d.panel && d.certMode !== 'http'
+  // This tab uses the panel's own hostname on this domain. From Plain HTTP (an address saved before the rule above),
+  // the panel's address changes scheme (:80 of a TLS domain only redirects); the internal CA's certificate is one
+  // this browser does not trust yet. Either way the tab's requests fail once the proxy reloads.
   const viaPanel = !!d.panel && window.location.hostname === d.panel
   const scheme = mode === 'http' ? 'http' : 'https'
   const schemeChanges = (mode === 'http') !== (d.certMode === 'http')
@@ -637,7 +450,7 @@ function EditDomainDialog({
     // decided now: once the proxy reloads, this tab may not reach the panel any more
     const moveTab = viaPanel && schemeChanges ? `${panelUrl}${window.location.pathname}` : null
     update.mutate(
-      { id: d.id, certMode: mode, credentialId: mode === 'dns01' ? credentialId : null },
+      { id: d.id, certMode: mode, credentialId: needsKey ? credentialId : null },
       {
         // the edit dialog under it shows why
         onError: () => setConfirm(false),
@@ -656,19 +469,31 @@ function EditDomainDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Certificates for {d.name}</DialogTitle>
             <DialogDescription>Changing this makes the proxy get a new certificate.</DialogDescription>
           </DialogHeader>
           <FieldGroup>
-            <ModePicker value={mode} onChange={setMode} />
-            {mode === 'dns01' && (
-              <Field>
-                <FieldLabel>DNS key</FieldLabel>
-                <KeySelect creds={creds} value={credentialId} onChange={setCredentialId} />
-              </Field>
-            )}
+            <ModePicker
+              value={mode}
+              onChange={setMode}
+              disabled={
+                keepsHttps
+                  ? {
+                      http: `Space station's own address, ${d.panel}, is on this domain and needs HTTPS. To use Plain HTTP, move it to another domain or remove it under Space station address first.`,
+                    }
+                  : undefined
+              }
+            />
+            {/* hidden, not unmounted, for a mode that needs no key: the key form keeps what was typed */}
+            <DnsKeyField
+              value={credentialId}
+              onChange={setCredentialId}
+              adding={addingKey}
+              onAddingChange={setAddingKey}
+              hidden={!needsKey}
+            />
             {update.error && <FieldError>{errorMessage(update.error)}</FieldError>}
           </FieldGroup>
           <DialogFooter>
@@ -676,8 +501,11 @@ function EditDomainDialog({
               Cancel
             </Button>
             <Button
-              disabled={update.isPending || (mode === 'dns01' && !credentialId)}
-              onClick={() => (viaPanel && (schemeChanges || toInternal) ? setConfirm(true) : save())}
+              disabled={update.isPending || (needsKey && (!credentialId || addingKey))}
+              // Plain HTTP here only while the address moved here meanwhile: the server refuses it, and says why
+              onClick={() =>
+                viaPanel && mode !== 'http' && (schemeChanges || toInternal) ? setConfirm(true) : save()
+              }
             >
               {update.isPending && <Spinner />}
               Save
@@ -694,12 +522,11 @@ function EditDomainDialog({
         description={
           <>
             <p>
-              This tab uses <span className="font-mono">{d.panel}</span>, Space station's own hostname.{' '}
-              {mode === 'http'
-                ? `Once the proxy reloads, Space station answers there over plain HTTP only, and this tab moves to it, where you sign in again. A browser that opened Space station there over HTTPS with a trusted certificate keeps to HTTPS for ${d.panel} for up to 180 days (Space station sent it HSTS), so the plain HTTP address does not load in it: use the direct address below, and give Space station a hostname it never had over HTTPS (Settings → Space station address).`
-                : schemeChanges
-                  ? `Once the proxy reloads, Space station answers there over HTTPS only, and this tab moves to it. ${mode === 'internal' ? localCa : 'It may not load until the new certificate is issued, a minute or so.'}`
-                  : `Once the proxy reloads, this tab's requests fail until the browser accepts the new certificate. ${localCa}`}
+              This tab uses <span className="font-mono">{d.panel}</span>, Space station's own address.{' '}
+              {/* never to Plain HTTP: the option is off while the address is on this domain */}
+              {schemeChanges
+                ? `Once the proxy reloads, Space station answers there over HTTPS only, and this tab moves to it. ${mode === 'internal' ? localCa : 'It may not load until the new certificate is issued, a minute or so.'}`
+                : `Once the proxy reloads, this tab's requests fail until the browser accepts the new certificate. ${localCa}`}
             </p>
             <p>
               If it does not load, Space station is still on <span className="font-mono">{direct}</span>.
@@ -788,131 +615,5 @@ function CredentialCard({ c }: { c: Credential }) {
         onConfirm={() => del.mutate({ id: c.id })}
       />
     </Card>
-  )
-}
-
-function KeyDialog({
-  open,
-  onOpenChange,
-  existing,
-}: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
-  existing?: Credential
-}) {
-  const providers = useQuery({
-    ...trpc.domains.providers.queryOptions(),
-    staleTime: Number.POSITIVE_INFINITY,
-  })
-  const [provider, setProvider] = useState<'digitalocean' | 'cloudflare'>('digitalocean')
-  const [label, setLabel] = useState('')
-  const [token, setToken] = useState('')
-  const done = (msg: string) => {
-    toast.success(msg)
-    onOpenChange(false)
-  }
-  const create = useMutation(
-    trpc.domains.createCredential.mutationOptions({ onSuccess: (r) => done(r.message) }),
-  )
-  const update = useMutation(
-    trpc.domains.updateCredential.mutationOptions({ onSuccess: () => done('Saved') }),
-  )
-  useOnOpen(open, () => {
-    setProvider((existing?.provider as 'digitalocean' | 'cloudflare' | undefined) ?? 'digitalocean')
-    setLabel(existing?.label ?? '')
-    setToken('')
-    create.reset()
-    update.reset()
-  })
-  const pending = create.isPending || update.isPending
-  const error = create.error ?? update.error
-  const info = providers.data?.find((p) => p.id === provider)
-  const ok = label.trim() && (existing ? true : token.trim().length >= 10)
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (!ok) return
-            if (existing)
-              update.mutate({ id: existing.id, label: label.trim(), token: token.trim() || undefined })
-            else create.mutate({ provider, label: label.trim(), token: token.trim() })
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>{existing ? `Edit ${existing.label}` : 'Add a DNS API key'}</DialogTitle>
-            <DialogDescription>
-              The token is checked with the provider before it is saved, and stored encrypted.
-            </DialogDescription>
-          </DialogHeader>
-          <FieldGroup className="py-5">
-            {!existing && (
-              <Field>
-                <FieldLabel htmlFor="key-provider">Provider</FieldLabel>
-                <Select value={provider} onValueChange={(v) => setProvider(v as typeof provider)}>
-                  <SelectTrigger id="key-provider" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {providers.data?.map((p) => (
-                      <SelectItem key={p.id} value={p.id}>
-                        {p.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </Field>
-            )}
-            <Field>
-              <FieldLabel htmlFor="key-label">Label</FieldLabel>
-              <Input
-                id="key-label"
-                placeholder="Personal DigitalOcean"
-                value={label}
-                maxLength={64}
-                onChange={(e) => setLabel(e.target.value)}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="key-token">
-                {existing ? 'New token (leave empty to keep the current one)' : 'API token'}
-              </FieldLabel>
-              <Input
-                id="key-token"
-                type="password"
-                autoComplete="off"
-                className="font-mono"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-              />
-              {info && (
-                <FieldDescription>
-                  {info.tokenHelp}{' '}
-                  <a
-                    href={info.docsUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-0.5 text-primary hover:underline"
-                  >
-                    Docs <ExternalLink className="size-3" />
-                  </a>
-                </FieldDescription>
-              )}
-            </Field>
-            {error && <FieldError className="whitespace-pre-line">{errorMessage(error)}</FieldError>}
-          </FieldGroup>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!ok || pending}>
-              {pending && <Spinner />}
-              {existing ? 'Save' : 'Check and save'}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
   )
 }

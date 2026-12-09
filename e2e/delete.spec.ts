@@ -4,14 +4,17 @@ import { deployReviewed, openReview, openService, serviceCard } from './helpers.
 
 // continues with the project of deploy.spec.ts and rollback.spec.ts; busybox and its volume stay
 test('a staged deletion removes the service once deployed', async ({ page }) => {
+  // the sheet opens on General, which ends with the Danger zone
   const sheet = await openService(page, PROJECT, 'nginx')
-  await sheet.getByRole('tab', { name: 'Settings' }).click()
+  await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
   await sheet.getByRole('button', { name: 'Delete…' }).click()
   const confirm = page.getByRole('alertdialog', { name: 'Delete nginx?' })
   await confirm.getByLabel('Type nginx to confirm').fill('nginx')
   await confirm.getByRole('button', { name: 'Stage deletion' }).click()
   await expect(confirm).toBeHidden()
   await expect(sheet.getByText('Deletion staged', { exact: true })).toBeVisible()
+  // General, whose Danger zone takes the deletion back, is marked as holding a staged change
+  await expect(sheet.getByRole('tab', { name: 'General' })).toHaveAccessibleName('General, staged changes')
 
   // nothing is removed until the deletion is deployed
   await page.keyboard.press('Escape')

@@ -11,7 +11,7 @@ import {
   splitImageRef,
 } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Box, CircleCheck, Container, FolderGit2, GitBranch, Lock, Search, Star } from 'lucide-react'
+import { Box, CircleCheck, Container, GitBranch, Lock, Search, Star } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { AutocompleteInput } from '@/components/autocomplete-input'
@@ -29,7 +29,7 @@ import {
 import { Field, FieldDescription, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { emptyGithubSource, GithubSourceFields, githubSourceValid } from '@/features/github-source'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
@@ -37,7 +37,7 @@ import { type DraftPort, PortsEditor, portsValid, withoutIpMode } from '@/featur
 import { IconPicker } from '@/features/service-settings'
 import { useDebounced } from '@/hooks/use-debounced'
 import { plural, timeAgo } from '@/lib/format'
-import { guessIcon } from '@/lib/icons'
+import { GithubIcon, guessIcon } from '@/lib/icons'
 import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -87,7 +87,15 @@ const tagsQuery = (image: string) => ({
  * are a popover in a portal, so the scrolling dialog body cannot clip them, and as the topmost layer they take the
  * first Escape (the dialog closes on the next one).
  */
-function ImageField({ value, onChange }: { value: string; onChange: (image: string) => void }) {
+function ImageField({
+  value,
+  onChange,
+  autoFocus,
+}: {
+  value: string
+  onChange: (image: string) => void
+  autoFocus: boolean
+}) {
   const qc = useQueryClient()
   const [listOpen, setListOpen] = useState(false)
   const [tagsOpen, setTagsOpen] = useState(false)
@@ -168,7 +176,7 @@ function ImageField({ value, onChange }: { value: string; onChange: (image: stri
             startAddon={<Container />}
             inputProps={{
               'aria-describedby': 'ns-image-hint',
-              autoFocus: true,
+              autoFocus,
               className: 'font-mono',
               placeholder: 'postgres:17, ghcr.io/owner/app:1.0',
             }}
@@ -249,6 +257,12 @@ export function NewServiceDialog({
   const [envText, setEnvText] = useState('')
   /** "Pin a commit" is on in the GitHub fields but no commit is chosen yet. */
   const [ghPinPending, setGhPinPending] = useState(false)
+  /**
+   * Which source field takes the focus when it appears: the image field when the dialog opens, the field of the
+   * source being changed when Change goes back to it (the focused button goes away), none when a tab is chosen, as
+   * the arrow keys between the tabs keep the focus there.
+   */
+  const [focusSource, setFocusSource] = useState<'image' | 'github' | null>('image')
 
   const domains = useQuery({ ...trpc.domains.list.queryOptions(), enabled: open })
   const settings = useQuery({ ...trpc.settings.get.queryOptions(), enabled: open })
@@ -333,6 +347,9 @@ export function NewServiceDialog({
   useEffect(() => {
     // a pull from an earlier session must not land in this one (per-call callbacks end with reset())
     resetInspect()
+    // set on close: the content mounts again on the next open with the state left from this one (it is reset below
+    // only after that first render), and the image field takes the focus only as it mounts
+    setFocusSource('image')
     if (!open) return
     resetCreate()
     setStep('source')
@@ -379,100 +396,95 @@ export function NewServiceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[min(900px,94vh)] flex-col gap-0 p-0 sm:max-w-2xl">
+      {/* one height for both tabs and both steps, so switching never resizes it; the body scrolls inside */}
+      <DialogContent className="flex h-[min(720px,92vh)] flex-col gap-0 p-0 sm:max-w-2xl">
         <DialogHeader className="border-b p-5">
           <DialogTitle>New service</DialogTitle>
+          {/* the same on both tabs, so the tabs below it stay put */}
           <DialogDescription>
             {step === 'configure'
               ? 'Nothing runs yet: the service is staged until you deploy.'
-              : kind === 'image'
-                ? 'Start from a public Docker image. Space station pulls it to read its ports and volumes.'
-                : 'Build a Dockerfile from a GitHub repository. Each deploy builds a commit into an image.'}
+              : 'Start from a public Docker image, or build a Dockerfile from a GitHub repository.'}
           </DialogDescription>
         </DialogHeader>
 
-        {step === 'source' && (
-          <div className="border-b px-5 pt-4 pb-3">
-            <Tabs
-              value={kind}
-              onValueChange={(v) => {
-                setKind(v as 'image' | 'github')
-                resetInspect()
-                resetCreate()
-              }}
-            >
-              <TabsList>
-                <TabsTrigger value="image">
+        {step === 'source' ? (
+          <Tabs
+            value={kind}
+            onValueChange={(v) => {
+              setKind(v as 'image' | 'github')
+              setFocusSource(null)
+              resetInspect()
+              resetCreate()
+            }}
+            className="min-h-0 flex-1 gap-0"
+          >
+            {/* the active tab's underline sits on the strip's border */}
+            <div className="border-b px-5 pt-1">
+              <TabsList variant="line" className="h-10">
+                <TabsTrigger value="image" className="flex-none px-2">
                   <Container />
                   Docker image
                 </TabsTrigger>
-                <TabsTrigger value="github">
-                  <FolderGit2 />
+                <TabsTrigger value="github" className="flex-none px-2">
+                  <GithubIcon />
                   GitHub repository
                 </TabsTrigger>
               </TabsList>
-            </Tabs>
-          </div>
-        )}
-        {step === 'source' && kind === 'github' ? (
-          <form
-            className="min-h-0 flex-1 overflow-y-auto p-5"
-            onSubmit={(e) => {
-              e.preventDefault()
-              if (ghOk) configureGithub()
-            }}
-          >
-            <GithubSourceFields
-              value={gh}
-              onChange={setGh}
-              onPinPendingChange={setGhPinPending}
-              idPrefix="ns-gh"
-            />
-            <button type="submit" className="hidden" />
-          </form>
-        ) : step === 'source' ? (
-          <form
-            className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5"
-            onSubmit={(e) => {
-              e.preventDefault()
-              pull()
-            }}
-          >
-            <ImageField value={image} onChange={setImage} />
-            {inspect.error && (
-              <Alert variant="destructive">
-                <Box />
-                <AlertDescription className="whitespace-pre-line">
-                  {errorMessage(inspect.error)}
-                </AlertDescription>
-              </Alert>
-            )}
-            <div className="flex flex-wrap gap-2">
-              {[
-                'postgres:17-alpine',
-                'redis:8-alpine',
-                'nginx:alpine',
-                'ghcr.io/home-assistant/home-assistant:stable',
-                'vaultwarden/server:latest',
-              ].map((ex) => (
-                <button
-                  key={ex}
-                  type="button"
-                  className="rounded-full border px-2.5 py-1 font-mono text-muted-foreground text-xs hover:bg-muted hover:text-foreground"
-                  onClick={() => setImage(ex)}
-                >
-                  {ex}
-                </button>
-              ))}
             </div>
-            <button type="submit" className="hidden" />
-          </form>
+            {/* the panels are no Tab stop of their own (Radix makes them one): each has its field right under a
+                one-line note, so the next Tab from the tabs goes there, and moving through the fields scrolls it */}
+            <TabsContent value="image" tabIndex={-1} className="min-h-0 overflow-y-auto">
+              <form
+                className="space-y-4 p-5"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  pull()
+                }}
+              >
+                <p className="text-muted-foreground">
+                  Space station pulls the image to read its ports and volumes.
+                </p>
+                <ImageField value={image} onChange={setImage} autoFocus={focusSource === 'image'} />
+                {inspect.error && (
+                  <Alert variant="destructive">
+                    <Box />
+                    <AlertDescription className="whitespace-pre-line">
+                      {errorMessage(inspect.error)}
+                    </AlertDescription>
+                  </Alert>
+                )}
+                <button type="submit" className="hidden" />
+              </form>
+            </TabsContent>
+            <TabsContent value="github" tabIndex={-1} className="min-h-0 overflow-y-auto">
+              <form
+                className="space-y-4 p-5"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (ghOk) configureGithub()
+                }}
+              >
+                <p className="text-muted-foreground">
+                  Each deploy builds a commit of the branch into an image.
+                </p>
+                <GithubSourceFields
+                  value={gh}
+                  onChange={setGh}
+                  onPinPendingChange={setGhPinPending}
+                  idPrefix="ns-gh"
+                  autoFocus={focusSource === 'github'}
+                />
+                <button type="submit" className="hidden" />
+              </form>
+            </TabsContent>
+          </Tabs>
         ) : (
           <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-5">
             <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-sm">
               {kind === 'github' ? (
                 <>
-                  <FolderGit2 className="size-4 text-muted-foreground" />
+                  <GithubIcon className="size-4 text-muted-foreground" />
                   <span className="font-mono">{gh.repo}</span>
                   <span className="inline-flex items-center gap-1 font-mono text-muted-foreground text-xs">
                     <GitBranch className="size-3" />
@@ -496,7 +508,10 @@ export function NewServiceDialog({
                 size="xs"
                 variant="ghost"
                 className={cn(!inspected && 'ml-auto')}
-                onClick={() => setStep('source')}
+                onClick={() => {
+                  setFocusSource(kind)
+                  setStep('source')
+                }}
               >
                 Change
               </Button>

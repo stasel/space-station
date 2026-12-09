@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { StationMark } from '@/components/brand'
 import { ServiceStatusBadge } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import {
@@ -28,8 +29,10 @@ import { Kbd, KbdGroup } from '@/components/ui/kbd'
 import { useSidebar } from '@/components/ui/sidebar'
 import { NewProjectDialog } from '@/features/new-project-dialog'
 import { NewServiceDialog } from '@/features/new-service-dialog'
+import { atAddressSection, showAddressSection } from '@/features/space-station-address'
 import { ServiceIcon } from '@/lib/icons'
 import { type PaletteEntry, rankGroups } from '@/lib/palette-score'
+import { ADDRESS_SECTION_ID } from '@/lib/space-station-address'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 
 /** A page of the app, as the sidebar lists it. */
@@ -74,6 +77,8 @@ export function CommandPalette({
   // The dialog has no trigger for Radix to refocus, so a dismissed palette sends focus back to where it was itself.
   const returnFocus = useRef<HTMLElement | null>(null)
   const dismissed = useRef(false)
+  // what a chosen entry does once the palette is gone (`choose`)
+  const afterClose = useRef<(() => void) | null>(null)
 
   const show = useCallback(() => {
     if (isOpen.current) return
@@ -83,6 +88,8 @@ export function CommandPalette({
       returnFocus.current = el instanceof HTMLElement && el !== document.body ? el : null
     }
     dismissed.current = false
+    // reopened before an entry chosen last time got to run: that choice is over
+    afterClose.current = null
     isOpen.current = true
     setOpen(true)
   }, [])
@@ -96,8 +103,14 @@ export function CommandPalette({
   }, [])
 
   // Runs when the dialog's content unmounts after its exit animation, so the focus trap and the aria-hidden on the
-  // page are gone by then.
+  // page are gone by then. Its timer runs after Radix's own, which gives the focus back to what had it before.
   const restoreFocus = useCallback(() => {
+    const then = afterClose.current
+    afterClose.current = null
+    if (then) {
+      setTimeout(then)
+      return
+    }
     if (!dismissed.current) return
     dismissed.current = false
     const el = returnFocus.current
@@ -109,8 +122,10 @@ export function CommandPalette({
   }, [])
 
   // Choosing an item closes the palette first, then goes there: the page, sheet or dialog it opens takes the focus.
+  // `then` runs once the palette is gone, for a place that is on screen already: nothing opens there to take the
+  // focus, and Radix would give it back to what had it before.
   const choose = useCallback(
-    (run: () => void) => {
+    (run: () => void, then?: () => void) => {
       // an Enter or click that reaches a palette already on its way out
       if (!isOpen.current) return
       isOpen.current = false
@@ -118,6 +133,7 @@ export function CommandPalette({
       returnFocus.current = null
       setOpen(false)
       if (isMobile) setOpenMobile(false)
+      afterClose.current = then ?? null
       run()
     },
     [isMobile, setOpenMobile],
@@ -198,7 +214,7 @@ function PaletteBody({
   onSignOut,
 }: {
   pages: readonly PaletteLink[]
-  choose: (run: () => void) => void
+  choose: (run: () => void, then?: () => void) => void
   onClosed: () => void
   onNewProject: () => void
   onNewService: (projectSlug: string) => void
@@ -366,17 +382,39 @@ function PaletteBody({
       },
       {
         heading: 'Pages',
-        entries: pages.map((p) => ({
-          value: `page:${p.to}`,
-          keywords: [p.label],
-          onSelect: () => choose(() => void navigate({ to: p.to })),
-          content: (
-            <>
-              <p.icon />
-              {p.label}
-            </>
-          ),
-        })),
+        entries: [
+          ...pages.map((p) => ({
+            value: `page:${p.to}`,
+            keywords: [p.label],
+            onSelect: () => choose(() => void navigate({ to: p.to })),
+            content: (
+              <>
+                <p.icon />
+                {p.label}
+              </>
+            ),
+          })),
+          // a section of the Domains page, listed on its own: people look for Space station's own name in other
+          // places (Settings, Networks), so the palette finds it by what it is called
+          {
+            value: `page:/domains#${ADDRESS_SECTION_ID}`,
+            // the words people look for it by, the owner's "DNS name for the space station itself" among them
+            keywords: ['Space station address', 'own hostname dns name subdomain domain https url'],
+            // on its words only, like an action: its many keywords would match stray letters of any search
+            action: true,
+            onSelect: () =>
+              // there already: the router does nothing for the same URL, so it is shown once the palette is gone
+              atAddressSection()
+                ? choose(() => undefined, showAddressSection)
+                : choose(() => void navigate({ to: '/domains', hash: ADDRESS_SECTION_ID })),
+            content: (
+              <>
+                <StationMark />
+                Space station address
+              </>
+            ),
+          },
+        ],
       },
     ],
     search,
@@ -449,7 +487,7 @@ function NewServiceForm({
         await navigate({
           to: '/projects/$projectSlug',
           params: { projectSlug: p.slug },
-          search: { service: slug, tab: 'variables' },
+          search: { service: slug, tab: 'environment' },
           // still on that project's page, like the page's own New service: it stays where it is scrolled to
           resetScroll: openSlug !== p.slug,
         })

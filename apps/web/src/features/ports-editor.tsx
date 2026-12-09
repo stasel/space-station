@@ -5,8 +5,8 @@
  * - in it: "Container port", "Protocol", "Label", "Remove port", "Add subdomain", the switch "Expose on host",
  *   "Host port", "Host IP" (the select) and "Host IP address" (the field for a specific address);
  * - per subdomain of a port: "Subdomain", "Domain" and "Remove subdomain".
- * With port detection (Settings): the button "Detect ports", the list "Detected ports" with an "Add <number>/<protocol>"
- * button per port (e.g. "Add 8080/tcp"), and "Hide detected ports".
+ * With port detection (the service sheet's Networking tab): the button "Detect ports", the list "Detected ports" with
+ * an "Add <number>/<protocol>" button per port (e.g. "Add 8080/tcp"), and "Hide detected ports".
  */
 import {
   APEX,
@@ -22,6 +22,7 @@ import {
   type PortSpec,
   type ProxyRoute,
   portOffers,
+  subdomainProblem,
   suggestHttpPort,
 } from '@space-station/shared'
 import { useMutation } from '@tanstack/react-query'
@@ -645,14 +646,6 @@ function PortRow({
   )
 }
 
-/** The message under a subdomain field, or null. An empty field is only flagged once it was left. */
-function subdomainError(subdomain: string, touched: boolean): string | null {
-  if (subdomain === '') return touched ? 'Enter a subdomain, or @ for the domain itself' : null
-  if (subdomain !== APEX && !LABEL_RE.test(subdomain))
-    return 'One DNS label (letters, digits, dashes), or @ for the domain itself'
-  return null
-}
-
 /** One subdomain a port is proxied on: "<subdomain> . <domain>". */
 function RouteRow({
   route,
@@ -674,7 +667,7 @@ function RouteRow({
   const [touched, setTouched] = useState(false)
   const d = domains.find((x) => x.id === route.domainId)
   const sub = route.subdomain
-  const error = subdomainError(sub, touched)
+  const error = subdomainProblem(sub, touched)
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <Input

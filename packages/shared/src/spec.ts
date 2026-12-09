@@ -56,6 +56,14 @@ export const githubSourceSchema = z.object({
 
 export const sourceSchema = z.discriminatedUnion('type', [imageSourceSchema, githubSourceSchema])
 
+/**
+ * A GitHub user or organisation name as GitHub allows it: 1-39 letters, digits and single hyphens, not starting or
+ * ending with one. Stricter than the owner part of `repo`: it only decides whether the Repository field asks GitHub
+ * for an owner's repositories, so a repository of an owner outside it can still be typed in full.
+ */
+export const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/
+export const githubOwnerSchema = z.string().regex(GITHUB_OWNER_RE, 'Not a GitHub user or organisation name')
+
 /** owner/name from "owner/name", a github.com URL (any page of the repository) or an SSH remote; null if none. */
 export function parseGithubRepo(input: string): string | null {
   const s = input.trim()

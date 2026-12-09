@@ -27,6 +27,7 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { AddressPointer } from '@/features/space-station-address'
 import { timeAgo } from '@/lib/format'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 
@@ -67,6 +68,8 @@ export function NetworksPage() {
             </>
           }
         />
+        {/* Space station's own name is asked about here, and set on the Domains page */}
+        <AddressPointer />
         {list.isPending ? (
           <Loading />
         ) : !list.data ? (
@@ -169,7 +172,7 @@ function NewNetworkDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
     trpc.networks.create.mutationOptions({
       onSuccess: () => {
         toast.success('Network created', {
-          description: 'Attach services to it in their Settings → Networks.',
+          description: 'Attach services to it on their Networking tab.',
         })
         setSlug('')
         setDescription('')

@@ -2,9 +2,10 @@ import { type Browser, expect, type Page, test } from '@playwright/test'
 import { AUTH_FILE, BASE_URL, RUN } from './fixtures.ts'
 import { call, openProject, openReview, serviceCard, serviceSheet } from './helpers.ts'
 
-// The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, and how
-// the page keeps its place around its sheets and dialogs: history, scroll position, focus, a project switch. Two
-// projects of its own, with staged services that are never deployed: nothing of it reaches Docker.
+// The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, how
+// the page keeps its place around its sheets and dialogs (history, scroll position, focus, a project switch), and the
+// service sheet's tabs. Two projects of its own, with staged services that are never deployed: nothing of it reaches
+// Docker.
 
 test.describe.configure({ mode: 'serial' })
 
@@ -256,8 +257,8 @@ test('opening and closing the sheets and the review keeps the page where it was 
   await expect(sheet).toBeVisible()
   await expect(page).toHaveURL(/[?&]service=cache\b/)
   expect(await scrollY()).toBe(y)
-  await sheet.getByRole('tab', { name: 'Variables' }).click()
-  await expect(page).toHaveURL(/[?&]tab=variables\b/)
+  await sheet.getByRole('tab', { name: 'Environment' }).click()
+  await expect(page).toHaveURL(/[?&]tab=environment\b/)
   expect(await scrollY()).toBe(y)
   await page.keyboard.press('Escape')
   await expect(sheet).toBeHidden()
@@ -394,4 +395,171 @@ test('a New service form of the palette, once closed, stops asking for its proje
   } finally {
     await call(page, 'services.discard', { id })
   }
+})
+
+test('a card opens its sheet on General, and links to the old Settings and Variables tabs open what took them over', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  await serviceCard(page, 'cache').click()
+  const sheet = serviceSheet(page, 'cache')
+  await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
+  await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}\\?service=cache$`))
+  // the name, the source and the Danger zone; nothing has run yet to show metrics or logs of
+  await expect(sheet.getByLabel('Name', { exact: true })).toHaveValue('cache')
+  await expect(sheet.getByLabel('Image', { exact: true })).toHaveValue('redis:8-alpine')
+  await expect(sheet.getByRole('button', { name: 'Delete…' })).toBeVisible()
+  await expect(sheet.getByRole('tab', { name: 'Metrics' })).toBeDisabled()
+  await expect(sheet.getByRole('tab', { name: 'Logs' })).toBeDisabled()
+  await sheet.getByRole('tab', { name: 'Volumes' }).click()
+  await expect(page).toHaveURL(/[?&]tab=volumes\b/)
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  // whichever tab was open last, a card starts on General
+  await serviceCard(page, 'cache').click()
+  await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
+  await sheet.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(sheet).toBeHidden()
+
+  const db = serviceSheet(page, 'db')
+  for (const [param, tab] of [
+    ['settings', 'General'],
+    ['nonsense', 'General'],
+    ['networking', 'Networking'],
+    ['variables', 'Environment'],
+  ] as const) {
+    await page.goto(`/projects/${ONE.slug}?service=db&tab=${param}`)
+    await expect(db.getByRole('tab', { name: tab, selected: true })).toBeVisible()
+  }
+  await expect(db.getByRole('row').filter({ hasText: 'POSTGRES_USER' })).toBeVisible()
+})
+
+test('an edit not staged yet marks its tab, survives a look at another tab, and is asked about before it is thrown away', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  await serviceCard(page, 'cache').click()
+  const sheet = serviceSheet(page, 'cache')
+  const advanced = sheet.getByRole('tab', { name: 'Advanced' })
+  await expect(advanced).not.toHaveAccessibleName(/unsaved changes/)
+  await advanced.click()
+  await sheet.getByLabel('Start command').fill('redis-server --appendonly yes')
+  await expect(advanced).toHaveAccessibleName('Advanced, unsaved changes')
+  await expect(sheet.getByRole('tab', { name: 'General' })).toHaveAccessibleName('General')
+
+  await sheet.getByRole('tab', { name: 'Environment' }).click()
+  await expect(sheet.getByRole('button', { name: 'New variable' })).toBeVisible()
+  await expect(advanced).toHaveAccessibleName('Advanced, unsaved changes')
+  await advanced.click()
+  await expect(sheet.getByLabel('Start command')).toHaveValue('redis-server --appendonly yes')
+
+  // closing would throw the edit away: the sheet asks, naming the section and the tab it is on
+  await page.keyboard.press('Escape')
+  const confirm = page.getByRole('alertdialog', { name: 'Discard unstaged changes?' })
+  await expect(confirm).toContainText('Deploy (Advanced) has edits that are not staged yet.')
+  await confirm.getByRole('button', { name: 'Discard' }).click()
+  await expect(sheet).toBeHidden()
+  // nothing was staged
+  await serviceCard(page, 'cache').click()
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
+  await expect(sheet.getByLabel('Start command')).toHaveValue('')
+})
+
+test('a pasted .env file not staged yet marks the Environment tab and is asked about too', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  await serviceCard(page, 'cache').click()
+  const sheet = serviceSheet(page, 'cache')
+  const environment = sheet.getByRole('tab', { name: 'Environment' })
+  await environment.click()
+  await sheet.getByRole('button', { name: 'Raw editor' }).click()
+  const raw = sheet.getByPlaceholder('# paste a .env file')
+  await raw.fill('MAXMEMORY=64mb')
+  await expect(environment).toHaveAccessibleName('Environment, unsaved changes')
+  await sheet.getByRole('tab', { name: 'General' }).click()
+  await environment.click()
+  await expect(raw).toHaveValue('MAXMEMORY=64mb')
+
+  await page.keyboard.press('Escape')
+  const confirm = page.getByRole('alertdialog', { name: 'Discard unstaged changes?' })
+  await expect(confirm).toContainText('Raw editor (Environment) has edits that are not staged yet.')
+  await confirm.getByRole('button', { name: 'Discard' }).click()
+  await expect(sheet).toBeHidden()
+  // nothing was staged
+  await serviceCard(page, 'cache').click()
+  await environment.click()
+  await expect(sheet.getByText('No variables yet.', { exact: false })).toBeVisible()
+  await expect(environment).toHaveAccessibleName('Environment')
+})
+
+test('each settings tab keeps its own scroll position, and a tab not visited yet opens at the top', async ({
+  page,
+}) => {
+  // short enough that General scrolls too
+  await page.setViewportSize({ width: 1280, height: 480 })
+  await page.goto(`/projects/${ONE.slug}?service=db&tab=advanced`)
+  const sheet = serviceSheet(page, 'db')
+  // the tabs share one scroller, the open panel's parent
+  const scrollTop = () => sheet.getByRole('tabpanel').evaluate((el) => el.parentElement?.scrollTop ?? -1)
+  const scrollRange = () =>
+    sheet
+      .getByRole('tabpanel')
+      .evaluate((el) =>
+        el.parentElement ? el.parentElement.scrollHeight - el.parentElement.clientHeight : 0,
+      )
+  await expect(sheet.getByLabel('Start command')).toBeVisible()
+  const advancedAt = 600
+  await sheet.getByRole('tabpanel').evaluate((el, top) => {
+    if (el.parentElement) el.parentElement.scrollTop = top
+  }, advancedAt)
+  await expect.poll(scrollTop).toBe(advancedAt)
+
+  await sheet.getByRole('tab', { name: 'General' }).click()
+  await expect(sheet.getByLabel('Name', { exact: true })).toBeInViewport()
+  // General could keep some of Advanced's place, but opens at the top
+  expect(await scrollRange()).toBeGreaterThan(100)
+  expect(await scrollTop()).toBe(0)
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
+  await expect.poll(scrollTop).toBe(advancedAt)
+})
+
+test('a risky setting shows on the tab it belongs to, whose name says so', async ({ page }) => {
+  await openProject(page, ONE)
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: made.projects[0],
+    name: 'risky',
+    source: { type: 'image', image: 'busybox:1.37' },
+    mounts: [{ type: 'bind', source: '/etc/e2e-risky', target: '/config' }],
+  })
+  try {
+    await serviceCard(page, 'risky').click()
+    const sheet = serviceSheet(page, 'risky')
+    const volumes = sheet.getByRole('tab', { name: 'Volumes' })
+    await expect(volumes).toHaveAccessibleName('Volumes, risky settings')
+    await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toHaveAccessibleName('General')
+    const risky = sheet.getByRole('alert').filter({ hasText: 'Risky settings' })
+    await expect(risky).toHaveCount(0)
+    await volumes.click()
+    await expect(risky).toContainText('/etc/e2e-risky is a sensitive host path')
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('on a narrow screen the tabs scroll sideways in one row, with the open one in view', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 800 })
+  await page.goto(`/projects/${ONE.slug}?service=db&tab=advanced`)
+  const sheet = serviceSheet(page, 'db')
+  const advanced = sheet.getByRole('tab', { name: 'Advanced', selected: true })
+  const general = sheet.getByRole('tab', { name: 'General' })
+  await expect(advanced).toBeInViewport()
+  // the first tab is scrolled out of view, not wrapped onto a row of its own
+  await expect(general).not.toBeInViewport()
+  expect((await general.boundingBox())?.y).toBe((await advanced.boundingBox())?.y)
+  await general.click()
+  await expect(general).toBeInViewport()
+  await expect(sheet.getByLabel('Name', { exact: true })).toHaveValue('db')
 })

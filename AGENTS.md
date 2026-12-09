@@ -48,12 +48,19 @@ before changing it.
 | container state, logs, port detection     | `docker/state.ts`, `docker/logs.ts`, `docker/probe.ts`                 |
 | the proxy (Caddy)                         | `apps/server/src/caddy/manager.ts`, `render.ts`, `image.ts`            |
 | domains, DNS providers                    | `core/domains.ts`, `dns/providers.ts`, `trpc/routers/domains.ts`       |
+| the Domains page, Add a domain dialog     | `apps/web/src/pages/domains.tsx`, `features/add-domain-dialog.tsx`     |
+| the DNS key form and the key select       | `apps/web/src/features/dns-keys.tsx`, `lib/dns-keys.ts`                |
+| Space station's own address               | `apps/web/src/features/space-station-address.tsx`                      |
 | variables, secrets, encryption            | `core/env.ts`, `security/secretbox.ts`, `security/redact.ts`           |
 | GitHub builds                             | `apps/server/src/github/` (`api.ts`, `git.ts`, `build.ts`)             |
+| the New service dialog, its GitHub fields | `apps/web/src/features/new-service-dialog.tsx`, `github-source.tsx`    |
+| GitHub repository suggestions (ranking)   | `apps/web/src/lib/repo-suggest.ts`                                     |
+| GitHub API calls, `github.*` procedures   | `apps/server/src/github/api.ts`, `trpc/routers/github.ts`              |
 | auth, sessions, request checks            | `apps/server/src/auth/`, `trpc/init.ts`, `http/server.ts`              |
 | live updates to browsers                  | `apps/server/src/bus.ts` → `apps/web/src/lib/live.ts`                  |
 | web routes                                | `apps/web/src/router.tsx`, pages in `apps/web/src/pages/`              |
-| the service sheet and its tabs            | `apps/web/src/features/service-sheet.tsx`, `service-settings.tsx`      |
+| the service sheet and its tabs            | `apps/web/src/features/service-sheet.tsx`, `lib/service-tabs.ts`       |
+| the tabs' contents, settings sections     | `apps/web/src/features/service-tabs.tsx`, `service-settings.tsx`       |
 | the staged-changes review                 | `apps/web/src/features/staged-changes.tsx`                             |
 | Space station's image, bootstrap compose  | `deploy/Dockerfile`, `deploy/docker-compose.yml`                       |
 

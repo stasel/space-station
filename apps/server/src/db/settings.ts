@@ -9,7 +9,10 @@ export interface SettingsShape {
   serverLanIp: string
   /** The accent colour of the web app (core/theme.ts reads it, falling back to the default). */
   themeColor: ThemeColor
-  /** The panel's own hostname through Caddy. */
+  /**
+   * The panel's own hostname through Caddy (Domains → Space station address), on an HTTPS domain: domains.setPanelRoute
+   * refuses others. One saved on plain HTTP before that rule is still served.
+   */
   panelRoute: { domainId: string; subdomain: string } | null
   /** Sealed fine-grained GitHub token. */
   githubToken: string | null

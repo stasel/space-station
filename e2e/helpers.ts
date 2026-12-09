@@ -97,7 +97,7 @@ export async function openService(page: Page, project: ProjectRef, name: string)
 /**
  * Stages a service from a Docker image through the New service dialog of a project. Continue inspects the image
  * (pulling it when Docker doesn't have it yet); `configure` fills in the settings step. Returns the new service's
- * sheet, which opens by itself on the Variables tab.
+ * sheet, which opens by itself on the Environment tab.
  */
 export async function stageImageService(
   page: Page,
@@ -117,7 +117,7 @@ export async function stageImageService(
   await expect(dialog).toBeHidden()
   const sheet = serviceSheet(page, name)
   await expect(sheet).toBeVisible()
-  await expect(sheet.getByRole('tab', { name: 'Variables', selected: true })).toBeVisible()
+  await expect(sheet.getByRole('tab', { name: 'Environment', selected: true })).toBeVisible()
   await expect(sheet.getByText('Not deployed yet', { exact: true })).toBeVisible()
   return sheet
 }
@@ -159,4 +159,92 @@ export async function withSignedInPage(browser: Browser, run: (page: Page) => Pr
 /** The prompt for the server LAN IP above every page while none is set (apps/web/src/components/lan-ip-banner.tsx). */
 export function lanIpBanner(page: Page): Locator {
   return page.getByRole('region', { name: 'Host ports and the proxy listen on every interface' })
+}
+
+/**
+ * Answers a tRPC query in this page with `data` instead of the server's answer, for as long as the page lives
+ * (refetches included) or until `endStubs`: for a state the e2e panel cannot reach, such as a saved DNS key, which
+ * only a provider that accepts the token gives. `data` is read for every answer, so a test can change it (push to an
+ * array) and the next refetch shows that; a function gives it instead, and may wait first, to hold the answer back.
+ * A request with nothing but stubbed queries never reaches the server, so a stubbed `github.*` query asks GitHub
+ * nothing.
+ */
+export async function stubQuery(page: Page, path: string, data: unknown): Promise<void> {
+  await answerQuery(page, path, async () => ({
+    result: { data: typeof data === 'function' ? await data() : data },
+  }))
+}
+
+/** tRPC's JSON-RPC code and HTTP status of the refusals `failQuery` gives. */
+const REFUSALS = {
+  BAD_REQUEST: { code: -32600, httpStatus: 400 },
+  NOT_FOUND: { code: -32004, httpStatus: 404 },
+}
+
+/**
+ * Answers a tRPC query in this page with a refusal saying `message`: BAD_REQUEST unless `code` says otherwise (both
+ * are not retried).
+ */
+export async function failQuery(
+  page: Page,
+  path: string,
+  message: string,
+  code: keyof typeof REFUSALS = 'BAD_REQUEST',
+): Promise<void> {
+  const { code: rpcCode, httpStatus } = REFUSALS[code]
+  await answerQuery(page, path, async () => ({
+    error: { message, code: rpcCode, data: { code, httpStatus, path } },
+  }))
+}
+
+/**
+ * Ends this page's stubbed answers, and its other routes with them: the server answers again, as `query` and `call`
+ * need to see its own data (they fetch in the page). Use this rather than page.unrouteAll, which would leave the page
+ * unable to take new stubs.
+ */
+export async function endStubs(page: Page): Promise<void> {
+  stubs.delete(page)
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+}
+
+type Answer = () => Promise<unknown>
+
+/**
+ * Each page's stubbed answers, by procedure. One route per page gives them all: queries are usually batched, and only
+ * one route can answer a request, so a route per procedure would lose all but one of the answers in a batch.
+ */
+const stubs = new WeakMap<Page, Map<string, Answer>>()
+
+async function answerQuery(page: Page, path: string, answer: Answer): Promise<void> {
+  const known = stubs.get(page)
+  if (known) {
+    known.set(path, answer)
+    return
+  }
+  const answers = new Map([[path, answer]])
+  stubs.set(page, answers)
+  await page.route(/\/api\/trpc\//, async (route) => {
+    const url = new URL(route.request().url())
+    const paths = decodeURIComponent(url.pathname.replace('/api/trpc/', '')).split(',')
+    // nothing stubbed in this request: on to the page's other routes, or the server
+    if (!paths.some((p) => answers.has(p))) return route.fallback()
+    const batched = url.searchParams.has('batch')
+    const answered = async (results: unknown[]) => {
+      // only the stubbed answers change; the rest are the server's
+      for (const [i, p] of paths.entries()) {
+        const stubbed = answers.get(p)
+        if (stubbed) results[i] = await stubbed()
+      }
+      return batched ? results : results[0]
+    }
+    // all stubbed: the server is not asked (it might ask GitHub or a DNS provider)
+    if (paths.every((p) => answers.has(p))) {
+      const json = await answered(paths.map(() => null))
+      const failed = (batched ? (json as unknown[]) : [json]).some((r) => (r as { error?: unknown }).error)
+      return route.fulfill({ status: failed ? (batched ? 207 : 400) : 200, json })
+    }
+    const response = await route.fetch()
+    const results = batched ? await response.json() : [await response.json()]
+    await route.fulfill({ response, json: await answered(results) })
+  })
 }
