@@ -44,36 +44,23 @@ describe('describeNewService', () => {
     ])
   })
 
-  it('shows each port with its exposure: private, published on the host, or proxied', () => {
+  it('shows each port mapping by its host port and each HTTP address by its hostname', () => {
     const s = spec({
       ports: [
-        { containerPort: 5432, protocol: 'tcp', name: '', proxy: [], host: null },
-        { containerPort: 8080, protocol: 'tcp', name: '', proxy: [], host: { hostPort: 15432, hostIp: '' } },
-        {
-          containerPort: 9000,
-          protocol: 'udp',
-          name: '',
-          proxy: [],
-          host: { hostPort: 9000, hostIp: '127.0.0.1' },
-        },
-        {
-          containerPort: 3000,
-          protocol: 'tcp',
-          name: '',
-          proxy: [
-            { domainId: DOMAIN, subdomain: 'app' },
-            { domainId: DOMAIN, subdomain: '@' },
-          ],
-          host: null,
-        },
+        { containerPort: 8080, protocol: 'tcp', hostPort: 15432, hostIp: '' },
+        { containerPort: 9000, protocol: 'udp', hostPort: 9000, hostIp: '127.0.0.1' },
+      ],
+      routes: [
+        { domainId: DOMAIN, subdomain: 'app', containerPort: 3000 },
+        { domainId: DOMAIN, subdomain: '@', containerPort: 3000 },
       ],
     })
     expect(rows(s)).toEqual([
       ['source', 'Source', 'postgres:18'],
-      ['ports', 'Port 5432/tcp', 'private'],
-      ['ports', 'Port 8080/tcp', 'host LAN IP:15432'],
-      ['ports', 'Port 9000/udp', 'host 127.0.0.1:9000'],
-      ['ports', 'Port 3000/tcp', 'proxy app.example.com, example.com'],
+      ['ports', 'Host port 15432/tcp', 'container port 8080'],
+      ['ports', 'Host port 127.0.0.1:9000/udp', 'container port 9000'],
+      ['routes', 'HTTP app.example.com', 'port 3000'],
+      ['routes', 'HTTP example.com', 'port 3000'],
     ])
   })
 
@@ -119,16 +106,16 @@ describe('describeNewService', () => {
         cpus: 1.5,
         memoryMb: 512,
         pidsLimit: 200,
-        nofile: 65536,
+        ulimits: [{ name: 'nofile', soft: 65536, hard: 65536 }],
         shmSizeMb: 256,
       },
       deploy: { ...base.deploy, healthcheck: { type: 'http', port: 8080, path: '/healthz' } },
       networking: { mode: 'bridge', shared: ['monitoring'] },
       advanced: { ...base.advanced, privileged: true },
       variables: { A: { value: 'a', secret: true, buildArg: false } },
-      ports: [{ containerPort: 8080, protocol: 'tcp', name: '', proxy: [], host: null }],
+      ports: [{ containerPort: 8080, protocol: 'tcp', hostPort: 18080, hostIp: '' }],
     })
-    // diffSpecs' order: deploy settings and resources, variables, ports, mounts, networking, advanced
+    // diffSpecs' order: deploy settings and resources, variables, ports, HTTP addresses, mounts, networking, advanced
     expect(rows(s)).toEqual([
       ['source', 'Source', 'postgres:18'],
       ['deploy', 'Health check', 'HTTP GET :8080/healthz'],
@@ -138,7 +125,7 @@ describe('describeNewService', () => {
       ['resources', 'Open files limit', '65536'],
       ['resources', '/dev/shm size', '256 MB'],
       ['variables', 'Variables', '1 (1 secret)'],
-      ['ports', 'Port 8080/tcp', 'private'],
+      ['ports', 'Host port 18080/tcp', 'container port 8080'],
       ['networking', 'Shared network monitoring', 'attached'],
       ['advanced', 'Privileged', 'on'],
     ])

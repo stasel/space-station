@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { connect } from 'node:net'
-import type { Healthcheck, PortSpec } from '@space-station/shared'
+import type { Healthcheck, PortMapping } from '@space-station/shared'
 import type Docker from 'dockerode'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { connectDocker } from '#/docker/client.ts'
@@ -44,12 +44,13 @@ function sslRequest(port: number): Promise<string> {
 }
 
 /**
- * A postgres:18-alpine service. Its data directory is a named volume of the project, so Docker makes no anonymous
- * volume for the image's VOLUME (only what the panel labelled is removed afterwards).
+ * A postgres:18-alpine service. Its data directory is a volume (a folder of the data dir, named per test since volumes
+ * are the server's), so Docker makes no anonymous volume for the image's VOLUME (only what the panel labelled is
+ * removed afterwards).
  */
 async function postgres(
   name: string,
-  opts: { volume: string; ports?: PortSpec[]; command?: string[]; healthcheck: Healthcheck },
+  opts: { volume: string; ports?: PortMapping[]; command?: string[]; healthcheck: Healthcheck },
 ): Promise<string> {
   const id = (
     await h.api.services.create.mutate({
@@ -104,22 +105,15 @@ describe('Postgres on a host port', () => {
     ctx.skip(!pulled, NOT_PULLED)
     expect(hostPort).not.toBe(5432)
     db = await postgres('db', {
-      volume: 'pgdata',
-      ports: [
-        {
-          containerPort: 5432,
-          protocol: 'tcp',
-          name: 'postgres',
-          proxy: [],
-          host: { hostPort, hostIp: '127.0.0.1' },
-        },
-      ],
+      // volumes are server-wide: names of this test's own
+      volume: `${project}-pgdata`,
+      ports: [{ containerPort: 5432, protocol: 'tcp', hostPort, hostIp: '127.0.0.1' }],
       // healthy once the server takes TCP connections, not while initdb's runs on the socket only
       healthcheck: { type: 'command', command: ['pg_isready', '-h', '127.0.0.1', '-q'], intervalSeconds: 1 },
     })
     // pg_isready and psql from the same image, with no server of its own
     client = await postgres('client', {
-      volume: 'clientdata',
+      volume: `${project}-clientdata`,
       command: ['sleep', '86400'],
       healthcheck: { type: 'uptime', seconds: 1 },
     })

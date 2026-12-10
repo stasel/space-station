@@ -1,14 +1,18 @@
 import { randomBytes } from 'node:crypto'
+import { DEFAULT_THEME_COLOR, type ThemeColor } from '@space-station/shared'
 import type { Db } from './sqlite.ts'
 
 export interface SettingsShape {
   /** Labels every Docker object of this install, so two panels (or a dev copy) never touch each other's objects. */
   instanceId: string
-  /** Host IP that "expose on host" ports bind to by default; empty = 0.0.0.0. */
+  /** Host IP that port mappings without an address of their own bind to; empty = 0.0.0.0. */
   serverLanIp: string
-  /** Let's Encrypt account email (expiry notices). */
-  acmeEmail: string
-  /** The panel's own hostname through Caddy. */
+  /** The accent colour of the web app (core/theme.ts reads it, falling back to the default). */
+  themeColor: ThemeColor
+  /**
+   * The panel's own hostname through Caddy (Domains → Space station address), on an HTTPS domain: domains.setPanelRoute
+   * refuses others, and domains.update keeps its domain on HTTPS.
+   */
   panelRoute: { domainId: string; subdomain: string } | null
   /** Sealed fine-grained GitHub token. */
   githubToken: string | null
@@ -23,7 +27,7 @@ export interface SettingsShape {
 const DEFAULTS: { [K in keyof SettingsShape]: () => SettingsShape[K] } = {
   instanceId: () => randomBytes(6).toString('hex'),
   serverLanIp: () => '',
-  acmeEmail: () => '',
+  themeColor: () => DEFAULT_THEME_COLOR,
   panelRoute: () => null,
   githubToken: () => null,
   githubLogin: () => null,

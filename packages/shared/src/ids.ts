@@ -28,6 +28,20 @@ export function slugify(input: string, max = 32): string {
     .replace(/-+$/, '')
 }
 
+/**
+ * `base`, or, when a volume of that name is taken, the first free `base-2`, `base-3`, …, shortened to stay a slug of
+ * at most 32 characters. Volumes are the server's, so a default name (the New service dialog's) must not land on a
+ * volume another service, of any project, already keeps its data in: two databases would share one folder.
+ */
+export function uniqueVolumeName(base: string, taken: ReadonlySet<string>): string {
+  if (!taken.has(base)) return base
+  for (let n = 2; ; n++) {
+    const suffix = `-${n}`
+    const name = `${base.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
+    if (!taken.has(name)) return name
+  }
+}
+
 /** Portable variable names. Names outside this pattern still work in Docker but get a warning in the UI. */
 export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 /** What the panel accepts at all: Docker allows almost anything, apps like Elasticsearch use dots (discovery.type). */
@@ -93,6 +107,18 @@ export const subdomainSchema = z.union([
   z.literal(APEX),
   z.string().regex(LABEL_RE, 'One DNS label: letters, digits and dashes'),
 ])
+
+/**
+ * Why a subdomain field's value is not one subdomainSchema takes, in words for the person typing it, or null. Both
+ * subdomain fields show it (a service's HTTP addresses, Space station's own address), so neither turns red without
+ * saying why. An empty field is only flagged once it was left (`touched`).
+ */
+export function subdomainProblem(subdomain: string, touched: boolean): string | null {
+  if (subdomain === '') return touched ? 'Enter a subdomain, or @ for the domain itself' : null
+  if (subdomain !== APEX && !LABEL_RE.test(subdomain))
+    return 'One DNS label (letters, digits, dashes), or @ for the domain itself'
+  return null
+}
 
 export function hostnameFor(subdomain: string, domain: string): string {
   return subdomain === APEX ? domain : `${subdomain}.${domain}`

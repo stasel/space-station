@@ -10,8 +10,9 @@ import {
   stageImageService,
 } from './helpers.ts'
 
-// each test builds on the one before; rollback.spec.ts, delete.spec.ts, palette.spec.ts and volumes.spec.ts continue
-// with this project
+// each test builds on the one before; rollback.spec.ts, delete.spec.ts, palette.spec.ts, volumes.spec.ts and
+// context-menus.spec.ts continue with this project (context-menus reads busybox's heartbeat logs, its data volume and
+// its menu, which has no Open URL while busybox has no HTTP address)
 test.describe.configure({ mode: 'serial' })
 
 /**
@@ -37,15 +38,20 @@ test('stages nginx from its image, with a variable', async ({ page }) => {
   await expect(sheet.getByRole('row').filter({ hasText: 'GREETING' })).toContainText('hello')
 })
 
-test('stages busybox with a named volume and a start command', async ({ page }) => {
+test('stages busybox with a volume and a start command', async ({ page }) => {
   const sheet = await stageImageService(page, PROJECT, 'busybox:1.37', 'busybox', async (dialog) => {
     await dialog.getByRole('button', { name: 'Volume', exact: true }).click()
-    await dialog.getByLabel('Volume name').fill('data')
+    await dialog.getByLabel('Volume name').fill(DATA_VOLUME.name)
     await dialog.getByLabel('Path in the container').fill('/data')
-    await expect(dialog.getByText(`volume ${DATA_VOLUME}`)).toBeVisible()
+    // a new volume: a folder of the server's data folder, not of the project
+    await expect(
+      dialog.getByText(
+        `New volume · folder volumes/${DATA_VOLUME.name} in Space station's data folder, created on deploy`,
+      ),
+    ).toBeVisible()
   })
 
-  await sheet.getByRole('tab', { name: 'Settings' }).click()
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
   await sheet.getByLabel('Start command').fill(COMMAND)
   await sheet.getByRole('button', { name: 'Stage changes' }).click()
   await expect(sheet.getByRole('button', { name: 'Stage changes' })).toBeHidden()

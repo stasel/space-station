@@ -14,7 +14,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DATA_DIR_PREFIX, freePort, PORT, RUN, SETUP_TOKEN } from './fixtures.ts'
+import { DATA_DIR_PREFIX, DOCKER_PREFIX, freePort, PORT, SETUP_TOKEN } from './fixtures.ts'
 import { type InstanceState, readState, removeInstance, removeState, writeState } from './instance.ts'
 
 function canListen(port: number): Promise<boolean> {
@@ -56,6 +56,11 @@ if (!(await canListen(PORT))) {
   process.exit(1)
 }
 
+// naming.ts reads the prefix when it is first imported, so it is set before the panel's modules load (removeInstance
+// below loads some of them too)
+const dockerPrefix = DOCKER_PREFIX
+process.env.SPACE_STATION_DOCKER_PREFIX = dockerPrefix
+
 // A state file while the port is free: an earlier run was killed before it could clean up.
 const stale = readState()
 if (stale) {
@@ -64,10 +69,6 @@ if (stale) {
   removeState()
   if (removed.length) console.log(`  removed ${removed.join(', ')}`)
 }
-
-// naming.ts reads the prefix when it is first imported, so it is set before the panel's modules load
-const dockerPrefix = `statione2e${RUN}`
-process.env.SPACE_STATION_DOCKER_PREFIX = dockerPrefix
 const { startPanel } = await import('../apps/server/src/bootstrap.ts')
 const { loadConfig } = await import('../apps/server/src/config.ts')
 
@@ -95,6 +96,8 @@ const cfg = loadConfig({
   ...process.env,
   NODE_ENV: 'test',
   SPACE_STATION_DATA_DIR: dataDir,
+  // the volumes' folders are in dataDir, which Docker on this machine sees at the same path
+  SPACE_STATION_HOST_DATA_DIR: '',
   SPACE_STATION_HOST: '127.0.0.1',
   SPACE_STATION_PORT: String(PORT),
   SPACE_STATION_WEB_DIST: webDist,

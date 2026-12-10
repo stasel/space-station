@@ -64,14 +64,21 @@ async function gh<T>(path: string, token: string | null, signal?: AbortSignal): 
   }
   if (res.status === 401)
     throw new GitHubError('GitHub rejected the token (401). It may be expired or revoked.', 401)
-  if (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0') {
+  // the hourly limit (403 with nothing left), or a secondary limit on bursts (429, or 403 with Retry-After)
+  const used = res.headers.get('x-ratelimit-remaining') === '0'
+  const retryAfter = Number(res.headers.get('retry-after') ?? 0) || 0
+  if (res.status === 429 || (res.status === 403 && (used || retryAfter > 0))) {
     // how long, not until when: a clock time formatted here would be in the server's time zone (UTC in the image)
-    const reset = Number(res.headers.get('x-ratelimit-reset') ?? 0) * 1000
+    const reset = used
+      ? Number(res.headers.get('x-ratelimit-reset') ?? 0) * 1000
+      : retryAfter > 0
+        ? Date.now() + retryAfter * 1000
+        : 0
     const mins = Math.max(1, Math.ceil((reset - Date.now()) / 60_000))
     const when = reset ? ` for about ${mins} more minute${mins === 1 ? '' : 's'}` : ''
     throw new GitHubError(
       `GitHub's rate limit is used up${when}.${token ? '' : ' Connect a token in Settings for a higher limit.'}`,
-      403,
+      res.status,
     )
   }
   if (res.status === 404)
@@ -93,48 +100,67 @@ export async function tokenUser(token: string, signal?: AbortSignal): Promise<{ 
   return { login: u.login }
 }
 
+interface RawRepo {
+  full_name: string
+  private: boolean
+  default_branch: string
+  description: string | null
+  pushed_at: string | null
+}
+
+const toRepo = (r: RawRepo): GhRepo => ({
+  fullName: r.full_name,
+  private: r.private,
+  defaultBranch: r.default_branch,
+  description: r.description,
+  pushedAt: r.pushed_at ? Date.parse(r.pushed_at) : null,
+})
+
 /** Repositories the token can see, most recently pushed first. */
 export async function listRepos(token: string, signal?: AbortSignal): Promise<GhRepo[]> {
   const out: GhRepo[] = []
   for (let page = 1; page <= 5; page++) {
-    const batch = await gh<
-      {
-        full_name: string
-        private: boolean
-        default_branch: string
-        description: string | null
-        pushed_at: string | null
-      }[]
-    >(`/user/repos?per_page=100&sort=pushed&page=${page}`, token, signal)
-    out.push(
-      ...batch.map((r) => ({
-        fullName: r.full_name,
-        private: r.private,
-        defaultBranch: r.default_branch,
-        description: r.description,
-        pushedAt: r.pushed_at ? Date.parse(r.pushed_at) : null,
-      })),
-    )
+    const batch = await gh<RawRepo[]>(`/user/repos?per_page=100&sort=pushed&page=${page}`, token, signal)
+    out.push(...batch.map(toRepo))
+    if (batch.length < 100) break
+  }
+  return out
+}
+
+/** Pages of an owner's repositories asked for: 200, the most recently pushed, are plenty to suggest from. */
+export const OWNER_REPO_PAGES = 2
+
+/**
+ * The public repositories a user or organisation owns, most recently pushed first: what the Repository field
+ * suggests once "owner/" is typed. With the token when there is one (a higher rate limit), anonymously otherwise. An
+ * owner GitHub does not know has no repositories to suggest, which is not an error.
+ */
+export async function listOwnerRepos(
+  owner: string,
+  token: string | null,
+  signal?: AbortSignal,
+): Promise<GhRepo[]> {
+  const out: GhRepo[] = []
+  for (let page = 1; page <= OWNER_REPO_PAGES; page++) {
+    let batch: RawRepo[]
+    try {
+      batch = await gh<RawRepo[]>(
+        `/users/${encodeURIComponent(owner)}/repos?type=owner&sort=pushed&per_page=100&page=${page}`,
+        token,
+        signal,
+      )
+    } catch (err) {
+      if (err instanceof GitHubError && err.status === 404) return out
+      throw err
+    }
+    out.push(...batch.map(toRepo))
     if (batch.length < 100) break
   }
   return out
 }
 
 export async function getRepo(repo: string, token: string | null, signal?: AbortSignal): Promise<GhRepo> {
-  const r = await gh<{
-    full_name: string
-    private: boolean
-    default_branch: string
-    description: string | null
-    pushed_at: string | null
-  }>(`/repos/${enc(repo)}`, token, signal)
-  return {
-    fullName: r.full_name,
-    private: r.private,
-    defaultBranch: r.default_branch,
-    description: r.description,
-    pushedAt: r.pushed_at ? Date.parse(r.pushed_at) : null,
-  }
+  return toRepo(await gh<RawRepo>(`/repos/${enc(repo)}`, token, signal))
 }
 
 export async function listBranches(

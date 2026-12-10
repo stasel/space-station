@@ -86,7 +86,7 @@ export interface GateInput {
   docker: Docker
   containerId: string
   spec: ServiceSpec
-  /** Host header for HTTP probes (the first public hostname, else localhost). */
+  /** Host header for HTTP probes (the hostname of the first HTTP address, else localhost). */
   probeHost: string
   imageHasHealthcheck: boolean
   log: DeploymentLogger

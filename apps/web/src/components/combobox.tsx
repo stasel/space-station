@@ -22,8 +22,8 @@ export interface ComboItem {
 }
 
 /**
- * A searchable picker that also accepts a typed value the list doesn't have (a repository URL, a branch that was
- * just pushed, a commit SHA), when `custom` turns the text into one.
+ * A searchable picker that also accepts a typed value the list doesn't have (a tag or branch that was just pushed,
+ * a commit SHA), when `custom` turns the text into one.
  */
 export function Combobox({
   id,
@@ -121,7 +121,7 @@ export function Combobox({
             {/* After the list: cmdk highlights the first match in the order shown (it sorts the items inside a group,
                 never the groups), so Enter after a partial search ("8-alp") takes the best tag or branch it matches,
                 and the typed text only when nothing in the list does. Its keyword is the search itself, which always
-                matches, also where `custom` rewrites it (a pasted GitHub URL becomes owner/name). */}
+                matches, also where `custom` rewrites it (a commit SHA is lowercased). */}
             {showTyped && typed && (
               <CommandGroup>
                 <CommandItem value={`typed:${typed}`} keywords={[search]} onSelect={() => pick(typed)}>

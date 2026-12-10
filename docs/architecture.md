@@ -16,7 +16,8 @@ browser ── HTTP /api/trpc (queries, mutations) + one WebSocket /api/trpc (su
     ├─ ContainerStates, DriftChecker, MetricsSampler: what Docker is doing now
     └─ dockerode over the Docker socket; the docker and git CLIs for builds only
 Docker host: <prefix>-caddy on 80/443 · networks p-<project>, s-<shared>, their _names twins, <prefix>-edge,
-             <prefix>-internal · service containers <project>-<service>-<seq> · volumes <project>_<volume>
+             <prefix>-internal · service containers <project>-<service>-<seq> · volumes <prefix>_<volume>, each
+             bound to a folder <data dir>/volumes/<volume>
 ```
 
 Space station calls the Docker Engine API directly and never runs `docker compose`. Every service is one container, and
@@ -49,8 +50,10 @@ Imports: the server and the web import `@space-station/shared` (its TypeScript s
 3. Builds the `App` (`app.ts`), then `ContainerStates`, `Engine`, `MetricsSampler` and `CaddyManager`.
 4. Connects to Docker, and tries again every 10 seconds while it can't. Space station serves without Docker; Docker
    calls then fail with `DockerUnavailableError`.
-5. Once Docker is there: `states.start()` (the events stream), `engine.recoverInterrupted()` in the background (see
-   [Recovery](#recovery)), the first drift check, removal of stale helper containers and `caddy.apply()`.
+5. Once Docker is there: `states.start()` (the events stream), `engine.recoverInterrupted()` and then
+   `resumeNetworkRecreates()` in the background (see [Recovery](#recovery)), the first drift check once both are done,
+   removal of stale helper containers, `removeLeftoverFolders()` in the background (the folders of deleted volumes a
+   stop left half removed, `core/volume-storage.ts`) and `caddy.apply()`.
 6. Every 60 seconds: `states.refresh()`, then the drift check. Daily: a database copy (when the last is more than 20
    hours old) and removal of expired sessions and year-old audit entries.
 7. Starts the metrics sampler and the Caddy manager, registers the HTTP routes and listens.
@@ -73,36 +76,52 @@ lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and `deploymen
 
 `trpc/routers/events.ts` turns these into tRPC subscriptions over the WebSocket. In the browser,
 `apps/web/src/lib/live.ts` maps each change kind to the queries to refetch. When code changes data that a page
-shows, it calls `app.bus.change(…)`; a new kind of data needs an entry in `live.ts` too.
+shows, it calls `app.bus.change(…)`; a new kind of data needs an entry in `live.ts` too. `channel()` in `bus.ts`
+turns callbacks into a subscription's stream; the deployment logs and `images.pull` use it too.
 
 ### Data model
 
-`apps/server/src/db/migrations/001_init.sql` is the whole schema; `db/migrate.ts` applies `NNN_name.sql` files in
-order, each in a transaction, and records them in `schema_migrations`. Change the schema with a new file, never by
-editing one that has shipped.
+The schema is `apps/server/src/db/migrations/001_init.sql`. `db/migrate.ts` applies the `NNN_name.sql` files not
+applied yet in order, each in a transaction, after copying a database that already holds data
+(`backups/pre-migrate-*.db`), and records them in `schema_migrations`. Until the first release there is one file:
+change `001_init.sql` itself and reset the dev instance (`npm run dev:reset -- --yes --data`, which the developer
+runs), and no code reads data an earlier build wrote (specs, drafts, snapshots, settings, Docker objects). From the
+first release on, each change gets a new file, never an edit to one that has shipped, and a stored shape that changes
+gets a transform where it is read.
 
-| Table              | What it holds                                                                                      |
-| ------------------ | -------------------------------------------------------------------------------------------------- |
-| `settings`         | key/value: `serverLanIp`, `acmeEmail`, `panelRoute`, `githubToken`, `githubLogin`, last backup     |
-| `users`            | the admin account (one)                                                                            |
-| `sessions`         | sign-ins, by token hash                                                                            |
-| `projects`         | slug, name, shared variables and their staged draft                                                |
-| `services`         | immutable slug, `spec` (last applied), `draft` (staged), `pending_delete`, active deployment       |
-| `deployments`      | one per deploy: status, trigger, strategy, the spec and env snapshot, image, git commit, container |
-| `deployment_steps` | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)       |
-| `networks`         | shared networks                                                                                    |
-| `dns_credentials`  | DNS provider tokens (encrypted)                                                                    |
-| `domains`          | public domains: certificate mode and status, DNS check                                             |
-| `audit_log`        | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes     |
-| `metrics_1m`       | one-minute averages per service, kept 7 days                                                       |
+| Table               | What it holds                                                                                      |
+| ------------------- | -------------------------------------------------------------------------------------------------- |
+| `settings`          | key/value: `serverLanIp`, `panelRoute`, `themeColor`, `githubToken`, `githubLogin`, last backup    |
+| `users`             | the admin account (one)                                                                            |
+| `sessions`          | sign-ins, by token hash                                                                            |
+| `projects`          | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes      |
+| `services`          | immutable slug, `spec` (last applied), `draft` (staged), `pending_delete`, active deployment       |
+| `deployments`       | one per deploy: status, trigger, strategy, the spec and env snapshot, image, git commit, container |
+| `deployment_steps`  | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)       |
+| `networks`          | shared networks, with their address settings (`settings`)                                          |
+| `network_recreates` | a network recreate in progress: old and new networks, the containers to put back (see Recovery)    |
+| `dns_credentials`   | DNS provider tokens (encrypted)                                                                    |
+| `domains`           | public domains: certificate mode and status, DNS check                                             |
+| `audit_log`         | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes     |
+| `metrics_1m`        | one-minute averages per service, kept 7 days                                                       |
 
 Specs are JSON (`ServiceSpec` in `packages/shared/src/spec.ts`). Variable values inside them are encrypted before
 they are stored (`core/specs.ts`), and so are the deployment env snapshot and the tokens. `core/records.ts` reads and
 writes projects, services and deployments; routers and the engine go through it.
 
+A spec's `ports` are port mappings only (a container port, its protocol, a host port and the address it listens on,
+`''` for the server's LAN IP); its `routes` are its HTTP addresses (a subdomain of a domain, to a container port, TCP
+by nature). Ports nobody maps need no entry: other containers on the service's networks reach every port. Every
+reader parses stored specs with `serviceSpecObject`, which fills defaults; the rules an edit must pass are
+`serviceSpecSchema`'s, so a stored spec always loads. A spec may not use a host port twice (per address and protocol;
+in host network mode a mapping has one port, the container's own, and no address: the checks, the diff and
+`sameSpec` leave it out) or list a hostname twice. `MAX_PORTS` and `MAX_ROUTES` limit what `services.create` and
+`services.update` accept, never what loads.
+
 The data directory (`SPACE_STATION_DATA_DIR`: `/data` in production, `apps/server/data` in development) holds `space-station.db`,
-`master.key`, `backups/` (database copies) and `deployments/` (`<id>.jsonl` build and deploy logs,
-`<id>.runtime.jsonl` the last runtime log of a removed container). Builds use a temp directory per build.
+`master.key`, `backups/` (database copies), `deployments/` (`<id>.jsonl` build and deploy logs,
+`<id>.runtime.jsonl` the last runtime log of a removed container) and `volumes/` (a folder per service volume, see
+[Volumes](#volumes)). Builds use a temp directory per build.
 
 ### Staged changes and apply
 
@@ -112,14 +131,60 @@ a draft and no spec. Nothing touches Docker until an apply.
 - `engine/apply.ts` `stagedSummary()` lists a project's staged items (create, update, delete, redeploy) with their
   field changes (`diffSpecs`, `diffVariables` in `packages/shared/src/diff.ts`), the strategy each needs
   (`chooseStrategy`), warnings (`specWarnings`) and errors: host-port clashes (`engine/ports.ts`), hostnames used
-  twice, broken variable references (`crossServiceProblems`). A service whose resolved variables change because of
-  staged edits elsewhere (a shared variable, a service it refers to) gets a staged redeploy (`derivedRedeploys`).
-- `applyStaged()` holds a per-project lock. It refuses while there are errors, promotes the drafts to specs, queues
-  the deployments in dependency order (a service deploys after the services its variables refer to), then runs the
-  staged deletes.
-- `discardStaged()` drops the drafts. `rollbackTo()` queues a deployment of an old deployment's snapshot.
+  twice, broken variable references (`crossServiceProblems`), and a CPU limit above the server's CPU count, which
+  Docker refuses (`resourceChecks`; a memory limit or reservation above the server's memory is a warning, as Docker
+  takes it). The server's size is `docker/host.ts` `hostResources()`: `docker info`'s CPUs and memory, kept per
+  connection for 30 s, null while Docker does not answer (the check is then skipped; a failure is not kept, so a
+  review asks once for all its services); the System page and `system.host` read it too. A service whose resolved
+  variables change because of staged edits elsewhere (a shared variable, a service it refers to) gets a staged
+  redeploy (`derivedRedeploys`).
+- `applyStaged()` holds the project's lock (`withProjectLocks` in `engine/locks.ts`, which `rollbackTo()` and the
+  project delete take too). It refuses while there are errors, promotes the drafts to specs, queues the deployments
+  in dependency order (a service deploys after the services its variables refer to), then runs the staged deletes.
+- `discardStaged()` drops the drafts (audited, `changes.discard`); `changes.discardShared` only the staged shared
+  variables (audited, `changes.discard_shared`, by the project's slug and without the variables). `rollbackTo()`
+  queues a deployment of an old deployment's snapshot.
+- One service's staging steps are `trpc/routers/services.ts` procedures, each audited with its target
+  `<project>/<service>`: `create` (`service.stage_create`), `discard` (its draft and staged deletion,
+  `service.discard`), `stageDelete` (`service.stage_delete`, typed to confirm), `unstageDelete`
+  (`service.unstage_delete`); a service never deployed is removed at once by `discard` or `stageDelete`
+  (`service.remove`). A settings edit (`update`) is not: the apply's entry (`changes.apply`) lists what it deploys.
 - The web shows this in `apps/web/src/features/staged-changes.tsx` (the review sheet) and
   `components/staged-pill.tsx`; `trpc/routers/changes.ts` serves it.
+
+### Projects
+
+A project is a row of `projects`: slug (immutable: network and DNS names use it), name, description, shared variables
+and their staged draft. `projects.update` renames it and is audited (`project.update`, what changed). Its settings
+page has the rest (see Web app).
+
+Deleting one is `deleteProject()` in `engine/projects.ts`, under the project's lock, so an apply or a rollback asked
+for meanwhile waits and then finds the project gone. It is refused, before anything is deleted, when the slug typed
+(`confirm`) does not match, while the project has services and `deleteServices` is off, while one of them is busy
+(`Engine.busy`: a deployment queued or running, a start, stop, restart or delete, a recovery), when a service's
+settings cannot be read, and without Docker while it has services. Otherwise it deletes the services one at a time
+through `Engine.deleteService()` (which takes each service's own lock; the two kinds of lock never nest the other
+way, and `KeyedMutex` is not reentrant), reading the next one from the database each time, so a service staged
+meanwhile goes too, then the project's row with nothing awaited after the last check, then, under the locks of its
+two networks (`withNetworkLocks`), the marker of a recreate left unfinished and the networks
+(`removeProjectNetworks`, best-effort): a resume of that recreate at start holds the same locks, so it either finishes
+before the networks go or finds its marker gone. With `withVolumes`, each service's volumes go right after that service
+(`Engine.removeUnusedVolumes()`, the pass `deleteService()` makes for one service). One another service of the project
+still uses (in its settings, or only in its staged changes) is kept then and looked at again with that service, and
+the volumes kept on the way once more at the end, before the row goes, so two of its services on one volume do not
+keep it for each other; one a service of another project uses stays. Before the first service goes, the volumes it
+looks at are recorded on the project's row (`projects.delete_volumes`): a delete cut short by a restart leaves the
+project with the record, and the next delete with volumes looks at those too, so neither a deleted service's volumes
+nor one kept for a sibling's staged mount is left behind for a retry to miss. A service Docker refuses stops the
+delete there: the services before it stay deleted and their volumes are handled as usual, the rest and the project
+stay (with the record), and the error says which (a `project.delete_failed` audit entry has it).
+A finished delete is one `project.delete` entry listing the services and the volumes removed and kept, next to each
+service's own `service.delete`. `projects.deletePreview` (`projectDeletePreview()`) tells the dialog beforehand the
+same: the services, which are busy, which have settings that cannot be read (`unreadable`, why: the project page
+leaves such a service out, and the dialog lists it as "settings unreadable" with the delete held back, as the server
+refuses it), the volumes (those a delete cut short recorded included) and per volume why it would stay (`volumeKeptBecause` in `core/usage.ts`, and
+`core/volume-list.ts` for a Docker volume of that name this install did not create; volumes not created yet have
+nothing to remove and are left out).
 
 ### Deploy engine
 
@@ -127,13 +192,20 @@ a draft and no spec. Nothing touches Docker until an apply.
 time. `enqueue()` creates the deployment row (status `queued`) and returns its id. `#run()` then goes through the
 steps, each recorded in `deployment_steps` and logged (`engine/logger.ts`):
 
-1. **source**: pull the image (`engine/images.ts`) or build from GitHub (`github/build.ts`). Status `building`
-   during a build.
-2. **infrastructure**: make sure the service's networks and volumes exist (`engine/infra.ts`).
+1. **source**: pull the image or build from GitHub (`github/build.ts`). Status `building` during a build. The pull
+   follows `pullOrLocal` (`engine/images.ts`), the rule the New service dialog's pull follows too: when the registry
+   fails (down, rate limited, a tag only built on this server), the copy Docker already has is used, with the
+   registry's message as a warning line in the log; a cancelled pull never falls back, and without a local copy the
+   deploy fails with that message. Docker's pull errors quote URLs, so `redactUrls` (`security/redact.ts`) hides
+   their passwords and query strings (registries sign download links there).
+2. **infrastructure**: make sure the service's networks and volumes exist (`engine/infra.ts`; volumes below).
 3. **Strategy**: `live` when only things `docker update`, network changes or Caddy can apply changed (same
-   container fingerprint, `spec-to-container.ts`); `start-first` when `canStartFirst(spec, prevSpec)` in
+   container fingerprint, `spec-to-container.ts`, which hashes the lists Docker takes as sets in a fixed order, as
+   `diffSpecs` compares them); `start-first` when `canStartFirst(spec, prevSpec)` in
    `packages/shared/src/diff.ts` allows it and the old container runs; else `recreate`. Start-first needs bridge
-   networking, no host ports, no mounts, and no devices or privileged mode on the new spec or the previous one.
+   networking, no port mappings, no mounts, and no devices or privileged mode on the new spec or the previous one.
+   A change to the port mappings needs a new container (in host network mode they publish nothing, so there it is
+   live); a change to the HTTP addresses is live, as Caddy applies it.
 4. **update** (live), or **stop-previous** (recreate only), **create**, **start** and **health**: the health gate
    (`engine/health.ts`) waits for the service's health check (an HTTP probe from a busybox helper that shares the
    container's network namespace, the image's HEALTHCHECK, a command, or a minimum uptime), then watches for crashes.
@@ -149,13 +221,41 @@ started again: the auto-rollback. Cancel works until the point of no return. Dep
 src/status.ts`): queued, building, deploying, active, superseded, failed, cancelled, removed.
 
 Start, stop and restart act on the active container and create no deployment. `deleteService()` removes the
-service's containers, routes and built images, and its volumes only when asked.
+service's containers, routes and built images, and its volumes only when asked: once its row is gone, it removes each
+volume no other service uses (`removeUnusedVolumes()`, `core/usage.ts`, every project) and reports the ones it kept,
+and why, in a `DeleteResult`, which the apply passes on (`keptVolumes`) and the audit log records. A volume it could
+not remove is reported (`volumeErrors`), not thrown: the service is already deleted. A project delete calls it for
+each service without volumes and makes that pass itself after each one, to weigh the project's volumes together (see
+Projects).
+
+`exclusive()` holds the locks of several services at once, for work on their containers that no deploy or action may
+cross (a network recreate). It is refused (`ServicesBusyError`) when one of them is busy, before any lock is taken,
+rather than wait behind a deploy; otherwise it claims every lock in the same tick, in sorted id order, so a deploy or
+action asked for afterwards waits, and the services read as busy meanwhile. Not reentrant, like every lock here.
 
 ### Recovery
 
 A deploy cut short by a Space station restart is finished on the next start: `recoverInterrupted()` marks it failed and
 puts the previous container back. It runs in the background; meanwhile the service shows as Recovering and its
 deploys and actions wait.
+
+A network recreate cut short (see [Network settings](#network-settings)) leaves its marker, a `network_recreates`
+row, and so does one that could neither finish nor put the old networks back (Docker went away halfway): that marker
+is left set to go forward. Right after `recoverInterrupted()` is called, `resumeNetworkRecreates()`
+(`engine/network-recreate.ts`) takes the network locks of every pair with a marker, before either awaits Docker, so
+the recovery's names sync and any deploy wait for it. Under them it reads each marker again: one a project delete
+removed meanwhile is gone, one whose project or shared network is gone is dropped, and one going forward takes the
+settings saved since the recreate began (`currentMarker`), so a subnet changed before the restart is the one applied.
+It then finishes each recreate (creates what is missing,
+reconnects what is not connected) or, when that fails or the stop came while it was rolling back, puts the old
+networks back. Either way it then starts each container that ran when the recreate began and is stopped now, when it
+is its service's active one and the service should run (`desired_state`): a reboot in the middle of a recreate stops
+them, and Docker cannot start one while a network of it is missing (`startAgain`, a plain start of a container this
+install created). Then it clears the marker and audits it as the user who asked for it. When even that fails (Docker away), the
+marker stays, set to go forward, for the next start. Meanwhile the network's report says so (`unfinishedRecreate`),
+and Recreate network does the same now. A marker a run in this process is working on reads as `recreating` instead
+(`markRecreating` in `engine/networks.ts`): the report says the networks are being recreated, and another recreate
+is refused. The drift check waits for both.
 
 ### Networking
 
@@ -166,19 +266,256 @@ Names are built in `core/naming.ts`:
 - `p-<project>_names`, `s-<slug>_names`: internal networks that carry the private names for active containers
   only, with a higher endpoint priority, so a name leads to the active container (`syncNames` in
   `engine/infra.ts`). [server-setup.md](server-setup.md#private-dns-names) explains why.
-- `<prefix>-edge`: Caddy and every service with a proxied port. `<prefix>-internal`: Caddy and Space station.
+- `<prefix>-edge`: Caddy and every service with an HTTP address. `<prefix>-internal`: Caddy and Space station.
 
-`SPACE_STATION_DOCKER_PREFIX` (default `space-station`) applies only to Space station's own objects: `<prefix>-edge`,
-`<prefix>-internal`, `<prefix>-caddy-data`, `<prefix>-caddy-config` and built images `<prefix>/<project>-<service>`.
-Tests set their own prefix so they never meet the dev instance's objects.
+`SPACE_STATION_DOCKER_PREFIX` (default `space-station`) names Space station's own objects, `<prefix>-edge`,
+`<prefix>-internal`, `<prefix>-caddy-data`, `<prefix>-caddy-config` and built images `<prefix>/<project>-<service>`,
+and the Docker volumes of service volumes, `<prefix>_<volume>` (`volumeName`). It does not name service containers or
+project and shared networks. Tests set their own prefix so they never meet the dev instance's objects.
+
+#### Network settings
+
+A project network's settings (`projects.network`, JSON) are a subnet and a gateway; a shared network's
+(`networks.settings`) add an IP range and Internal. With no subnet, Docker picks the addresses. The rules are in
+`packages/shared/src/network.ts`, for the browser and the server alike, each with words for the field it is about:
+
+- The subnet is one IPv4 block, aligned, from /8 to /26 (`SUBNET_MIN_PREFIX`, `SUBNET_MAX_PREFIX`), and not a
+  reserved one (loopback, link-local, multicast…); outside the private ranges is a warning. It is split in two
+  (`splitSubnet`): the lower half is the network's, where containers get their addresses; the upper half is its
+  `_names` twin's, where private names lead.
+- The gateway and the IP range are in the containers' half; the gateway is neither its first nor its last address.
+- Internal is Docker's: the network gets no route out (its containers get no default route through it), so traffic
+  on it stays between its containers. Docker still gives it its gateway address (the Docker test checks this), so the
+  gateway field stays. A service's containers still reach the outside through their project network, so it does not
+  cut them off the internet; the UI says so. The `_names` twins are always internal.
+
+`engine/networks.ts` adds what only the server knows (`checkNetworkProblems`): overlaps with every Docker network,
+Space station's or not, with the subnets stored for other projects and shared networks, and the server's LAN IP.
+`networks.check` runs it for the forms as they are typed in; a save runs it again. A subnet cannot be saved while
+Docker cannot be asked; clearing one can.
+
+`ensureNetwork` (`engine/infra.ts`) creates a network with the settings it has then (`createSettingsFor`, from
+`networkSettingsFor`), passing IPAM to Docker only when a subnet is set, and wraps Docker's refusal of the addresses
+in a message that says where they are set. It labels the network with the subnet and gateway those settings gave it
+(`space-station.subnet`, `space-station.gateway`: `settingsLabels`), as Docker reports the addresses it picked itself
+just the same. Docker cannot change the addresses of a network it has: a change saved
+once the networks exist is stored, the save answers `pending`, and the state reads "differs from Docker"
+(`networkState`: not created, in sync, differs, with what differs) until the user recreates the networks (below).
+A subnet the settings leave to Docker matches any Docker picked, but not one the labels say earlier settings gave;
+a gateway they leave out is the first address of the half, so one earlier settings set elsewhere differs too: a
+subnet or gateway cleared after the networks exist reads "differs", and Recreate network applies it.
+Deploys meanwhile go on using the networks as they are. The `_names` twin is created only when a container
+is activated, so it can come after its network (a first deploy that failed leaves the network alone); it, or a
+network created after its twin, gets the settings' addresses only when the other network of the pair already has its
+half, else Docker picks (`createSettingsFor`), so a pending change never reaches half of the pair. A same-named Docker
+network that Space station did not create reads `foreign` (deploys that need it fail; the save answers `foreign`);
+without Docker the state is `unknown` and a save answers `unchecked`. The compose export leaves the addresses out: its
+networks would otherwise ask Docker for a subnet the running ones already hold.
+
+A save (`saveNetworkSettings`) is audited (`project.network`, `network.update`, with what changed) and emits a
+`networks` change. It runs under the project locks (for a shared network, those of every project that uses it), and
+under per-network locks (`withNetworkLocks` in `engine/locks.ts`) that `ensureNetwork` takes too, so a network is
+never created from settings that a save is changing; one more key, taken by every save and by creating a shared
+network, keeps two saves from missing each other's overlaps; `ensureNetwork` takes the locks of both networks of
+the pair. The lock order is project locks, service locks, network locks, volume locks (`engine/locks.ts`; nothing
+holds a volume lock while it asks for another lock); a recreate takes the first three. After writing, the save inspects both
+networks again for the state it answers. A LAN IP change emits a `networks` change too, so the forms ask
+`networks.check` again: its problems name a subnet that holds it.
+
+`projects.network` and `networks.list` carry a report per network (`reportFor`): the settings, the halves, the
+state with the addresses Docker's networks have (the UI shows them, Docker's own choice included), and
+the members (`networkMembers`): each service that uses it (`core/usage.ts`, applied, staged or leaving, marked by
+`apps/web/src/lib/usage.ts` as the Volumes page marks a volume's users), its status, and its addresses on the network
+and on the `_names` twin, from its active container. Other containers Docker has on these networks (not Space
+station's, or of a service that left them) are listed apart, and never touched. A save writes the answer into the
+query's cache (`features/network-settings.tsx`), so the form keeps its focus and follows the save without the live
+connection. What is wrong with the settings is not in the report: the form shows `networks.check`'s answer for what is
+typed, the stored settings included.
+
+**Recreating a network.** `recreateNetwork()` (`engine/network-recreate.ts`, `networks.recreate`) applies the stored
+settings to a pair that exists: both networks are removed and created again with the new halves, and every container
+on them is taken off and put back in place, nothing started, stopped or recreated. Each container keeps its aliases
+(from its deployment's spec through `networksFor` and `namesNetworksFor`, else Docker's own) and, on the twin, the
+names' endpoint priority (`NAMES_PRIORITY`), as `spec-to-container.ts` connects them; Docker picks the default route
+by endpoint priority and then network name, so the order of the reconnects never moves it. A stopped container is
+reconnected too and gets its new addresses when it starts. It takes the project locks (every project that uses a
+shared network, and those of the containers' services), then the locks of every service on the network at once
+(`Engine.exclusive`, refused while one is busy rather than waiting behind a deploy), then the network locks of both
+networks and the save key, and plans again under them. It is refused, changing nothing, while a container Space station
+did not create is on either network (it never disconnects one), while a service on it is busy or a container is
+paused or restarting, when the settings have errors (`checkNetworkProblems`), and when there is nothing to recreate
+(neither network exists, or both match), and while a recreate of them runs. Before anything changes it writes a
+marker (`network_recreates`: the old networks with their ids and addresses, the new ones, each container's networks
+and aliases and whether it ran); when Docker refuses the new networks (a block taken meanwhile), the old ones are created again with
+Docker's old addresses, every container goes back on them, and the error says so: the settings stay saved and still
+differ. When the old ones cannot be created either, the marker stays (see [Recovery](#recovery)), and running it again
+puts back the marker's containers that are off the networks too, and starts again what a reboot stopped
+(`startAgain`, see [Recovery](#recovery)): its answer and its error name those it started and those Docker would not
+start, and the toast is a warning then (`recreatedText`). A run is audited as `network.recreate` (old and new
+addresses, the containers) or `network.recreate_failed`, and emits `networks` when it starts and, when it is over,
+`networks`, the project and each service. `networks.recreatePreview` tells the confirm dialog beforehand the
+containers it puts back (those a recreate that did not finish left off the networks included), their addresses now,
+those Space station did not create (`ours: false`, which refuse it), and the refusals in words; the browsers refetch
+it with the services' deploys and states (`lib/live.ts`). The dialog applies the saved settings, so its button is off
+while the form has unsaved changes. The Save button holds back changed settings with errors only: a shared
+network's description saves while its unchanged stored subnet has an error (`saveDisabled` in
+`apps/web/src/lib/network-settings.ts`). A shared network's delete takes the same network locks (it waits for a
+recreate of it, which then finds it gone), and it and a project's delete drop the marker under them.
+
+A names network that could not be created (a deploy carries on without it, `syncNames`) is reported by the drift
+check. When it was to get the upper half of the settings' subnet (its pair has the lower half, or is not there:
+`createSettingsFor`; the check reads Docker's subnets of this install's networks), the message names those addresses
+and where the subnet is set, as another network may have taken them since the save; otherwise Docker picked its
+addresses, and the message says its pools may be used up.
+
+### Volumes
+
+A volume is the server's, not a project's: services of any project that mount `pg` share it. Its files are a folder of
+the data dir, `<data dir>/volumes/<volume>` (`core/volume-storage.ts`, `volumeDir`: a volume name only, and never a
+symbolic link or a file in the folder's place), and its Docker volume, `<prefix>_<volume>`, is a `local` volume bound
+to that folder (`type none`, `o bind`, `device` the folder as Docker sees it), labelled with `space-station.volume`
+and no project. `ensureVolume` (`engine/infra.ts`) creates the folder and the Docker volume the first time a service
+mounts it; an empty folder gets the image's files at the mount point, with their owners (Docker's copy-up), and a
+folder already there is used as it is. `hasOwnVolume` refuses a volume of that name without this instance's labels,
+one bound elsewhere (another device, a plain Docker volume), one a container of someone else uses, and an existing
+volume whose folder is missing (a disk not mounted), so a service never starts on an empty folder by mistake.
+
+Docker needs the folder's path as it sees it. `resolveHostDataDir` finds the data dir's: `SPACE_STATION_HOST_DATA_DIR`
+when set; in a container, the source of its own bind mount at the data dir (`docker/self.ts` `findSelfContainer`; a
+named volume there is refused); else the data dir itself, links resolved. Before it creates a volume, `verifyStorage`
+writes a random value to `volumes/.storage-check` and reads it back through a helper container
+(`docker/folder-helper.ts` `runFolderHelper`: busybox, no network, no capabilities, read-only root, the folder mounted
+read-only, Space station's own uid) that bind-mounts the folder by that path, so a volume is never created in a
+folder Space station does not see. A pass is kept for the process; a failure is asked again next time and fails the
+deploy with what to change. Docker Desktop must share the folder (File sharing), and a deploy, start or restart whose
+container cannot mount a volume's folder (when Docker creates it and copies the image's files in, or starts it) adds
+what to fix to its error (`volumeMountHint`: a folder that is gone, File sharing, `SPACE_STATION_HOST_DATA_DIR`).
+
+`Engine.removeVolume` deletes one, or the folder alone when it has no Docker volume: stale backup helpers, then the
+stopped containers of earlier deployments that mount it (`releaseVolume`), then the Docker volume, then the folder
+(`detachVolumeFolder`: a link in its place is removed, never followed; a file there is left, `FileInPlaceError`, and
+the delete answers `folderNote`, as the delete dialog promises no files go). A volume's folder is a folder of the
+server, so a host folder mount can name it or a folder in it (`volumeFolders`, `isInFolder`): `volumeUsers`
+(`core/usage.ts`) lists the services whose settings, staged changes or current deployment do so with those that mount
+the volume (`hostFolder`, "host folder" on the Volumes page), so the page, the delete, a delete with volumes and the
+project delete's preview count them alike. The delete is also refused while a container mounts it that way
+(`containersBinding` in `engine/infra.ts`: Docker's own volume filter matches a host folder mount only by its exact
+path; Docker Desktop's `/host_mnt` paths are read as the folder's), as the files would go from under it: a service's
+current container (running or not), a deployment in progress, or a container Space station did not create for a
+service. A stopped container of an earlier deployment does not hold it back, as nothing starts that again (a rollback
+creates a new container). The last checks (who uses the volume, asked by the caller with `keep` and read afresh for
+each volume of a service delete; host folder mounts; the volume's own users) run under the volume's lock
+(`withVolumeLocks` in `engine/locks.ts`) through the removal of the Docker volume and the rename of the folder; a
+folder that cannot be renamed (a mount point of its own) is emptied under the lock too. A deploy takes the same lock
+from making sure its volumes exist (again) to creating its container (`withServiceVolumes`), so a container is never
+created on a volume a delete is removing, nor on a Docker volume of that name without its folder, nor on a folder
+half deleted. A delete and a download of one
+volume exclude each other (`claimVolumeDelete` in `docker/volume-backup.ts`, checked and marked before either awaits):
+the delete is refused while this process prepares or streams a download of the volume, and a download while the volume
+is being deleted. A service delete that keeps a volume says why in a few words (`VolumeRefusedError`'s `reason`). The
+folder is first renamed to `volumes/.deleting-<volume>-<random>`, in one step, and its files are then deleted
+asynchronously, so a large folder never blocks the server and a deploy that mounts the name meanwhile, or after a
+restart halfway, gets a new empty folder rather than half of the old files; what a restart left behind goes when Space
+station next connects to Docker (`removeLeftoverFolders`). Files Space station's process may not remove (written by a
+container as root) are removed by a root helper with only `DAC_OVERRIDE` and `FOWNER` (`emptyFolderAsRoot`), only once
+`verifyStorage` has confirmed that Docker's path leads to that very folder. Once anything is removed (the Docker
+volume, or the folder renamed out of the volume's name), a folder whose files cannot all be deleted is reported
+(`folderError`), not thrown, and the delete is still audited, a folder-only volume's too; it throws only while nothing
+was removed. The review warns when a service starts to mount a volume that a service of this or another project mounts
+(`engine/apply.ts`). The compose export marks volumes `external: true`, named as Space station's, with their folder in
+a comment.
+
+The Volumes page reads four procedures (`trpc/routers/infra.ts`). `volumes.list` (`core/volume-list.ts`) gives one row
+per volume name found in Docker's volume list, the volumes folder (slugs only: `.storage-check` and `.deleting-*` are
+never volumes) or the services' settings, with the state a deploy would find, by the same checks (`isOwnVolume`,
+`isBoundTo` and their messages in `core/volume-storage.ts`, shared with `hasOwnVolume`): `ready`, `pending` (only
+settings mount it), `folder-only` (adopted with its files by the next deploy that mounts it), `missing-folder`,
+`elsewhere` (bound to another folder, or none) and `taken` (a same-named Docker volume of someone else). Each row has
+its folder as Docker sees it and, when Space station runs in a container, as Space station does, and its users from
+`core/usage.ts` with their slugs and ids, for links to the service sheet's Volumes tab. `hasFolder` says whether its
+folder is there whatever the state (an `elsewhere` or `taken` row may have none), which decides its size, backup and
+delete text on the page (`apps/web/src/lib/volumes.ts`); `boundTo` is the folder an `elsewhere` Docker volume keeps
+its files in (they stay there when it is removed; files kept in Docker do not). `volumes.sizes` (`core/volume-sizes.ts`) walks the folders in Space station's own process,
+asynchronously and at most 16 file system calls at once, counting blocks as `du` does, within 10 s per call, and keeps
+each folder's size for a minute (a folder made again under the same name, another inode, is measured afresh). Not `du`
+in a helper container: in production Space station runs as root in its container with Docker's default capabilities,
+which read every service's files; where it runs as a user (Linux development), a folder it may not read makes the size
+incomplete. A size is `complete` or a lower bound with the reason, never a wrong exact number, and the page shows a
+total only when every size is exact. `system.diskUsage` adds the folders to Docker's volumes, as `docker system df`
+leaves out volumes with mount options. `volumes.storage` gives the volumes folder as Docker sees it, how the data folder's path was found and the
+storage check's answer (`checkedStorage`: a pass is kept for the process, so the page starts no helper once it
+passed). `volumes.delete` and `volumes.prepareBackup` take the volume's name. A backup (`docker/volume-backup.ts`)
+reads the folder, not the Docker volume, so a folder-only volume is backed up too: a helper container, created and
+never started, labelled with the volume's name, bind-mounts the folder read-only by the path Docker sees (the storage
+check must pass) and Docker's archive API streams it, every file whatever its owner; the file is named
+`<volume>-<UTC time>.tar.gz`. On the page, a row's actions are named after its volume; one that is not possible stays
+focusable and says why in a tooltip that a tap opens too (`useTapTooltip` in `components/common.tsx`, as `InfoTip`
+does), and a backup waits for the storage check to pass. Every `ConfirmDialog` gives the focus back to what opened it
+(`useReturnFocus`); after a delete, whose row is gone, it goes to the Delete of the row in its place
+(`focusFallback`).
+
+A service's mounts are edited in `features/mounts-editor.tsx` (the service sheet's Volumes tab and the New service
+dialog). The volume field (`features/volume-picker.tsx`) is a text field with the server's volumes as suggestions
+(`volumes.list`; sizes from `volumes.sizes`, measured only once a list opens): every volume when the field takes the
+focus, narrowed as you type, and "Create volume <name>" first for a valid name no volume has (none while the list
+loads or failed to load: the field says so instead). A name is only text until a deploy creates the volume. It is an `AutocompleteInput`, not the button of `components/combobox.tsx`: a
+name is typed as often as picked, the image's default names (`uniqueVolumeName`) are edited in place, and the focus
+stays in the field. The caption under the row (`lib/volume-picker.ts`) says new or existing (a name only this
+service's own staged settings mount is still new; one only another service's settings name is shared but not
+created yet), the size, the state when it is not ready in the Volumes page's words (`lib/volumes.ts`), and the other
+services that mount it ("Already used by"; the service itself is left out, other projects' are named
+`project/service`). "How volumes work" is a popover behind a real button: a volume is a folder of the data dir any
+project can mount, kept across deploys until it is deleted on the Volumes page or with its service or its project
+("Also delete its volumes", which keeps a volume another service mounts), filled with the image's files on its first
+mount; a host
+folder is a path on the server, not in Space station's container.
+
+The host folder field (`features/host-folder-input.tsx`, `lib/host-folders.ts`) suggests the sub-folders of the
+folder typed so far, 250 ms after the text stops changing and only for an absolute path, and a pick goes on to the
+folder's own. Which paths are looked up and how they are cleaned (`//srv/./media/` is `/srv/media`) is
+`packages/shared/src/paths.ts`, used by the browser and the server alike: the field takes an answer only for the
+cleaned path it asked for. Leaving the field drops a trailing `/`, only from text typed or picked since it took the
+focus, so tabbing through a stored path changes nothing. These lookups are not refetched when the window takes the
+focus again, as each starts a helper. `hostFolders.list` (`trpc/routers/host-folders.ts`, `docker/host-folders.ts`) reads the folder as
+Docker sees it, so a Space station in a container lists the server's folders, not its own: a folder helper
+(`runFolderHelper`) bind-mounts it read-only by a `Mounts` entry, which Docker refuses for a missing path rather than
+create it (`Binds` would, as root), so a lookup changes nothing and a missing path answers `exists: false`. It runs
+`find -mindepth 1 -maxdepth 1 -type d -print0`, cut at 1 MiB; the names are read as bytes (spaces and newlines kept;
+a name that is not UTF-8 is left out, as no mount could name it), sorted, at most 500 with `truncated`. Links are not
+followed (inside the helper an absolute link points into the helper), so a link is looked up only when typed. A file,
+a folder the helper may not read (it runs as root without capabilities: "access denied") and a path Docker cannot
+mount (Docker Desktop's File sharing) are answers in words, not errors, and so is a script that runs out of time
+(`ExecTimeoutError`; a pull of the helper's image that times out is an error). At most two helpers run at once for the whole
+server and eight more wait; any beyond are refused with TOO_MANY_REQUESTS, which the browser retries. An answer is
+kept 5 s per path, and lookups of one path share one helper. `/` is listed like any folder: it is where the
+suggestions start, and an admin who can mount any folder of the server sees nothing new in its names. Once the text
+has not changed for 250 ms, the row warns of a missing folder ("Docker creates it when the service starts, owned by
+root": service mounts set `CreateMountpoint`), known from a listing the suggestions loaded (the folder's own, or its
+parent's when that lists it or is missing itself), else looked up itself (`parentSays`, `useHostFolderCheck`; the
+line's words are `folderCaption`). It says so whether the field has the focus or not: a line that came on leaving the
+field would move Reset or Stage between the press and the release of a click. Only the start of a suggestion is not
+looked up while typing, and the last answer stays until the next one comes, so the line does not go and come back
+with each keystroke of a new folder's name. An answer the row checked is kept a minute in the browser.
 
 `engine/spec-to-container.ts` turns a spec into Docker's create options: networks and aliases, host port bindings
-(only for ports exposed on the host), limits, mounts, labels, restart policy and the `local` log driver.
+(the port mappings, grouped per container port as Docker keeps them; none in host network mode), limits, mounts,
+labels, restart policy and the `local` log driver.
+
+Who uses a shared network, a project network or a volume comes from `core/usage.ts`: each service's applied settings, staged changes and
+current deployment, with one entry per service and the reason (`applied`, `staged`, or `deployment` when only its
+current deployment still has it: its settings dropped it, but no deploy without it has gone live yet, because one is
+queued or running, or it failed), and whether applying the staged changes ends the use (`leaving`, also for every use
+of a service staged for deletion). The Networks and Volumes pages list these services (`trpc/routers/infra.ts`,
+`core/volume-list.ts`); volumes are keyed by their name, as they are the server's, and host folder mounts by their
+cleaned path (`hostFolders`), which `volumeUsers` adds to a volume's users when they name its folder or a folder in
+it. Deleting a network or a volume is
+refused while a service is listed, while a service's settings or current deployment cannot be read, or while Docker
+has a container on it that is not an earlier deployment's (`containersUsing` in `engine/infra.ts`).
 
 ### Proxy (Caddy)
 
 `CaddyManager` (`caddy/manager.ts`) runs one Caddy container, only while at least one domain exists.
-`caddy/render.ts` renders its JSON config from the domains and every active proxied port: routes by hostname, and
+`caddy/render.ts` renders its JSON config from the domains and every active HTTP address: routes by hostname, and
 one TLS policy per domain (a wildcard certificate through DNS-01, Caddy's internal CA, or HTTP only). The manager
 uploads the config through the Docker archive API, runs `caddy validate`, then `caddy reload`, so a bad config never
 goes live.
@@ -190,7 +527,11 @@ start, the old one is put back (`#kept`) and keeps serving.
 
 `caddy/certs.ts` reads the stored certificates for the Domains page. DNS providers (DigitalOcean, Cloudflare) are in
 `dns/providers.ts`: the Caddy module, the token test and the zone list. Space station's own hostname (`panelRoute`
-setting) is routed over `<prefix>-internal` and added to the allowed hosts (`core/domains.ts`).
+setting, Domains → Space station address) is routed first, over `<prefix>-internal`, and added to the allowed hosts
+(`core/domains.ts`). It goes on HTTPS domains only, since on plain HTTP the password and session cookie would cross
+the network in the clear: `domains.setPanelRoute` refuses a plain HTTP domain, `domains.update` refuses to switch the
+domain that carries it to Plain HTTP, and `domains.delete` to remove that domain. Nothing else writes it (domains are
+never renamed, and a new one carries nothing).
 
 ### Variables and secrets
 
@@ -202,6 +543,22 @@ setting) is routed over `<prefix>-internal` and added to the allowed hosts (`cor
 - `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log.
 - `packages/shared/src/dotenv.ts` parses the raw .env editor without interpolation, so `$`, `#`, quotes and newlines
   stay as written. Env values go into the container's `Env` array as they are.
+- Suggestions in the editor (`variables.suggestions`, `core/variable-names.ts`): the names in use on the server
+  (every project's services, applied or staged, and shared variables; the most used first, with how many services
+  and projects use each), and for references this project's shared variables, its services but those staged for
+  deletion, with their variables' names as the next apply resolves them (staged settings first), and the built-ins.
+  Names only: they are the plain keys of the stored JSON, read without the master key, so no value is opened, sent
+  or shown. Reading them through `core/records.ts` would open every value. The web side
+  (`features/variable-suggest.tsx`, `lib/variable-suggest.ts`): the name field is an `AutocompleteInput` that leaves
+  out the names the variables have already; a value field (the dialog's, and the raw editor's) completes a reference
+  as it is typed: `${{` opens a list under it with `shared.` and the other services, which go on to their names (a
+  service's built-ins too), then the same service's names and built-ins (a shared value has none); a picked variable
+  closes it with `}}`, as typing one does, and a picked scope changes only the scope of a name already there. The
+  variable the value is of is never offered where it would name itself (a circular reference); in the raw editor
+  that is the entry whose value the `${{` is in. The textarea stays a textbox (`useAutocomplete` for the list) and the
+  list opens at the `${{`, found with a hidden copy of the textarea, also while the suggestions load: it shows when
+  they arrive. The list refreshes on the variables path's live updates and when a project is deleted. Unknown
+  references are still warned about where they were.
 
 ### GitHub builds
 
@@ -211,6 +568,19 @@ setting) is routed over `<prefix>-internal` and added to the allowed hosts (`cor
 its output as the build log (`k: 'build'`), and skips the build when an image with the same build key (commit,
 build settings, build-time values) exists. Every child process runs through `security/spawn.ts`: argv only, no
 shell, an explicit environment, stdin closed.
+
+The Repository field (`features/github-source.tsx`, in the New service dialog and General's "Change source")
+suggests repositories: the token's (`github.repos`, cached for a minute) and, once `owner/` is typed, that owner's
+public ones (`github.ownerRepos`: `listOwnerRepos`, `/users/{owner}/repos`, at most two pages of 100, with the
+token when there is one). Anonymous calls are limited to 60 an hour, so the browser asks once per owner (300 ms
+after the owner part stops changing, only while the field is in use) and filters the name itself, and the server
+keeps each owner's answer for 5 minutes, for at most 50 owners (the oldest goes first), keyed by the owner in lower
+case and whether a token asked; connecting or disconnecting a token clears it. An unknown owner has no
+repositories; a rate limit (403 or 429) is a message in place of the suggestions. `lib/repo-suggest.ts` parses
+what is typed (`owner/prefix`, also from a github.com address) and ranks the matches: names starting with the
+prefix, then names containing it, the most recently pushed first. Typing the repository by hand always works: it is
+looked up when the field is left or on Enter. While the text is no repository yet (`awe`, `stasel/`), the best
+suggestion is highlighted and Enter takes it.
 
 ### Status, logs, metrics, drift
 
@@ -223,9 +593,26 @@ shell, an explicit environment, stdin closed.
   averages for 7 days. `trpc/routers/metrics.ts` groups them to about 360 points per range.
 - `engine/drift.ts` `DriftChecker` compares every active container with its deployment every 60 s. It only reads;
   a redeploy is the fix it offers. Busy services are skipped.
+- Exposed ports (`trpc/routers/ports.ts`): `ports.exposed` reads the EXPOSE list of the image a service will run,
+  for the Networking tab's exposed ports list without a scan. It reads the image of the settings that tab edits (the
+  staged ones when there are any, so a staged change of source shows the new image's ports) and only inspects: it
+  never pulls, builds or starts anything. For an image source that is the image the active deployment runs when it
+  was deployed from the same reference (an apply keeps that image even after a later pull moved the tag), else
+  Docker's copy of the reference (`local`), else nothing (`not-pulled`); for a GitHub source the active deployment's
+  build (by image id, then its tag) when it was built from the same repository, root directory, Dockerfile and target
+  (another branch or commit of it counts), else nothing (`not-built`). It answers single ports and ranges apart
+  (`groupExposedPorts`), the image (`origin`, reference, id, commit) or the reason there is none
+  (`ImageExposedPorts` in `packages/shared/src/spec.ts`); `lib/live.ts` refetches it on `project`, `service` and
+  `deployment` changes.
 - Port detection: `docker/probe.ts` and `docker/proc-net.ts` read the ports a service's container listens on, from
-  `/proc/net` in a busybox helper that shares its network namespace, to suggest port rows. `docker/hub.ts` lists
-  Docker Hub tags.
+  `/proc/net` in a busybox helper that shares its network namespace, for the exposed ports list ("Scan the running
+  container", `ports.detect`): what the container really opens, which its image may not EXPOSE. `docker/hub.ts`
+  lists Docker Hub tags.
+- Images: `engine/images.ts` reads an image (`inspectImage`: exposed ports, volumes, health check, user) and pulls
+  one (`pullImage`, with readable lines for a deploy log and per-layer progress, `onLayer`; its signal ends the request
+  to Docker, which stops the pull). `images.pull` (`trpc/routers/infra.ts`) is the New service dialog's pull, a
+  subscription: the layers at most every 250 ms (`PULL_PROGRESS_MS`), then what the dialog fills in from and the
+  fallback warning, or the error "Cannot pull <ref>: <reason>". Unsubscribing stops the pull.
 
 ### Auth and request checks
 
@@ -235,7 +622,7 @@ shell, an explicit environment, stdin closed.
   `__Host-space_station_session` (Secure) over HTTPS, HttpOnly and SameSite=Strict. Signing out closes that session's
   WebSockets (`auth/socket-registry.ts`).
 - Every request: the Host header must be an IP, `localhost` or a configured hostname (`auth/guards.ts`, against DNS
-  rebinding). Every change and WebSocket upgrade needs a same-origin Origin header. Logins are rate-limited; helmet
+  rebinding). `index.html` is never served as a static file: the not-found handler sends it with the accent colour. Every change and WebSocket upgrade needs a same-origin Origin header. Logins are rate-limited; helmet
   sets the CSP.
 - tRPC procedures are `publicProcedure` or `protectedProcedure` (`trpc/init.ts`); almost everything is protected.
 - Volume backup downloads (`http/backup-download.ts`) use a one-time token that expires after a minute, and are
@@ -246,8 +633,11 @@ shell, an explicit environment, stdin closed.
 Labels (`docker/labels.ts`): `space-station.managed`, `space-station.instance`, `space-station.role` (service, probe, caddy, network,
 volume, image), `space-station.project`, `space-station.service`, `space-station.service-id`, `space-station.deployment`, `space-station.seq`,
 `space-station.volume`, `space-station.network`. `isOurs(labels, instanceId)` guards every call that changes or removes an object;
-list calls filter on `instanceFilter()`. Objects without Space station's labels, and other instances' objects, are never
-changed. Docker's build cache is shared by every build on the host, so Space station leaves it to Docker.
+list calls filter on `instanceFilter()`; `volumes.list` reads Docker's whole volume list, only to notice a same-named
+volume of someone else. Objects without Space station's labels, and other instances' objects, are never
+changed. Docker's build cache is shared by every build on the host, so Space station leaves it to Docker. Folders are
+removed only inside the data dir's `volumes/`, by a validated volume name, and only after the Docker volume of that
+name proved to be this instance's (or there is none).
 
 `docker/client.ts` pins the Docker API version (1.52, or the daemon's when older) and refuses daemons older than 1.44
 (Engine 25).
@@ -255,14 +645,226 @@ changed. Docker's build cache is shared by every build on the host, so Space sta
 ## Web app
 
 - `apps/web/src/router.tsx`: the routes. `/setup`, `/login`, then inside `AppLayout`: `/projects`,
-  `/projects/$projectSlug`, `/domains`, `/networks`, `/volumes`, `/settings`, `/system`. The project page opens a
-  service sheet through search parameters: `?service=<slug>&tab=deployments|variables|metrics|logs|settings`,
-  plus `deployment`, `review` (the staged changes) and `shared` (shared variables).
+  `/projects/$projectSlug`, `/projects/$projectSlug/settings`, `/domains`, `/networks`, `/volumes`, `/settings`,
+  `/system`. The project page opens a
+  service sheet through search parameters:
+  `?service=<slug>&tab=general|networking|environment|volumes|deployments|metrics|logs|advanced` (General when
+  there is none, Deployments when there is a `deployment`; a `tab` it doesn't know is dropped), plus `deployment`,
+  `review` (the staged changes) and `shared` (shared variables).
+- The command palette (`components/command-palette.tsx`, Cmd+K or Ctrl+K, and the top bar's button) closes before
+  the entry chosen runs. A sheet or dialog that entry opens (a service, New service, New project, shared variables,
+  the staged-changes review) gives the focus back, when it closes, to what had it before the palette (`handOnOpener`
+  in `hooks/use-return-focus.ts`: its own opener, the palette's field, is gone by then); the review, to the
+  project's heading when that is gone too. Otherwise the focus goes to the heading of the page it opened
+  (`pageHeading` in `components/page.tsx`: `PageTitle`'s h1 and the project page's take the focus), or back to where
+  it was when it stayed on the page (`settleFocus`), never to <body>, from where the next Tab would start over at the
+  sidebar. Escape gives the focus back to where it was.
+- Toasts say several things as a list (`toastLines` in `lib/toast-lines.ts`): Sonner runs the lines of a string
+  joined with line breaks together. An error toast (`toastError` in `lib/toast-error.ts`) lists the lines of a
+  message of several (a refused apply or rollback lists one problem per line) under the first.
+- A field that says what is wrong with it only once it was left (an HTTP address's subdomain and port, the Add a
+  domain dialog's name) marks itself as left only once the click that left it is over (`useLeftField` in
+  `hooks/use-left-field.ts`): the line it then shows would otherwise move the button pressed (a section's Reset, a
+  dialog's Cancel) away from under the pointer before the release, and the click would miss it. Only a press that can
+  click counts, and a context menu, a drag, a key or the window losing the focus ends one too (`lib/press-watch.ts`),
+  so a field left with the keyboard is always marked at once.
+- The service sheet (`features/service-sheet.tsx`): the header (name, status, source, private hostname, URLs, the
+  deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. General has the controls (stop or
+  start, restart, pull or build and redeploy), the name and icon, the source and the Danger zone; Networking the
+  exposed ports, port mappings, HTTP addresses and networks; Environment the variables; Volumes the mounts; Advanced
+  the deploy, resources and low-level settings (`features/service-tabs.tsx` puts the sections of
+  `features/service-settings.tsx` on them). A GitHub source shows as a summary until "Change source", so opening General asks GitHub nothing. The
+  settings tabs mount on their first visit and then stay mounted, so edits not staged yet survive a tab switch (each
+  keeps its scroll position too); the sections and the raw variables editor report those edits
+  (`features/unstaged-edits.ts`), their tabs show a dot, and closing the sheet asks first.
+  Tabs also mark staged changes (`stagedTabs`, from the service's `changes`) and risky settings (`warningTab`, from
+  `specWarnings`).
+- Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A
+  service card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10
+  on the focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or
+  Start, Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private
+  hostname, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
+  `lib/service-actions.ts` lists them, by the rule of the sheet's General tab (`serviceActionState`), and the actions
+  and dialogs are the sheet's (`features/service-actions.tsx`: `useServiceActions`, `DeleteServiceDialog`,
+  `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu
+  has closed by the time they are done). An item that cannot run stays, `aria-disabled` with its reason under it, in
+  full, as its description, and keeps the focus on the arrow keys (Radix's `disabled` would skip it, and a screen
+  reader would never get to the reason). The redeploy says there what it does beyond its name, as the sheet's note
+  does (it starts a stopped service; staged changes wait). A control running on a service, started from its card's
+  menu, the sheet's General tab or the sheet's drift banner (Stop to fix, Redeploy to fix), shows on the card (and as
+  a spinner on the sheet's button) while it runs, and holds the controls of all three, each saying what runs as its
+  reason (`CONTROL_RUNNING`; the sheet's are `aria-disabled` with no click, `heldControl`, so the pressed one keeps
+  the focus): each has its own mutations (`useServiceActions`), keyed per service and control, and each reads the one
+  running from the mutation cache (`useRunningControl`), so a second one is not sent from another. The canvas's menu (`features/project-canvas-menu.tsx`) offers a new service from a
+  Docker image or a GitHub repository (`NewServiceDialog`'s `initialKind`) and the project's settings. Its trigger is
+  a layer under the page's content, which is `pointer-events-none` where it shows nothing: it is nobody's ancestor, so
+  the cards' menus, links, text and what the page opens in portals keep their own menus, and a long press on a card
+  never starts the canvas's. What the content shows takes the pointer back with `pointer-events-auto-unless-modal`
+  (`styles.css`), which leaves it off while a modal layer has turned it off on `<body>`, as for the rest of the page:
+  a click that closes a menu does nothing else. A link on a card stops the right click and a touch's pointerdown
+  (the long press), and has its touch callout back, which keeps the browser's own menu for it (a new tab, copy the
+  link), and so do Shift+F10 and the context-menu key pressed on the focused link (`openMenuFromKeyboard` acts only
+  on a key pressed on the card itself); an open menu keeps the browser's off itself (Windows fires the context-menu
+  key's event as the key comes up, at the menu's first item by then). Items run once the menu has closed
+  (`useMenuActions` in `hooks/use-menu-actions.ts`): the focus goes back to the card (to the project's heading from
+  the canvas) first, so the sheet or dialog an item opens gives it back there in turn. A card that goes while it has
+  the focus (a new service deleted) hands it to the project's heading.
+- Resource limits (Advanced tab, `ResourcesSection`): the CPU limit, memory limit and memory reservation are each a
+  `LimitField` (`features/limit-field.tsx`): a slider (`components/ui/slider.tsx`, shadcn/ui's shape on the
+  `radix-ui` package's Slider), a number field kept in step with it, and "No limit" (null, the slider dimmed at its
+  far end; an empty number field is no limit too). `lib/limits.ts` has the stops: memory doubles from 64 MB, with one
+  and a half times each from 1 GB on (1, 1.5, 2, 3, 4, 6 GB…), CPUs go by tenths, and each ends at the server's own
+  amount (`system.host`, a request of its own as `docker info` can wait out its deadline; its last answer is kept
+  when a refetch fails; 8 CPUs and 16 GB while there is none, which the section says). The slider snaps to the stops;
+  the number field takes any value, which the slider shows at its nearest stop. More CPUs than the server has is an
+  error (the section does not stage it; the review refuses it), more memory a warning. Less than 6 MB of memory or
+  of a reservation is not staged either (`memoryBelowMinimum`, in the spec's words, `MIN_MEMORY_MB`): Docker refuses
+  both, and `resourcesSchema` does. The field says so once a value typed in it is left, and not while one is typed
+  (`LimitField`'s `settledError`, with `useLeftField`): most values start with a digit under 6 (512, 2048), and the
+  line would otherwise come and go, and be announced, at their first key. A slider with nothing to slide (No limit, text that is no number)
+  is `aria-disabled` on its thumb, which is the element with the slider role. The process limit, `/dev/shm` and the
+  ulimits stay number fields.
+- Capabilities (Advanced tab, `AdvancedSection`): Add capabilities and Drop capabilities are pickers
+  (`features/capability-picker.tsx`): the chosen ones as chips (what each allows in a tooltip, on hover, focus or a
+  tap; a cross to remove it, which hands the focus to the next chip's cross or the button) and a button that opens the
+  catalog to search by name or by the words of what one allows ("clock" finds SYS_TIME). A pick toggles and the list
+  stays open. An empty list says what the container has then (`noneText`: Docker's defaults, none with Drop ALL, every
+  one with Add ALL or privileged mode). The catalog (`packages/shared/src/capabilities.ts`, `CAPABILITIES`) is every
+  capability Docker accepts (capabilities(7) up to CHECKPOINT_RESTORE), each with a plain line, whether Docker grants
+  it by default (its 14 defaults, as Docker Engine 29 has them) and, for the dangerous ones, why (written for the
+  container: SYS_BOOT only stops it, and the kernel refuses AUDIT_CONTROL there). `lib/capabilities.ts` orders it: Add
+  lists what Docker does not grant first and its defaults after ("adding one changes nothing"), unless Drop has ALL,
+  when the defaults are the ones to add back and come first; Drop lists ALL first, then the defaults, then the rest
+  ("dropping one changes nothing", unless Add has ALL). A typed name the catalog lacks can still be added if the spec
+  takes it (`CAP_NAME_RE`, the same rule `capName` in `spec.ts` checks; not `CAP_ALL`, which Docker does not know:
+  every capability is the bare `ALL`, which a typed `CAP_ALL` finds), and shows as unknown to Space station. A search
+  that finds nothing says how to add one in the list (hidden from screen readers there) and in a status region, as
+  the list only reports options; names
+  are compared through `normalizeCap` (upper case, no `CAP_`) and never rewritten, so a stored `CAP_NET_ADMIN` stays
+  as it is. Docker takes both lists as sets, so their order is no change (`advancedOf`, which `sameSpec`, `diffSpecs`
+  and the container's fingerprint share, and so the compose export's "settings changed" note): a name unticked and
+  ticked again, which goes to the end, stages nothing, and with a live change the deploy stays live.
+  `capabilityWarnings` says, under the pickers and among the risky settings (`specWarnings`, paths `advanced.capAdd`
+  and `advanced.capDrop`): each risky one added, each unknown name (once, in whichever list has it first), one known
+  name both added and dropped with what Docker makes of it (`effectiveCapabilities`, after Moby's
+  TweakCapabilities: privileged mode gets every capability and ignores both lists, Add ALL gets all but the dropped
+  ones, Drop ALL only the added ones, otherwise the dropped ones come off the defaults first and the added ones go on
+  after, so one in both is kept), and lists that privileged mode makes pointless. All are warnings, never errors.
+- Ports, in the Networking tab and the New service dialog alike: the exposed ports (`features/exposed-ports.tsx`, the
+  ports the image exposes and those "Scan the running container" finds, read-only, each with Forward and, for TCP, Add
+  an HTTP address; the dialog has the pulled image's ports, the Networking tab `ports.exposed`, and
+  `lib/exposed-ports.ts` says where they come from or why there are none), the port mappings
+  (`features/port-forwarding.tsx`, one line each: container port → host port, protocol, address; one port in host
+  network mode) and the HTTP addresses (`features/http-addresses.tsx`, subdomain . domain → port, whose Domain list
+  opens the Add a domain dialog). With no domain yet, every way to add an address (the button under the list, an
+  exposed port's "Add an HTTP address", through the list's `addFor`) opens the Add a domain dialog first, and the
+  address goes on the domain it adds; cancelled, none is added. A line added through either list (its button, an
+  exposed port's Forward through the port mappings' `add`, or its Add an HTTP address through `addFor`) takes the
+  focus; lines that come from outside (a change staged in another tab, which starts the edits again) leave the focus
+  where it is. The dialog says a domain is added only once the
+  domain list has it. An address on a domain removed since it was chosen (in another tab) says "Domain removed: pick
+  another" and is not offered to stage, as the server refuses it (`routeDomainProblem`). The sheet stages the
+  mappings and the addresses as two sections (`ports`, `routes`). The rules they check while typing are in
+  `lib/port-drafts.ts`. A new HTTP address, and an HTTP health check
+  (Advanced tab, `defaultHttpCheckPort`), start on the likeliest port the service is known to have
+  (`likeliestHttpPort`): among its mappings and addresses, which the user chose, and only when those suggest none,
+  among the image's ports and the last scan's (`knownPorts`, `useScannedPorts`), so an internal service whose image
+  exposes 3000 is checked on 3000, not 80, and a mapping of 3000 is not outranked by an EXPOSE 80 of a base image. A
+  new address leaves out the ports the scan found on 127.0.0.1 only, which the proxy can't reach; the health check
+  keeps them, as its probe shares the container's network. A scan reads the running container, so after a staged
+  change of source, when the list reads another image, it is not offered and an earlier one is left out until a deploy
+  (`scanMatchesImage`). With host network mode switched on in the Networks section over mappings made for bridge
+  mode, the section says the rule once and lists the mappings the server would refuse it for, each with its fix in a
+  few words (`hostModeProblems` in `lib/port-drafts.ts`, from `portMappingIssues` in `packages/shared/src/spec.ts`,
+  the rule the server applies), in a live region so a screen reader reads it as it appears. Its link goes to the host
+  port of the first such mapping in Port mappings, selected, and the section does not offer to stage until they
+  change.
+- A project's settings page (`pages/project-settings.tsx`), behind the gear button of the project page and the
+  command palette's "Project settings": General (name and description; an untouched field follows the stored value),
+  Shared variables (the same `VariablesEditor` and queries as the project page's Shared variables sheet, which stays),
+  Network (`ProjectNetworkSettings` in `features/network-settings.tsx`: the subnet and gateway, both halves, the
+  problems as typed, the state and the members, which link to each service's Networking tab), Export (the
+  docker-compose.yml download) and the Danger zone. Its sections are a list (`SECTIONS`) later settings
+  add to; a link to one (`…/settings#network`) opens the page there, its heading focused, once the project has loaded.
+  The palette finds it by what it holds (`PROJECT_SETTINGS_WORDS` in `lib/palette-score.ts`: the network's subnet and
+  gateway too). The delete dialog is a `ConfirmDialog` typed to confirm with the slug, listing the services (a busy one, or
+  one whose settings cannot be read, holds the delete back) and, with "Also delete its volumes" ticked, the volumes
+  removed and kept (`projects.deletePreview`); confirming deletes at once, not staged. Then the projects page opens with the focus on its heading (`PageTitle`'s `id`; the dialog's
+  `focusFallback`, as its opener is gone with the page). The project switcher (`components/project-switcher.tsx`)
+  stays on the page it is on: from one project's settings to another's. Shared variables edited there are staged, so
+  its top bar has the project page's staged pill. Links to the project page that only change its search (the pill,
+  the palette's service and project actions) keep its scroll only when it is open already (`useProjectPageSlug`,
+  `hooks/use-project-page.ts`; the settings page has the same `projectSlug` parameter); from elsewhere it opens at the
+  top.
+- The Networks page (`pages/networks.tsx`) lists the shared networks with their addresses, state and members; its
+  description says a project's own network is set on its settings page, with a menu of the projects that opens one
+  there (Project settings → Network). Its Edit button opens a sheet with `SharedNetworkSettings` (`features/network-settings.tsx`: description, subnet,
+  gateway, IP range, Internal, members), and the New network dialog has an optional Addresses part with the same
+  fields (`NetworkAddressFields`). The drafts, the problems as typed (the shared rules, plus the server's check once
+  it is for the same settings) and the state's words are in `lib/network-settings.ts`.
+- The New service dialog (`features/new-service-dialog.tsx`) has one height on both tabs (Docker image, GitHub
+  repository) and both steps, so switching never resizes it; the header and footer stay and the body scrolls. The
+  image field suggests Docker Hub images and tags (`components/autocomplete-input.tsx`, `components/combobox.tsx`).
+  A reference Docker could never pull (`imageRefSchema`, which the server checks too) is flagged at the field and
+  never sent. Continue pulls the image (`images.pull`) with a progress bar (a share of the bytes once Docker has
+  said every layer's size; before that a sweeping segment, or a striped bar with reduced motion, never a full one;
+  `lib/pull-progress.ts`) and turns into Cancel pull, one button, so the focus stays on it; a polite status line
+  says the image and each quarter of the download. A click on the footer's buttons does only what the button said
+  when the pointer pressed it (`useFooterClicks`): the second click of a double-click would land on what the first
+  made of the button, and the release of a Cancel pull held down while the pull answered on what the answer made of
+  it (Continue again, or Stage service in its place); both do nothing, and a cancel that comes after the answer
+  leaves the answer as it is. Space station pulls without registry credentials, so the image field's hint names
+  Docker Hub's limit for anonymous pulls (other registries set their own, or none). Closing the dialog or
+  choosing the GitHub tab stops the pull too, and an answer that comes after changes nothing (`useImagePull`). A
+  fallback warning shows on the next step; a failed pull shows its reason on the first.
+  The GitHub tab is `features/github-source.tsx` (see GitHub builds). Its build fields each take a row, and Build
+  target explains itself in an info tooltip (`InfoTip` in `components/common.tsx`) that a tap or a click shows too.
+  The line an autocomplete field shows in place of suggestions (a hint, "looking up", an error) is also in a status
+  region next to the field, so a screen reader says it. The tab panels are no Tab stop of their own: Tab goes from
+  the tabs to the panel's field. The source field takes the focus when the dialog opens and after Change, not when
+  a tab is chosen.
+- The Domains page (`pages/domains.tsx`): with no domain it shows one "Add domain" button; the header's button
+  joins once there is a domain, and the DNS API keys section once there is a key (a list that does not load says
+  why instead). The Add a domain dialog
+  (`features/add-domain-dialog.tsx`) loads its own DNS keys and reports the new domain's id (`onAdded`), so other
+  places can open it. Its key select, and the certificate dialog's, has "New DNS key…", which opens the key form in
+  the select's place ("Check and save key"); with no key at all and a mode that needs one, the form shows at once.
+  A saved key is chosen only once the refreshed key list has it (`pickKey` in `lib/dns-keys.ts`, with the
+  certificate modes), and the form cannot save it twice meanwhile. The key field stays mounted, hidden, for a mode
+  that needs no key, so the mode picker's arrow keys do not wipe what was typed. The key form (`useKeyForm`, `KeyFields`) and `KeyDialog`, for a key card's "Rename or rotate",
+  are in `features/dns-keys.tsx`.
+- Space station's own address (`features/space-station-address.tsx`) is a section of the Domains page, under the
+  domains, with the id `space-station-address`: Settings (a short section with the address now) and a pointer card on
+  the Networks page (`AddressSummary`, `AddressPointer`), the Domains page's Routes and the command palette link to
+  `/domains#space-station-address`. Arriving there scrolls to the section and focuses its heading
+  (`showAddressSection`; a `Section` with an `id` gives its heading `tabIndex` -1), as a link to an anchor does. The
+  router scrolls to a hash only as the page renders, while the Domains page may still show its spinner, so the section
+  does it itself once the page above it has loaded, once per navigation: the history keys it was shown for are module
+  state, so Back or Forward to one keeps the scroll the router restores and the focus where it is (`scroll-mt-16` on
+  `Section` keeps it clear of the sticky top bar). The router ignores a link to the URL it is at, so from
+  `/domains#space-station-address` itself a link (`AddressSectionLink`) shows the section directly, and the command
+  palette once it has closed (`choose`'s `then`, after Radix gives the focus back). Its domain select lists the HTTPS
+  domains only (`addressDomains` and `pickAddressDomain` in `lib/space-station-address.ts`); with none it says why and
+  opens the Add a domain dialog with Plain HTTP turned off (its `disabledModes`), whose new domain it then chooses,
+  the focus moving on to Use (the link that opened the dialog goes with its sentence; `useReturnFocus`'s fallback when
+  the dialog is still closing). The section is there with no domain too, as a sentence with a link-styled "Add a
+  domain", so the empty state keeps its one "Add domain" button. The subdomain field says what it takes and why it
+  refuses a value (`subdomainProblem` in `packages/shared`, as a service's subdomain fields do), and the reasons the
+  chosen address may not load at once (certificate not issued, the bare domain's own certificate and DNS record, a
+  failed DNS check) show under the choice, before Use. Use stays off only for the route that is set now, not for the
+  same hostname on another domain. Routes lists the address first, as Space station's, and the certificate dialog
+  turns Plain HTTP off, with the reason, for the domain that carries it (`ModePicker`'s `disabled`).
 - `lib/trpc.ts`: the tRPC client (queries and mutations over HTTP, subscriptions over the WebSocket) and the
   TanStack Query client. `lib/live.ts`: refetches on bus changes.
-- `pages/`: one file per page. `features/`: the larger parts (service sheet and settings, staged changes, variables,
-  deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts. `components/ui/` is
-  shadcn/ui, kept as generated and excluded from Biome.
+- The accent colour is a server setting (`themeColor`, presets in `packages/shared/src/theme.ts`). The server writes
+  it on `<html data-theme>` when it serves `index.html` (`http/server.ts`, `core/theme.ts`), so the first paint has
+  it and the CSP needs no inline script; `auth.state` (public) carries it for the sign-in page and other tabs, and
+  `components/theme-sync.tsx` applies it. `styles.css` has one `[data-theme]` block per preset; the neutrals take a
+  faint tint of the accent through `--tint-h` and `--tint`.
+- `pages/`: one file per page. `features/`: the larger parts (service sheet, its tabs and settings sections, staged
+  changes, variables, deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts.
+  `components/ui/` is shadcn/ui, kept as generated and excluded from Biome; a component added there without the
+  shadcn CLI (`context-menu.tsx`) is written in the shape the CLI generates, from the installed `radix-ui`.
 
 ## Design decisions
 
@@ -278,8 +880,21 @@ changed. Docker's build cache is shared by every build on the host, so Space sta
 
 - An image that declares `VOLUME`s with no mount in the spec gets anonymous volumes; the deploy log warns about it.
   Explicit, labelled mounts for them are an open product decision.
-- `feedback-1.md` at the repository root holds the user's product proposals (themes, tabs, ports, volumes under
-  `/data/volumes`, shared networks). They are not planned or built yet; confirm with the user before acting on them.
+- `feedback-1.md` at the repository root holds the owner's first product review. Done: the accent colour, the
+  station mark, dropping the certificate email, the service sheet's tabs, the Domains page's empty state with
+  the DNS key form inside the domain dialogs, the New service dialog's look (fixed size, tabs, the GitHub
+  mark, stacked build fields) with repository suggestions after `owner/`, and Space station's address on the
+  Domains page, on HTTPS domains only, the ports split (port mappings and HTTP addresses), and server-wide volumes as
+  folders under `/data/volumes`, with their states, folders and sizes on the Volumes page, picked or named in a
+  service's volume field, with the server's folders suggested in the host folder field and "How volumes work", and
+  a settings page per project, which deletes a project with its services, and network settings (a project's and a
+  shared network's addresses, Internal, members and state), and recreating a network to apply changed settings,
+  its containers reconnected in place, and Continue in the New service dialog always pulling the image (progress,
+  Cancel, a fallback to the server's copy), context menus on the service cards and the project canvas, and the
+  resource limits as sliders up to the server's CPUs and memory, the capabilities as pickers from a catalog that
+  says what each allows, and the environment editor's suggestions (names used elsewhere, `${{…}}` references).
+- Volume sizes are walked in Space station's own process: where it runs as a user rather than root (Linux
+  development), folders a container made for another user cannot be read, and their sizes show "at least".
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.
 - Drift detection has no way to ignore a difference. A service on a shared network Space station has no record of still
   gets `s-<slug>` on deploy, and drift reports it with a general message.

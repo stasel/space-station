@@ -11,10 +11,20 @@ const EVERYTHING = '*'
 const RETRY_MS = [2_000, 5_000, 10_000]
 
 /**
- * Staging and deploying change which services use a volume or shared network, and a deploy creates them. Only the
- * lists: volumes.sizes runs `docker system df`.
+ * Staging and deploying change which services use a volume or shared network, and a deploy creates them (the
+ * networks' members, addresses and state; projects.network refreshes with the projects path). The sizes
+ * too, for a volume a deploy just created: the server measures only folders it has no size of from the last minute
+ * (core/volume-sizes.ts), so a refetch costs little. Not volumes.storage: while its check fails, each call starts a
+ * helper container. The recreate dialog's preview too: its refusals (a service deploying, a container paused) and
+ * its containers change with these, so an open dialog follows a deploy that ends; while it is closed the query is
+ * only marked stale.
  */
-const usage = () => [trpc.volumes.list.queryKey(), trpc.networks.list.queryKey()]
+const usage = () => [
+  trpc.volumes.list.queryKey(),
+  trpc.volumes.sizes.queryKey(),
+  trpc.networks.list.queryKey(),
+  trpc.networks.recreatePreview.queryKey(),
+]
 
 /**
  * The Domains page's routes and their staged / not live badges come from the services' specs and deployments. Only
@@ -22,10 +32,23 @@ const usage = () => [trpc.volumes.list.queryKey(), trpc.networks.list.queryKey()
  */
 const domainRoutes = () => [trpc.domains.list.queryKey()]
 
+/**
+ * The ports a service's image exposes: a staged change of source names another image, and a deploy pulls or builds
+ * one. Not ports.detect, a scan the user starts.
+ */
+const imagePorts = () => [trpc.ports.exposed.queryKey()]
+
 /** Which query groups to refetch for each kind of server-side change. */
 const affected: Record<string, () => readonly (readonly unknown[])[]> = {
-  // a project deleted or renamed takes its routes, or their links, with it
-  projects: () => [trpc.projects.pathKey(), ...domainRoutes()],
+  // a project deleted or renamed takes its routes, or their links, with it; a deleted one its network's addresses,
+  // which other networks' overlap checks count, and its variables' names, which the environment editor suggests in
+  // the other projects (a variable or service edit refreshes them through the variables path below)
+  projects: () => [
+    trpc.projects.pathKey(),
+    ...domainRoutes(),
+    trpc.networks.list.queryKey(),
+    trpc.variables.suggestions.queryKey(),
+  ],
   // a staged deletion, a discard or a deploy of the project changes what an open service sheet shows too
   project: () => [
     trpc.projects.pathKey(),
@@ -34,6 +57,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.variables.pathKey(),
     ...usage(),
     ...domainRoutes(),
+    ...imagePorts(),
   ],
   service: () => [
     trpc.services.pathKey(),
@@ -42,6 +66,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.variables.pathKey(),
     ...usage(),
     ...domainRoutes(),
+    ...imagePorts(),
   ],
   deployment: () => [
     trpc.deployments.pathKey(),
@@ -52,6 +77,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     // the charts mark each deployment
     trpc.metrics.pathKey(),
     ...usage(),
+    ...imagePorts(),
   ],
   // the service cards' links take their scheme from the domain. Not domains.caddyLog (read on open and Refresh) or
   // domains.providerZones (the DNS provider's API, cached for a minute)
@@ -65,10 +91,20 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   ],
   // the proxy's image pull or build output, every 1.5 s at most while it runs
   caddy: () => [trpc.domains.caddy.queryKey()],
-  networks: () => [trpc.networks.pathKey()],
-  volumes: () => [trpc.volumes.pathKey()],
-  // the staged changes' host port warnings depend on the LAN IP
-  settings: () => [trpc.settings.pathKey(), trpc.github.pathKey(), trpc.changes.pathKey()],
+  // network settings saved: every network's overlap check counts the others' addresses, the project networks' too;
+  // also sent when the LAN IP changed, which the checks name when a subnet holds it
+  networks: () => [trpc.networks.pathKey(), trpc.projects.network.queryKey()],
+  // a delete; not volumes.storage (see usage)
+  volumes: () => [trpc.volumes.list.queryKey(), trpc.volumes.sizes.queryKey()],
+  // the staged changes' host port warnings depend on the LAN IP; auth.state carries the accent colour, so other tabs
+  // follow a change
+  settings: () => [
+    trpc.settings.pathKey(),
+    trpc.github.pathKey(),
+    trpc.changes.pathKey(),
+    trpc.auth.state.queryKey(),
+  ],
+  // Docker connected: the System page, and system.host, the server's size the resource sliders end at
   system: () => [trpc.system.pathKey()],
 }
 

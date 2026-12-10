@@ -1,13 +1,13 @@
+import { posix } from 'node:path'
 import {
-  deepEqual,
   ENV_KEY_RE,
   hostnameFor,
-  resourceUlimits,
   type ServiceSpec,
+  sameSpec,
   shortSha,
   splitImageRef,
 } from '@space-station/shared'
-import { Document, parse, visit } from 'yaml'
+import { Document, isMap, isScalar, parse, visit } from 'yaml'
 import type { App } from '#/app.ts'
 import { domainNames, resolvedSecrets, resolveEnv, secretsFor } from '#/core/env.ts'
 import { privateDomain, sharedNetwork, volumeName } from '#/core/naming.ts'
@@ -31,7 +31,8 @@ import { containerHostname } from '#/engine/spec-to-container.ts'
  * - Every `$` in a value becomes `$$`, so Compose's interpolation can't change any value.
  * - Secret values are left out by default: the file asks for them as ${NAME} from a .env file next to it (see
  *   envNames for NAME).
- * - Volumes point at the panel's existing data volumes (external), so the data comes along.
+ * - Volumes point at the panel's existing Docker volumes (external), so the data comes along; a comment above each
+ *   names its folder.
  * - Each Compose service is named by its private name (web.shop.internal), not its slug: Compose makes the service
  *   name an alias on every network the service joins, shared ones included, and two projects' `db` must never
  *   answer for each other there. The bare slug is an alias on the project's own network only, as in the panel.
@@ -203,7 +204,7 @@ function serviceBody(
   if (r.memoryReservationMb !== null) s.mem_reservation = mb(r.memoryReservationMb)
   if (r.pidsLimit !== null) s.pids_limit = r.pidsLimit
   // `nproc: 65535` sets both limits; -1 is unlimited in Compose too
-  const ulimits = resourceUlimits(r)
+  const ulimits = r.ulimits
   if (ulimits.length)
     s.ulimits = Object.fromEntries(
       ulimits.map((u) => [u.name, u.soft === u.hard ? u.soft : { soft: u.soft, hard: u.hard }]),
@@ -215,14 +216,12 @@ function serviceBody(
     // the hostname the panel gives the container, so hostname-keyed state (a RabbitMQ node) comes along
     const hostname = containerHostname(spec, project.slug, slug)
     if (hostname) s.hostname = hostname
-    const ports = spec.ports
-      .filter((p) => p.host)
-      .map((p) => ({
-        target: p.containerPort,
-        published: String(p.host?.hostPort),
-        host_ip: p.host?.hostIp || lanIp || '0.0.0.0',
-        protocol: p.protocol,
-      }))
+    const ports = spec.ports.map((m) => ({
+      target: m.containerPort,
+      published: String(m.hostPort),
+      host_ip: m.hostIp || lanIp || '0.0.0.0',
+      protocol: m.protocol,
+    }))
     if (ports.length) s.ports = ports
     // the names on the project and shared networks only: the panel's names networks exist for its health-gated
     // cutover, which Compose doesn't do (it replaces a container in place). The bare slug only on the project's
@@ -254,7 +253,15 @@ function serviceBody(
   return s
 }
 
-export function exportCompose(app: App, project: Project, opts: { includeSecrets: boolean }): ComposeExport {
+export function exportCompose(
+  app: App,
+  project: Project,
+  opts: {
+    includeSecrets: boolean
+    /** `<data dir>/volumes` as Docker sees it (core/volume-storage.ts), for the volumes' comments; null if unknown. */
+    volumesFolder?: string | null
+  },
+): ComposeExport {
   const services = listServices(app, project.id)
   const domains = domainNames(app)
   const lanIp = app.settings.get('serverLanIp')
@@ -359,14 +366,16 @@ export function exportCompose(app: App, project: Project, opts: { includeSecrets
     const body = serviceBody(spec, project, svc.slug, kept, buildArgs, lanIp, ref)
     if (svc.desiredState === 'stopped') stopped.push(svc.slug)
     out[key] = svc.desiredState === 'stopped' ? { profiles: ['stopped'], ...body } : body
-    if (svc.spec && !deepEqual(svc.spec, spec)) behind.push(`${svc.slug} (#${dep.seq})`)
+    // as the review compares them (sameSpec): settings that only list the same ports or capabilities in another
+    // order run the same, so they are not behind
+    if (svc.spec && !sameSpec(svc.spec, spec)) behind.push(`${svc.slug} (#${dep.seq})`)
     for (const m of spec.mounts) if (m.type === 'volume') volumes.add(m.volume)
     for (const n of spec.networking.shared) shared.add(n)
-    for (const p of spec.ports)
-      for (const route of p.proxy) {
-        const domain = domains.get(route.domainId)
-        if (domain) routes.push(`https://${hostnameFor(route.subdomain, domain)} → ${key}:${p.containerPort}`)
-      }
+    for (const route of spec.routes) {
+      const domain = domains.get(route.domainId)
+      if (domain)
+        routes.push(`https://${hostnameFor(route.subdomain, domain)} → ${key}:${route.containerPort}`)
+    }
     if (spec.deploy.healthcheck.type === 'http')
       httpChecks.push(`${svc.slug} (GET :${spec.deploy.healthcheck.port}${spec.deploy.healthcheck.path})`)
   }
@@ -401,7 +410,7 @@ export function exportCompose(app: App, project: Project, opts: { includeSecrets
   }
   if (volumes.size)
     doc.volumes = Object.fromEntries(
-      [...volumes].sort().map((v) => [v, { name: volumeName(project.slug, v), external: true }]),
+      [...volumes].sort().map((v) => [v, { name: volumeName(v), external: true }]),
     )
   if (shared.size)
     doc.networks = Object.fromEntries(
@@ -430,8 +439,8 @@ export function exportCompose(app: App, project: Project, opts: { includeSecrets
     ` Each service is named by its private name (${privateDomain(project.slug, '<service>')}), so no two projects'`,
     ' services share a name on a shared network. Within the project the bare name works too.',
     '',
-    ' Volumes are Space station\'s existing data volumes (external: true). On another machine, remove "external" and',
-    ' "name" to start with empty volumes.',
+    " Volumes are Space station's existing Docker volumes (external: true), each kept in the folder named above it.",
+    ' On another machine, remove "external" and "name" to start with empty volumes.',
   ]
   if (envNamesOut.length)
     header.push(
@@ -509,6 +518,11 @@ export function exportCompose(app: App, project: Project, opts: { includeSecrets
 
   const yamlDoc = new Document(doc)
   yamlDoc.commentBefore = header.join('\n')
+  const folders = yamlDoc.get('volumes', true)
+  if (isMap(folders))
+    for (const pair of folders.items)
+      if (isScalar(pair.key))
+        pair.key.commentBefore = ` folder ${opts.volumesFolder ? posix.join(opts.volumesFolder, String(pair.key.value)) : `volumes/${pair.key.value} in Space station's data folder`}`
   visit(yamlDoc, {
     Scalar(_key, node) {
       if (typeof node.value === 'string' && ambiguous(node.value)) node.type = 'QUOTE_DOUBLE'

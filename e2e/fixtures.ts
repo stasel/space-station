@@ -28,10 +28,16 @@ if (!/^[a-z0-9]{1,8}$/.test(run))
 process.env.SPACE_STATION_E2E_RUN = run
 export const RUN = run
 
-/** The project the dependent specs share: deploy → rollback → delete, and deploy → palette, volumes. */
+/** The project the dependent specs share: deploy → rollback → delete, and deploy → palette, volumes, context-menus. */
 export const PROJECT = { name: `E2E ${RUN}`, slug: `e2e-${RUN}` } as const
-/** busybox's named volume (deploy.spec.ts), and the file its start command writes there (volumes.spec.ts). */
-export const DATA_VOLUME = `${PROJECT.slug}_data`
+/** The Docker prefix of this run's panel (server.ts): its own Docker objects and its volumes are named with it. */
+export const DOCKER_PREFIX = `statione2e${RUN}`
+/**
+ * busybox's volume (deploy.spec.ts): the name its mount gives, which the Volumes page shows, and its Docker name,
+ * `<prefix>_<name>`. Volumes are the server's, so the prefix keeps them apart from other runs. And the file its start
+ * command writes there (volumes.spec.ts).
+ */
+export const DATA_VOLUME = { name: 'data', docker: `${DOCKER_PREFIX}_data` } as const
 export const DATA_FILE = { name: 'e2e.txt', content: `written by the e2e busybox of run ${RUN}` } as const
 
 /** Written by server.ts while it runs; read by the global teardown, and by the next run after a hard kill. */
@@ -45,6 +51,8 @@ export const AUTH_FILE = fileURLToPath(new URL('../test-results/.auth/admin.json
 export const PULL_TIMEOUT = 180_000
 /** A deploy pulls the image, waits for the health check (5 s) and then watches for crashes (30 s). */
 export const DEPLOY_TIMEOUT = 240_000
+/** Stopping, starting or restarting a container waits on Docker, which a busy machine slows to well past 15 s. */
+export const CONTAINER_TIMEOUT = 60_000
 
 /** A TCP port nothing listens on right now: the kernel's pick for 127.0.0.1:0 (so never 80, 443 or 5432). */
 export function freePort(): Promise<number> {

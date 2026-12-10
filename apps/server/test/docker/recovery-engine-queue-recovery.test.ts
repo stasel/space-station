@@ -1,10 +1,10 @@
-import { rmSync } from 'node:fs'
 import type Docker from 'dockerode'
 import { describe, expect, it } from 'vitest'
 import { type Panel, startPanel } from '#/bootstrap.ts'
 import { PROBE_IMAGE } from '#/core/naming.ts'
 import { type DeploymentRow, deploymentSpec, getDeployment, getService } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
+import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { instanceFilter } from '#/docker/labels.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
 import { newId } from '#/ids.ts'
@@ -48,7 +48,8 @@ describe('a Space station restart while a recreate stops the previous container'
           projectId,
           name: 'Api',
           source: { type: 'image', image: PROBE_IMAGE },
-          mounts: [{ type: 'volume', volume: 'data', target: '/data', readOnly: false }],
+          // volumes are server-wide: a name of this test's own
+          mounts: [{ type: 'volume', volume: `${project}-data`, target: '/data', readOnly: false }],
         })
       ).id
       const effective = (await first.api.services.get.query({ id })).effective
@@ -132,7 +133,8 @@ describe('a Space station restart while a recreate stops the previous container'
         // the closed panel's Docker client still works
         await removeInstance(docker, instanceId)
         await second?.close()
-        rmSync(cfg.dataDir, { recursive: true, force: true })
+        // with the volumes' folders
+        await removeLocalFolder(docker, instanceId, cfg.dataDir)
       }
     }
   })

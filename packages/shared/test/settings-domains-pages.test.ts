@@ -9,7 +9,7 @@ import {
 } from '../src/index.ts'
 
 // The unspecified addresses (0.0.0.0, :: in any spelling) that Settings, the LAN IP banner and settings.update refuse
-// as the server LAN IP, and that the review treats as no LAN IP when one was saved before.
+// as the server LAN IP, and that the review warns about on a port.
 
 describe('isUnspecifiedIp', () => {
   it('catches every spelling of 0.0.0.0 and ::', () => {
@@ -72,18 +72,10 @@ describe('sameIp', () => {
   })
 })
 
-describe('review warnings with a server LAN IP saved as a wildcard', () => {
+describe('review warnings for a port on a wildcard address', () => {
   const exposed = (hostIp: string): ServiceSpec => ({
     ...defaultSpec({ type: 'image', image: 'postgres:17' }),
-    ports: [{ containerPort: 5432, protocol: 'tcp', name: '', proxy: [], host: { hostPort: 5432, hostIp } }],
-  })
-  it('still flags host ports with no address of their own as published on every interface', () => {
-    for (const serverLanIp of ['0.0.0.0', '::', '::0'])
-      expect(
-        specWarnings(exposed(''), { serverLanIp }).map((w) => w.level),
-        serverLanIp,
-      ).toEqual(['danger'])
-    expect(specWarnings(exposed(''), { serverLanIp: '192.168.1.10' })).toEqual([])
+    ports: [{ containerPort: 5432, protocol: 'tcp', hostPort: 5432, hostIp }],
   })
   it('warns about a port on any spelling of the wildcard', () => {
     expect(specWarnings(exposed('::0'), { serverLanIp: '192.168.1.10' }).map((w) => w.level)).toEqual([

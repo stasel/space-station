@@ -14,11 +14,23 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { errorMessage, trpc } from '@/lib/trpc'
 
+/** The pages of a project the switcher leads to: switching projects stays on the same one. */
+export type ProjectPageRoute = '/projects/$projectSlug' | '/projects/$projectSlug/settings'
+
 /**
  * The project's crumb in the top bar: its name, and a menu of every project to switch to, with the sidebar's mark
- * for staged changes. The open project is the checked one.
+ * for staged changes. The open project is the checked one. Switching keeps the page (`to`): from a project's settings
+ * to the other project's settings. An open service sheet or dialog is not carried over: they belong to the project.
  */
-export function ProjectSwitcher({ slug, name }: { slug: string; name: string }) {
+export function ProjectSwitcher({
+  slug,
+  name,
+  to = '/projects/$projectSlug',
+}: {
+  slug: string
+  name: string
+  to?: ProjectPageRoute
+}) {
   const navigate = useNavigate()
   // the sidebar's query: live updates keep the marks current
   const projects = useQuery(trpc.projects.list.queryOptions())
@@ -40,9 +52,7 @@ export function ProjectSwitcher({ slug, name }: { slug: string; name: string }) 
         {projects.data ? (
           <DropdownMenuRadioGroup
             value={slug}
-            onValueChange={(next) =>
-              void navigate({ to: '/projects/$projectSlug', params: { projectSlug: next } })
-            }
+            onValueChange={(next) => void navigate({ to, params: { projectSlug: next } })}
           >
             {projects.data.map((p) => (
               <DropdownMenuRadioItem key={p.id} value={p.slug}>

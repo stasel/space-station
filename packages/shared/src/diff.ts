@@ -3,11 +3,11 @@ import { formatShellWords } from './shell-words.ts'
 import {
   defaultSpec,
   type Healthcheck,
+  type HttpRoute,
   type Mount,
-  type PortSpec,
-  type ProxyRoute,
+  type PortMapping,
+  primaryRoute,
   type Resources,
-  resourceUlimits,
   type ServiceSpec,
   type Source,
   ULIMIT_NAMES,
@@ -30,6 +30,7 @@ export interface SpecChange {
     | 'resources'
     | 'variables'
     | 'ports'
+    | 'routes'
     | 'mounts'
     | 'networking'
     | 'advanced'
@@ -70,7 +71,7 @@ const RESOURCE_LABELS: Record<string, [label: string, unit: string]> = {
   memoryReservationMb: ['Memory reservation', ' MB'],
   allowSwap: ['Swap', ''],
   pidsLimit: ['Process limit', ''],
-  // one entry per ulimit (diffUlimits), where the open-files limit was listed before there were ulimits
+  // one entry per ulimit (diffUlimits)
   ulimits: ['Ulimits', ''],
   shmSizeMb: ['/dev/shm size', ' MB'],
 }
@@ -121,17 +122,21 @@ function fmt(v: unknown, unit = ''): string {
   return JSON.stringify(v)
 }
 
-const routeHost = (r: ProxyRoute, ctx: DiffContext) =>
+const routeHost = (r: Pick<HttpRoute, 'domainId' | 'subdomain'>, ctx: DiffContext) =>
   hostnameFor(r.subdomain, ctx.domainName?.(r.domainId) ?? r.domainId)
 
-/** A port's exposure, then its label when it has one (a label-only edit is a change too, so it must show). */
-export function describePort(p: PortSpec, ctx: DiffContext = {}): string {
-  const parts: string[] = []
-  if (p.proxy.length) parts.push(`proxy ${p.proxy.map((r) => routeHost(r, ctx)).join(', ')}`)
-  if (p.host) parts.push(`host ${p.host.hostIp || 'LAN IP'}:${p.host.hostPort}`)
-  if (!parts.length) parts.push('private')
-  if (p.name) parts.push(`label "${p.name}"`)
-  return parts.join(' · ')
+/** The host side of a port mapping: "15432/tcp", or "127.0.0.1:15432/tcp" when it names an address. */
+export function describeHostPort(m: Pick<PortMapping, 'hostIp' | 'hostPort' | 'protocol'>): string {
+  const ip = m.hostIp ? (m.hostIp.includes(':') ? `[${m.hostIp}]:` : `${m.hostIp}:`) : ''
+  return `${ip}${m.hostPort}/${m.protocol}`
+}
+
+/**
+ * Where a port mapping forwards to. In host network mode there is nothing to forward: the port is the app's own,
+ * opened on the server.
+ */
+export function describeMapping(m: PortMapping, hostNetwork = false): string {
+  return hostNetwork ? 'opened by the app (host network)' : `container port ${m.containerPort}`
 }
 
 /** A ulimit's values: "65536", "unlimited", or "1024 soft, 4096 hard". */
@@ -140,13 +145,13 @@ export function describeUlimit(u: Pick<Ulimit, 'soft' | 'hard'>): string {
   return u.soft === u.hard ? v(u.soft) : `${v(u.soft)} soft, ${v(u.hard)} hard`
 }
 
-/** The open-files limit keeps the name it was listed under before there were other ulimits. */
+/** The open-files limit, the one databases and busy servers raise, by its plain name. */
 const ulimitLabel = (name: UlimitName) => (name === 'nofile' ? 'Open files limit' : `Ulimit ${name}`)
 
 /** The ulimits added, removed or changed, one entry per name in name order. Each needs a new container. */
 function diffUlimits(before: Resources, after: Resources): SpecChange[] {
-  const b = new Map(resourceUlimits(before).map((u) => [u.name, u]))
-  const a = new Map(resourceUlimits(after).map((u) => [u.name, u]))
+  const b = new Map(before.ulimits.map((u) => [u.name, u]))
+  const a = new Map(after.ulimits.map((u) => [u.name, u]))
   const out: SpecChange[] = []
   for (const name of ULIMIT_NAMES) {
     const x = b.get(name)
@@ -169,8 +174,18 @@ function describeMount(m: Mount): string {
   return `${src} → ${m.target}${m.readOnly ? ' (read-only)' : ''}`
 }
 
-const portKey = (p: PortSpec) => `${p.containerPort}/${p.protocol}`
-const routeKey = (r: ProxyRoute) => `${r.subdomain}@${r.domainId}`
+/** A mapping by its host side, which is unique in a spec (serviceSpecSchema): what a diff entry is about. */
+const mappingKey = (m: PortMapping) => `${m.hostIp}|${m.hostPort}/${m.protocol}`
+
+/**
+ * The mappings of a spec as they act. In host network mode the app opens each port on the server itself and the
+ * address is not used (serviceSpecSchema, the host-port checks and the container ignore it), so it is left out: the
+ * same port with another address left over from bridge mode is no change, and the review does not show an address
+ * that means nothing.
+ */
+const mappingsOf = (spec: ServiceSpec): PortMapping[] =>
+  spec.networking.mode === 'host' ? spec.ports.map((m) => (m.hostIp ? { ...m, hostIp: '' } : m)) : spec.ports
+const routeKey = (r: Pick<HttpRoute, 'domainId' | 'subdomain'>) => `${r.subdomain}@${r.domainId}`
 
 function byKey<T>(key: (x: T) => string): (a: T, b: T) => number {
   return (a, b) => {
@@ -180,37 +195,40 @@ function byKey<T>(key: (x: T) => string): (a: T, b: T) => number {
   }
 }
 
-/** Caddy matches the hostnames of a port as a set: their order alone changes nothing (but see firstRoute). */
-const sortedRoutes = (p: PortSpec): PortSpec => ({ ...p, proxy: [...p.proxy].sort(byKey(routeKey)) })
+const hasRoute = (spec: ServiceSpec, r: HttpRoute) => spec.routes.some((x) => routeKey(x) === routeKey(r))
 
 /**
- * The first hostname listed, over all ports: it is SPACE_STATION_PUBLIC_DOMAIN and the Host header of the HTTP health
- * check. The only effect the order of the ports, or of their hostnames, has.
+ * The advanced settings as they act. Docker takes the added and dropped capabilities as sets, so their order is left
+ * out: a name unticked and ticked again in a picker, which puts it at the end, is no change. The names stay as they
+ * are written (CAP_NET_ADMIN is not NET_ADMIN here), as the stored lists do. The container's fingerprint
+ * (`containerFingerprint` on the server) hashes this too, so the review's "no change" and the deploy's never part.
  */
-const firstRoute = (spec: ServiceSpec): ProxyRoute | null => spec.ports.flatMap((p) => p.proxy)[0] ?? null
-
-const hasRoute = (spec: ServiceSpec, r: ProxyRoute) =>
-  spec.ports.some((p) => p.proxy.some((x) => routeKey(x) === routeKey(r)))
+export const advancedOf = (spec: ServiceSpec): ServiceSpec['advanced'] => ({
+  ...spec.advanced,
+  capAdd: [...spec.advanced.capAdd].sort(),
+  capDrop: [...spec.advanced.capDrop].sort(),
+})
 
 /**
- * Whether two specs run the same way, so a staged draft that only reorders lists is no change. Ports (and the
- * hostnames of each port), mounts, ulimits and shared networks compare as sets, except that the first hostname still
- * counts (see firstRoute). The order of every other list counts (commands, health check commands, devices…). Object
- * keys never do: deepEqual sorts them.
+ * Whether two specs run the same way, so a staged draft that only reorders lists is no change. Port mappings, HTTP
+ * addresses, mounts, ulimits, shared networks and the added and dropped capabilities compare as sets, except that the
+ * first HTTP address still counts (primaryRoute). The order of every other list counts (commands, health check
+ * commands, devices…). Object keys never do: deepEqual sorts them.
  */
 export function sameSpec(a: ServiceSpec, b: ServiceSpec): boolean {
   return deepEqual(canonicalSpec(a), canonicalSpec(b))
 }
 
 function canonicalSpec(spec: ServiceSpec) {
-  const { nofile: _legacy, ...resources } = spec.resources
   return {
     ...spec,
-    resources: { ...resources, ulimits: [...resourceUlimits(spec.resources)].sort(byKey((u) => u.name)) },
-    ports: spec.ports.map(sortedRoutes).sort(byKey(portKey)),
+    resources: { ...spec.resources, ulimits: [...spec.resources.ulimits].sort(byKey((u) => u.name)) },
+    ports: [...mappingsOf(spec)].sort(byKey((m) => `${mappingKey(m)}|${m.containerPort}`)),
+    routes: [...spec.routes].sort(byKey((r) => `${routeKey(r)}|${r.containerPort}`)),
     mounts: [...spec.mounts].sort(byKey((m) => m.target)),
     networking: { ...spec.networking, shared: [...new Set(spec.networking.shared)].sort() },
-    firstRoute: firstRoute(spec),
+    advanced: advancedOf(spec),
+    firstRoute: primaryRoute(spec),
   }
 }
 
@@ -360,44 +378,50 @@ export function diffSpecs(
 
   out.push(...diffVariables(before.variables, after.variables))
 
-  const bPorts = new Map(before.ports.map((p) => [portKey(p), p]))
-  const aPorts = new Map(after.ports.map((p) => [portKey(p), p]))
-  for (const key of [...new Set([...bPorts.keys(), ...aPorts.keys()])]) {
-    const b = bPorts.get(key)
-    const a = aPorts.get(key)
-    if (!b && a)
-      out.push({
-        section: 'ports',
-        label: `Port ${key}`,
-        kind: 'added',
-        before: null,
-        after: describePort(a, ctx),
-        impact: a.host ? 'restart' : 'live',
-      })
-    else if (b && !a)
-      out.push({
-        section: 'ports',
-        label: `Port ${key}`,
-        kind: 'removed',
-        before: describePort(b, ctx),
-        after: null,
-        impact: b.host ? 'restart' : 'live',
-      })
-    else if (b && a && !deepEqual(sortedRoutes(b), sortedRoutes(a))) {
-      const hostChanged = !deepEqual(b.host, a.host)
-      push({
-        section: 'ports',
-        label: `Port ${key}`,
-        before: describePort(b, ctx),
-        after: describePort(a, ctx),
-        impact: hostChanged ? 'restart' : 'live',
-      })
-    }
+  // A mapping is the container's port bindings: a new container, unless neither spec is in bridge mode (in host
+  // network mode a mapping only names a port the app opens itself, so nothing changes in the container)
+  const bHost = before.networking.mode === 'host'
+  const aHost = after.networking.mode === 'host'
+  const mappingImpact: ChangeImpact = bHost && aHost ? 'live' : 'restart'
+  const bMaps = new Map(mappingsOf(before).map((m) => [mappingKey(m), m]))
+  const aMaps = new Map(mappingsOf(after).map((m) => [mappingKey(m), m]))
+  for (const key of [...new Set([...bMaps.keys(), ...aMaps.keys()])]) {
+    const b = bMaps.get(key)
+    const a = aMaps.get(key)
+    const bText = b ? describeMapping(b, bHost) : null
+    const aText = a ? describeMapping(a, aHost) : null
+    if (deepEqual(b, a) && bText === aText) continue
+    out.push({
+      section: 'ports',
+      label: `Host port ${describeHostPort((a ?? b) as PortMapping)}`,
+      kind: !b ? 'added' : !a ? 'removed' : 'changed',
+      before: bText,
+      after: aText,
+      impact: mappingImpact,
+    })
   }
-  // The first hostname (SPACE_STATION_PUBLIC_DOMAIN, the health check's Host header) also changes when hostnames that
-  // stay are reordered, which the port entries do not show
-  const bFirst = firstRoute(before)
-  const aFirst = firstRoute(after)
+
+  // HTTP addresses only change the proxy's routes (and whether the container is on the edge network, which it joins
+  // and leaves in place): never a new container
+  const bRoutes = new Map(before.routes.map((r) => [routeKey(r), r]))
+  const aRoutes = new Map(after.routes.map((r) => [routeKey(r), r]))
+  for (const key of [...new Set([...bRoutes.keys(), ...aRoutes.keys()])]) {
+    const b = bRoutes.get(key)
+    const a = aRoutes.get(key)
+    if (b?.containerPort === a?.containerPort) continue
+    out.push({
+      section: 'routes',
+      label: `HTTP ${routeHost((a ?? b) as HttpRoute, ctx)}`,
+      kind: !b ? 'added' : !a ? 'removed' : 'changed',
+      before: b ? `port ${b.containerPort}` : null,
+      after: a ? `port ${a.containerPort}` : null,
+      impact: 'live',
+    })
+  }
+  // The first HTTP address (SPACE_STATION_PUBLIC_DOMAIN, the health check's Host header) also changes when addresses
+  // that stay are reordered, which the entries above do not show
+  const bFirst = primaryRoute(before)
+  const aFirst = primaryRoute(after)
   if (
     bFirst &&
     aFirst &&
@@ -406,8 +430,8 @@ export function diffSpecs(
     hasRoute(before, aFirst)
   )
     push({
-      section: 'ports',
-      label: 'First public hostname',
+      section: 'routes',
+      label: 'First HTTP address',
       before: routeHost(bFirst, ctx),
       after: routeHost(aFirst, ctx),
       impact: 'live',
@@ -460,8 +484,11 @@ export function diffSpecs(
         impact: 'live',
       })
 
+  // compared as they act (a capability list only reordered is no change), shown as they are stored
+  const bAdvanced = advancedOf(before)
+  const aAdvanced = advancedOf(after)
   for (const key of Object.keys(ADVANCED_LABELS) as (keyof ServiceSpec['advanced'])[]) {
-    if (deepEqual(before.advanced[key], after.advanced[key])) continue
+    if (deepEqual(bAdvanced[key], aAdvanced[key])) continue
     push({
       section: 'advanced',
       label: ADVANCED_LABELS[key] ?? key,
@@ -475,8 +502,8 @@ export function diffSpecs(
 
 /**
  * What a staged new service is created with, as added entries: its source, then everything diffSpecs finds against
- * a fresh service of the same source (deploy settings, resources with one entry per ulimit, ports with their
- * exposure, mounts, networking, advanced), in diffSpecs' order. Variables are one entry with their number, never their
+ * a fresh service of the same source (deploy settings, resources with one entry per ulimit, port mappings, HTTP
+ * addresses, mounts, networking, advanced), in diffSpecs' order. Variables are one entry with their number, never their
  * values.
  */
 export function describeNewService(spec: ServiceSpec, ctx: DiffContext = {}): SpecChange[] {
@@ -524,13 +551,14 @@ const holdsDevices = (spec: ServiceSpec): boolean =>
   spec.advanced.devices.length > 0 || spec.advanced.privileged
 
 /**
- * A new container can start next to the old one only when they would not fight over host ports, mounted data or
- * devices. `prev`, the spec of the container it replaces: one with devices holds them until it stops.
+ * A new container can start next to the old one only when they would not fight over host ports (it has no port
+ * mappings), mounted data or devices. `prev`, the spec of the container it replaces: one with devices holds them
+ * until it stops.
  */
 export function canStartFirst(spec: ServiceSpec, prev?: ServiceSpec | null): boolean {
   return (
     spec.networking.mode === 'bridge' &&
-    !spec.ports.some((p) => p.host) &&
+    spec.ports.length === 0 &&
     spec.mounts.length === 0 &&
     !holdsDevices(spec) &&
     !(prev && holdsDevices(prev))

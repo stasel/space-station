@@ -10,6 +10,7 @@ import { CaddyManager } from '#/caddy/manager.ts'
 import type { Config } from '#/config.ts'
 import { syncAllowedHosts } from '#/core/domains.ts'
 import { getService } from '#/core/records.ts'
+import { removeLeftoverFolders } from '#/core/volume-storage.ts'
 import { pruneAudit } from '#/db/audit.ts'
 import { existingNightlyBackup, migrate, NIGHTLY_KEEP, nightlyBackup } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
@@ -19,6 +20,7 @@ import { ContainerStates } from '#/docker/state.ts'
 import { removeStaleHelpers } from '#/docker/volume-backup.ts'
 import { Engine } from '#/engine/engine.ts'
 import { sleep } from '#/engine/locks.ts'
+import { resumeNetworkRecreates } from '#/engine/network-recreate.ts'
 import { createFastify, registerHttp } from '#/http/server.ts'
 import { MetricsSampler } from '#/metrics/sampler.ts'
 import { openSecretBox } from '#/security/secretbox.ts'
@@ -54,7 +56,7 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
   const settings = new Settings(db)
   let secrets: ReturnType<typeof openSecretBox>
   try {
-    secrets = openSecretBox(cfg.masterKeyFile, db, settings)
+    secrets = openSecretBox(cfg.masterKeyFile, settings)
   } catch (err) {
     db.close()
     throw err
@@ -108,13 +110,20 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
       // Claimed before anything else is awaited: each service's recovery holds its lock from here on, so a deploy or
       // action asked for once the panel listens waits for it. The recovery itself runs on in the background, so a
       // container that ignores its stop signal cannot keep the panel unreachable for its whole stop timeout.
-      recovery = app.engine.recoverInterrupted().then(() => app.engine.drift.checkAll())
-      // a volume download helper that a restart left behind pins its volume; nothing of this process uses one yet.
-      // Awaited (it is quick), so on the first connect the panel listens only after it: a download started meanwhile
-      // could lose its helper
+      const recovered = app.engine.recoverInterrupted()
+      // then a network recreate a stop cut short is finished or rolled back: it takes the locks of those networks
+      // before either awaits Docker, so the recovery's names sync and any deploy wait for it to create them
+      const resumed = resumeNetworkRecreates(app)
+      recovery = Promise.all([recovered, resumed]).then(() => app.engine.drift.checkAll())
+      // backup helpers a restart left behind (created, never started, binding a volume's folder): nothing of this
+      // process uses one yet. Awaited (it is quick), so on the first connect the panel listens only after it: a
+      // download started meanwhile could lose its helper
       await removeStaleHelpers(app, conn.docker, { minAgeSeconds: 0 }).catch((err) =>
         log.warn({ error: dockerErrorMessage(err) }, 'removing leftover backup helpers failed'),
       )
+      // the folders of deleted volumes that a stop left half removed: in the background, as a big one takes a while
+      // (files a container wrote as root need a helper container, hence after connecting)
+      void removeLeftoverFolders(app)
       void app.caddy.apply()
       app.bus.change({ kind: 'system' })
     } catch (err) {

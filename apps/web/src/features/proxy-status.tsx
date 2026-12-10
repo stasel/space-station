@@ -10,6 +10,7 @@ import { Card } from '@/components/ui/card'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Spinner } from '@/components/ui/spinner'
 import { timeAgo } from '@/lib/format'
+import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc, trpcClient, UNBATCHED } from '@/lib/trpc'
 import { cn, downloadText } from '@/lib/utils'
 import { LogViewer } from './log-viewer'
@@ -106,7 +107,7 @@ export function ProxyStatusCard({ hasInternalCa }: { hasInternalCa: boolean }) {
         qc.setQueryData(trpc.domains.caddy.queryKey(), s)
         retryToast(s)
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const restart = useMutation(
@@ -117,7 +118,7 @@ export function ProxyStatusCard({ hasInternalCa }: { hasInternalCa: boolean }) {
         qc.setQueryData(trpc.domains.caddy.queryKey(), s)
         toast.info('Restarting the proxy', { description: 'The proxy card shows when it is back.' })
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const s = q.data
@@ -164,7 +165,7 @@ export function ProxyStatusCard({ hasInternalCa }: { hasInternalCa: boolean }) {
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => downloadRootCertificate().catch((e) => toast.error(errorMessage(e)))}
+              onClick={() => downloadRootCertificate().catch((e) => toastError(e))}
             >
               <Download />
               Root certificate

@@ -98,31 +98,33 @@ describe('DeploymentLogger', () => {
     ])
   })
 
-  it('reads lines written before the split as deploy lines, and numbers on after them', () => {
+  it('reads a stored log by kind, and a logger opened on it again numbers on after its lines', () => {
     const id = newId()
     mkdirSync(deploymentLogDir(app), { recursive: true })
     writeFileSync(
       deploymentLogFile(app, id),
       [
-        { n: 1, t: 1, s: 'sys', m: 'Fetching acme/web@1234567' },
-        { n: 2, t: 2, s: 'out', m: '#5 DONE 0.1s' },
+        { n: 1, t: 1, s: 'sys', m: 'Deployment #1 of shop/web (apply)', k: 'deploy' },
+        { n: 2, t: 2, s: 'out', m: '#5 DONE 0.1s', k: 'build' },
       ]
         .map((l) => `${JSON.stringify(l)}\n`)
         .join(''),
     )
     expect(readDeploymentLog(app, id, 'deploy')).toEqual([
-      { n: 1, t: 1, s: 'sys', m: 'Fetching acme/web@1234567', k: 'deploy' },
-      { n: 2, t: 2, s: 'out', m: '#5 DONE 0.1s', k: 'deploy' },
+      { n: 1, t: 1, s: 'sys', m: 'Deployment #1 of shop/web (apply)', k: 'deploy' },
     ])
-    expect(readDeploymentLog(app, id, 'build')).toEqual([])
+    expect(readDeploymentLog(app, id, 'build')).toEqual([
+      { n: 2, t: 2, s: 'out', m: '#5 DONE 0.1s', k: 'build' },
+    ])
 
+    // as when recovery after a restart marks a deployment that was running as interrupted
     const log = new DeploymentLogger(app, id)
     log.build.out('#6 exporting to image')
     log.err('Interrupted: Space station stopped while this deployment was running')
     log.close()
     expect(readDeploymentLog(app, id).map((l) => [l.n, l.k])).toEqual([
       [1, 'deploy'],
-      [2, 'deploy'],
+      [2, 'build'],
       [3, 'build'],
       [4, 'deploy'],
     ])
@@ -395,18 +397,16 @@ describe('deployments.log', () => {
     ac.abort()
   })
 
-  it("shows an old deployment's whole log as its deploy log, and no build log", async () => {
+  it("streams a finished deployment's stored deploy log, and an empty build log when it has no build lines", async () => {
     const id = deployment(2, { status: 'superseded', started_at: 1, finished_at: 2 })
     mkdirSync(deploymentLogDir(app), { recursive: true })
     writeFileSync(
       deploymentLogFile(app, id),
-      `${JSON.stringify({ n: 1, t: 1, s: 'sys', m: 'docker buildx build → space-station/shop-web:2-1234567' })}\n`,
+      `${JSON.stringify({ n: 1, t: 1, s: 'sys', m: 'Deployed in 20s', k: 'deploy' })}\n`,
     )
     const deployItems = await reader(await ws().deployments.log({ id, kind: 'deploy' })).done
     const buildItems = await reader(await ws().deployments.log({ id, kind: 'build' })).done
-    expect(deployItems.flatMap((i) => i.lines.map((l) => l.m))).toEqual([
-      'docker buildx build → space-station/shop-web:2-1234567',
-    ])
+    expect(deployItems.flatMap((i) => i.lines.map((l) => l.m))).toEqual(['Deployed in 20s'])
     expect(buildItems).toEqual([
       { lines: [], done: false },
       { lines: [], done: true },

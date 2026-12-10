@@ -93,8 +93,8 @@ export function backupDatabase(db: DatabaseSync, target: string): void {
 }
 
 const NIGHTLY = /^space-station-\d{4}-\d{2}-\d{2}\.db$/
-/** What a copy interrupted by a crash (or older versions, which copied straight to the name) can leave behind. */
-const LEFTOVER = /\.db(?:\.tmp|\.tmp-journal|-journal)$/
+/** What a copy interrupted by a crash can leave behind: its temporary file and that file's journal. */
+const LEFTOVER = /\.db\.tmp(?:-journal)?$/
 const MANUAL = /^space-station-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.db$/
 const PRE_MIGRATE = /^pre-migrate-.+\.db$/
 
@@ -190,31 +190,10 @@ function writeCopy(db: DatabaseSync, backupDir: string, target: string): void {
   }
 }
 
-/**
- * Whether `file` is a whole database copy. Copies are only renamed into place once whole, but an older version wrote
- * them straight to the name: a crash then could leave an empty or a cut-off one.
- */
-function isWholeCopy(file: string): boolean {
-  try {
-    if (statSync(file).size === 0) return false
-    const copy = new DatabaseSync(file, { readOnly: true })
-    try {
-      return (
-        (copy.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined)?.quick_check ===
-        'ok'
-      )
-    } finally {
-      copy.close()
-    }
-  } catch {
-    return false
-  }
-}
-
-/** Today's (`now`'s) daily copy, when one was made and is whole. */
+/** Today's (`now`'s) daily copy, when one was made: writeCopy only puts whole copies under that name. */
 export function existingNightlyBackup(backupDir: string, now = new Date()): string | null {
   const target = nightlyBackupFile(backupDir, now)
-  return isWholeCopy(target) ? target : null
+  return existsSync(target) ? target : null
 }
 
 /** Removes the oldest of the copies `kind` matches, keeping the newest `keep`. Their names sort by time. */
@@ -229,10 +208,9 @@ function pruneCopies(backupDir: string, kind: RegExp, keep: number): void {
 /**
  * The daily copy: backups/space-station-<date>.db, readable by the owner only, keeping the newest `keep` of them.
  * A day's copy is never replaced: after an older copy was restored, the first start would otherwise overwrite today's
- * copy, perhaps the only one left of the state before the restore. Only one that is not whole (see isWholeCopy) is.
- * Pre-migration copies are named differently and never pruned; copies made on demand (manualBackup) are named by
- * the time and pruned by their own count. Secrets inside stay encrypted with the master key, which is not part of the
- * copy.
+ * copy, perhaps the only one left of the state before the restore. Pre-migration copies are named differently and
+ * never pruned; copies made on demand (manualBackup) are named by the time and pruned by their own count. Secrets
+ * inside stay encrypted with the master key, which is not part of the copy.
  */
 export function nightlyBackup(
   db: DatabaseSync,

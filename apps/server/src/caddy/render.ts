@@ -1,5 +1,5 @@
 /**
- * Renders the managed Caddy's JSON config from the Domains data and every proxied port. It is a pure function (unit
+ * Renders the managed Caddy's JSON config from the Domains data and every HTTP address. It is a pure function (unit
  * tested); the manager uploads the result into the Caddy container, validates it there and reloads.
  *
  * Choices worth knowing:
@@ -33,7 +33,6 @@ export interface RenderRoute {
 export interface RenderInput {
   domains: RenderDomain[]
   routes: RenderRoute[]
-  acmeEmail: string
   /** ACME directory; null = Let's Encrypt production. */
   acmeCa: string | null
   /** The host port browsers use for HTTPS (redirects add it when it isn't 443). */
@@ -166,7 +165,6 @@ export function renderCaddyConfig(input: RenderInput): RenderResult {
         : {
             module: 'acme',
             ...(input.acmeCa ? { ca: input.acmeCa } : {}),
-            ...(input.acmeEmail ? { email: input.acmeEmail } : {}),
             challenges: { dns: { provider: d.dnsProvider, resolvers: input.resolvers ?? PUBLIC_RESOLVERS } },
           }
     policies.push({ subjects: names, issuers: [issuer] })

@@ -1,11 +1,18 @@
 import { existsSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DOCKER_PREFIX } from '#/core/naming.ts'
 
 export interface Config {
   production: boolean
-  /** SQLite DB, master key (unless moved), deployment logs, backups. */
+  /** SQLite DB, master key (unless moved), deployment logs, backups, and the service volumes' folders (`volumes/`). */
   dataDir: string
+  /**
+   * Where Docker finds the data dir: the folder on the server that is mounted at the data dir when Space station runs
+   * in a container. Volumes are bind-backed Docker volumes, so Docker needs that path. Null: found out at run time
+   * (core/volume-storage.ts resolveHostDataDir).
+   */
+  hostDataDir: string | null
   masterKeyFile: string
   host: string
   port: number
@@ -42,11 +49,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     env.SPACE_STATION_WEB_DIST ?? (existsSync(webDistDefault) && production ? webDistDefault : null)
   const port = portFrom('SPACE_STATION_PORT', env.SPACE_STATION_PORT, 3000, true)
   const acmeCa = env.SPACE_STATION_ACME_CA?.trim() || null
+  const hostDataDir = env.SPACE_STATION_HOST_DATA_DIR?.trim() || null
+  if (hostDataDir && !isAbsolute(hostDataDir))
+    throw new Error(`SPACE_STATION_HOST_DATA_DIR must be an absolute path, got ${hostDataDir}`)
   if (acmeCa && !/^https:\/\/[^\s]+$/.test(acmeCa))
     throw new Error('SPACE_STATION_ACME_CA must be an https:// URL')
   return {
     production,
     dataDir,
+    hostDataDir: hostDataDir && resolve(hostDataDir),
     masterKeyFile: env.SPACE_STATION_MASTER_KEY_FILE ?? `${dataDir}/master.key`,
     host: env.SPACE_STATION_HOST ?? (production ? '0.0.0.0' : '127.0.0.1'),
     port,

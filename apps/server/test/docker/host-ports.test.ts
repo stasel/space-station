@@ -24,13 +24,7 @@ const deploySettings = {
 }
 
 const published = (hostPort: number) => [
-  {
-    containerPort: 80,
-    protocol: 'tcp' as const,
-    name: 'http',
-    proxy: [],
-    host: { hostPort, hostIp: '127.0.0.1' },
-  },
+  { containerPort: 80, protocol: 'tcp' as const, hostPort, hostIp: '127.0.0.1' },
 ]
 
 async function deployed(projectId: string, name: string, hostPort: number): Promise<string> {
@@ -94,7 +88,7 @@ describe('a host port held by a running service of another project', () => {
     await h.api.services.update.mutate({ id: x, change: { section: 'ports', value: published(moved) } })
     await h.api.services.update.mutate({ id: y, change: { section: 'ports', value: published(held) } })
     await expectRefused(projectA, y)
-    expect(getService(h.panel.app, y)?.spec?.ports[0]?.host?.hostPort).toBe(own)
+    expect(getService(h.panel.app, y)?.spec?.ports[0]?.hostPort).toBe(own)
   })
 
   it('is refused while x is staged for deletion', async () => {

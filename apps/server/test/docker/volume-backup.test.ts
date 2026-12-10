@@ -1,20 +1,29 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { CADDY_DATA_VOLUME } from '#/core/naming.ts'
+import { CADDY_DATA_VOLUME, volumeName } from '#/core/naming.ts'
 import { execCollect } from '#/docker/exec.ts'
 import { baseLabels, instanceFilter, LABEL } from '#/docker/labels.ts'
 import { run } from '#/security/spawn.ts'
 import { bootPanel, type Harness, waitForDeployment } from './harness.ts'
 
 let h: Harness
-/** A second panel, whose volumes are not the first one's. */
-let other: Harness | undefined
 let serviceId = ''
 const project = `itest${Math.floor(Math.random() * 1e6)}`
-const volume = `${project}_data`
+/** The service's volume (unique: volumes are server-wide). Downloads name it, not its Docker volume. */
+const volume = `${project}-data`
 const tmp = mkdtempSync(join(tmpdir(), 'panel-volume-backup-'))
+/** The folder of a volume, as this process sees it. */
+const folder = (name: string) => join(h.panel.app.cfg.dataDir, 'volumes', name)
 
 const download = (
   url: string,
@@ -51,7 +60,7 @@ beforeAll(async () => {
       projectId,
       name: 'store',
       source: { type: 'image', image: 'busybox:1.37' },
-      mounts: [{ type: 'volume', volume: 'data', target: '/data', readOnly: false }],
+      mounts: [{ type: 'volume', volume, target: '/data', readOnly: false }],
     })
   ).id
   const svc = await h.api.services.get.query({ id: serviceId })
@@ -81,14 +90,13 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  await other?.close()
   await h?.close()
   rmSync(tmp, { recursive: true, force: true })
 })
 
 describe('volume backup download', () => {
-  it('streams a .tar.gz of the volume to the signed-in user', async () => {
-    const { url, filename } = await h.api.volumes.prepareBackup.mutate({ name: volume })
+  it("streams a .tar.gz of the volume's folder to the signed-in user, named after the volume", async () => {
+    const { url, filename } = await h.api.volumes.prepareBackup.mutate({ volume })
     expect(url).toMatch(/^\/api\/volumes\/backup\/[\w-]{43}$/)
     expect(filename).toMatch(new RegExp(`^${volume}-\\d{8}-\\d{6}\\.tar\\.gz$`))
     const res = await download(url)
@@ -118,7 +126,7 @@ describe('volume backup download', () => {
   })
 
   it('accepts each link once', async () => {
-    const { url } = await h.api.volumes.prepareBackup.mutate({ name: volume })
+    const { url } = await h.api.volumes.prepareBackup.mutate({ volume })
     // HEAD is not routed, so it can neither use up the link nor read the archive
     const head = await fetch(`${h.panel.url}${url}`, { method: 'HEAD', headers: { cookie: h.cookie() } })
     expect(head.status).toBe(404)
@@ -133,7 +141,7 @@ describe('volume backup download', () => {
   })
 
   it('expires links after a minute', async () => {
-    const { url } = await h.api.volumes.prepareBackup.mutate({ name: volume })
+    const { url } = await h.api.volumes.prepareBackup.mutate({ volume })
     // the panel runs in this process, so moving the clock moves its clock too
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
@@ -145,7 +153,7 @@ describe('volume backup download', () => {
   })
 
   it('needs the session of the user who asked for the link', async () => {
-    const { url } = await h.api.volumes.prepareBackup.mutate({ name: volume })
+    const { url } = await h.api.volumes.prepareBackup.mutate({ volume })
     const res = await download(url, {})
     expect(res.status).toBe(401)
     expect(res.headers.get('content-disposition')).toBeNull()
@@ -153,42 +161,66 @@ describe('volume backup download', () => {
     expect((await download(url)).status).toBe(404)
   })
 
-  it("refuses volumes that are missing, not this Space station's, or the proxy's", async () => {
-    const { docker } = h.panel.app.docker.get()
-    const backup = (name: string) => h.api.volumes.prepareBackup.mutate({ name })
-    await expect(backup(`${project}_missing`)).rejects.toThrow(/not found/)
-    await expect(backup('../containers/json?all=1')).rejects.toThrow(/not found/)
-
-    // labelled by another panel instance
-    other = await bootPanel()
-    const foreign = `${project}_foreign`
-    await docker.createVolume({ Name: foreign, Labels: baseLabels(other.panel.app.instanceId, 'volume') })
-    await expect(backup(foreign)).rejects.toThrow(/not created by Space station/)
-
-    await docker.createVolume({
-      Name: CADDY_DATA_VOLUME,
-      Labels: { ...baseLabels(h.panel.app.instanceId, 'caddy'), [LABEL.volume]: CADDY_DATA_VOLUME },
-    })
-    await expect(backup(CADDY_DATA_VOLUME)).rejects.toThrow(/certificates and keys/)
+  it("refuses volumes without a folder, a link in a folder's place, Docker names and the proxy's volumes", async () => {
+    const backup = (name: string) => h.api.volumes.prepareBackup.mutate({ volume: name })
+    await expect(backup(`${project}-missing`)).rejects.toThrow(/not found: it has no folder/)
+    await expect(backup('../containers/json?all=1')).rejects.toThrow(/lowercase letters, digits or dashes/)
+    // a volume is downloaded by its name, as mounts give it, never by its Docker volume's
+    await expect(backup(volumeName(volume))).rejects.toThrow(/lowercase letters, digits or dashes/)
+    // the proxy's volumes hold its certificates and keys: they are not volumes' folders, so there is nothing to find
+    await expect(backup(CADDY_DATA_VOLUME)).rejects.toThrow(/not found/)
+    // a link out of the volumes folder is never followed
+    symlinkSync(tmp, folder(`${project}-linked`))
+    await expect(backup(`${project}-linked`)).rejects.toThrow(/is a symbolic link/)
+    rmSync(folder(`${project}-linked`))
   })
 
-  it('answers a JSON error, not an attachment, when the volume is gone by the time of the download', async () => {
+  it('downloads a volume that is only a folder, files of every owner included', async () => {
+    const loose = `${project}-loose`
+    mkdirSync(join(folder(loose), 'sub'), { recursive: true })
+    writeFileSync(join(folder(loose), 'sub', 'by-hand.txt'), 'put there by hand\n')
+    // a file only root may read, as a container running as root leaves it (on Docker Desktop, files keep the user)
     const { docker } = h.panel.app.docker.get()
-    const name = `${project}_gone`
-    await docker.createVolume({
-      Name: name,
-      Labels: {
-        ...baseLabels(h.panel.app.instanceId, 'volume'),
-        [LABEL.project]: project,
-        [LABEL.volume]: 'gone',
+    const writer = await docker.createContainer({
+      Image: 'busybox:1.37',
+      Cmd: ['sh', '-c', 'echo secret > /v/root-only.txt && chmod 600 /v/root-only.txt'],
+      Labels: baseLabels(h.panel.app.instanceId, 'probe'),
+      HostConfig: {
+        AutoRemove: false,
+        Mounts: [{ Type: 'bind', Source: realpathSync(folder(loose)), Target: '/v' }],
       },
     })
-    const { url } = await h.api.volumes.prepareBackup.mutate({ name })
-    await docker.getVolume(name).remove()
+    try {
+      await writer.start()
+      expect((await writer.wait()).StatusCode).toBe(0)
+    } finally {
+      await writer.remove({ force: true })
+    }
+    const { url, filename } = await h.api.volumes.prepareBackup.mutate({ volume: loose })
+    expect(filename.startsWith(`${loose}-`)).toBe(true)
+    const res = await download(url)
+    expect(res.status).toBe(200)
+    const file = join(tmp, filename)
+    writeFileSync(file, Buffer.from(await res.arrayBuffer()))
+    const list = await run('tar', ['-tzf', file], { capture: true })
+    expect(list.code, list.stderr).toBe(0)
+    expect(list.stdout.split('\n')).toEqual(expect.arrayContaining(['./sub/by-hand.txt', './root-only.txt']))
+    const x = await run('tar', ['-xzOf', file, './root-only.txt'], { capture: true })
+    expect(x.stdout).toBe('secret\n')
+    await expectNoHelpers()
+  })
+
+  it('answers a JSON error, not an attachment, when the folder is gone by the time of the download', async () => {
+    const gone = `${project}-gone`
+    mkdirSync(folder(gone), { recursive: true })
+    const { url } = await h.api.volumes.prepareBackup.mutate({ volume: gone })
+    rmSync(folder(gone), { recursive: true })
     const res = await download(url)
     expect(res.status).toBe(404)
     expect(res.headers.get('content-disposition')).toBeNull()
-    expect(await res.json()).toEqual({ error: `Volume ${name} not found` })
+    expect(await res.json()).toEqual({
+      error: `Volume ${gone} not found: it has no folder (${folder(gone)})`,
+    })
   })
 
   it('clears out helpers that a panel which stopped mid-download left behind', async () => {
@@ -205,7 +237,7 @@ describe('volume backup download', () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
       vi.setSystemTime(Date.now() + 11 * 60_000)
-      const { url } = await h.api.volumes.prepareBackup.mutate({ name: volume })
+      const { url } = await h.api.volumes.prepareBackup.mutate({ volume })
       const res = await download(url)
       expect(res.status).toBe(200)
       await res.arrayBuffer()
@@ -229,7 +261,7 @@ describe('volume backup download', () => {
       'count=32',
     ])
     expect(dd.code, dd.stderr).toBe(0)
-    const { url } = await h.api.volumes.prepareBackup.mutate({ name: volume })
+    const { url } = await h.api.volumes.prepareBackup.mutate({ volume })
     const ac = new AbortController()
     const res = await download(url, { cookie: h.cookie() }, ac.signal)
     expect(res.status).toBe(200)

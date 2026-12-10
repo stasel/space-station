@@ -10,6 +10,13 @@ export const LABEL = {
   seq: 'space-station.seq',
   volume: 'space-station.volume',
   network: 'space-station.network',
+  /**
+   * On a network created with addresses from its settings: the subnet and the gateway given to Docker (none when
+   * Docker picked them), so a change that leaves them to Docker again still reads as differing from Docker
+   * (engine/networks.ts networkState).
+   */
+  subnet: 'space-station.subnet',
+  gateway: 'space-station.gateway',
 } as const
 
 export type Role = 'service' | 'probe' | 'caddy' | 'network' | 'volume' | 'image'

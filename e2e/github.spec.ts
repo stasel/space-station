@@ -1,16 +1,19 @@
 import { expect, test } from '@playwright/test'
 import { RUN } from './fixtures.ts'
-import { createProject } from './helpers.ts'
+import { createProject, stubQuery } from './helpers.ts'
 
 const REPO = 'crccheck/docker-hello-world'
 
 // Anonymous GitHub API calls (60 an hour per IP). Without the API the panel lists branches through git.
 test('the GitHub tab of a new service lists the branches of a public repository', async ({ page }) => {
+  // the Repository field's suggestions are tested in dialog-forms: answered here in the browser, so only the
+  // repository's own lookups reach GitHub
+  await stubQuery(page, 'github.ownerRepos', [])
   await createProject(page, { name: `GitHub ${RUN}`, slug: `github-${RUN}` })
   await page.getByRole('button', { name: 'New service' }).first().click()
   const dialog = page.getByRole('dialog', { name: 'New service' })
   await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
-  const repo = dialog.getByLabel('Repository')
+  const repo = dialog.getByLabel('Repository', { exact: true })
   await repo.fill(REPO)
   // the repository is looked up when the field is left
   await repo.blur()

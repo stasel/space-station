@@ -5,6 +5,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { applyCachedTheme } from '@/lib/theme'
 import { handleSignedOut, queryClient, resetRealtime, trpc } from '@/lib/trpc'
 import { createAppRouter } from '@/router'
 
@@ -24,6 +25,8 @@ handleSignedOut(() => {
     redirecting = false
   })
 })
+
+applyCachedTheme()
 
 const root = document.getElementById('root')
 if (!root) throw new Error('#root is missing')

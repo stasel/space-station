@@ -131,15 +131,7 @@ describe('managed Caddy', () => {
         projectId,
         name: 'Web',
         source: { type: 'image', image: 'nginx:alpine' },
-        ports: [
-          {
-            containerPort: 80,
-            protocol: 'tcp',
-            name: 'http',
-            proxy: [{ domainId, subdomain: 'web' }],
-            host: null,
-          },
-        ],
+        routes: [{ domainId, subdomain: 'web', containerPort: 80 }],
       })
     ).id
     const svc = await h.api.services.get.query({ id: serviceId })
@@ -216,13 +208,8 @@ describe('managed Caddy', () => {
     expect(ok).toBeGreaterThan(10)
   })
 
-  it('removes the route live when the subdomain is unset', async () => {
-    const svc = await h.api.services.get.query({ id: serviceId })
-    const ports = svc.effective?.ports ?? []
-    await h.api.services.update.mutate({
-      id: serviceId,
-      change: { section: 'ports', value: ports.map((p) => ({ ...p, proxy: [] })) },
-    })
+  it('removes the route live when the HTTP address is removed', async () => {
+    await h.api.services.update.mutate({ id: serviceId, change: { section: 'routes', value: [] } })
     const { deploymentIds } = await h.api.changes.deploy.mutate({ projectId })
     const [d] = await Promise.all(deploymentIds.map((id) => waitForDeployment(h, id)))
     expect(d?.status, d?.error ?? '').toBe('active')

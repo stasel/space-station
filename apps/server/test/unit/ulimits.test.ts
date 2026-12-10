@@ -2,26 +2,19 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  chooseStrategy,
-  defaultSpec,
-  diffSpecs,
-  type ServiceSpec,
-  serviceSpecObject,
-  type Ulimit,
-} from '@space-station/shared'
+import { chooseStrategy, defaultSpec, diffSpecs, type ServiceSpec, type Ulimit } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { FastifyBaseLogger } from 'fastify'
 import { afterAll, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import type { App } from '#/app.ts'
 import { getProject } from '#/core/records.ts'
-import { loadSpec, storeSpec } from '#/core/specs.ts'
+import { storeSpec } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { exportCompose } from '#/engine/compose.ts'
-import { type ActiveDeployment, detectDrift, expectedContainer } from '#/engine/drift.ts'
+import { detectDrift } from '#/engine/drift.ts'
 import {
   containerCreateOptions,
   containerFingerprint,
@@ -30,13 +23,12 @@ import {
 } from '#/engine/spec-to-container.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
-// Ulimits reach the container as HostConfig.Ulimits, need a new container to change, and a container from before
-// there were ulimits keeps its fingerprint.
+// Ulimits reach the container as HostConfig.Ulimits and need a new container to change.
 
 const source = { type: 'image', image: 'postgres:18' } as const
-const spec = (ulimits: Ulimit[], over: Partial<ServiceSpec['resources']> = {}): ServiceSpec => {
+const spec = (ulimits: Ulimit[]): ServiceSpec => {
   const base = defaultSpec(source)
-  return { ...base, resources: { ...base.resources, ulimits, ...over } }
+  return { ...base, resources: { ...base.resources, ulimits } }
 }
 const create = (s: ServiceSpec) =>
   containerCreateOptions({
@@ -66,10 +58,6 @@ describe('ulimits on the container', () => {
     ])
     // none: the daemon's defaults
     expect(create(spec([])).HostConfig?.Ulimits).toBeUndefined()
-    // the old field of a spec built without parsing still counts
-    expect(create(spec([], { nofile: 4096 })).HostConfig?.Ulimits).toEqual([
-      { Name: 'nofile', Soft: 4096, Hard: 4096 },
-    ])
   })
 
   it('are never applied live: a change needs a new container', () => {
@@ -103,87 +91,6 @@ describe('ulimits on the container', () => {
     ])
     const b = spec([...a.resources.ulimits].reverse())
     expect(containerFingerprint(a, {}, 'img')).toBe(containerFingerprint(b, {}, 'img'))
-  })
-})
-
-describe('the fingerprint of a container from before ulimits', () => {
-  // taken from the code before ulimits existed, for the same specs, variables and image
-  const env = { POSTGRES_USER: 'app', TZ: 'UTC' }
-  const image = `sha256:${'ab'.repeat(32)}`
-  const before: [name: string, resources: Record<string, unknown>, ulimits: Ulimit[], hash: string][] = [
-    ['no limits', {}, [], '5a956a065ddc982ad731714a0fcc8ff31fff02927d244848d4a1c2a280fff1b6'],
-    [
-      'open files',
-      { nofile: 65536 },
-      [{ name: 'nofile', soft: 65536, hard: 65536 }],
-      '29b292a6de04cb6a157b071be78a7408dd4c8296651d9c0f30c2e74a68b80522',
-    ],
-    [
-      'open files and more',
-      { nofile: 4096, shmSizeMb: 256, memoryMb: 512, pidsLimit: 100 },
-      [{ name: 'nofile', soft: 4096, hard: 4096 }],
-      '77234b214af17e05286aff98542c29100f093622e8166f290ef1e8b6919a408e',
-    ],
-    [
-      'shared memory',
-      { shmSizeMb: 128 },
-      [],
-      'd255a2a54add991f20b9acd61d89d60a7bf55de137bc481c646f5ec7a983bd1b',
-    ],
-  ]
-  for (const [name, resources, ulimits, hash] of before)
-    it(`stays the same: ${name}`, () => {
-      const { nofile: _old, ...rest } = resources
-      // as stored then, and as the same limits are written now
-      const old = serviceSpecObject.parse({ source, resources })
-      const now = serviceSpecObject.parse({ source, resources: { ...rest, ulimits } })
-      expect(containerFingerprint(old, env, image)).toBe(hash)
-      expect(containerFingerprint(now, env, image)).toBe(hash)
-    })
-})
-
-describe('specs stored before ulimits', () => {
-  const box = new SecretBox(randomBytes(32))
-  /** A spec as the panel stored it before ulimits: `nofile` in resources, no `ulimits`. */
-  const legacy = JSON.stringify({
-    source,
-    resources: {
-      cpus: null,
-      memoryMb: 512,
-      memoryReservationMb: null,
-      allowSwap: false,
-      pidsLimit: null,
-      nofile: 65536,
-      shmSizeMb: null,
-    },
-  })
-
-  it('load with the open-files limit as the nofile ulimit', () => {
-    const s = loadSpec(box, legacy)
-    expect(s?.resources.ulimits).toEqual([{ name: 'nofile', soft: 65536, hard: 65536 }])
-    expect(s && 'nofile' in s.resources).toBe(false)
-    // and store without the old field
-    expect(JSON.parse(storeSpec(box, s as ServiceSpec)).resources).not.toHaveProperty('nofile')
-  })
-
-  it('give the drift check the same ulimits as before', () => {
-    const app = { box, instanceId: 'inst', settings: { get: () => '' } } as unknown as App
-    const d = {
-      id: 'dep_1234567890',
-      service_id: 'svc_1234567890',
-      seq: 1,
-      spec: legacy,
-      env: box.seal('{}'),
-      image_id: 'sha256:abc',
-      container_name: 'shop-db-1',
-      project_id: 'prj_1234567890',
-      project_slug: 'shop',
-      service_slug: 'db',
-      desired_state: 'running',
-    } as ActiveDeployment
-    expect(expectedContainer(app, d).create.HostConfig?.Ulimits).toEqual([
-      { Name: 'nofile', Soft: 65536, Hard: 65536 },
-    ])
   })
 })
 
@@ -277,8 +184,7 @@ describe('ulimits in the Compose export', () => {
        VALUES ('prj_ulimits001', 'limits', 'Limits', :shared, 0, 0)`,
       { shared: JSON.stringify({}) },
     )
-    const legacy = JSON.stringify({ source, resources: { nofile: 65536 } })
-    deployed('prj_ulimits001', 'old', legacy)
+    deployed('prj_ulimits001', 'equal', storeSpec(box, spec([{ name: 'nofile', soft: 65536, hard: 65536 }])))
     deployed(
       'prj_ulimits001',
       'new',
@@ -298,7 +204,7 @@ describe('ulimits in the Compose export', () => {
       services: Record<string, { ulimits?: unknown }>
     }
     // Compose names each service by its private name
-    expect(doc.services['old.limits.internal']?.ulimits).toEqual({ nofile: 65536 })
+    expect(doc.services['equal.limits.internal']?.ulimits).toEqual({ nofile: 65536 })
     expect(doc.services['new.limits.internal']?.ulimits).toEqual({
       nproc: { soft: 512, hard: 1024 },
       memlock: -1,

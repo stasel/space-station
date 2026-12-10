@@ -1,12 +1,19 @@
-import { idSchema } from '@space-station/shared'
+import {
+  groupExposedPorts,
+  type ImageExposedPorts,
+  idSchema,
+  normalizeImageRef,
+  type Source,
+  sourceSchema,
+} from '@space-station/shared'
 import type Docker from 'dockerode'
 import { z } from 'zod'
-import { getDeployment } from '#/core/records.ts'
+import type { App } from '#/app.ts'
+import { type DeploymentRow, getDeployment, type Service } from '#/core/records.ts'
 import { isConflict, isNotFound } from '#/docker/client.ts'
 import { isOurs } from '#/docker/labels.ts'
 import { readListeningPorts } from '#/docker/probe.ts'
-import { byPort } from '#/docker/proc-net.ts'
-import { inspectImage } from '#/engine/images.ts'
+import { type ImageInfo, inspectImage } from '#/engine/images.ts'
 import { fail, protectedProcedure, router } from '../init.ts'
 import { requireService } from '../views.ts'
 
@@ -25,11 +32,112 @@ async function stillRunning(docker: Docker, id: string): Promise<boolean> {
   return !!info?.State.Running && !info.State.Restarting
 }
 
+/** The source a deployment was made from, read without opening its variables; null when it cannot be read. */
+function deployedSource(d: DeploymentRow): Source | null {
+  try {
+    const parsed = sourceSchema.safeParse((JSON.parse(d.spec) as { source?: unknown }).source)
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether a deployment of source `ran` stands for `wanted`: the same image reference, or a build of the same
+ * repository, root directory, Dockerfile and target. Another branch or commit of that build counts: its EXPOSE lines
+ * come from the same Dockerfile, and nothing short of a build could tell them otherwise. Another image reference does
+ * not: its own image can be read when Docker has it.
+ */
+function sameImageSource(ran: Source, wanted: Source): boolean {
+  if (ran.type === 'image' || wanted.type === 'image')
+    return (
+      ran.type === 'image' &&
+      wanted.type === 'image' &&
+      normalizeImageRef(ran.image) === normalizeImageRef(wanted.image)
+    )
+  return (
+    ran.repo.toLowerCase() === wanted.repo.toLowerCase() &&
+    ran.rootDir === wanted.rootDir &&
+    ran.dockerfile === wanted.dockerfile &&
+    ran.target === wanted.target
+  )
+}
+
+type ImageToRead =
+  | { info: ImageInfo; image: NonNullable<ImageExposedPorts['image']> }
+  | { info: null; reason: NonNullable<ImageExposedPorts['reason']> }
+
+/**
+ * The image whose EXPOSE list the Networking tab shows: the image of the settings that tab edits, the staged ones when
+ * there are any (so a staged change of source shows the new image's ports), as far as Docker has it. Only inspects:
+ * never pulls, builds or starts anything.
+ * - An image source: the image the active deployment runs when it was deployed from the same reference (an apply
+ *   keeps that image, engine.ts #resolveImage, even after a later pull moved the tag), else Docker's copy of the
+ *   reference ('local'), else 'not-pulled'.
+ * - A GitHub source: the active deployment's build, by image id and then by its tag, when it was built from the same
+ *   repository and Dockerfile (`sameImageSource`), else 'not-built'.
+ */
+async function imageToRead(app: App, docker: Docker, svc: Service): Promise<ImageToRead> {
+  const spec = svc.draft ?? svc.spec
+  if (!spec) return { info: null, reason: 'no-image' }
+  const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
+  const ran = active ? deployedSource(active) : null
+  const deployed = active && ran && sameImageSource(ran, spec.source) ? active : null
+  /** The deployment's image, by these references in turn. */
+  const fromDeployment = async (refs: (string | null)[]): Promise<ImageToRead | null> => {
+    if (!deployed) return null
+    for (const ref of refs) {
+      const info = ref ? await inspectImage(docker, ref) : null
+      if (info)
+        return {
+          info,
+          image: {
+            origin: 'deployment',
+            ref: spec.source.type === 'image' ? spec.source.image : deployed.image_ref,
+            id: info.id,
+            commit: deployed.git_sha,
+          },
+        }
+    }
+    return null
+  }
+  if (spec.source.type === 'github')
+    return (
+      (await fromDeployment([deployed?.image_id ?? null, deployed?.image_ref ?? null])) ?? {
+        info: null,
+        reason: 'not-built',
+      }
+    )
+  // an image deployment's image_ref is the reference itself, which the local copy below reads already
+  const kept = await fromDeployment([deployed?.image_id ?? null])
+  if (kept) return kept
+  const local = await inspectImage(docker, normalizeImageRef(spec.source.image))
+  if (local)
+    return { info: local, image: { origin: 'local', ref: spec.source.image, id: local.id, commit: null } }
+  return { info: null, reason: 'not-pulled' }
+}
+
 export const portsRouter = router({
   /**
+   * The ports the image of the service EXPOSEs, for the Networking tab's exposed ports list without a scan: read from
+   * an image already on the server (`imageToRead`), never pulled; single ports and ranges apart (`groupExposedPorts`:
+   * EXPOSE 49152-65535/udp is one range, not 16384 ports). Docker being unavailable is the usual PRECONDITION_FAILED.
+   */
+  exposed: protectedProcedure
+    .input(z.object({ serviceId: idSchema }))
+    .query(async ({ ctx, input }): Promise<ImageExposedPorts> => {
+      const { app } = ctx
+      const svc = requireService(app, input.serviceId)
+      const { docker } = app.docker.get()
+      const found = await imageToRead(app, docker, svc)
+      if (!found.info) return { ports: [], ranges: [], image: null, reason: found.reason }
+      return { ...groupExposedPorts(found.info.exposedPorts), image: found.image, reason: null }
+    }),
+
+  /**
    * The ports the service's running container listens on, read from /proc/net by a helper that shares its network
-   * namespace (so distroless images work too), and the ports its image EXPOSEs (inspected, never pulled). A mutation
-   * because it creates and removes that helper.
+   * namespace (so distroless images work too): what the container really opens, which its image may not EXPOSE (the
+   * image's own list is `exposed`). A mutation because it creates and removes that helper.
    */
   detect: protectedProcedure.input(z.object({ serviceId: idSchema })).mutation(async ({ ctx, input }) => {
     const { app } = ctx
@@ -60,12 +168,6 @@ export const portsRouter = router({
         throw err
       },
     )
-    const ref = active.image_id ?? active.image_ref
-    const image = ref ? await inspectImage(docker, ref) : null
-    return {
-      containerName: info.Name.replace(/^\//, ''),
-      ports,
-      exposed: (image?.exposedPorts ?? []).sort(byPort),
-    }
+    return { containerName: info.Name.replace(/^\//, ''), ports }
   }),
 })

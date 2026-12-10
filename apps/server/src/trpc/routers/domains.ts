@@ -27,7 +27,8 @@ import { newId } from '#/ids.ts'
 import { createRedactor } from '#/security/redact.ts'
 import { fail, protectedProcedure, router } from '../init.ts'
 
-const certModeSchema = z.enum(['dns01', 'internal', 'http'])
+/** The certificate modes; the web app's `CERT_MODES` (apps/web/src/lib/dns-keys.ts) describes each. */
+export const certModeSchema = z.enum(['dns01', 'internal', 'http'])
 const tokenSchema = z.string().trim().min(10, 'Paste the whole token').max(500)
 
 /** Re-renders and reloads Caddy in the background (apply never throws; problems show in its status). */
@@ -295,6 +296,12 @@ export const domainsRouter = router({
     .mutation(async ({ ctx, input, signal }) => {
       const { app } = ctx
       const d = getDomain(app, input.id) ?? fail('Domain not found', 'NOT_FOUND')
+      // Space station's own address stays on HTTPS (setPanelRoute's rule)
+      const panel = app.settings.get('panelRoute')
+      if (panel?.domainId === d.id && input.certMode === 'http')
+        fail(
+          `Space station's own address, ${hostnameFor(panel.subdomain, d.name)}, is on this domain and needs HTTPS. Move it to another domain or remove it (Domains → Space station address) first.`,
+        )
       if (input.certMode === 'dns01' && !input.credentialId)
         fail('Choose the DNS key that can edit this domain')
       const cred = input.credentialId ? getCredential(app, input.credentialId) : null
@@ -336,7 +343,9 @@ export const domainsRouter = router({
       )
     }
     if (app.settings.get('panelRoute')?.domainId === d.id)
-      fail("Space station's own hostname uses this domain. Change it in Settings first.")
+      fail(
+        "Space station's own address uses this domain. Move it to another domain or remove it (Domains → Space station address) first.",
+      )
     app.db.run('DELETE FROM domains WHERE id = :id', { id: d.id })
     audit(app.db, { actor: ctx.user.username, action: 'domain.delete', target: d.name, ip: ctx.ip })
     app.bus.change({ kind: 'domains' })
@@ -417,13 +426,21 @@ export const domainsRouter = router({
     pem: await ctx.app.caddy.rootCertificate(),
   })),
 
-  /** The panel's own hostname through Caddy. null removes it. */
+  /**
+   * The panel's own hostname through Caddy (Domains → Space station address). null removes it. HTTPS domains only:
+   * on plain HTTP the password and the session cookie would cross the network in the clear. `update` keeps the
+   * domain on HTTPS and `delete` keeps the domain.
+   */
   setPanelRoute: protectedProcedure
     .input(z.object({ route: z.object({ domainId: idSchema, subdomain: subdomainSchema }).nullable() }))
     .mutation(({ ctx, input }) => {
       const { app } = ctx
       if (input.route) {
         const d = getDomain(app, input.route.domainId) ?? fail('Domain not found', 'NOT_FOUND')
+        if (d.cert_mode === 'http')
+          fail(
+            `${d.name} is plain HTTP, and Space station's address needs HTTPS: its password and session would cross the network in the clear. Pick a domain with Let's Encrypt or the local CA, or switch ${d.name} to one of them in its certificate settings.`,
+          )
         const host = hostnameFor(input.route.subdomain, d.name)
         const clash = routeUses(app).find((u) => u.hostname === host)
         if (clash) fail(`${host} is used by ${clash.projectSlug}/${clash.serviceSlug}`)

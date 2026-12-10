@@ -20,6 +20,76 @@ export class KeyedMutex {
   }
 }
 
+/**
+ * One lock per project, for what changes a project as a whole: applying its staged changes, a rollback (both check
+ * the whole project before they queue anything), deleting the project with its services, saving its network's
+ * settings and recreating a network its services use. Not the services' own locks (the Engine's, one deploy or action
+ * at a time per service): work under a project lock may wait for those, never the other way round, so the two cannot
+ * deadlock.
+ *
+ * The lock order, for whatever takes more than one kind: project locks first (withProjectLocks, sorted ids), then
+ * service locks (the Engine's: one per deploy or action, or every one of a list at once with Engine.exclusive, sorted
+ * ids), then network locks (withNetworkLocks, sorted names), then volume locks (withVolumeLocks, sorted names), which
+ * nothing holds while it asks for another lock. A network recreate (engine/network-recreate.ts) takes the first three
+ * in that order. None of them is reentrant.
+ */
+const projectLocks = new KeyedMutex()
+
+/**
+ * Runs `fn` while holding the lock of each project named, taken in a fixed order so two callers that need the same
+ * projects cannot deadlock. KeyedMutex is not reentrant: `fn` must not ask for a project lock it already holds.
+ */
+export function withProjectLocks<T>(
+  projectIds: string | readonly string[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  return withLocks(projectLocks, typeof projectIds === 'string' ? [projectIds] : projectIds, fn)
+}
+
+/** Runs `fn` holding `mutex`'s lock of each key, taken in sorted order (see withProjectLocks). */
+function withLocks<T>(mutex: KeyedMutex, keys: readonly string[], fn: () => Promise<T>): Promise<T> {
+  const sorted = [...new Set(keys)].sort()
+  const take = (i: number): Promise<T> => {
+    const key = sorted[i]
+    return key === undefined ? fn() : mutex.run(key, () => take(i + 1))
+  }
+  return take(0)
+}
+
+/**
+ * One lock per Docker network name, for the moment a network is created (ensureNetwork, holding the other network of
+ * its pair too: its settings are read and the other network inspected, then Docker creates it), for a change of
+ * its address settings (engine/networks.ts), so a save never lands between a
+ * deploy's read of the settings and its create: the save sees the network either missing, then created later with
+ * what was saved, or there, and for a recreate of the pair (engine/network-recreate.ts), so nothing creates or joins
+ * either network while it is replaced. Held for a few Docker calls, never across a deploy. Taken after the project
+ * locks and a service's own lock, never before them.
+ */
+const networkLocks = new KeyedMutex()
+
+/** Runs `fn` holding the lock of each Docker network named, in sorted order. Not reentrant either. */
+export function withNetworkLocks<T>(names: readonly string[], fn: () => Promise<T>): Promise<T> {
+  return withLocks(networkLocks, names, fn)
+}
+
+/**
+ * One lock per service volume (by the name mounts use), for the moments its Docker volume and folder must not change
+ * under a caller: a deploy holds it from its last check that the volume is there (ensureVolume) until Docker has
+ * created the container that mounts it, and a volume delete (Engine.removeVolume) from its last check that nothing
+ * uses the volume until the Docker volume is gone and the folder has left the volume's name. So a deploy never creates
+ * its container between a delete's removal of the Docker volume and of the folder (Docker would make a plain volume of
+ * that name, with no folder, which Space station then refuses as not its own), and a delete never removes a volume a
+ * container is being created with. Held for a few Docker calls; a delete of a folder that cannot leave the volume's
+ * name (a mount point of its own) holds it until the folder is empty, so a deploy never adopts half of its files. The
+ * last lock of the order (see projectLocks): nothing else is taken while one is held.
+ */
+const volumeLocks = new KeyedMutex()
+
+/** Runs `fn` holding the lock of each volume named, in sorted order. Not reentrant either. */
+export function withVolumeLocks<T>(volumes: readonly string[], fn: () => Promise<T>): Promise<T> {
+  return withLocks(volumeLocks, volumes, fn)
+}
+
 /** Limits how many tasks run at once (image builds). */
 export class Semaphore {
   #free: number

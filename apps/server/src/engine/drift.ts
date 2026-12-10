@@ -7,6 +7,7 @@ import { isNotFound } from '#/docker/client.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
 import type { ContainerStates } from '#/docker/state.ts'
 import type { Engine } from './engine.ts'
+import { type DockerNetworkInfo, dockerAddresses, networkSettingsFor } from './networks.ts'
 import { containerCreateOptions, desiredNetworksForActive } from './spec-to-container.ts'
 
 /** What a drift item is about. */
@@ -53,7 +54,34 @@ export interface ExpectedContainer {
   name: string | null
   /** Every network the active container is on, with its aliases there (desiredNetworksForActive). */
   networks: Map<string, string[]>
+  /**
+   * The names networks among them whose settings give them addresses (networkSettingsFor: the upper half of the
+   * subnet), by name, with the other network of the pair and the lower half it has when the twin is created with
+   * them: Docker refuses to create one when another network took its half since the subnet was saved.
+   */
+  namesSubnets?: Map<string, NamesSubnet>
   desiredState: 'running' | 'stopped'
+}
+
+/** The addresses the settings give a names network, and the other network of its pair with its half. */
+export interface NamesSubnet {
+  subnet: string
+  pair: { name: string; subnet: string }
+}
+
+/** The subnets the settings give the names networks among `networks` (ExpectedContainer.namesSubnets). */
+function namesSubnetsOf(app: App, networks: Iterable<string>): Map<string, NamesSubnet> {
+  const out = new Map<string, NamesSubnet>()
+  for (const net of networks) {
+    if (!isNamesNetwork(net)) continue
+    try {
+      const s = networkSettingsFor(app, net)
+      if (s.ipam && s.pair) out.set(net, { subnet: s.ipam.Subnet, pair: s.pair })
+    } catch {
+      // unreadable settings: its network is created without them, and the network's own page says so
+    }
+  }
+  return out
 }
 
 /** An active deployment with what the drift check needs of its service and project. */
@@ -68,6 +96,7 @@ const MB = 1024 * 1024
 
 export function expectedContainer(app: App, d: ActiveDeployment): ExpectedContainer {
   const spec = deploymentSpec(app, d)
+  const networks = desiredNetworksForActive(spec, d.project_slug, d.service_slug)
   return {
     create: containerCreateOptions({
       instanceId: app.instanceId,
@@ -83,7 +112,8 @@ export function expectedContainer(app: App, d: ActiveDeployment): ExpectedContai
       serverLanIp: app.settings.get('serverLanIp'),
     }),
     name: d.container_name,
-    networks: desiredNetworksForActive(spec, d.project_slug, d.service_slug),
+    networks,
+    namesSubnets: namesSubnetsOf(app, networks.keys()),
     desiredState: d.desired_state,
   }
 }
@@ -162,15 +192,17 @@ const restartPolicy = (p: Docker.HostRestartPolicy | undefined): string =>
  * image, variables, the panel's labels, restart policy, limits, published ports, mounts, networks with their aliases
  * and hostname. Pure. Docker merges the image's own variables and labels into the container's, so only those the
  * panel set are compared, and a variable that is not in the deployment counts only when the image (`imageEnv`, null
- * when unknown) does not set it either. Messages name variables, never their values. `ownNetworks` are the names of
- * the networks this install created (null when unknown): a names network that is not among them could not be
- * created, which a redeploy does not change.
+ * when unknown) does not set it either. Messages name variables, never their values. `ownNetworks` are the networks
+ * this install created, by name, with the subnet Docker gave each (null when unknown): a names network that is not
+ * among them could not be created, which a redeploy does not change. The message names the addresses it was created
+ * with when the settings gave them, which is when the other network of its pair has the settings' lower half or is
+ * not there (createSettingsFor; otherwise Docker picked them, as without settings).
  */
 export function detectDrift(
   expected: ExpectedContainer,
   inspect: Docker.ContainerInspectInfo | null,
   imageEnv: readonly string[] | null,
-  ownNetworks: ReadonlySet<string> | null = null,
+  ownNetworks: ReadonlyMap<string, string | null> | null = null,
 ): DriftItem[] {
   if (!inspect)
     return [
@@ -224,7 +256,7 @@ export function detectDrift(
   const rpNow = restartPolicy(hc.RestartPolicy)
   if (expected.desiredState === 'stopped') {
     // Stop sets 'no' (start puts the deployment's back), so a reboot does not start a stopped service again. Docker
-    // also keeps a container it stopped with 'unless-stopped' down: a stop from before Stop set 'no' left that.
+    // also keeps a container it stopped with 'unless-stopped' down, so that is no drift either.
     if (rpNow !== 'no' && rpNow !== 'unless-stopped')
       add(
         'restart-policy',
@@ -292,12 +324,23 @@ export function detectDrift(
     for (const [net, aliases] of expected.networks) {
       const ep = nets[net]
       if (!ep && isNamesNetwork(net) && ownNetworks && !ownNetworks.has(net)) {
-        // the deploy carried on without it (see syncNames), and a redeploy fails to create it the same way
+        // the deploy carried on without it (see syncNames), and a redeploy fails to create it the same way. It gets
+        // the upper half of the settings' subnet when its pair has the lower half (or is not there): another network
+        // may have taken that half since the save, which the save's check could not see, as the twin is created only
+        // once a container is activated. With its pair on other addresses (settings saved since, not recreated
+        // yet), Docker picks its addresses, as without settings.
+        const planned = expected.namesSubnets?.get(net)
+        const pairSubnet = planned ? ownNetworks.get(planned.pair.name) : undefined
+        const given =
+          planned && (pairSubnet === undefined || pairSubnet === planned.pair.subnet) ? planned : null
+        const where = net.startsWith('p-') ? "the project's settings" : 'its settings on the Networks page'
         add(
           'networks',
           net,
           'missing',
-          `Space station could not create ${net} (Docker's address pools may be used up, or a network of that name is not Space station's), so its private names may also lead to a starting container`,
+          given
+            ? `Space station could not create ${net}, so its private names may also lead to a starting container. It is created with ${given.subnet}, the upper half of the subnet in ${where}, which another network may have taken since: change the subnet there, then recreate the network. Or a Docker network of that name is not Space station's.`
+            : `Space station could not create ${net} (Docker's address pools may be used up, or a network of that name is not Space station's), so its private names may also lead to a starting container`,
           false,
         )
         continue
@@ -400,14 +443,18 @@ export class DriftChecker {
   }
 
   /**
-   * The names of the networks this install created, listed once per pass; null when Docker cannot list them (then a
-   * missing names network counts as an ordinary network drift).
+   * The networks this install created, by name with the subnet Docker gave each, listed once per pass; null when
+   * Docker cannot list them (then a missing names network counts as an ordinary network drift).
    */
-  async #ownNetworks(): Promise<Set<string> | null> {
+  async #ownNetworks(): Promise<Map<string, string | null> | null> {
     const app = this.#app
     try {
       const list = await app.docker.get().docker.listNetworks({ filters: instanceFilter(app.instanceId) })
-      return new Set(list.filter((n) => isOurs(n.Labels, app.instanceId)).map((n) => n.Name))
+      return new Map(
+        list
+          .filter((n) => isOurs(n.Labels, app.instanceId))
+          .map((n) => [n.Name, dockerAddresses(app, n as DockerNetworkInfo).subnet]),
+      )
     } catch (err) {
       app.log.warn({ err }, 'cannot list the networks for the drift check')
       return null
@@ -441,7 +488,7 @@ export class DriftChecker {
   async #checkOne(
     row: ActiveDeployment,
     since: number,
-    pass: { images?: Set<string>; networks: ReadonlySet<string> | null },
+    pass: { images?: Set<string>; networks: ReadonlyMap<string, string | null> | null },
   ): Promise<boolean> {
     const app = this.#app
     const report = await this.#engine.whenIdle(row.service_id, async () => {

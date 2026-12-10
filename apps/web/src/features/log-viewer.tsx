@@ -103,12 +103,7 @@ export function LogViewer({
   }
 
   return (
-    <div
-      className={cn(
-        'flex min-h-0 flex-col overflow-hidden rounded-lg border bg-[oklch(0.14_0.012_295)]',
-        className,
-      )}
-    >
+    <div className={cn('flex min-h-0 flex-col overflow-hidden rounded-lg border bg-log', className)}>
       <div className="flex flex-wrap items-center gap-2 border-b px-2 py-1.5">
         <InputGroup className="h-7 w-48 bg-transparent">
           <InputGroupAddon>

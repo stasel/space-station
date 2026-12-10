@@ -105,20 +105,4 @@ describe('ulimits', () => {
     const changed = await printed(next.container_id ?? '')
     expect(changed('Max processes')).toEqual(['512', '2048'])
   })
-
-  it('take the open-files limit as clients from before ulimits send it', async () => {
-    const d = await deploy({
-      cpus: null,
-      memoryMb: null,
-      memoryReservationMb: null,
-      allowSwap: false,
-      pidsLimit: null,
-      nofile: 2048,
-      shmSizeMb: null,
-    })
-    expect((await h.api.services.get.query({ id: serviceId })).effective?.resources.ulimits).toEqual([
-      { name: 'nofile', soft: 2048, hard: 2048 },
-    ])
-    expect((await printed(d.container_id ?? ''))('Max open files')).toEqual(['2048', '2048'])
-  })
 })

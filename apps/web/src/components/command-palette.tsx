@@ -1,16 +1,31 @@
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type LinkOptions, useNavigate, useParams } from '@tanstack/react-router'
-import { Braces, FolderKanban, FolderPlus, LogOut, type LucideIcon, Plus, Rocket, Search } from 'lucide-react'
+import {
+  Braces,
+  FolderKanban,
+  FolderPlus,
+  LogOut,
+  type LucideIcon,
+  Plus,
+  Rocket,
+  Search,
+  Settings,
+} from 'lucide-react'
 import {
   createContext,
   Fragment,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type Ref,
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react'
+import { StationMark } from '@/components/brand'
+import { pageHeading } from '@/components/page'
 import { ServiceStatusBadge } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import {
@@ -28,8 +43,12 @@ import { Kbd, KbdGroup } from '@/components/ui/kbd'
 import { useSidebar } from '@/components/ui/sidebar'
 import { NewProjectDialog } from '@/features/new-project-dialog'
 import { NewServiceDialog } from '@/features/new-service-dialog'
+import { atAddressSection, showAddressSection } from '@/features/space-station-address'
+import { useProjectPageSlug } from '@/hooks/use-project-page'
+import { handOnOpener } from '@/hooks/use-return-focus'
 import { ServiceIcon } from '@/lib/icons'
-import { type PaletteEntry, rankGroups } from '@/lib/palette-score'
+import { type PaletteEntry, PROJECT_SETTINGS_WORDS, rankGroups } from '@/lib/palette-score'
+import { ADDRESS_SECTION_ID } from '@/lib/space-station-address'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 
 /** A page of the app, as the sidebar lists it. */
@@ -50,6 +69,37 @@ function isShortcut(e: KeyboardEvent): boolean {
 const OpenPalette = createContext<() => void>(() => {})
 
 type Form = { kind: 'project' } | { kind: 'service'; projectSlug: string }
+
+/** An entry chosen: where the focus was before the palette, the page then, and the navigation it started, if any. */
+interface Chosen {
+  origin: HTMLElement | null
+  path: string
+  navigation: Promise<unknown> | null
+}
+
+/**
+ * Where the focus goes once a chosen entry has done its part and the palette is gone, unless what it opened took the
+ * focus (a sheet or a dialog, which give it back to `origin` when they close: handOnOpener): the heading of the page
+ * it opened, or what had the focus before the palette when it stayed on the page (and that is still there). Without
+ * this the focus would be on <body>, and the next Tab would start over at the sidebar. A page may show its heading
+ * only once its data is in, so it waits for it a while.
+ */
+async function settleFocus({ origin, path, navigation }: Chosen): Promise<void> {
+  await navigation?.catch(() => undefined)
+  const until = Date.now() + 5000
+  for (;;) {
+    const active = document.activeElement
+    if (active && active !== document.body) return
+    const moved = window.location.pathname !== path
+    const target = !moved && origin?.isConnected ? origin : pageHeading()
+    if (target) {
+      target.focus({ preventScroll: true })
+      return
+    }
+    if (Date.now() > until) return
+    await new Promise((resolve) => requestAnimationFrame(resolve))
+  }
+}
 
 /**
  * Cmd+K (Ctrl+K elsewhere), from anywhere in the signed-in app, even inside an input: jump to a project, service or
@@ -74,6 +124,12 @@ export function CommandPalette({
   // The dialog has no trigger for Radix to refocus, so a dismissed palette sends focus back to where it was itself.
   const returnFocus = useRef<HTMLElement | null>(null)
   const dismissed = useRef(false)
+  // what a chosen entry does once the palette is gone (`choose`)
+  const afterClose = useRef<(() => void) | null>(null)
+  // the entry chosen, for where the focus goes once the palette is gone (settleFocus)
+  const chosen = useRef<Chosen | null>(null)
+  // the palette's content, for handOnOpener
+  const body = useRef<HTMLDivElement>(null)
 
   const show = useCallback(() => {
     if (isOpen.current) return
@@ -83,6 +139,9 @@ export function CommandPalette({
       returnFocus.current = el instanceof HTMLElement && el !== document.body ? el : null
     }
     dismissed.current = false
+    // reopened before an entry chosen last time got to run: that choice is over
+    afterClose.current = null
+    chosen.current = null
     isOpen.current = true
     setOpen(true)
   }, [])
@@ -96,8 +155,20 @@ export function CommandPalette({
   }, [])
 
   // Runs when the dialog's content unmounts after its exit animation, so the focus trap and the aria-hidden on the
-  // page are gone by then.
+  // page are gone by then. Its timer runs after Radix's own, which gives the focus back to what had it before.
   const restoreFocus = useCallback(() => {
+    const then = afterClose.current
+    afterClose.current = null
+    const entry = chosen.current
+    chosen.current = null
+    if (then) {
+      setTimeout(then)
+      return
+    }
+    if (entry) {
+      setTimeout(() => void settleFocus(entry))
+      return
+    }
     if (!dismissed.current) return
     dismissed.current = false
     const el = returnFocus.current
@@ -108,17 +179,29 @@ export function CommandPalette({
       })
   }, [])
 
-  // Choosing an item closes the palette first, then goes there: the page, sheet or dialog it opens takes the focus.
+  // Choosing an item closes the palette first, then goes there: the sheet or dialog it opens takes the focus, and
+  // gives it back to where it was before the palette when it closes (handOnOpener); otherwise the page it opened
+  // takes it at its heading, or it goes back to where it was (settleFocus). `run` returns the navigation it starts.
+  // `then` runs once the palette is gone instead, for a place that is on screen already and takes the focus itself.
   const choose = useCallback(
-    (run: () => void) => {
+    (run: () => unknown, then?: () => void) => {
       // an Enter or click that reaches a palette already on its way out
       if (!isOpen.current) return
       isOpen.current = false
       dismissed.current = false
+      const origin = returnFocus.current
       returnFocus.current = null
       setOpen(false)
       if (isMobile) setOpenMobile(false)
-      run()
+      afterClose.current = then ?? null
+      // what opens from the palette notes the palette's field as its opener, which is gone by the time it closes
+      handOnOpener(body.current?.closest('[role="dialog"]') ?? null, () =>
+        origin?.isConnected ? origin : pageHeading(),
+      )
+      const entry: Chosen = { origin, path: window.location.pathname, navigation: null }
+      chosen.current = entry
+      const started = run()
+      if (started instanceof Promise) entry.navigation = started
     },
     [isMobile, setOpenMobile],
   )
@@ -159,6 +242,7 @@ export function CommandPalette({
         >
           {/* only mounted while the dialog is open, so the data loads when it is first opened */}
           <PaletteBody
+            root={body}
             pages={pages}
             choose={choose}
             onClosed={restoreFocus}
@@ -190,6 +274,7 @@ interface Entry extends PaletteEntry {
 }
 
 function PaletteBody({
+  root,
   pages,
   choose,
   onClosed,
@@ -197,8 +282,9 @@ function PaletteBody({
   onNewService,
   onSignOut,
 }: {
+  root: Ref<HTMLDivElement>
   pages: readonly PaletteLink[]
-  choose: (run: () => void) => void
+  choose: (run: () => unknown, then?: () => void) => void
   onClosed: () => void
   onNewProject: () => void
   onNewService: (projectSlug: string) => void
@@ -206,8 +292,15 @@ function PaletteBody({
 }) {
   useEffect(() => onClosed, [onClosed])
   const navigate = useNavigate()
+  // the open project: on its page or its settings page
   const projectSlug = useParams({ strict: false, select: (p) => p.projectSlug })
+  // on its page itself: a navigation there that only changes the search keeps the page where it is scrolled to
+  const pageSlug = useProjectPageSlug()
   const [search, setSearch] = useState('')
+  const input = useRef<HTMLInputElement>(null)
+  // whether the user moved the highlight (keys or pointer) since the search last changed
+  const moved = useRef(false)
+  const selectingFirst = useRef(false)
   // the same queries as the sidebar and the project page, so live updates refresh them while the palette is open
   const projects = useQuery(trpc.projects.list.queryOptions())
   const current = useQuery(trpc.projects.get.queryOptions(projectSlug ? { slug: projectSlug } : skipToken))
@@ -224,18 +317,18 @@ function PaletteBody({
   const loadError = projects.error ?? allServices.error
 
   const openService = (s: PaletteService) =>
-    choose(
-      () =>
-        void navigate({
-          to: '/projects/$projectSlug',
-          params: { projectSlug: s.projectSlug },
-          search: { service: s.slug },
-          // one of the open project's: its page stays where it is scrolled to
-          resetScroll: s.projectSlug !== projectSlug,
-        }),
+    choose(() =>
+      navigate({
+        to: '/projects/$projectSlug',
+        params: { projectSlug: s.projectSlug },
+        search: { service: s.slug },
+        // one of the open project's, on its page: the page stays where it is scrolled to
+        resetScroll: s.projectSlug !== pageSlug,
+      }),
     )
 
-  // the open project's actions, which only change its page's search: that page stays where it is scrolled to
+  // the open project's actions; those that only change its page's search keep the page where it is scrolled to when
+  // it is open (not from the settings page)
   const actions: Entry[] = []
   if (here) {
     if (here.stagedCount > 0)
@@ -244,14 +337,13 @@ function PaletteBody({
         action: true,
         keywords: ['Review staged changes', 'deploy apply', here.name],
         onSelect: () =>
-          choose(
-            () =>
-              void navigate({
-                to: '/projects/$projectSlug',
-                params: { projectSlug: here.slug },
-                search: (prev) => ({ ...prev, review: true }),
-                resetScroll: false,
-              }),
+          choose(() =>
+            navigate({
+              to: '/projects/$projectSlug',
+              params: { projectSlug: here.slug },
+              search: (prev) => ({ ...prev, review: true }),
+              resetScroll: here.slug !== pageSlug,
+            }),
           ),
         content: (
           <>
@@ -278,19 +370,36 @@ function PaletteBody({
         action: true,
         keywords: ['Shared variables', 'environment env', here.name],
         onSelect: () =>
-          choose(
-            () =>
-              void navigate({
-                to: '/projects/$projectSlug',
-                params: { projectSlug: here.slug },
-                search: (prev) => ({ ...prev, shared: true }),
-                resetScroll: false,
-              }),
+          choose(() =>
+            navigate({
+              to: '/projects/$projectSlug',
+              params: { projectSlug: here.slug },
+              search: (prev) => ({ ...prev, shared: true }),
+              resetScroll: here.slug !== pageSlug,
+            }),
           ),
         content: (
           <>
             <Braces />
             Shared variables <InProject name={here.name} />
+          </>
+        ),
+      },
+      {
+        value: 'action:project-settings',
+        action: true,
+        keywords: ['Project settings', PROJECT_SETTINGS_WORDS, here.name],
+        onSelect: () =>
+          choose(() =>
+            navigate({
+              to: '/projects/$projectSlug/settings',
+              params: { projectSlug: here.slug },
+            }),
+          ),
+        content: (
+          <>
+            <Settings />
+            Project settings <InProject name={here.name} />
           </>
         ),
       },
@@ -335,7 +444,7 @@ function PaletteBody({
           value: `project:${p.id}`,
           keywords: [p.name, p.slug],
           onSelect: () =>
-            choose(() => void navigate({ to: '/projects/$projectSlug', params: { projectSlug: p.slug } })),
+            choose(() => navigate({ to: '/projects/$projectSlug', params: { projectSlug: p.slug } })),
           content: (
             <>
               <FolderKanban />
@@ -366,30 +475,89 @@ function PaletteBody({
       },
       {
         heading: 'Pages',
-        entries: pages.map((p) => ({
-          value: `page:${p.to}`,
-          keywords: [p.label],
-          onSelect: () => choose(() => void navigate({ to: p.to })),
-          content: (
-            <>
-              <p.icon />
-              {p.label}
-            </>
-          ),
-        })),
+        entries: [
+          ...pages.map((p) => ({
+            value: `page:${p.to}`,
+            keywords: [p.label],
+            onSelect: () => choose(() => navigate({ to: p.to })),
+            content: (
+              <>
+                <p.icon />
+                {p.label}
+              </>
+            ),
+          })),
+          // a section of the Domains page, listed on its own: people look for Space station's own name in other
+          // places (Settings, Networks), so the palette finds it by what it is called
+          {
+            value: `page:/domains#${ADDRESS_SECTION_ID}`,
+            // the words people look for it by, the owner's "DNS name for the space station itself" among them
+            keywords: ['Space station address', 'own hostname dns name subdomain domain https url'],
+            // on its words only, like an action: its many keywords would match stray letters of any search
+            action: true,
+            onSelect: () =>
+              // there already: the router does nothing for the same URL, so it is shown once the palette is gone
+              atAddressSection()
+                ? choose(() => undefined, showAddressSection)
+                : choose(() => navigate({ to: '/domains', hash: ADDRESS_SECTION_ID })),
+            content: (
+              <>
+                <StationMark />
+                Space station address
+              </>
+            ),
+          },
+        ],
       },
     ],
     search,
   )
 
+  // cmdk highlights the first entry when the search changes, and keeps the highlighted one when the list changes
+  // under it: once the services arrive (or a live update) and one ranks first, Enter would still run what was first
+  // before. So the highlight follows the first entry until the user moves it. cmdk has no call for that; its Home key
+  // does it (and moves aria-activedescendant and scrolls), so it is given one.
+  const first = groups[0]?.entries[0]?.value
+  useLayoutEffect(() => {
+    if (!first || moved.current) return
+    selectingFirst.current = true
+    try {
+      input.current?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }),
+      )
+    } finally {
+      selectingFirst.current = false
+    }
+  }, [first])
+  const onKeyDown = (e: ReactKeyboardEvent) => {
+    if (!selectingFirst.current && movesHighlight(e)) moved.current = true
+  }
+
   return (
-    <Command label="Search projects, services, pages and actions" shouldFilter={false} loop>
+    <Command
+      ref={root}
+      label="Search projects, services, pages and actions"
+      shouldFilter={false}
+      loop
+      onKeyDown={onKeyDown}
+    >
       <CommandInput
+        ref={input}
         placeholder="Search projects, services, pages…"
         value={search}
-        onValueChange={setSearch}
+        onValueChange={(value) => {
+          // a new search highlights its first entry again
+          moved.current = false
+          setSearch(value)
+        }}
       />
-      <CommandList className="max-h-[min(26rem,60vh)]">
+      <CommandList
+        className="max-h-[min(26rem,60vh)]"
+        // cmdk highlights the entry the pointer moves over
+        onPointerMove={(e) => {
+          if (e.target instanceof Element && e.target.closest('[cmdk-item]')) moved.current = true
+        }}
+      >
         <CommandEmpty>
           {loadError
             ? errorMessage(loadError)
@@ -414,6 +582,12 @@ function PaletteBody({
   )
 }
 
+/** The keys cmdk moves the highlight with: the arrows (with Alt or Cmd too), Home, End, and Ctrl+N, J, P, K. */
+function movesHighlight(e: ReactKeyboardEvent): boolean {
+  if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return true
+  return e.ctrlKey && ['n', 'j', 'p', 'k'].includes(e.key)
+}
+
 function InProject({ name }: { name: string }) {
   return <span className="truncate text-muted-foreground">in {name}</span>
 }
@@ -430,7 +604,7 @@ function NewServiceForm({
 }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
-  const openSlug = useParams({ strict: false, select: (p) => p.projectSlug })
+  const openSlug = useProjectPageSlug()
   // only while open: the form stays mounted after it closes (to animate out), and a query of a page that isn't shown
   // would be refetched on every live update. The cached project still shows the closing dialog
   const project = useQuery({ ...trpc.projects.get.queryOptions({ slug: projectSlug }), enabled: open })
@@ -449,7 +623,7 @@ function NewServiceForm({
         await navigate({
           to: '/projects/$projectSlug',
           params: { projectSlug: p.slug },
-          search: { service: slug, tab: 'variables' },
+          search: { service: slug, tab: 'environment' },
           // still on that project's page, like the page's own New service: it stays where it is scrolled to
           resetScroll: openSlug !== p.slug,
         })

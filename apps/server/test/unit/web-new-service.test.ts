@@ -2,10 +2,10 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MAX_PORTS } from '@space-station/shared'
+import { MAX_PORTS, MAX_ROUTES } from '@space-station/shared'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
-import { listServices } from '#/core/records.ts'
+import { getService, listServices } from '#/core/records.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
 import { SecretBox } from '#/security/secretbox.ts'
@@ -67,6 +67,12 @@ function project(): string {
 
 const source = { type: 'image' as const, image: 'redis:8-alpine' }
 
+const DOMAIN = 'dom_wns000001'
+db.run(
+  "INSERT INTO domains (id, name, cert_mode, created_at, updated_at) VALUES (:id, 'example.com', 'internal', 1, 1)",
+  { id: DOMAIN },
+)
+
 describe('creating a service', () => {
   it('refuses the slug "shared", which ${{shared.KEY}} references would never reach', async () => {
     const projectId = project()
@@ -81,13 +87,41 @@ describe('creating a service', () => {
     expect(r.slug).toBe('shared-cache')
   })
 
-  it(`accepts at most ${MAX_PORTS} ports`, async () => {
+  it(`accepts at most ${MAX_PORTS} port mappings`, async () => {
     const projectId = project()
-    const ports = (count: number) => Array.from({ length: count }, (_, i) => ({ containerPort: 1000 + i }))
+    const ports = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({ containerPort: 1000 + i, hostPort: 11000 + i }))
     await expect(
       api.services.create({ projectId, name: 'Too many', source, ports: ports(MAX_PORTS + 1) }),
     ).rejects.toThrow()
     const r = await api.services.create({ projectId, name: 'Many', source, ports: ports(MAX_PORTS) })
     expect(r.slug).toBe('many')
+  })
+
+  it(`stages HTTP addresses on known domains, at most ${MAX_ROUTES}`, async () => {
+    const projectId = project()
+    const routes = (count: number, domainId = DOMAIN) =>
+      Array.from({ length: count }, (_, i) => ({ domainId, subdomain: `app${i}`, containerPort: 80 }))
+    await expect(
+      api.services.create({ projectId, name: 'Nowhere', source, routes: routes(1, 'dom_missing01') }),
+    ).rejects.toThrow(/Unknown domain/)
+    await expect(
+      api.services.create({ projectId, name: 'Too many', source, routes: routes(MAX_ROUTES + 1) }),
+    ).rejects.toThrow()
+    expect(listServices(app, projectId)).toEqual([])
+
+    const r = await api.services.create({ projectId, name: 'Web', source, routes: routes(1) })
+    expect(getService(app, r.id)?.draft?.routes).toEqual([
+      { domainId: DOMAIN, subdomain: 'app0', containerPort: 80 },
+    ])
+    // the routes section of an edit is checked the same way
+    await expect(
+      api.services.update({ id: r.id, change: { section: 'routes', value: routes(1, 'dom_missing01') } }),
+    ).rejects.toThrow(/Unknown domain/)
+    await expect(
+      api.services.update({ id: r.id, change: { section: 'routes', value: routes(MAX_ROUTES + 1) } }),
+    ).rejects.toThrow()
+    await api.services.update({ id: r.id, change: { section: 'routes', value: routes(MAX_ROUTES) } })
+    expect(getService(app, r.id)?.draft?.routes).toHaveLength(MAX_ROUTES)
   })
 })

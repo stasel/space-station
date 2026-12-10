@@ -1,12 +1,23 @@
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defaultSpec, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
-import { Bus } from '#/bus.ts'
+import { Bus, type Change } from '#/bus.ts'
 import { resolveEnv } from '#/core/env.ts'
+import { volumeName } from '#/core/naming.ts'
 import { type DeploymentRow, deploymentEnv, getProject, listServices, type Project } from '#/core/records.ts'
 import { storeSpec, storeVars } from '#/core/specs.ts'
 import { listAudit } from '#/db/audit.ts'
@@ -26,6 +37,17 @@ import {
 } from '#/engine/logger.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
+
+// The helper container that reads the storage check's file back finds none here, as when Docker does not see the data
+// folder: no root helper may then remove a volume's files. Not in a container, wherever the tests run.
+vi.mock('#/docker/folder-helper.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('#/docker/folder-helper.ts')>()),
+  runFolderHelper: async () => ({ code: 1, stdout: '', stderr: 'cat: no such file' }),
+}))
+vi.mock('#/docker/self.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('#/docker/self.ts')>()),
+  inContainer: () => false,
+}))
 
 // The life of a service's containers around a deploy, against an in-memory Docker: a stopped service stays stopped
 // when an apply redeploys it for edits made elsewhere; devices keep a new container from starting next to the old
@@ -585,35 +607,43 @@ describe('a deploy of a running service', () => {
 
 describe('deleting a volume a service no longer mounts', () => {
   const data = { type: 'volume' as const, volume: 'data', target: '/data', readOnly: false }
-  const volumeLabels = (s: Setup) => ({
-    ...baseLabels(s.app.instanceId, 'volume'),
-    [LABEL.project]: 'shop',
-    [LABEL.volume]: 'data',
-  })
+  const volumeLabels = (s: Setup) => ({ ...baseLabels(s.app.instanceId, 'volume'), [LABEL.volume]: 'data' })
+  const vol = volumeName('data')
+  /** The volume's folder in the data dir, with a file in it. */
+  const folder = (s: Setup) => {
+    const dir = join(s.app.cfg.dataDir, 'volumes', 'data')
+    mkdirSync(join(dir, 'sub'), { recursive: true })
+    writeFileSync(join(dir, 'sub', 'file.txt'), 'kept data')
+    return dir
+  }
 
-  it('removes the stopped containers of earlier deployments that still mount it, then the volume', async () => {
+  it('removes the stopped containers of earlier deployments that still mount it, then the volume and its folder', async () => {
     const s = setup()
-    s.docker.volumes.set('shop_data', volumeLabels(s))
+    s.docker.volumes.set(vol, volumeLabels(s))
+    const dir = folder(s)
     // #1 mounted it, #2 failed while it still did, #3 (active) no longer does
     const [d1 = '', d2 = '', d3 = ''] = service(s, {
       slug: 'store',
       history: [
-        { spec: spec({ mounts: [data] }), volumes: ['shop_data'] },
-        { spec: spec({ mounts: [data] }), status: 'failed', volumes: ['shop_data'] },
+        { spec: spec({ mounts: [data] }), volumes: [vol] },
+        { spec: spec({ mounts: [data] }), status: 'failed', volumes: [vol] },
         { spec: spec() },
       ],
     })
-    const before = (await s.api.volumes.list()).find((v) => v.name === 'shop_data')
-    expect(before?.services).toEqual([])
+    // unused: only stopped containers of earlier deployments still mount it
+    const before = (await s.api.volumes.list()).find((v) => v.dockerName === vol)
+    expect(before?.users).toEqual([])
 
-    await expect(s.api.volumes.delete({ name: 'shop_data', confirm: 'shop_data' })).resolves.toEqual({
+    await expect(s.api.volumes.delete({ volume: 'data', confirm: 'data' })).resolves.toEqual({
       ok: true,
+      folderError: null,
     })
-    expect(s.docker.volumes.has('shop_data')).toBe(false)
+    expect(s.docker.volumes.has(vol)).toBe(false)
+    expect(existsSync(dir)).toBe(false)
     expect(s.docker.calls.filter((c) => c.startsWith('remove') || c.startsWith('volume.'))).toEqual([
       'remove shop-store-1 force v',
       'remove shop-store-2 force v',
-      'volume.remove shop_data',
+      `volume.remove ${vol}`,
     ])
     expect(row(s, d1)).toMatchObject({ container_id: null, status: 'removed' })
     expect(row(s, d2)).toMatchObject({ container_id: null, status: 'failed' })
@@ -627,41 +657,74 @@ describe('deleting a volume a service no longer mounts', () => {
     })
   })
 
+  it.skipIf(process.getuid?.() === 0)(
+    'is recorded when its folder cannot be removed once the Docker volume is gone, and says why',
+    async () => {
+      const s = setup()
+      s.docker.volumes.set(vol, volumeLabels(s))
+      const dir = folder(s)
+      // files a container wrote as another user: Space station's process may not remove them, and the root helper
+      // that could is not used while the storage check fails (Docker does not see the data folder here)
+      chmodSync(join(dir, 'sub'), 0o500)
+      cleanup.push(() => execFileSync('chmod', ['-R', 'u+rwx', s.app.cfg.dataDir]))
+      const changes: Change[] = []
+      s.app.bus.onChange((c) => changes.push(c))
+
+      const r = await s.api.volumes.delete({ volume: 'data', confirm: 'data' })
+
+      expect(r.folderError).toMatch(/^Some files in .* belong to another user/)
+      expect(s.docker.volumes.has(vol)).toBe(false)
+      // out of the volume's name all the same: a deploy that mounts it again gets a new folder, never these files
+      expect(existsSync(dir)).toBe(false)
+      const left = readdirSync(join(s.app.cfg.dataDir, 'volumes'))
+      expect(left).toEqual([expect.stringMatching(/^\.deleting-data-[0-9a-f]+$/)])
+      expect(listAudit(s.app.db, 1)[0]).toMatchObject({
+        action: 'volume.delete',
+        target: 'data',
+        detail: expect.stringMatching(/^its folder was not removed: Some files in/),
+      })
+      expect(changes).toContainEqual({ kind: 'volumes' })
+    },
+  )
+
   it('is refused, with nothing removed, while the current deployment or a container of someone else uses it', async () => {
     const s = setup()
-    s.docker.volumes.set('shop_data', volumeLabels(s))
+    s.docker.volumes.set(vol, volumeLabels(s))
     // the deploy that detached it failed: the current container still mounts it
     service(s, {
       slug: 'store',
-      history: [{ spec: spec({ mounts: [data] }), volumes: ['shop_data'] }],
+      history: [{ spec: spec({ mounts: [data] }), volumes: [vol] }],
       applied: spec(),
     })
-    const listed = (await s.api.volumes.list()).find((v) => v.name === 'shop_data')
-    expect(listed?.services).toEqual(['shop/store (current deployment)'])
-    await expect(s.api.volumes.delete({ name: 'shop_data', confirm: 'shop_data' })).rejects.toThrow(
+    const listed = (await s.api.volumes.list()).find((v) => v.dockerName === vol)
+    expect(listed?.users).toMatchObject([{ label: 'shop/store', via: 'deployment', leaving: true }])
+    await expect(s.api.volumes.delete({ volume: 'data', confirm: 'data' })).rejects.toThrow(
       'Detach it first from: shop/store (current deployment)',
     )
 
     // a service that never mounted it, with an earlier container that did, and a container the panel did not create
     const t = setup()
-    t.docker.volumes.set('shop_data', volumeLabels(t))
+    t.docker.volumes.set(vol, volumeLabels(t))
+    const dir = folder(t)
     service(t, {
       slug: 'store',
-      history: [{ spec: spec({ mounts: [data] }), volumes: ['shop_data'] }, { spec: spec() }],
+      history: [{ spec: spec({ mounts: [data] }), volumes: [vol] }, { spec: spec() }],
     })
-    t.docker.add('hand-made', { labels: { 'com.example': 'x' }, volumes: ['shop_data'] })
-    await expect(t.api.volumes.delete({ name: 'shop_data', confirm: 'shop_data' })).rejects.toThrow(
+    t.docker.add('hand-made', { labels: { 'com.example': 'x' }, volumes: [vol] })
+    await expect(t.api.volumes.delete({ volume: 'data', confirm: 'data' })).rejects.toThrow(
       'Still in use by the container hand-made, which Space station did not create for a service',
     )
     expect(t.docker.has('shop-store-1')).toBe(true)
-    expect(t.docker.volumes.has('shop_data')).toBe(true)
+    expect(t.docker.volumes.has(vol)).toBe(true)
+    // the files stay with the volume
+    expect(readFileSync(join(dir, 'sub', 'file.txt'), 'utf8')).toBe('kept data')
 
     // the current container mounts it although its deployment's settings do not say so (e.g. a database restored
     // from an older copy): never removed
     const u = setup()
-    u.docker.volumes.set('shop_data', volumeLabels(u))
-    service(u, { slug: 'store', history: [{ spec: spec(), volumes: ['shop_data'] }] })
-    await expect(u.engine.releaseVolume('shop_data')).rejects.toThrow(
+    u.docker.volumes.set(vol, volumeLabels(u))
+    service(u, { slug: 'store', history: [{ spec: spec(), volumes: [vol] }] })
+    await expect(u.engine.releaseVolume(vol)).rejects.toThrow(
       'Still in use by the current container of shop/store (deployment #1)',
     )
     expect(u.docker.calls.filter((c) => c.startsWith('remove'))).toEqual([])

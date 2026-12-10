@@ -12,6 +12,7 @@ const TOKEN_TTL_MS = 60_000
 
 interface PendingDownload {
   userId: string
+  /** The volume's name, as mounts give it: its folder is what is downloaded. */
   volume: string
   filename: string
   expiresAt: number
@@ -40,9 +41,10 @@ export function createBackupToken(app: App, d: { userId: string; volume: string;
 }
 
 /**
- * GET /api/volumes/backup/:token streams a volume as .tar.gz. A plain GET carries the session cookie even when a page
- * on another port of this host starts it (cookies are not isolated by port), so it also takes a token, which only
- * volumes.prepareBackup hands out: a POST that has to come from the panel's own origin.
+ * GET /api/volumes/backup/:token streams a volume's folder as .tar.gz (docker/volume-backup.ts). A plain GET carries
+ * the session cookie even when a page on another port of this host starts it (cookies are not isolated by port), so
+ * it also takes a token, which only volumes.prepareBackup hands out: a POST that has to come from the panel's own
+ * origin.
  */
 export function registerBackupDownload(fastify: FastifyInstance, app: App): void {
   fastify.get<{ Params: { token: string } }>(

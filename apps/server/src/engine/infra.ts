@@ -1,4 +1,5 @@
-import { IN_PROGRESS_DEPLOYMENT, type ServiceSpec } from '@space-station/shared'
+import { existsSync, mkdirSync } from 'node:fs'
+import { IN_PROGRESS_DEPLOYMENT, isInFolder, type ServiceSpec } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
 import {
@@ -11,8 +12,24 @@ import {
   volumeName,
 } from '#/core/naming.ts'
 import type { DeploymentRow, Project } from '#/core/records.ts'
+import { mountedVolumes } from '#/core/usage.ts'
+import {
+  boundElsewhereProblem,
+  checkedStorage,
+  type DockerVolumeInfo,
+  desktopPath,
+  foreignVolumeProblem,
+  hostDataDir,
+  hostVolumeDir,
+  isBoundTo,
+  isOwnVolume,
+  StorageError,
+  volumeDir,
+} from '#/core/volume-storage.ts'
 import { dockerErrorMessage, isConflict, isNotFound } from '#/docker/client.ts'
 import { baseLabels, isOurs, LABEL } from '#/docker/labels.ts'
+import { withNetworkLocks, withVolumeLocks } from './locks.ts'
+import { createSettingsFor, type NetworkCreateSettings, pairedNetwork, settingsLabels } from './networks.ts'
 import { NAMES_PRIORITY, namesNetworksFor, networksFor } from './spec-to-container.ts'
 
 /** Whether the panel's network exists. Throws when a same-named network exists that the panel did not create. */
@@ -32,30 +49,73 @@ async function hasOwnNetwork(app: App, name: string): Promise<boolean> {
 }
 
 /**
+ * Docker's create options for a network of Space station: a labelled, attachable bridge, internal when it is a names
+ * network or its settings say so, with IPAM only when a subnet is set. ensureNetwork and a recreate
+ * (engine/network-recreate.ts) both create networks with it, so a recreated network is made as a deploy makes one.
+ */
+export function networkCreateOptions(
+  name: string,
+  settings: Pick<NetworkCreateSettings, 'ipam' | 'internal'>,
+  labels: Record<string, string>,
+): Docker.NetworkCreateOptions {
+  return {
+    Name: name,
+    Driver: 'bridge',
+    Attachable: true,
+    Internal: isNamesNetwork(name) || settings.internal,
+    CheckDuplicate: true,
+    ...(settings.ipam ? { IPAM: { Driver: 'default', Config: [settings.ipam] } } : {}),
+    Labels: labels,
+  }
+}
+
+/**
  * Creates a labelled bridge network unless it exists. Refuses to adopt a same-named network the panel did not
- * create. A names network is internal: it has no gateway, so it never carries a container's outside traffic.
+ * create. A names network is internal: Docker gives its containers no route out through it, so it never carries a
+ * container's outside traffic; a shared network is internal too when its settings say so. The addresses come from the
+ * network's settings (createSettingsFor in engine/networks.ts): Docker's IPAM options are passed only when a subnet is
+ * set, so a network without settings is created as before they existed, with addresses Docker picks. A network that
+ * exists is used as it is, whatever its settings say now: only recreating it changes its addresses. Nor does a
+ * network get new addresses while the other network of its pair keeps old ones.
+ *
+ * It holds the locks (withNetworkLocks) of the network and of the other network of its pair from the check to the
+ * create, so a change of the settings never lands in between (the network is created either with the settings before
+ * it or with those after), and the other network is not created meanwhile.
  */
 export async function ensureNetwork(
   app: App,
   name: string,
   extraLabels: Record<string, string> = {},
 ): Promise<void> {
-  if (await hasOwnNetwork(app, name)) return
-  const { docker } = app.docker.get()
-  try {
-    await docker.createNetwork({
-      Name: name,
-      Driver: 'bridge',
-      Attachable: true,
-      Internal: isNamesNetwork(name),
-      CheckDuplicate: true,
-      Labels: { ...baseLabels(app.instanceId, 'network'), [LABEL.network]: name, ...extraLabels },
-    })
-  } catch (err) {
-    // Deployments of one project run side by side, so two of them can both find its network missing: the one whose
-    // create comes second gets a conflict, and uses the network the other one made.
-    if (!isConflict(err) || !(await hasOwnNetwork(app, name))) throw err
-  }
+  const pair = pairedNetwork(name)
+  await withNetworkLocks(pair ? [name, pair] : [name], async () => {
+    if (await hasOwnNetwork(app, name)) return
+    const settings = await createSettingsFor(app, name)
+    const { docker } = app.docker.get()
+    try {
+      await docker.createNetwork(
+        networkCreateOptions(
+          name,
+          settings,
+          settingsLabels(
+            { ...baseLabels(app.instanceId, 'network'), [LABEL.network]: name, ...extraLabels },
+            settings.ipam,
+          ),
+        ),
+      )
+    } catch (err) {
+      // the lock keeps this process's deploys apart; one made since the check is used when it is ours (hasOwnNetwork
+      // refuses a same-named network someone else made)
+      if (isConflict(err) && (await hasOwnNetwork(app, name))) return
+      // Docker refuses addresses another network has: say where they are set
+      if (settings.ipam)
+        throw new Error(
+          `Cannot create the network ${name} with the addresses ${settings.ipam.Subnet}: ${dockerErrorMessage(err)}. Change the subnet in ${name.startsWith('p-') ? "the project's settings" : 'its settings on the Networks page'}.`,
+          { cause: err },
+        )
+      throw err
+    }
+  })
 }
 
 /**
@@ -161,6 +221,35 @@ export async function containersUsing(
     all: true,
     filters: 'volume' in filter ? { volume: [filter.volume] } : { network: [filter.network] },
   })
+  return sortOut(app, list)
+}
+
+/**
+ * The containers (stopped ones too) with a host folder (bind) mount of one of `folders` or of anything inside one,
+ * sorted out as containersUsing does: a volume's folder is a folder of the server, which the host folder field offers
+ * like any other, and Docker's volume filter matches a bind mount by its exact source only, never one of a folder
+ * inside. `folders` as Docker sees them (volumeFolders); Docker Desktop's /host_mnt prefix is taken off the sources.
+ * A stopped container of a service's earlier deployment is `retained`, not blocking: nothing starts it again (a
+ * rollback creates a new container), so a folder that goes from under it harms nothing.
+ */
+export async function containersBinding(
+  app: App,
+  docker: Docker,
+  folders: readonly string[],
+): Promise<{ blocking: string[]; retained: RetainedContainer[] }> {
+  const inside = (source: string) => folders.some((f) => isInFolder(desktopPath(source), f))
+  const list = await docker.listContainers({ all: true })
+  return sortOut(
+    app,
+    list.filter((c) => (c.Mounts ?? []).some((m) => m.Type === 'bind' && !!m.Source && inside(m.Source))),
+  )
+}
+
+/** containersUsing's sorting out of the containers found. */
+function sortOut(
+  app: App,
+  list: Docker.ContainerInfo[],
+): { blocking: string[]; retained: RetainedContainer[] } {
   const blocking: string[] = []
   const retained: RetainedContainer[] = []
   for (const c of list) {
@@ -180,57 +269,120 @@ export async function containersUsing(
 }
 
 /**
- * Whether the project's volume exists. Throws when a same-named volume exists that this panel did not create for
- * that project and volume (e.g. a docker compose volume, which is named the same way), or when containers the panel
- * does not run for the project use it: the panel never mounts, and so never later deletes, someone else's data.
+ * A volume Space station cannot use or delete as it is: not its own, pointing at another folder, used by strangers,
+ * or (for a delete) being downloaded. `reason` says why in a few words, for the list of volumes a service delete kept
+ * ("kept data (not created by Space station)").
  */
-async function hasOwnVolume(app: App, projectSlug: string, volume: string): Promise<boolean> {
+export class VolumeRefusedError extends Error {
+  override name = 'VolumeRefusedError'
+  readonly reason: string
+
+  constructor(message: string, reason: string) {
+    super(message)
+    this.reason = reason
+  }
+}
+
+/**
+ * Whether the volume's Docker volume exists, as this install made it: labelled by it for that volume, and a `local`
+ * volume bound to the volume's folder (`device`). Throws VolumeRefusedError for a same-named volume this install did
+ * not create (another install with the same prefix, someone's own), for one of its own that points at another folder
+ * (the data folder moved, say: mounting it would show other files than the folder Space station shows), and while
+ * containers other than Space station's service containers use it: Space station never mounts, and so never later
+ * deletes, someone else's data. Services of any project may share a volume; Space station's own helpers (backups, the
+ * storage check) bind-mount its folder rather than the Docker volume, so none of them is among its users. The Volumes
+ * page shows the first two refusals beforehand, with the same messages (core/volume-list.ts: `taken`, `elsewhere`).
+ */
+async function hasOwnVolume(app: App, volume: string, device: string): Promise<boolean> {
   const { docker } = app.docker.get()
-  const name = volumeName(projectSlug, volume)
-  let labels: Record<string, string> | undefined
+  const name = volumeName(volume)
+  let info: DockerVolumeInfo
   try {
-    const info = (await docker.getVolume(name).inspect()) as { Labels?: Record<string, string> | null }
-    labels = info.Labels ?? undefined
+    info = await docker.getVolume(name).inspect()
   } catch (err) {
     if (isNotFound(err)) return false
     throw err
   }
-  if (
-    !isOurs(labels, app.instanceId) ||
-    labels?.[LABEL.project] !== projectSlug ||
-    labels[LABEL.volume] !== volume
-  )
-    throw new Error(
-      `A Docker volume named ${name} already exists and was not created by this Space station. Rename the volume in the service settings, or remove the existing volume.`,
-    )
-  // the project's own services may share a volume, and the panel's backup probes read it
+  if (!isOwnVolume(info, app.instanceId, volume))
+    throw new VolumeRefusedError(foreignVolumeProblem(name), 'not created by Space station')
+  if (!isBoundTo(info, device))
+    throw new VolumeRefusedError(boundElsewhereProblem(name, info, device), 'bound to another folder')
   const users = await docker.listContainers({ all: true, filters: { volume: [name] } })
-  const foreign = users.filter(
-    (c) =>
-      !isOurs(c.Labels, app.instanceId) ||
-      (c.Labels[LABEL.project] !== projectSlug && c.Labels[LABEL.role] !== 'probe'),
-  )
+  const foreign = users.filter((c) => !isOurs(c.Labels, app.instanceId) || c.Labels[LABEL.role] !== 'service')
   if (foreign.length) {
     const names = foreign.map((c) => c.Names?.[0]?.replace(/^\//, '') ?? c.Id.slice(0, 12)).join(', ')
-    throw new Error(
-      `The Docker volume ${name} is used by containers Space station does not run for this project (${names}). Rename the volume in the service settings, or remove those containers.`,
+    throw new VolumeRefusedError(
+      `The Docker volume ${name} is used by containers Space station did not create (${names}). Use another volume name, or remove those containers.`,
+      'used by containers Space station did not create',
     )
   }
   return true
 }
 
-/** Creates the project's labelled volume unless it exists; true when it was created now. */
-export async function ensureVolume(app: App, projectSlug: string, volume: string): Promise<boolean> {
-  if (await hasOwnVolume(app, projectSlug, volume)) return false
+/**
+ * Makes sure a volume exists, bound to its folder `<data dir>/volumes/<volume>`; true when its Docker volume was
+ * created now. A new one gets its folder (left empty, so Docker copies the image's files in when a container first
+ * mounts it; an existing folder is adopted with what is in it), then a `local` Docker volume bound to the folder as
+ * Docker sees it. Creating one needs the storage check to pass (checkedStorage), so a volume never binds to a path that
+ * is not the folder Space station shows. An existing volume whose folder is gone is refused rather than given an empty
+ * one: a database would start over without its data, e.g. while the disk with the data folder is not mounted. The
+ * message says to put the files back or create the folder empty (which starts it over). Under the volume's lock
+ * (withVolumeLocks), so a delete of it (Engine.removeVolume) is either done or not begun.
+ */
+export function ensureVolume(app: App, volume: string): Promise<boolean> {
+  return withVolumeLocks([volume], () => ensureVolumeHeld(app, volume))
+}
+
+/**
+ * A deploy's container create (`create`), under the locks of the volumes its spec mounts, after making sure once more
+ * that each is there (ensureVolume, which the infrastructure step ran before): a volume deleted since (a delete with
+ * volumes of another service that used it, which found this service not using it yet) is made again, empty, rather
+ * than left for Docker to make as a plain volume of that name without a folder, which Space station would then
+ * refuse as not its own. A delete waits until the container exists, and then finds it using the volume.
+ */
+export async function withServiceVolumes<T>(
+  app: App,
+  spec: ServiceSpec,
+  log: (line: string) => void,
+  create: () => Promise<T>,
+): Promise<T> {
+  const volumes = [...new Set(mountedVolumes(spec))]
+  return withVolumeLocks(volumes, async () => {
+    for (const volume of volumes)
+      if (await ensureVolumeHeld(app, volume))
+        log(`Created volume ${volume} (folder ${hostVolumeDir((await hostDataDir(app)).path, volume)})`)
+    return create()
+  })
+}
+
+/** ensureVolume for a caller that holds the volume's lock. */
+async function ensureVolumeHeld(app: App, volume: string): Promise<boolean> {
+  const dir = volumeDir(app, volume)
+  const device = hostVolumeDir((await hostDataDir(app)).path, volume)
+  if (await hasOwnVolume(app, volume, device)) {
+    // named as the server has it: that is where the files go back. An empty folder is enough to start over: Docker
+    // copies the image's files into it on the next mount
+    if (!existsSync(dir))
+      throw new VolumeRefusedError(
+        `The folder of volume ${volume} (${device}) is missing. Put its files back, or create it empty to start the volume over.`,
+        'its folder is missing',
+      )
+    return false
+  }
+  const storage = await checkedStorage(app)
+  if (storage.error) throw new StorageError(storage.error)
+  mkdirSync(dir, { recursive: true, mode: 0o755 })
   const { docker } = app.docker.get()
   await docker.createVolume({
-    Name: volumeName(projectSlug, volume),
-    Labels: { ...baseLabels(app.instanceId, 'volume'), [LABEL.project]: projectSlug, [LABEL.volume]: volume },
+    Name: volumeName(volume),
+    Driver: 'local',
+    DriverOpts: { type: 'none', o: 'bind', device },
+    Labels: { ...baseLabels(app.instanceId, 'volume'), [LABEL.volume]: volume },
   })
-  // Docker hands back an existing volume of that name instead of failing (one made in the meantime by a deploy of a
-  // sibling service, or by someone else), so check again whose it is
-  if (!(await hasOwnVolume(app, projectSlug, volume)))
-    throw new Error(`The Docker volume ${volumeName(projectSlug, volume)} is missing after it was created`)
+  // Docker hands back an existing volume of that name instead of failing (one made in the meantime by a deploy of
+  // another service, or by someone else), so check again whose it is and where it points
+  if (!(await hasOwnVolume(app, volume, device)))
+    throw new Error(`The Docker volume ${volumeName(volume)} is missing after it was created`)
   return true
 }
 
@@ -250,8 +402,8 @@ export async function ensureServiceInfra(
   }
   for (const m of spec.mounts) {
     if (m.type !== 'volume') continue
-    if (await ensureVolume(app, projectSlug, m.volume))
-      log(`Created volume ${volumeName(projectSlug, m.volume)}`)
+    if (await ensureVolume(app, m.volume))
+      log(`Created volume ${m.volume} (folder ${hostVolumeDir((await hostDataDir(app)).path, m.volume)})`)
   }
 }
 
@@ -262,12 +414,26 @@ export interface NamesSync {
   failed: string[]
 }
 
+/** Whether the container is on the network of that name as Docker has it now (not on an earlier one of the name). */
+async function onNetworkNow(docker: Docker, containerId: string, net: string): Promise<boolean> {
+  try {
+    const [c, n] = await Promise.all([
+      docker.getContainer(containerId).inspect(),
+      docker.getNetwork(net).inspect(),
+    ])
+    return !!n.Id && c.NetworkSettings?.Networks?.[net]?.NetworkID === n.Id
+  } catch {
+    return false
+  }
+}
+
 /**
  * Puts a service container on exactly the names networks it should be on: those of its service (namesNetworksFor)
  * when it is the active container, none (`active` null) otherwise. It joins with the private names as aliases and
  * GwPriority NAMES_PRIORITY, creating a missing names network, and leaves names networks only. A stopped container
- * gets the change when it starts. Never throws: a container it cannot put on a names network still has the names
- * on the project and shared networks, where they answer as before the names networks existed.
+ * gets the change when it starts. Never throws: a container it cannot put on a names network still has its names on
+ * the project and shared networks, where they still answer, only without the names networks' priority: during a
+ * start-first deploy, the starting container answers for the same names there too.
  * The names network of a shared network the panel has no record of (no row on the Networks page: one deleted since
  * the spec was deployed, say) is neither made again nor joined, but reported, whichever deploy, update or startup
  * step asks.
@@ -315,6 +481,9 @@ export async function syncNames(
       })
       out.joined.push(net)
     } catch (err) {
+      // ensureNetwork waits while a network recreate holds the network's lock (engine/network-recreate.ts, at start
+      // too): one that put the container back on it meanwhile, with its aliases, leaves nothing to do
+      if (await onNetworkNow(docker, containerId, net)) continue
       out.failed.push(`${net}: ${dockerErrorMessage(err)}`)
     }
   }

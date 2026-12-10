@@ -16,9 +16,13 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { errorMessage, trpc } from '@/lib/trpc'
 
-/** Creates a project and opens it. The projects page and the command palette both use it. */
+/**
+ * Creates a project and opens it. The projects page and the command palette both use it; neither is a trigger of its
+ * own, so closing it gives the focus back to what opened it (useReturnFocus).
+ */
 export function NewProjectDialog({
   open,
   onOpenChange,
@@ -27,6 +31,7 @@ export function NewProjectDialog({
   onOpenChange: (o: boolean) => void
 }) {
   const navigate = useNavigate()
+  const returnFocus = useReturnFocus()
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
@@ -48,7 +53,7 @@ export function NewProjectDialog({
   )
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent {...returnFocus}>
         <form
           onSubmit={(e) => {
             e.preventDefault()

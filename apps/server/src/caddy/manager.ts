@@ -1,6 +1,4 @@
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { hostname } from 'node:os'
 import { hostnameFor } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
@@ -13,6 +11,7 @@ import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
 import { execCollect } from '#/docker/exec.ts'
 import { baseLabels, isOurs, LABEL } from '#/docker/labels.ts'
 import { tailContainerLogs } from '#/docker/logs.ts'
+import { findSelfContainer } from '#/docker/self.ts'
 import { ensureNetwork } from '#/engine/infra.ts'
 import {
   caddyErrorText,
@@ -90,7 +89,7 @@ class PreviousKept extends Error {}
 
 /**
  * Runs the managed Caddy: one container on 80/443 (plus 443/udp), on the edge network with every service that has
- * a proxied port and on the internal network with the panel. Its config is rendered from the database, uploaded
+ * an HTTP address and on the internal network with the panel. Its config is rendered from the database, uploaded
  * through the Docker archive API, checked with `caddy validate` and applied with `caddy reload`, so a bad config
  * never goes live and a reload never drops the listener. A new image, address or ports need a new container: the
  * config is checked with the new image first, and the old container stays (stopped) until the new one runs. Caddy
@@ -444,19 +443,8 @@ export class CaddyManager {
     const port = this.#app.cfg.port
     if (this.#self === undefined) {
       this.#self = null
-      if (existsSync('/.dockerenv')) {
-        const ref = process.env.SPACE_STATION_SELF_CONTAINER || hostname()
-        const info = await docker
-          .getContainer(ref)
-          .inspect()
-          .catch(() => null)
-        if (info) this.#self = { id: info.Id, name: info.Name.replace(/^\//, '') }
-        else
-          this.#app.log.warn(
-            { ref },
-            'running in a container, but cannot find it; set SPACE_STATION_SELF_CONTAINER',
-          )
-      }
+      const info = await findSelfContainer(this.#app, docker)
+      if (info) this.#self = { id: info.Id, name: info.Name.replace(/^\//, '') }
     }
     if (!this.#self) return `host.docker.internal:${port}`
     const info = await docker.getContainer(this.#self.id).inspect()
@@ -520,7 +508,6 @@ export class CaddyManager {
     return {
       domains: renderDomains,
       routes: this.#routes(domains, panelUpstream),
-      acmeEmail: app.settings.get('acmeEmail'),
       acmeCa: app.cfg.acmeCa,
       publicHttpsPort: app.cfg.caddyHttpsPort,
     }
@@ -544,19 +531,18 @@ export class CaddyManager {
       const dep = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
       if (!dep?.container_name) continue
       const spec = deploymentSpec(app, dep)
-      for (const p of spec.ports)
-        for (const r of p.proxy) {
-          const domain = names.get(r.domainId)
-          if (!domain) continue
-          routes.push({
-            hostname: hostnameFor(r.subdomain, domain),
-            domainId: r.domainId,
-            upstream:
-              spec.networking.mode === 'host'
-                ? `host.docker.internal:${p.containerPort}`
-                : `${dep.container_name}:${p.containerPort}`,
-          })
-        }
+      for (const r of spec.routes) {
+        const domain = names.get(r.domainId)
+        if (!domain) continue
+        routes.push({
+          hostname: hostnameFor(r.subdomain, domain),
+          domainId: r.domainId,
+          upstream:
+            spec.networking.mode === 'host'
+              ? `host.docker.internal:${r.containerPort}`
+              : `${dep.container_name}:${r.containerPort}`,
+        })
+      }
     }
     return routes
   }

@@ -2,14 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  type ContainerSnapshot,
-  defaultSpec,
-  type PortSpec,
-  type ServiceSpec,
-  type Variables,
-} from '@space-station/shared'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { type ContainerSnapshot, defaultSpec, type ServiceSpec, type Variables } from '@space-station/shared'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { resolveEnv } from '#/core/env.ts'
 import { getProject, getService, listServices, saveDraft, saveSharedDraft, saveSpec } from '#/core/records.ts'
@@ -21,6 +15,7 @@ import { stagedSummary } from '#/engine/apply.ts'
 import { Engine } from '#/engine/engine.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
+import { mapping, route } from '../../../../packages/shared/test/fixtures/ports.ts'
 
 // Rollbacks checked like an apply, redeploys derived from the resolved env (after a rollback, for a GitHub commit,
 // in the projects list and on the cards), the predicted strategy and resource limits Docker refuses. A throwaway
@@ -64,13 +59,9 @@ const github = (over: Partial<ServiceSpec> = {}): ServiceSpec => ({
   ...defaultSpec({ type: 'github', repo: 'owner/web', branch: 'main' } as never),
   ...over,
 })
-const port = (containerPort: number, subdomains: string[] = [], host: PortSpec['host'] = null): PortSpec => ({
-  containerPort,
-  protocol: 'tcp',
-  name: '',
-  proxy: subdomains.map((subdomain) => ({ domainId: DOMAIN, subdomain })),
-  host,
-})
+/** HTTP addresses of the subdomains, all to one port. */
+const routes = (containerPort: number, ...subdomains: string[]) =>
+  subdomains.map((s) => route(s, containerPort, DOMAIN))
 
 const api = () =>
   appRouter.createCaller({
@@ -214,11 +205,11 @@ describe('a rollback is checked like an apply', () => {
   /** old-web served app.example.com in deployment #1; the hostname moved to new-web since. */
   function movedHostname() {
     const shop = addProject('shop')
-    const oldWeb = addDeployed(shop, 'old-web', spec({ ports: [port(80, ['app'])] }))
+    const oldWeb = addDeployed(shop, 'old-web', spec({ routes: routes(80, 'app') }))
     const first = must(getService(app, oldWeb)?.activeDeploymentId)
-    saveSpec(app, oldWeb, spec({ ports: [port(80)] }))
+    saveSpec(app, oldWeb, spec())
     record(oldWeb, 'active')
-    const newWeb = addDeployed(shop, 'new-web', spec({ ports: [port(80, ['app'])] }))
+    const newWeb = addDeployed(shop, 'new-web', spec({ routes: routes(80, 'app') }))
     return { shop, oldWeb, newWeb, first }
   }
 
@@ -240,12 +231,12 @@ describe('a rollback is checked like an apply', () => {
 
   it('also counts a hostname another service has staged, and Space station’s own', async () => {
     const shop = addProject('shop')
-    const web = addDeployed(shop, 'web', spec({ ports: [port(80, ['app', 'panel'])] }))
+    const web = addDeployed(shop, 'web', spec({ routes: routes(80, 'app', 'panel') }))
     const first = must(getService(app, web)?.activeDeploymentId)
-    saveSpec(app, web, spec({ ports: [port(80)] }))
+    saveSpec(app, web, spec())
     record(web, 'active')
-    const other = addDeployed(shop, 'other', spec({ ports: [port(80)] }))
-    stage(other, (s) => ({ ...s, ports: [port(80, ['app'])] }))
+    const other = addDeployed(shop, 'other', spec())
+    stage(other, (s) => ({ ...s, routes: routes(80, 'app') }))
     app.settings.set('panelRoute', { domainId: DOMAIN, subdomain: 'panel' })
     expect((await api().deployments.rollbackPreview({ deploymentId: first })).problems).toEqual([
       'app.example.com is already used by shop/other (staged)',
@@ -260,14 +251,14 @@ describe('a rollback is checked like an apply', () => {
       shop,
       'db',
       spec({
-        ports: [port(5432, [], { hostPort: 15432, hostIp: '' })],
+        ports: [mapping(5432, 15432)],
         networking: { mode: 'bridge', shared: ['backend'] },
       }),
     )
     const first = must(getService(app, db)?.activeDeploymentId)
     saveSpec(app, db, spec())
     record(db, 'active')
-    addDeployed(addProject('blog'), 'pg', spec({ ports: [port(5432, [], { hostPort: 15432, hostIp: '' })] }))
+    addDeployed(addProject('blog'), 'pg', spec({ ports: [mapping(5432, 15432)] }))
     app.db.run("DELETE FROM networks WHERE slug = 'backend'")
     await expect(api().services.rollback({ deploymentId: first })).rejects.toThrow(
       'Host port 15432/tcp is already used by service pg\nShared network backend does not exist',
@@ -300,13 +291,13 @@ describe('a rollback is checked like an apply', () => {
     const web = addDeployed(
       shop,
       'web',
-      spec({ ports: [port(80, ['app'], { hostPort: 8080, hostIp: '' })], variables: { V: v('1') } }),
+      spec({ ports: [mapping(80, 8080)], routes: routes(80, 'app'), variables: { V: v('1') } }),
     )
     const first = must(getService(app, web)?.activeDeploymentId)
     saveSpec(
       app,
       web,
-      spec({ ports: [port(80, ['app'], { hostPort: 8080, hostIp: '' })], variables: { V: v('2') } }),
+      spec({ ports: [mapping(80, 8080)], routes: routes(80, 'app'), variables: { V: v('2') } }),
     )
     record(web, 'active')
     expect((await api().deployments.rollbackPreview({ deploymentId: first })).problems).toEqual([])
@@ -499,9 +490,11 @@ describe('the predicted strategy', () => {
 })
 
 describe('resource limits Docker refuses', () => {
-  const withInfo = (info: () => Promise<{ NCPU: number }>) => {
+  /** A new connection each time: docker/host.ts keeps an answer per connection. */
+  const withInfo = (info: () => Promise<{ NCPU: number; MemTotal: number }>) => {
     app.docker.conn = { docker: { info, listContainers: async () => [] } } as never
   }
+  const GB = 1024 ** 3
 
   it('flags more CPUs than the server has, and skips the check while Docker does not answer', async () => {
     const shop = addProject('shop')
@@ -511,7 +504,7 @@ describe('resource limits Docker refuses', () => {
       throw new Error('connect ENOENT /var/run/docker.sock')
     })
     expect((await summaryOf(shop)).items[0]?.errors).toEqual([])
-    withInfo(async () => ({ NCPU: 8 }))
+    withInfo(async () => ({ NCPU: 8, MemTotal: 16 * GB }))
     expect((await summaryOf(shop)).items[0]?.errors).toEqual([
       'CPU limit 16 is above the 8 CPUs of this server',
     ])
@@ -519,13 +512,67 @@ describe('resource limits Docker refuses', () => {
     expect((await summaryOf(shop)).items[0]?.errors).toEqual([])
   })
 
-  it('flags a memory reservation above the limit in a draft saved before the schema checked it', async () => {
+  it('warns of more memory than the server has, which Docker takes', async () => {
     const shop = addProject('shop')
     const web = addDeployed(shop, 'web', spec())
-    stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512, memoryReservationMb: 1024 } }))
-    expect((await summaryOf(shop)).items[0]?.errors).toEqual([
-      'The reservation cannot be above the memory limit',
+    withInfo(async () => ({ NCPU: 8, MemTotal: 4 * GB }))
+    stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 6144, memoryReservationMb: 5120 } }))
+    const item = (await summaryOf(shop)).items[0]
+    expect(item?.errors).toEqual([])
+    expect(item?.warnings.filter((w) => w.path === 'resources')).toEqual([
+      {
+        level: 'warning',
+        path: 'resources',
+        message:
+          'Memory limit 6144 MB is above the 4096 MB of memory of this server: the container can use all of it',
+      },
+      {
+        level: 'warning',
+        path: 'resources',
+        message: 'Memory reservation 5120 MB is above the 4096 MB of memory of this server',
+      },
     ])
+    // all of it is no more than it has
+    stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 4096, memoryReservationMb: null } }))
+    expect((await summaryOf(shop)).items[0]?.warnings.filter((w) => w.path === 'resources')).toEqual([])
+  })
+
+  it('asks Docker for the server size once per review, however many services have a limit', async () => {
+    // a Docker that does not answer keeps no answer: asked per service, each would wait out the deadline in turn
+    const shop = addProject('shop')
+    for (const slug of ['web', 'api', 'worker'])
+      stage(addDeployed(shop, slug, spec()), (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512 } }))
+    const info = vi.fn(async () => {
+      throw new Error('context deadline exceeded')
+    })
+    withInfo(info)
+    expect((await summaryOf(shop)).items.map((i) => i.errors)).toEqual([[], [], []])
+    expect(info).toHaveBeenCalledTimes(1)
+  })
+
+  it('checks a rollback the same way: more CPUs refuses it, more memory is a warning', async () => {
+    const shop = addProject('shop')
+    const web = addDeployed(
+      shop,
+      'web',
+      spec({ resources: { ...spec().resources, cpus: 16, memoryMb: 6144 } }),
+    )
+    const first = must(getService(app, web)?.activeDeploymentId)
+    saveSpec(app, web, spec())
+    record(web, 'active')
+    withInfo(async () => ({ NCPU: 8, MemTotal: 4 * GB }))
+    const cpus = 'CPU limit 16 is above the 8 CPUs of this server'
+    const preview = await api().deployments.rollbackPreview({ deploymentId: first })
+    expect(preview.problems).toEqual([cpus])
+    expect(preview.warnings).toEqual([
+      'Memory limit 6144 MB is above the 4096 MB of memory of this server: the container can use all of it',
+    ])
+    // the memory warning does not stop it, the CPUs do
+    await expect(api().services.rollback({ deploymentId: first })).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+      message: cpus,
+    })
+    expect(must(getService(app, web)).spec?.resources).toEqual(spec().resources)
   })
 
   it('refuses the edit when it is staged', async () => {

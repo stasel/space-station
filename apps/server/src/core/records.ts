@@ -1,10 +1,4 @@
-import {
-  type DeploymentStatus,
-  type DeployStrategy,
-  type ServiceSpec,
-  sameSpec,
-  type Variables,
-} from '@space-station/shared'
+import type { DeploymentStatus, DeployStrategy, ServiceSpec, Variables } from '@space-station/shared'
 import { ZodError } from 'zod'
 import type { App } from '#/app.ts'
 import { loadSpec, loadVars, storeSpec, storeVars } from './specs.ts'
@@ -18,6 +12,8 @@ export interface ProjectRow {
   description: string
   shared_vars: string
   shared_vars_draft: string | null
+  /** The project network's address settings, JSON (engine/networks.ts); '{}' = Docker picks. */
+  network: string
   created_at: number
   updated_at: number
 }
@@ -143,9 +139,7 @@ export function toService(app: App, r: ServiceRow): Service {
     icon: r.icon,
     desiredState: r.desired_state,
     spec,
-    // A stored draft that changes nothing (saved while reordering still counted) is no staged change. The row keeps
-    // it until the next edit or a discard replaces it; a rollback clears it.
-    draft: spec && draft && sameSpec(spec, draft) ? null : draft,
+    draft,
     ...(draftError === undefined ? {} : { draftError }),
     pendingDelete: (r.pending_delete as 0 | 1 | 2) ?? 0,
     activeDeploymentId: r.active_deployment_id,
@@ -169,31 +163,50 @@ export interface ListOptions {
   strict?: boolean
 }
 
+/** A service row as read: the service, or why its applied settings cannot be read (`error`, logged once). */
+export type ServiceRead =
+  | { id: string; slug: string; name: string; service: Service; error: null }
+  | { id: string; slug: string; name: string; service: null; error: string }
+
+function readRows(app: App, rows: ServiceRow[]): ServiceRead[] {
+  return rows.map((r) => {
+    const row = { id: r.id, slug: r.slug, name: r.name }
+    try {
+      return { ...row, service: toService(app, r), error: null }
+    } catch (err) {
+      return { ...row, service: null, error: unreadable(app, r, 'settings', err) }
+    }
+  })
+}
+
 /** A service whose applied settings cannot be read is logged and left out, so it cannot break every list. */
 function toServices(app: App, rows: ServiceRow[], opts: ListOptions): Service[] {
   const out: Service[] = []
-  for (const r of rows) {
-    try {
-      out.push(toService(app, r))
-    } catch (err) {
-      const message = unreadable(app, r, 'settings', err)
-      if (opts.strict)
-        throw new Error(
-          `The settings of service ${r.slug} cannot be read, so Space station cannot tell what it uses: ${message}`,
-        )
-    }
+  for (const r of readRows(app, rows)) {
+    if (r.service) out.push(r.service)
+    else if (opts.strict)
+      throw new Error(
+        `The settings of service ${r.slug} cannot be read, so Space station cannot tell what it uses: ${r.error}`,
+      )
   }
   return out
 }
 
+const projectRows = (app: App, projectId: string): ServiceRow[] =>
+  app.db.all<ServiceRow>('SELECT * FROM services WHERE project_id = :p ORDER BY position, created_at', {
+    p: projectId,
+  })
+
 export function listServices(app: App, projectId: string, opts: ListOptions = {}): Service[] {
-  return toServices(
-    app,
-    app.db.all<ServiceRow>('SELECT * FROM services WHERE project_id = :p ORDER BY position, created_at', {
-      p: projectId,
-    }),
-    opts,
-  )
+  return toServices(app, projectRows(app, projectId), opts)
+}
+
+/**
+ * Every service of the project in the order of its page, those whose applied settings cannot be read included, with
+ * why: for what must show each one (the delete dialog, which such a service refuses).
+ */
+export function readServices(app: App, projectId: string): ServiceRead[] {
+  return readRows(app, projectRows(app, projectId))
 }
 
 export function listAllServices(app: App, opts: ListOptions = {}): Service[] {

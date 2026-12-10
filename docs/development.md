@@ -23,47 +23,61 @@ npm run dev
 Both can run on their own, e.g. the API in one terminal and Vite in another. `.claude/launch.json` has `space-station-dev`
 (runs `npm run dev`) and `space-station-dev-attach` (opens an already running <http://localhost:5173>).
 
-The dev instance keeps its data in `apps/server/data`: `space-station.db`, `master.key`, `backups/` and `deployments/`. Its
-Docker objects carry its own instance id. `npm run dev:reset` lists them, `npm run dev:reset -- --yes` removes them,
-and `-- --yes --data` also deletes `apps/server/data`, so the next start begins with a new setup.
+The dev instance keeps its data in `apps/server/data`: `space-station.db`, `master.key`, `backups/`, `deployments/` and
+`volumes/`, the folders of its service volumes. Its Docker objects carry its own instance id. `npm run dev:reset` lists
+them and its volumes' folders, `npm run dev:reset -- --yes` removes them, and `-- --yes --data` also deletes
+`apps/server/data`, so the next start begins with a new setup. Files a container wrote as root are removed through a
+root helper container that mounts the folder by its path, so only when Docker sees the data dir at the same path:
+with `SPACE_STATION_HOST_DATA_DIR` set to another path, dev-reset leaves such a folder and says why (remove it with
+`sudo`).
+
+Service volumes are folders in the data dir, each a Docker volume bound to its folder, so Docker must see the data dir
+at the same path. On Docker Desktop that means a shared folder (Settings → Resources → File sharing): `/Users`,
+`/Volumes`, `/private`, `/tmp` and `/var/folders` are shared by default, which covers a checkout in your home folder and
+the tests' temp folders. Elsewhere a deploy that creates a volume fails with "Volumes cannot be created" and says so,
+as does a banner on the Volumes page. A Docker daemon on another machine (`DOCKER_HOST`) cannot use these folders. On
+Linux, where the dev server runs as your user, the Volumes page shows "at least" for a volume with folders a container
+made for another user (a database's 0700 data folder): Space station measures sizes in its own process, which reads
+everything only as root, as in production.
 
 ## Environment variables
 
 All are optional. `config.ts` reads them, except `SPACE_STATION_DOCKER_PREFIX` (`core/naming.ts`), `SPACE_STATION_SETUP_TOKEN`
-(`bootstrap.ts`) and `SPACE_STATION_SELF_CONTAINER` (`caddy/manager.ts`).
+(`bootstrap.ts`) and `SPACE_STATION_SELF_CONTAINER` (`docker/self.ts`).
 
-| Variable                                                          | Default                                           | What it does                                                                           |
-| ----------------------------------------------------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `NODE_ENV`                                                        | (development)                                     | `production` changes the defaults below and serves the built web app                   |
-| `SPACE_STATION_DATA_DIR`                                          | `/data` in production, else `apps/server/data`    | Database, master key, backups, deployment logs                                         |
-| `SPACE_STATION_MASTER_KEY_FILE`                                   | `<data dir>/master.key`                           | The key that encrypts variables and tokens                                             |
-| `SPACE_STATION_HOST`, `SPACE_STATION_PORT`                        | `0.0.0.0` in production, else `127.0.0.1`; `3000` | Where the API listens                                                                  |
-| `SPACE_STATION_WEB_DIST`                                          | `apps/web/dist` in production                     | The built web app to serve                                                             |
-| `SPACE_STATION_ALLOWED_HOSTS`                                     | (none)                                            | Comma-separated host names accepted in the Host header, besides IPs and localhost      |
-| `SPACE_STATION_LOG_LEVEL`                                         | `info` in production, else `debug`                | Pino log level                                                                         |
-| `SPACE_STATION_DOCKER_HOST`, `DOCKER_HOST`                        | the local socket                                  | Which Docker daemon to use                                                             |
-| `SPACE_STATION_DOCKER_PREFIX`                                     | `space-station`                                   | Prefix of Space station's own objects: Caddy, its volumes, edge networks, built images |
-| `SPACE_STATION_CADDY_CONTAINER`                                   | `<prefix>-caddy`                                  | Name of the proxy container                                                            |
-| `SPACE_STATION_CADDY_HTTP_PORT`, `SPACE_STATION_CADDY_HTTPS_PORT` | `80`, `443`                                       | Host ports of the proxy; set others on a Mac to keep 80/443 free                       |
-| `SPACE_STATION_ACME_CA`                                           | Let's Encrypt production                          | ACME directory URL, e.g. Let's Encrypt staging                                         |
-| `SPACE_STATION_SETUP_TOKEN`                                       | random                                            | A fixed setup token (the tests use it)                                                 |
-| `SPACE_STATION_SELF_CONTAINER`                                    | the container's hostname                          | Space station's own container, which joins the internal network so Caddy reaches it    |
+| Variable                                                          | Default                                           | What it does                                                                          |
+| ----------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `NODE_ENV`                                                        | (development)                                     | `production` changes the defaults below and serves the built web app                  |
+| `SPACE_STATION_DATA_DIR`                                          | `/data` in production, else `apps/server/data`    | Database, master key, backups, deployment logs, volumes' folders                      |
+| `SPACE_STATION_HOST_DATA_DIR`                                     | from its container's mount, else the data dir     | The data dir as Docker sees it (absolute), for the volumes' folders                   |
+| `SPACE_STATION_MASTER_KEY_FILE`                                   | `<data dir>/master.key`                           | The key that encrypts variables and tokens                                            |
+| `SPACE_STATION_HOST`, `SPACE_STATION_PORT`                        | `0.0.0.0` in production, else `127.0.0.1`; `3000` | Where the API listens                                                                 |
+| `SPACE_STATION_WEB_DIST`                                          | `apps/web/dist` in production                     | The built web app to serve                                                            |
+| `SPACE_STATION_ALLOWED_HOSTS`                                     | (none)                                            | Comma-separated host names accepted in the Host header, besides IPs and localhost     |
+| `SPACE_STATION_LOG_LEVEL`                                         | `info` in production, else `debug`                | Pino log level                                                                        |
+| `SPACE_STATION_DOCKER_HOST`, `DOCKER_HOST`                        | the local socket                                  | Which Docker daemon to use                                                            |
+| `SPACE_STATION_DOCKER_PREFIX`                                     | `space-station`                                   | Prefix of Space station's own objects, built images and service volumes' Docker names |
+| `SPACE_STATION_CADDY_CONTAINER`                                   | `<prefix>-caddy`                                  | Name of the proxy container                                                           |
+| `SPACE_STATION_CADDY_HTTP_PORT`, `SPACE_STATION_CADDY_HTTPS_PORT` | `80`, `443`                                       | Host ports of the proxy; set others on a Mac to keep 80/443 free                      |
+| `SPACE_STATION_ACME_CA`                                           | Let's Encrypt production                          | ACME directory URL, e.g. Let's Encrypt staging                                        |
+| `SPACE_STATION_SETUP_TOKEN`                                       | random                                            | A fixed setup token (the tests use it)                                                |
+| `SPACE_STATION_SELF_CONTAINER`                                    | the container's hostname                          | Space station's own container, which joins the internal network so Caddy reaches it   |
 
 ## Commands
 
-| Command                                  | What it does                                                             |
-| ---------------------------------------- | ------------------------------------------------------------------------ |
-| `npm run check`                          | Biome (lint and format check) and `tsc` in shared, server, web and e2e   |
-| `npm run format`                         | Biome with `--write`: fixes formatting and safe lint issues              |
-| `npm test`                               | Unit tests (Vitest project `unit`)                                       |
-| `npx vitest run --project unit <file>`   | One unit test file                                                       |
-| `npm run test:docker`                    | Integration tests against the local Docker daemon (slow)                 |
-| `npx vitest run --project docker <file>` | One Docker test file                                                     |
-| `npm run test:e2e`                       | Builds the web app, then all Playwright specs                            |
-| `npx playwright test --project <name>`   | One e2e project and the projects it depends on (build the web app first) |
-| `npm run smoke`                          | Boots a throwaway instance and checks `/api/health`                      |
-| `npm run build`                          | Builds the web app into `apps/web/dist`                                  |
-| `npm run dev:reset`                      | Lists (and with `-- --yes` removes) the dev instance's Docker objects    |
+| Command                                  | What it does                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `npm run check`                          | Biome (lint and format check) and `tsc` in shared, server, web and e2e                     |
+| `npm run format`                         | Biome with `--write`: fixes formatting and safe lint issues                                |
+| `npm test`                               | Unit tests (Vitest project `unit`)                                                         |
+| `npx vitest run --project unit <file>`   | One unit test file                                                                         |
+| `npm run test:docker`                    | Integration tests against the local Docker daemon (slow)                                   |
+| `npx vitest run --project docker <file>` | One Docker test file                                                                       |
+| `npm run test:e2e`                       | Builds the web app, then all Playwright specs                                              |
+| `npx playwright test --project <name>`   | One e2e project and the projects it depends on (build the web app first)                   |
+| `npm run smoke`                          | Boots a throwaway instance and checks `/api/health`                                        |
+| `npm run build`                          | Builds the web app into `apps/web/dist`                                                    |
+| `npm run dev:reset`                      | Lists (and with `-- --yes` removes) the dev instance's Docker objects and volumes' folders |
 
 ## Code conventions
 
@@ -104,17 +118,45 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   becomes `PRECONDITION_FAILED`.
 - Logic that the browser and the server both need (validation, diffs, status) goes in `packages/shared`.
 
+### Web patterns
+
+- A failed request's toast is `toastError(e)` (`lib/toast-error.ts`), and a toast that says several things gives its
+  lines to `toastLines` (`lib/toast-lines.ts`): Sonner runs the lines of a string joined with `'\n'` together.
+- A dialog or sheet with no Radix Trigger of its own spreads `useReturnFocus()` on its Content, so closing it gives
+  the focus back to what opened it rather than to `<body>`.
+- A field that says what is wrong with it only once it was left takes `useLeftField()` (`hooks/use-left-field.ts`)
+  for its "left" state, so the line it shows never moves the button whose click left it.
+- A context menu whose items open a sheet or a dialog spreads `useMenuActions(returnTo)`'s `contentProps` on its
+  Content and hands those items' actions to `later` (`hooks/use-menu-actions.ts`): they run once the menu has closed
+  and the focus is back on `returnTo()`, which the sheet or dialog then gives it back to. An item that must act in the
+  click itself (a link, a copy to the clipboard) acts in onSelect.
+- Inside a part that lets the pointer through (`pointer-events-none`), take it back with
+  `pointer-events-auto-unless-modal` (`styles.css`), not `pointer-events-auto`: that one would keep the element
+  clickable under an open menu, whose closing click would then also act on it.
+
 ## Recipes
 
 - **A new API call**: add a procedure to the router in `apps/server/src/trpc/routers/`, using `protectedProcedure`
   and a zod input. A new router is registered in `trpc/router.ts`. The web calls it with TanStack Query:
   `useQuery(trpc.<router>.<proc>.queryOptions(input))` or `useMutation(trpc.<router>.<proc>.mutationOptions())`.
-- **A new service setting**: the schema in `packages/shared/src/spec.ts` (with a default, as old specs lack it); the
+- **A new service setting**: the schema in `packages/shared/src/spec.ts`, with a default (`defaultSpec` and the
+  parse fill it in); the
   diff label and whether it applies live in `packages/shared/src/diff.ts`; the container in
   `apps/server/src/engine/spec-to-container.ts`; what drift compares in `engine/drift.ts`; the compose export in
-  `engine/compose.ts`; the form in `apps/web/src/features/service-settings.tsx`; and tests for each.
-- **A schema change**: a new `apps/server/src/db/migrations/NNN_name.sql` with the next number. Never edit a
-  migration that has run somewhere.
+  `engine/compose.ts`; the form in `apps/web/src/features/service-settings.tsx`, placed on a tab in
+  `features/service-tabs.tsx` (a new section also needs its tab in `CHANGE_TAB`, `lib/service-tabs.ts`); and tests
+  for each. A change counts as `restart` in the diff exactly when it changes `containerFingerprint`
+  (`apps/server/test/unit/spec-ports.test.ts` checks this for the port mappings, HTTP addresses and capabilities):
+  a list Docker takes as a set is compared as one in both (`sameSpec`, `advancedOf` in `diff.ts`).
+- **A setting that changes shape**: until the first release, change the schema in `spec.ts` directly and reset the
+  dev instance (`npm run dev:reset -- --yes --data`, which the developer runs): no code reads what an earlier build
+  stored.
+  From the first release on, transform each old shape where the spec is parsed (`serviceSpecObject`), so applied
+  specs, drafts and deployment snapshots keep loading. Either way, put new limits on the inputs
+  (`specSectionSchema`, `services.create`), never on what loads.
+- **A schema change**: until the first release, change `apps/server/src/db/migrations/001_init.sql` itself and reset
+  the dev instance (`npm run dev:reset -- --yes --data`, which the developer runs). From the first release on, a new
+  `db/migrations/NNN_name.sql` with the next number per change; never edit a migration that has shipped.
 - **A new e2e spec**: `e2e/<name>.spec.ts` plus a project for it in `playwright.config.ts` with its dependencies
   (usually `auth`) and `storageState: AUTH_FILE`. The config refuses to load while a spec has no project.
 
@@ -131,12 +173,28 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   `apps/server/test/unit` and import `../../../web/src/…`).
 - **Docker tests**: `harness.ts` boots a real instance with its own temp data folder and instance id, and signs in
   through the API. Vitest gives each run its own `SPACE_STATION_DOCKER_PREFIX`. Files run one at a time, with 5-minute
-  timeouts. The GitHub tests need network access. Use `findFreePorts()` for host ports.
+  timeouts. The GitHub tests need network access. Use `findFreePorts()` for host ports. Volumes are the server's and
+  share that prefix, so give each test's volumes names of their own (with the test's project slug or tag). Closing an
+  instance removes its temp folder with the volumes' folders; files a container wrote as root (on Linux) go through
+  a helper container (`removeLocalFolder` in `docker/folder-helper.ts`).
 - **End-to-end tests**: `e2e/server.ts` starts a throwaway instance on the fixed port 3917 with a fixed setup token and
   account (`e2e/fixtures.ts`; they exist only on that instance). Specs depend on each other through Playwright
   projects (auth → deploy → rollback → delete, and so on; see the comment in `playwright.config.ts`). They run with
   one worker. The fixed port means one e2e run at a time; a busy port means an earlier run is still going or was cut
-  short. `e2e/global-teardown.ts` and `e2e/instance.ts` remove what a run created.
+  short. `e2e/global-teardown.ts` and `e2e/instance.ts` remove what a run created. The instance answers the DNS
+  providers' APIs itself and refuses every token, so no run saves a DNS key (one would also build the proxy image
+  with the DNS modules); a spec that needs a key in a list answers that query in the browser (`stubQuery` in
+  `e2e/helpers.ts`; `failQuery` for a list that does not load, or with `'NOT_FOUND'` for a lookup that finds
+  nothing; `endStubs` before reading the server's own data), and `domains-cards` answers the key's save there too.
+  `stubQuery` may answer with a function of the query's input, as `dialog-forms` does for the host folder field's
+  `hostFolders.list`, one listing per path. `dialog-forms` answers the New service dialog's image pulls in the
+  browser too (`stubImagePull`: the `images.pull` subscription of one image, with progress, a fallback warning or an
+  error, held until a promise settles if asked; the rest of the WebSocket goes to the server), so it needs no
+  registry. Call it before the page loads. The specs that deploy pull for real through `stageImageService`.
+  A request with only stubbed queries never reaches the server, so a stubbed `github.*` query asks GitHub nothing:
+  `dialog-forms` answers the repository suggestions and lookups that way (with and without a token connected), and
+  the specs that use the real GitHub (`github` lists a public repository's branches, the GitHub test of
+  `ui-coverage` builds one) stub `github.ownerRepos`, so they ask GitHub only about that repository.
 - Tests must never bind host ports 80, 443 or 5432, which other software on a developer's machine may use.
 
 Which tests to run:
@@ -159,6 +217,13 @@ Which tests to run:
   `node e2e/server.ts` still runs. Stop that process with SIGTERM: it then removes its Docker objects and data. When
   it was killed outright, the state file (`e2e/instance.ts`) lets the global teardown or the next start clean up.
 - **The detected LAN IP is 192.168.65.x.** That is Docker Desktop's VM on a Mac. Set the server LAN IP in Settings.
+- **Every volume shows "bound elsewhere" on Docker Desktop.** Its volume list (`docker volume ls`, dockerode's
+  `listVolumes`) gives a bind volume's folder under `/host_mnt/…`, the path its VM sees, while `docker volume inspect`
+  gives the path it was created with. Code that compares a listed volume's `Options.device` with a folder must pass
+  the volume through `listedVolume()` (`core/volume-storage.ts`) first, as `core/volume-list.ts` does.
+- **"Volumes cannot be created: Docker finds no check file in …"** or a deploy error that Docker could not mount the
+  folder of a volume: Docker Desktop does not share the data dir. Add it, or a folder above it, under Settings →
+  Resources → File sharing, or keep the checkout under your home folder.
 - **"Docker is unavailable"**: Space station could not reach the daemon; it retries every 10 seconds. Check Docker is
   running and `DOCKER_HOST`.
 - **Leftover Docker objects** from tests carry `space-station.managed=true` and a test instance id or prefix. Remove only those,

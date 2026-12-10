@@ -1,8 +1,17 @@
-import { githubSourceSchema } from '@space-station/shared'
+import { githubOwnerSchema, githubSourceSchema } from '@space-station/shared'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
 import { audit } from '#/db/audit.ts'
-import { GitHubError, getRepo, listBranches, listCommits, listRepos, tokenUser } from '#/github/api.ts'
+import {
+  type GhRepo,
+  GitHubError,
+  getRepo,
+  listBranches,
+  listCommits,
+  listOwnerRepos,
+  listRepos,
+  tokenUser,
+} from '#/github/api.ts'
 import { lsRemoteHeads } from '#/github/git.ts'
 import { fail, protectedProcedure, router } from '../init.ts'
 
@@ -25,7 +34,23 @@ async function call<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** The repository list changes rarely; it is fetched at most once a minute. */
-let repoCache: { at: number; key: string; repos: Awaited<ReturnType<typeof listRepos>> } | null = null
+let repoCache: { at: number; key: string; repos: GhRepo[] } | null = null
+
+/** How long an owner's repositories are reused, and for how many owners at most. */
+export const OWNER_CACHE_MS = 5 * 60_000
+export const OWNER_CACHE_MAX = 50
+
+/**
+ * Owners' repositories for the Repository field's suggestions. The field asks once per owner typed, and anonymous
+ * calls are limited to 60 an hour, so the answers are kept: by owner (GitHub ignores case) and whether a token
+ * asked, oldest first, so the oldest goes when the cache is full. Connecting or disconnecting a token clears it.
+ */
+const ownerCache = new Map<string, { at: number; repos: GhRepo[] }>()
+
+function clearCaches(): void {
+  repoCache = null
+  ownerCache.clear()
+}
 
 export const githubRouter = router({
   status: protectedProcedure.query(({ ctx }) => ({
@@ -40,7 +65,7 @@ export const githubRouter = router({
       const { login } = await call(() => tokenUser(input.token, signal))
       ctx.app.settings.set('githubToken', ctx.app.box.seal(input.token))
       ctx.app.settings.set('githubLogin', login)
-      repoCache = null
+      clearCaches()
       audit(ctx.app.db, { actor: ctx.user.username, action: 'github.connect', detail: login, ip: ctx.ip })
       ctx.app.bus.change({ kind: 'settings' })
       return { login }
@@ -49,7 +74,7 @@ export const githubRouter = router({
   disconnect: protectedProcedure.mutation(({ ctx }) => {
     ctx.app.settings.set('githubToken', null)
     ctx.app.settings.set('githubLogin', null)
-    repoCache = null
+    clearCaches()
     audit(ctx.app.db, { actor: ctx.user.username, action: 'github.disconnect', ip: ctx.ip })
     ctx.app.bus.change({ kind: 'settings' })
     return { ok: true }
@@ -64,6 +89,25 @@ export const githubRouter = router({
     repoCache = { at: Date.now(), key, repos }
     return repos
   }),
+
+  /** The public repositories of a user or organisation, for suggestions once "owner/" is typed. */
+  ownerRepos: protectedProcedure
+    .input(z.object({ owner: githubOwnerSchema }))
+    .query(async ({ ctx, input, signal }) => {
+      const t = token(ctx.app)
+      const key = `${input.owner.toLowerCase()}:${t ? 'token' : 'anonymous'}`
+      const hit = ownerCache.get(key)
+      if (hit && Date.now() - hit.at < OWNER_CACHE_MS) return hit.repos
+      const repos = await call(() => listOwnerRepos(input.owner, t, signal))
+      // set again, so it counts as the newest
+      ownerCache.delete(key)
+      ownerCache.set(key, { at: Date.now(), repos })
+      for (const old of ownerCache.keys()) {
+        if (ownerCache.size <= OWNER_CACHE_MAX) break
+        ownerCache.delete(old)
+      }
+      return repos
+    }),
 
   repo: protectedProcedure
     .input(z.object({ repo: repoSchema }))

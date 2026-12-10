@@ -13,6 +13,8 @@ import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { ProxyStatusCard } from '@/features/proxy-status'
 import { dateTime, duration, plural } from '@/lib/format'
+import { toastError } from '@/lib/toast-error'
+import { toastLines } from '@/lib/toast-lines'
 import { errorMessage, trpc, trpcClient, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -105,7 +107,20 @@ export function SystemPage() {
                   value={disk.data ? formatBytes(disk.data.layers) : null}
                   hint={disk.data ? `${disk.data.images} images` : undefined}
                 />
-                <Stat label="Volumes" value={disk.data ? formatBytes(disk.data.volumes) : null} />
+                {/* Docker's volumes and the folders of Space station's volumes, which Docker does not size */}
+                <Stat
+                  label="Volumes"
+                  value={
+                    disk.data
+                      ? `${disk.data.volumesComplete ? '' : 'at least '}${formatBytes(disk.data.volumes)}`
+                      : null
+                  }
+                  hint={
+                    disk.data
+                      ? `${formatBytes(disk.data.volumeFolders)} in volume folders${disk.data.volumesComplete ? '' : ', measured in part'}`
+                      : undefined
+                  }
+                />
                 <Stat
                   label="Container layers"
                   value={disk.data ? formatBytes(disk.data.containersSize) : null}
@@ -172,7 +187,7 @@ function BackupsSection() {
         refresh()
       },
       onError: (e) => {
-        toast.error(errorMessage(e))
+        toastError(e)
         refresh()
       },
     }),
@@ -248,8 +263,9 @@ function BackupsSection() {
           )}
           <p className="mt-2 text-muted-foreground text-xs">
             In <Code>{b.dir}</Code> as Space station sees it: on a server install, the <Code>backups</Code>{' '}
-            folder of the <Code>space-station-data</Code> Docker volume, not that path on the host. Copy them
-            off the server now and then: Backups in docs/server-setup.md shows how.
+            folder of the data folder on the server (<Code>SPACE_STATION_HOST_DATA_DIR</Code>,{' '}
+            <Code>/srv/space-station</Code> by default). Copy them off the server now and then: Backups in
+            docs/server-setup.md shows how.
           </p>
         </>
       )}
@@ -278,12 +294,12 @@ function CleanupSection() {
           description: r.freed ? `Up to ${formatBytes(r.freed)} freed` : undefined,
         })
         if (r.kept.length)
-          toast.warning(`${plural(r.kept.length, 'item')} kept`, { description: r.kept.join('\n') })
+          toast.warning(`${plural(r.kept.length, 'item')} kept`, { description: toastLines(r.kept) })
         void q.refetch()
         void qc.invalidateQueries({ queryKey: trpc.system.diskUsage.queryKey() })
         void qc.invalidateQueries({ queryKey: ['audit-log'] })
       },
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const d = q.data

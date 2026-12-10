@@ -42,18 +42,31 @@ import {
   FieldGroup,
   FieldLabel,
 } from '@/components/ui/field'
-import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
-import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useReportUnstaged } from '@/features/unstaged-edits'
+import {
+  ReferenceTextarea,
+  referenceSources,
+  useVariableSuggestions,
+  VariableNameInput,
+} from '@/features/variable-suggest'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { plural } from '@/lib/format'
+import { toastError } from '@/lib/toast-error'
 import { errorCode, errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
+import { dotenvKeyAt } from '@/lib/variable-suggest'
 
 export type VariableTarget = RouterInputs['variables']['list']['target']
 type Row = RouterOutputs['variables']['list'][number]
 type RawSnapshot = RouterOutputs['variables']['raw']
+/** Where the suggestions come from: the project (variables.suggestions) and the service the variables are of. */
+interface SuggestContext {
+  projectId: string | undefined
+  self: string | undefined
+}
 
 const STATE_STYLE: Record<NonNullable<Row['state']>, { label: string; className: string }> = {
   added: { label: 'added', className: 'bg-success/12 text-success' },
@@ -63,16 +76,28 @@ const STATE_STYLE: Record<NonNullable<Row['state']>, { label: string; className:
 
 export function VariablesEditor({
   target,
+  service,
   buildArgs = false,
   disabled,
 }: {
   target: VariableTarget
+  /**
+   * For a service's variables: its project, whose shared variables and services a reference can name, and its slug,
+   * which a reference does not need (`${{KEY}}` names its own variables). A shared target names its project itself.
+   */
+  service?: { projectId: string; slug: string }
   buildArgs?: boolean
   disabled?: string
 }) {
   const list = useQuery({ ...trpc.variables.list.queryOptions({ target }), enabled: !disabled })
   const [raw, setRaw] = useState(false)
+  // the row stays set while the dialog closes, so its exit animation keeps the title and fields it had
   const [editing, setEditing] = useState<Row | 'new' | null>(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const edit = (r: Row | 'new') => {
+    setEditing(r)
+    setDialogOpen(true)
+  }
 
   if (disabled)
     return (
@@ -85,6 +110,12 @@ export function VariablesEditor({
 
   const rows = list.data
   const live = rows.filter((r) => r.state !== 'removed').length
+  // a key staged for removal can be added again, as the server allows
+  const existing = rows.filter((r) => r.state !== 'removed').map((r) => r.key)
+  const suggest = {
+    projectId: target.kind === 'shared' ? target.projectId : service?.projectId,
+    self: service?.slug,
+  }
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -95,7 +126,7 @@ export function VariablesEditor({
             {raw ? 'Table' : 'Raw editor'}
           </Button>
           {!raw && (
-            <Button size="sm" onClick={() => setEditing('new')}>
+            <Button size="sm" onClick={() => edit('new')}>
               <Plus />
               New variable
             </Button>
@@ -104,7 +135,7 @@ export function VariablesEditor({
       </div>
 
       {raw ? (
-        <RawEditor target={target} onDone={() => setRaw(false)} />
+        <RawEditor target={target} suggest={suggest} onDone={() => setRaw(false)} />
       ) : rows.length === 0 ? (
         <div className="rounded-lg border border-dashed p-10 text-center">
           <Braces className="mx-auto mb-2 size-5 text-muted-foreground" />
@@ -122,7 +153,7 @@ export function VariablesEditor({
                   row={r}
                   target={target}
                   loadedAt={list.dataUpdatedAt}
-                  onEdit={() => setEditing(r)}
+                  onEdit={() => edit(r)}
                 />
               ))}
             </tbody>
@@ -134,11 +165,11 @@ export function VariablesEditor({
       <VariableDialog
         target={target}
         row={editing === 'new' ? null : editing}
-        open={editing !== null}
+        open={dialogOpen}
         buildArgs={buildArgs}
-        // a key staged for removal can be added again, as the server allows
-        existing={rows.filter((r) => r.state !== 'removed').map((r) => r.key)}
-        onOpenChange={(o) => !o && setEditing(null)}
+        existing={existing}
+        suggest={suggest}
+        onOpenChange={setDialogOpen}
       />
     </div>
   )
@@ -159,22 +190,20 @@ function VariableRow({
   // the list never says whether a secret's value changed (an edit, a discard, another tab), so a reveal
   // is dropped as soon as the list is fetched again rather than showing and copying an old value
   const [shown, setShown] = useState<{ value: string; at: number } | null>(null)
-  const reveal = useMutation(
-    trpc.variables.reveal.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
+  const reveal = useMutation(trpc.variables.reveal.mutationOptions({ onError: (e) => toastError(e) }))
   const qc = useQueryClient()
   // pending until the list shows the new state, so the button cannot be clicked again on the old row
   const refetch = () => qc.invalidateQueries({ queryKey: trpc.variables.list.queryKey({ target }) })
   const remove = useMutation(
     trpc.variables.remove.mutationOptions({
       onSuccess: refetch,
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const restore = useMutation(
     trpc.variables.restore.mutationOptions({
       onSuccess: refetch,
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const busy = remove.isPending || restore.isPending
@@ -336,6 +365,7 @@ function VariableDialog({
   open,
   buildArgs,
   existing,
+  suggest,
   onOpenChange,
 }: {
   target: VariableTarget
@@ -343,6 +373,7 @@ function VariableDialog({
   open: boolean
   buildArgs: boolean
   existing: string[]
+  suggest: SuggestContext
   onOpenChange: (o: boolean) => void
 }) {
   const [key, setKey] = useState('')
@@ -352,6 +383,9 @@ function VariableDialog({
   const [keepSecret, setKeepSecret] = useState(false)
   // an existing variable keeps its value unless the user types (or generates) a new one
   const [valueTouched, setValueTouched] = useState(false)
+  // opened by plain buttons (New variable, a row's edit), not a trigger: closing it sends the focus back to that one
+  const returnFocus = useReturnFocus()
+  const suggestions = useVariableSuggestions(suggest.projectId, open)
 
   useEffect(() => {
     if (!open) return
@@ -379,7 +413,8 @@ function VariableDialog({
         ? `${key} is a reserved name`
         : null
   const keyOk = keyProblem === null
-  const duplicate = key !== row?.key && existing.includes(key)
+  // only while open: once saved, the list has the key, and the closing dialog would flash "already exists"
+  const duplicate = open && key !== row?.key && existing.includes(key)
   // a secret's value never reaches the browser: making it plain needs the value typed in again
   const needsValue = !!row?.secret && !secret && value === ''
   const submit = () => {
@@ -395,7 +430,7 @@ function VariableDialog({
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-lg" {...returnFocus}>
         <form
           onSubmit={(e) => {
             e.preventDefault()
@@ -411,13 +446,14 @@ function VariableDialog({
           <FieldGroup className="py-5">
             <Field data-invalid={!!key && (!keyOk || duplicate)}>
               <FieldLabel htmlFor="var-key">Name</FieldLabel>
-              <Input
+              <VariableNameInput
                 id="var-key"
                 autoFocus={!row}
-                className="font-mono"
                 value={key}
-                placeholder="DATABASE_URL"
-                onChange={(e) => setKey(e.target.value.replace(/\s/g, '_'))}
+                onValueChange={(v) => setKey(v.replace(/\s/g, '_'))}
+                names={suggestions.data?.names}
+                existing={existing}
+                invalid={!!key && (!keyOk || duplicate)}
               />
               {duplicate && <FieldError>{key} already exists</FieldError>}
               {key && keyProblem && <FieldError>{keyProblem}</FieldError>}
@@ -451,15 +487,21 @@ function VariableDialog({
                   </Button>
                 </div>
               ) : (
-                <Textarea
+                <ReferenceTextarea
                   id="var-value"
                   autoFocus={!!row}
                   rows={value.includes('\n') ? 6 : 2}
                   className="font-mono text-[13px]"
                   value={value}
                   placeholder={'postgres://${{db.USER}}@${{db.SPACE_STATION_PRIVATE_DOMAIN}}/app'}
-                  onChange={(e) => {
-                    setValue(e.target.value)
+                  // `${{KEY}}` names another variable of the same ones; never the one edited, which would be circular
+                  sources={referenceSources(suggestions.data, {
+                    own: existing,
+                    self: suggest.self,
+                    editing: [key, row?.key],
+                  })}
+                  onValueChange={(v) => {
+                    setValue(v)
                     setValueTouched(true)
                   }}
                   onKeyDown={(e) => {
@@ -519,15 +561,27 @@ function VariableDialog({
   )
 }
 
-function RawEditor({ target, onDone }: { target: VariableTarget; onDone: () => void }) {
+function RawEditor({
+  target,
+  suggest,
+  onDone,
+}: {
+  target: VariableTarget
+  suggest: SuggestContext
+  onDone: () => void
+}) {
   const raw = useQuery({
     ...trpc.variables.raw.queryOptions({ target }),
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: 0,
   })
+  const suggestions = useVariableSuggestions(suggest.projectId, true)
   // the snapshot the text was loaded from: saving sends its base, and the server refuses a stale one
   const [loaded, setLoaded] = useState<RawSnapshot | null>(null)
   const [text, setText] = useState<string | null>(null)
+  // in the service sheet, a pasted .env file not staged yet marks the Environment tab and is asked about before the
+  // sheet closes and throws it away
+  useReportUnstaged('Raw editor', loaded !== null && text !== null && text !== loaded.text)
   const save = useMutation(
     trpc.variables.saveRaw.mutationOptions({
       onSuccess: (r) => {
@@ -575,11 +629,17 @@ function RawEditor({ target, onDone }: { target: VariableTarget; onDone: () => v
           </AlertDescription>
         </Alert>
       )}
-      <Textarea
-        spellCheck={false}
+      <ReferenceTextarea
         className="min-h-72 font-mono text-[13px] leading-relaxed"
+        aria-label="Raw .env text"
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onValueChange={setText}
+        // `${{KEY}}` names a variable of the text, or a secret it leaves out, but not the one whose value it is in
+        sources={referenceSources(suggestions.data, {
+          own: [...new Set([...parsed.entries.map((e) => e.key), ...loaded.secrets])],
+          self: suggest.self,
+        })}
+        editingAt={(t, open) => [dotenvKeyAt(t, open)]}
         placeholder={'# paste a .env file\nAPI_URL=https://example.com\nGREETING="hello # not a comment"'}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()

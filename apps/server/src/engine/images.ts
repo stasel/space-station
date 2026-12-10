@@ -1,6 +1,7 @@
 import { normalizeImageRef } from '@space-station/shared'
 import type Docker from 'dockerode'
 import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
+import { redactUrls } from '#/security/redact.ts'
 
 export interface ImageInfo {
   id: string
@@ -57,24 +58,50 @@ interface PullEvent {
   errorDetail?: { message?: string }
 }
 
+/** A layer of an image being pulled, as Docker last reported it: what a progress bar is made of. */
+export interface PullLayer {
+  id: string
+  /** Docker's words, e.g. "Waiting", "Downloading", "Extracting", "Pull complete", "Already exists". */
+  status: string
+  /** Bytes done in the current step (downloading or extracting), when Docker says. */
+  current: number | null
+  /** The layer's size in bytes once Docker has said it, kept through the later steps. */
+  total: number | null
+}
+
+export interface PullOptions {
+  /** Readable lines, for a deploy log: one per layer state change, not every byte tick. */
+  onLine?: (line: string) => void
+  /** Every progress event of a layer, for a progress bar. */
+  onLayer?: (layer: PullLayer) => void
+  /** Aborting it ends the request to Docker (which stops the pull) and rejects with "Cancelled". */
+  signal?: AbortSignal
+}
+
 /**
- * Pulls an image and reports progress as readable lines: one per layer state change, not every byte tick.
- * Rejects with the registry's error message (e.g. "manifest unknown").
+ * Pulls an image and reports progress, as lines and per layer. Rejects with the registry's error message (e.g.
+ * "manifest unknown"), with what a URL in it may carry for access hidden (`redactUrls`).
  */
-export function pullImage(
-  docker: Docker,
-  ref: string,
-  onLine: (line: string) => void,
-  signal?: AbortSignal,
-): Promise<void> {
+export function pullImage(docker: Docker, ref: string, opts: PullOptions = {}): Promise<void> {
+  const { onLine = () => {}, onLayer, signal } = opts
   const full = normalizeImageRef(ref)
   return new Promise((resolve, reject) => {
-    docker.pull(full, {}, (err: Error | null, stream: NodeJS.ReadableStream | undefined) => {
-      if (err || !stream) return reject(new Error(dockerErrorMessage(err)))
+    if (signal?.aborted) return reject(new Error('Cancelled'))
+    // the signal also ends the request itself, while Docker has not answered yet (a registry that hangs); an
+    // undefined option would still reach Docker's query string
+    const options = signal ? { abortSignal: signal } : {}
+    docker.pull(full, options, (err: Error | null, stream: NodeJS.ReadableStream | undefined) => {
+      const destroy = () => (stream as unknown as { destroy?: () => void } | undefined)?.destroy?.()
+      if (signal?.aborted) {
+        destroy()
+        return reject(new Error('Cancelled'))
+      }
+      if (err || !stream) return reject(new Error(redactUrls(dockerErrorMessage(err))))
       const lastStatus = new Map<string, string>()
+      const layers = new Map<string, PullLayer>()
       let lastPercentLog = 0
       const onAbort = () => {
-        ;(stream as unknown as { destroy?: () => void }).destroy?.()
+        destroy()
         reject(new Error('Cancelled'))
       }
       signal?.addEventListener('abort', onAbort, { once: true })
@@ -85,27 +112,39 @@ export function pullImage(
           const failed = output?.find((e) => e.error)
           if (finalErr || failed)
             return reject(
-              new Error(failed?.errorDetail?.message ?? failed?.error ?? dockerErrorMessage(finalErr)),
+              new Error(
+                redactUrls(failed?.errorDetail?.message ?? failed?.error ?? dockerErrorMessage(finalErr)),
+              ),
             )
           resolve()
         },
         (e: PullEvent) => {
           if (e.error) return
           const status = e.status ?? ''
+          // "Pulling from library/nginx" names the tag as its id: no layer
           if (!e.id || status.startsWith('Pulling from')) {
             if (status) onLine(e.id ? `${e.id}: ${status}` : status)
             return
           }
+          if (onLayer) {
+            const d = e.progressDetail
+            const layer: PullLayer = {
+              id: e.id,
+              status,
+              current: d?.current ?? null,
+              total: d?.total ?? layers.get(e.id)?.total ?? null,
+            }
+            layers.set(e.id, layer)
+            onLayer({ ...layer })
+          }
           if (status === 'Downloading' || status === 'Extracting') {
             const now = Date.now()
-            const key = `${e.id}:${status}`
             if (lastStatus.get(e.id) !== status || now - lastPercentLog > 3000) {
               const d = e.progressDetail
               const pct = d?.total ? ` ${Math.floor(((d.current ?? 0) / d.total) * 100)}%` : ''
               onLine(`${e.id}: ${status}${pct}`)
               lastPercentLog = now
               lastStatus.set(e.id, status)
-              void key
             }
             return
           }
@@ -119,6 +158,45 @@ export function pullImage(
   })
 }
 
+/** Why `pullOrLocal` has no image: the pull failed with no local copy, was cancelled, or left no image behind. */
+export class PullError extends Error {
+  readonly kind: 'failed' | 'cancelled' | 'missing'
+
+  constructor(message: string, kind: PullError['kind']) {
+    super(message)
+    this.name = 'PullError'
+    this.kind = kind
+  }
+}
+
+export interface PulledImage {
+  info: ImageInfo
+  /** The registry's message when the pull failed and the copy Docker already had is used instead; else null. */
+  fallback: string | null
+}
+
+/**
+ * The pull rule of deploys and of the New service dialog: pull the image; when that fails (the registry is down or
+ * rate limited, or the tag was only ever built on this server), use the copy Docker already has, with the registry's
+ * message as `fallback`. A cancelled pull never falls back. Without a local copy it fails (PullError 'failed') with
+ * the registry's message.
+ */
+export async function pullOrLocal(docker: Docker, ref: string, opts: PullOptions = {}): Promise<PulledImage> {
+  const full = normalizeImageRef(ref)
+  try {
+    await pullImage(docker, full, opts)
+  } catch (err) {
+    const message = (err as Error).message
+    if (opts.signal?.aborted) throw new PullError(message, 'cancelled')
+    const local = await inspectImage(docker, full)
+    if (!local) throw new PullError(message, 'failed')
+    return { info: local, fallback: message }
+  }
+  const info = await inspectImage(docker, full)
+  if (!info) throw new PullError(`Image ${full} is missing after the pull`, 'missing')
+  return { info, fallback: null }
+}
+
 /** Pulls only when the image is not present locally. */
 export async function ensureImage(
   docker: Docker,
@@ -127,7 +205,7 @@ export async function ensureImage(
 ): Promise<ImageInfo> {
   const existing = await inspectImage(docker, normalizeImageRef(ref))
   if (existing) return existing
-  await pullImage(docker, ref, onLine)
+  await pullImage(docker, ref, { onLine })
   const info = await inspectImage(docker, normalizeImageRef(ref))
   if (!info) throw new Error(`Image ${ref} is missing after the pull`)
   return info

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec, type PortSpec, type ServiceSpec } from '@space-station/shared'
+import { defaultSpec, type PortMapping, type ServiceSpec } from '@space-station/shared'
 import type { FastifyBaseLogger } from 'fastify'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
@@ -264,16 +264,15 @@ function clearRows(): void {
   db.run('DELETE FROM dns_credentials')
 }
 
-const imageSpec = (ports: PortSpec[] = []): ServiceSpec => ({
+const imageSpec = (ports: PortMapping[] = []): ServiceSpec => ({
   ...defaultSpec({ type: 'image', image: 'postgres:17' }),
   ports,
 })
-const hostPort = (port: number, hostIp = ''): PortSpec => ({
-  containerPort: port,
+const hostPort = (port: number, hostIp = '', containerPort = port): PortMapping => ({
+  containerPort,
   protocol: 'tcp',
-  name: '',
-  proxy: [],
-  host: { hostPort: port, hostIp },
+  hostPort: port,
+  hostIp,
 })
 
 // ── tool versions ────────────────────────────────────────────────────────────
@@ -500,7 +499,7 @@ describe('host ports after a LAN IP change', () => {
   function deployed(
     projectId: string,
     slug: string,
-    ports: PortSpec[],
+    ports: PortMapping[],
     at: string,
     opts: { desired?: 'running' | 'stopped'; labels?: Labels; mode?: 'host' } = {},
   ) {
@@ -517,8 +516,14 @@ describe('host ports after a LAN IP change', () => {
         State: opts.desired === 'stopped' ? 'exited' : 'running',
         Created: oldSeconds(),
         Labels: opts.labels ?? ours('service'),
+        // as Docker keeps them: the bindings of one container port in one list
         PortBindings: Object.fromEntries(
-          ports.map((p) => [`${p.containerPort}/tcp`, [{ HostIp: at, HostPort: String(p.containerPort) }]]),
+          [...new Set(ports.map((p) => p.containerPort))].map((port) => [
+            `${port}/tcp`,
+            ports
+              .filter((p) => p.containerPort === port)
+              .map((p) => ({ HostIp: p.hostIp || at, HostPort: String(p.hostPort) })),
+          ]),
         ),
       } satisfies FakeContainer,
     }
@@ -582,6 +587,41 @@ describe('host ports after a LAN IP change', () => {
 
     disconnect()
     expect(await api.settings.staleHostPorts()).toEqual([])
+  })
+
+  it('counts only the host ports of a container port that are on the default address', async () => {
+    const p = project('shop')
+    // 5432 on the LAN IP, and on loopback for a tunnel: only the first follows the setting
+    const both = deployed(
+      p,
+      'db',
+      [hostPort(15432, '', 5432), hostPort(25432, '127.0.0.1', 5432)],
+      '192.168.1.20',
+    )
+    const loopback = deployed(p, 'cache', [hostPort(16379, '', 6379), hostPort(26379, '127.0.0.1', 6379)], '')
+    connect(fakeDocker({ images: [], containers: [both.container, loopback.container] }))
+    app.settings.set('serverLanIp', '192.168.1.20')
+    // the db binds its LAN port on the address set now; the cache's LAN port went to every interface before
+    expect((await api.settings.staleHostPorts()).map((s) => [s.slug, s.boundTo])).toEqual([['cache', ['']]])
+  })
+
+  it('leaves out the binding of a mapping with its own address on the same host port', async () => {
+    const p = project('shop')
+    // 15432 on the LAN IP and on loopback: the loopback binding is the second mapping's, not a stale one
+    const db = deployed(
+      p,
+      'db',
+      [hostPort(15432, '', 5432), hostPort(15432, '127.0.0.1', 5432)],
+      '192.168.1.20',
+    )
+    connect(fakeDocker({ images: [], containers: [db.container] }))
+    app.settings.set('serverLanIp', '192.168.1.20')
+    expect(await api.settings.staleHostPorts()).toEqual([])
+    // the LAN IP moves on: only the binding of the mapping that follows it is stale
+    app.settings.set('serverLanIp', '192.168.1.30')
+    expect((await api.settings.staleHostPorts()).map((s) => [s.slug, s.boundTo])).toEqual([
+      ['db', ['192.168.1.20']],
+    ])
   })
 })
 

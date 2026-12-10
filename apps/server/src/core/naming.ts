@@ -13,13 +13,14 @@ export const projectNamesNetwork = (project: string): string => `p-${project}_na
 export const sharedNamesNetwork = (slug: string): string => `s-${slug}_names`
 export const isNamesNetwork = (name: string): boolean => /^[ps]-[a-z0-9-]+_names$/.test(name)
 /**
- * Prefix of the panel's own Docker objects (Caddy, its volumes, the edge networks). A second install on the same
- * Docker host, or the Docker test suite, sets SPACE_STATION_DOCKER_PREFIX so the two never share them.
+ * Prefix of the panel's own Docker objects (Caddy, its volumes, the edge networks, built images) and of the service
+ * volumes. A second install on the same Docker host, or the Docker test suite, sets SPACE_STATION_DOCKER_PREFIX so the
+ * two never share them.
  */
 export const DOCKER_PREFIX = process.env.SPACE_STATION_DOCKER_PREFIX || 'space-station'
 if (!/^[a-z0-9][a-z0-9_.-]{0,30}$/.test(DOCKER_PREFIX))
   throw new Error(`SPACE_STATION_DOCKER_PREFIX must be a short lowercase Docker name, got ${DOCKER_PREFIX}`)
-/** Caddy + every service with a proxied port. */
+/** Caddy + every service with an HTTP address. */
 export const EDGE_NETWORK = `${DOCKER_PREFIX}-edge`
 /** Caddy + the panel itself (for the panel's own hostname). */
 export const INTERNAL_NETWORK = `${DOCKER_PREFIX}-internal`
@@ -27,8 +28,13 @@ export const INTERNAL_NETWORK = `${DOCKER_PREFIX}-internal`
 export const CADDY_DATA_VOLUME = `${DOCKER_PREFIX}-caddy-data`
 /** Caddy's config file, written by the panel (XDG_CONFIG_HOME in the official image). */
 export const CADDY_CONFIG_VOLUME = `${DOCKER_PREFIX}-caddy-config`
-/** Underscore separator: slugs never contain one, so two projects can never produce the same name. */
-export const volumeName = (project: string, volume: string): string => `${project}_${volume}`
+/**
+ * The Docker volume of a service volume. Volumes are server-wide (any service of any project mounts one by name), so
+ * the name carries the install's prefix, not a project: a second install on the same Docker host has its own. The
+ * underscore keeps them apart from the prefix's other objects (`<prefix>-caddy-data`). Its files are a folder in the
+ * data dir (core/volume-storage.ts).
+ */
+export const volumeName = (volume: string): string => `${DOCKER_PREFIX}_${volume}`
 export const privateDomain = (project: string, service: string): string => `${service}.${project}.internal`
 /** DOCKER_PREFIX as an image repository component (no dots, so it never reads as a registry host). */
 const IMAGE_PREFIX = DOCKER_PREFIX.replace(/[^a-z0-9]+/g, '-').replace(/-+$/, '')

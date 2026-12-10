@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec, type PortSpec, type ServiceSpec } from '@space-station/shared'
+import { defaultSpec, type HttpRoute, type ServiceSpec } from '@space-station/shared'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
 import { storeSpec } from '#/core/specs.ts'
@@ -13,8 +13,8 @@ import { dnsProvider, uncoveredDomains } from '#/dns/providers.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
-// DNS key tests (a write probe and a zone check) and live routes, against a throwaway database and a fake provider
-// API in place of fetch. No network, no Docker.
+// DNS key tests (a write probe and a zone check), live routes and the HTTPS-only rule of Space station's own address,
+// against a throwaway database and a fake provider API in place of fetch. No network, no Docker.
 
 const dir = mkdtempSync(join(tmpdir(), 'panel-web-domains-'))
 const quiet = {
@@ -259,7 +259,7 @@ function addKey(provider: string, label: string, token: string): string {
   return keyId
 }
 
-function addDomain(name: string, mode: 'dns01' | 'internal', keyId: string | null = null): string {
+function addDomain(name: string, mode: 'dns01' | 'internal' | 'http', keyId: string | null = null): string {
   const domainId = id('dom')
   db.run(
     `INSERT INTO domains (id, name, credential_id, cert_mode, cert_status, created_at, updated_at)
@@ -338,16 +338,14 @@ describe('DNS key coverage', () => {
 })
 
 describe('live routes', () => {
-  const port = (domainId: string, subdomain: string): PortSpec => ({
+  const port = (domainId: string, subdomain: string): HttpRoute => ({
+    domainId,
+    subdomain,
     containerPort: 80,
-    protocol: 'tcp',
-    name: '',
-    proxy: [{ domainId, subdomain }],
-    host: null,
   })
-  const spec = (ports: PortSpec[]): ServiceSpec => ({
+  const spec = (routes: HttpRoute[]): ServiceSpec => ({
     ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
-    ports,
+    routes,
   })
 
   /** A service whose applied spec moved its route, while its active deployment (with a container) has the old one. */
@@ -413,5 +411,64 @@ describe('live routes', () => {
     failedMove('nocontainer', spec([port(oldId, 'app')]), spec([port(newId, 'app')]), null)
     await expect(api.domains.delete({ id: oldId })).resolves.toEqual({ ok: true })
     expect(caddy.apply).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("Space station's address", () => {
+  const certMode = (domainId: string) =>
+    db.get<{ cert_mode: string }>('SELECT cert_mode FROM domains WHERE id = :id', { id: domainId })?.cert_mode
+
+  afterEach(() => {
+    app.settings.set('panelRoute', null)
+    app.allowedHosts.clear()
+  })
+
+  it('goes on an HTTPS domain, and refuses a plain HTTP one, saving nothing', async () => {
+    const plain = addDomain('plain-lan.com', 'http')
+    const local = addDomain('local-lan.com', 'internal')
+    await expect(
+      api.domains.setPanelRoute({ route: { domainId: plain, subdomain: 'station' } }),
+    ).rejects.toThrow(/^plain-lan\.com is plain HTTP, and Space station's address needs HTTPS/)
+    expect(app.settings.get('panelRoute')).toBeNull()
+    expect(app.allowedHosts.has('station.plain-lan.com')).toBe(false)
+    expect(caddy.apply).not.toHaveBeenCalled()
+
+    await expect(
+      api.domains.setPanelRoute({ route: { domainId: local, subdomain: 'station' } }),
+    ).resolves.toEqual({ hostname: 'station.local-lan.com' })
+    expect(app.settings.get('panelRoute')).toEqual({ domainId: local, subdomain: 'station' })
+    expect(app.allowedHosts.has('station.local-lan.com')).toBe(true)
+    expect((await api.domains.list()).find((d) => d.id === local)?.panel).toBe('station.local-lan.com')
+    // a move to plain HTTP is refused too, and keeps the address where it was
+    await expect(
+      api.domains.setPanelRoute({ route: { domainId: plain, subdomain: 'station' } }),
+    ).rejects.toThrow(/is plain HTTP/)
+    expect(app.settings.get('panelRoute')).toEqual({ domainId: local, subdomain: 'station' })
+  })
+
+  it('keeps its domain on HTTPS: a switch to plain HTTP is refused until the address moves', async () => {
+    const carrier = addDomain('carrier.com', 'internal')
+    const other = addDomain('elsewhere.com', 'internal')
+    await api.domains.setPanelRoute({ route: { domainId: carrier, subdomain: 'station' } })
+    caddy.apply.mockClear()
+
+    await expect(api.domains.update({ id: carrier, certMode: 'http', credentialId: null })).rejects.toThrow(
+      "Space station's own address, station.carrier.com, is on this domain and needs HTTPS. Move it to another domain or remove it (Domains → Space station address) first.",
+    )
+    expect(certMode(carrier)).toBe('internal')
+    expect(caddy.apply).not.toHaveBeenCalled()
+    // another domain is free to go plain HTTP
+    await api.domains.update({ id: other, certMode: 'http', credentialId: null })
+    expect(certMode(other)).toBe('http')
+    // and removing the domain waits for the address to move too
+    await expect(api.domains.delete({ id: carrier })).rejects.toThrow(
+      /^Space station's own address uses this domain\. Move it to another domain or remove it/,
+    )
+
+    // once it moved, the old domain can switch
+    await api.domains.update({ id: other, certMode: 'internal', credentialId: null })
+    await api.domains.setPanelRoute({ route: { domainId: other, subdomain: 'station' } })
+    await api.domains.update({ id: carrier, certMode: 'http', credentialId: null })
+    expect(certMode(carrier)).toBe('http')
   })
 })

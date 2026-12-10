@@ -1,10 +1,12 @@
 import { type Browser, expect, type Page, test } from '@playwright/test'
 import { AUTH_FILE, BASE_URL, RUN } from './fixtures.ts'
-import { call, openProject, openReview, serviceCard, serviceSheet } from './helpers.ts'
+import { call, openProject, openReview, query, serviceCard, serviceSheet } from './helpers.ts'
 
-// The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, and how
-// the page keeps its place around its sheets and dialogs: history, scroll position, focus, a project switch. Two
-// projects of its own, with staged services that are never deployed: nothing of it reaches Docker.
+// The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, how
+// the page keeps its place around its sheets and dialogs (history, scroll position, focus, a project switch), the
+// service sheet's tabs, and the environment editor's suggestions (names from another project, `${{…}}` references,
+// never a secret's value). Two projects of its own, with staged services that are never deployed: nothing of it
+// reaches Docker.
 
 test.describe.configure({ mode: 'serial' })
 
@@ -37,10 +39,7 @@ test.beforeAll(async ({ browser }) => {
       projectId: one,
       name: 'db',
       source: { type: 'image', image: 'postgres:18-alpine' },
-      ports: [
-        { containerPort: 5432, protocol: 'tcp' },
-        { containerPort: 9187, protocol: 'tcp', host: { hostPort: HOST_PORT, hostIp: '127.0.0.1' } },
-      ],
+      ports: [{ containerPort: 9187, protocol: 'tcp', hostPort: HOST_PORT, hostIp: '127.0.0.1' }],
       mounts: [
         { type: 'volume', volume: 'pgdata', target: '/var/lib/postgresql' },
         { type: 'bind', source: '/srv/initdb', target: '/docker-entrypoint-initdb.d', readOnly: true },
@@ -61,7 +60,6 @@ test.beforeAll(async ({ browser }) => {
           memoryReservationMb: null,
           allowSwap: false,
           pidsLimit: null,
-          nofile: null,
           shmSizeMb: null,
         },
       },
@@ -78,7 +76,8 @@ test.beforeAll(async ({ browser }) => {
 test.afterAll(async ({ browser }) => {
   await withPage(browser, async (page) => {
     for (const id of made.services) await call(page, 'services.discard', { id })
-    for (const id of made.projects) await call(page, 'projects.delete', { id })
+    for (const [i, id] of made.projects.entries())
+      await call(page, 'projects.delete', { id, confirm: [ONE, TWO][i]?.slug })
   })
 })
 
@@ -141,8 +140,7 @@ test('the pill counts what the bottom bar counts and opens the review, which sta
   const row = (label: string) =>
     review.getByRole('listitem').filter({ has: page.getByText(label, { exact: true }) })
   await expect(row('Source').filter({ hasText: 'postgres:18-alpine' })).toBeVisible()
-  await expect(row('Port 5432/tcp')).toContainText('private')
-  await expect(row('Port 9187/tcp')).toContainText(`host 127.0.0.1:${HOST_PORT}`)
+  await expect(row(`Host port 127.0.0.1:${HOST_PORT}/tcp`)).toContainText('container port 9187')
   await expect(row('Mount /var/lib/postgresql')).toContainText('volume pgdata → /var/lib/postgresql')
   await expect(row('Mount /docker-entrypoint-initdb.d')).toContainText(
     '/srv/initdb → /docker-entrypoint-initdb.d (read-only)',
@@ -256,8 +254,8 @@ test('opening and closing the sheets and the review keeps the page where it was 
   await expect(sheet).toBeVisible()
   await expect(page).toHaveURL(/[?&]service=cache\b/)
   expect(await scrollY()).toBe(y)
-  await sheet.getByRole('tab', { name: 'Variables' }).click()
-  await expect(page).toHaveURL(/[?&]tab=variables\b/)
+  await sheet.getByRole('tab', { name: 'Environment' }).click()
+  await expect(page).toHaveURL(/[?&]tab=environment\b/)
   expect(await scrollY()).toBe(y)
   await page.keyboard.press('Escape')
   await expect(sheet).toBeHidden()
@@ -393,5 +391,346 @@ test('a New service form of the palette, once closed, stops asking for its proje
     expect(askedFor(ONE.slug)).toBe(false)
   } finally {
     await call(page, 'services.discard', { id })
+  }
+})
+
+test('a card opens its sheet on General, and a link opens the tab it names, or General for one it does not know', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  await serviceCard(page, 'cache').click()
+  const sheet = serviceSheet(page, 'cache')
+  await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
+  await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}\\?service=cache$`))
+  // the name, the source and the Danger zone; nothing has run yet to show metrics or logs of
+  await expect(sheet.getByLabel('Name', { exact: true })).toHaveValue('cache')
+  await expect(sheet.getByLabel('Image', { exact: true })).toHaveValue('redis:8-alpine')
+  await expect(sheet.getByRole('button', { name: 'Delete…' })).toBeVisible()
+  await expect(sheet.getByRole('tab', { name: 'Metrics' })).toBeDisabled()
+  await expect(sheet.getByRole('tab', { name: 'Logs' })).toBeDisabled()
+  await sheet.getByRole('tab', { name: 'Volumes' }).click()
+  await expect(page).toHaveURL(/[?&]tab=volumes\b/)
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  // whichever tab was open last, a card starts on General
+  await serviceCard(page, 'cache').click()
+  await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
+  await sheet.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(sheet).toBeHidden()
+
+  const db = serviceSheet(page, 'db')
+  for (const [param, tab] of [
+    ['nonsense', 'General'],
+    ['networking', 'Networking'],
+    ['environment', 'Environment'],
+  ] as const) {
+    await page.goto(`/projects/${ONE.slug}?service=db&tab=${param}`)
+    await expect(db.getByRole('tab', { name: tab, selected: true })).toBeVisible()
+  }
+  await expect(db.getByRole('row').filter({ hasText: 'POSTGRES_USER' })).toBeVisible()
+})
+
+test('an edit not staged yet marks its tab, survives a look at another tab, and is asked about before it is thrown away', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  await serviceCard(page, 'cache').click()
+  const sheet = serviceSheet(page, 'cache')
+  const advanced = sheet.getByRole('tab', { name: 'Advanced' })
+  await expect(advanced).not.toHaveAccessibleName(/unsaved changes/)
+  await advanced.click()
+  await sheet.getByLabel('Start command').fill('redis-server --appendonly yes')
+  await expect(advanced).toHaveAccessibleName('Advanced, unsaved changes')
+  await expect(sheet.getByRole('tab', { name: 'General' })).toHaveAccessibleName('General')
+
+  await sheet.getByRole('tab', { name: 'Environment' }).click()
+  await expect(sheet.getByRole('button', { name: 'New variable' })).toBeVisible()
+  await expect(advanced).toHaveAccessibleName('Advanced, unsaved changes')
+  await advanced.click()
+  await expect(sheet.getByLabel('Start command')).toHaveValue('redis-server --appendonly yes')
+
+  // closing would throw the edit away: the sheet asks, naming the section and the tab it is on
+  await page.keyboard.press('Escape')
+  const confirm = page.getByRole('alertdialog', { name: 'Discard unstaged changes?' })
+  await expect(confirm).toContainText('Deploy (Advanced) has edits that are not staged yet.')
+  await confirm.getByRole('button', { name: 'Discard' }).click()
+  await expect(sheet).toBeHidden()
+  // nothing was staged
+  await serviceCard(page, 'cache').click()
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
+  await expect(sheet.getByLabel('Start command')).toHaveValue('')
+})
+
+test('a pasted .env file not staged yet marks the Environment tab and is asked about too', async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  await serviceCard(page, 'cache').click()
+  const sheet = serviceSheet(page, 'cache')
+  const environment = sheet.getByRole('tab', { name: 'Environment' })
+  await environment.click()
+  await sheet.getByRole('button', { name: 'Raw editor' }).click()
+  const raw = sheet.getByPlaceholder('# paste a .env file')
+  await raw.fill('MAXMEMORY=64mb')
+  await expect(environment).toHaveAccessibleName('Environment, unsaved changes')
+  await sheet.getByRole('tab', { name: 'General' }).click()
+  await environment.click()
+  await expect(raw).toHaveValue('MAXMEMORY=64mb')
+
+  await page.keyboard.press('Escape')
+  const confirm = page.getByRole('alertdialog', { name: 'Discard unstaged changes?' })
+  await expect(confirm).toContainText('Raw editor (Environment) has edits that are not staged yet.')
+  await confirm.getByRole('button', { name: 'Discard' }).click()
+  await expect(sheet).toBeHidden()
+  // nothing was staged
+  await serviceCard(page, 'cache').click()
+  await environment.click()
+  await expect(sheet.getByText('No variables yet.', { exact: false })).toBeVisible()
+  await expect(environment).toHaveAccessibleName('Environment')
+})
+
+test('each settings tab keeps its own scroll position, and a tab not visited yet opens at the top', async ({
+  page,
+}) => {
+  // short enough that General scrolls too
+  await page.setViewportSize({ width: 1280, height: 480 })
+  await page.goto(`/projects/${ONE.slug}?service=db&tab=advanced`)
+  const sheet = serviceSheet(page, 'db')
+  // the tabs share one scroller, the open panel's parent
+  const scrollTop = () => sheet.getByRole('tabpanel').evaluate((el) => el.parentElement?.scrollTop ?? -1)
+  const scrollRange = () =>
+    sheet
+      .getByRole('tabpanel')
+      .evaluate((el) =>
+        el.parentElement ? el.parentElement.scrollHeight - el.parentElement.clientHeight : 0,
+      )
+  await expect(sheet.getByLabel('Start command')).toBeVisible()
+  const advancedAt = 600
+  await sheet.getByRole('tabpanel').evaluate((el, top) => {
+    if (el.parentElement) el.parentElement.scrollTop = top
+  }, advancedAt)
+  await expect.poll(scrollTop).toBe(advancedAt)
+
+  await sheet.getByRole('tab', { name: 'General' }).click()
+  await expect(sheet.getByLabel('Name', { exact: true })).toBeInViewport()
+  // General could keep some of Advanced's place, but opens at the top
+  expect(await scrollRange()).toBeGreaterThan(100)
+  expect(await scrollTop()).toBe(0)
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
+  await expect.poll(scrollTop).toBe(advancedAt)
+})
+
+test('a risky setting shows on the tab it belongs to, whose name says so', async ({ page }) => {
+  await openProject(page, ONE)
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: made.projects[0],
+    name: 'risky',
+    source: { type: 'image', image: 'busybox:1.37' },
+    mounts: [{ type: 'bind', source: '/etc/e2e-risky', target: '/config' }],
+  })
+  try {
+    await serviceCard(page, 'risky').click()
+    const sheet = serviceSheet(page, 'risky')
+    const volumes = sheet.getByRole('tab', { name: 'Volumes' })
+    await expect(volumes).toHaveAccessibleName('Volumes, risky settings')
+    await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toHaveAccessibleName('General')
+    const risky = sheet.getByRole('alert').filter({ hasText: 'Risky settings' })
+    await expect(risky).toHaveCount(0)
+    await volumes.click()
+    await expect(risky).toContainText('/etc/e2e-risky is a sensitive host path')
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('on a narrow screen the tabs scroll sideways in one row, with the open one in view', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 800 })
+  await page.goto(`/projects/${ONE.slug}?service=db&tab=advanced`)
+  const sheet = serviceSheet(page, 'db')
+  const advanced = sheet.getByRole('tab', { name: 'Advanced', selected: true })
+  const general = sheet.getByRole('tab', { name: 'General' })
+  await expect(advanced).toBeInViewport()
+  // the first tab is scrolled out of view, not wrapped onto a row of its own
+  await expect(general).not.toBeInViewport()
+  expect((await general.boundingBox())?.y).toBe((await advanced.boundingBox())?.y)
+  await general.click()
+  await expect(general).toBeInViewport()
+  await expect(sheet.getByLabel('Name', { exact: true })).toHaveValue('db')
+})
+
+/** Every answer of variables.suggestions the page gets from now on, to check that none holds a value. */
+function suggestionResponses(page: Page): Promise<string>[] {
+  const bodies: Promise<string>[] = []
+  page.on('response', (r) => {
+    if (r.url().includes('variables.suggestions')) bodies.push(r.text().catch(() => ''))
+  })
+  return bodies
+}
+
+test('the name field of a variable suggests the names other projects use, and never a value', async ({
+  page,
+}) => {
+  const answers = suggestionResponses(page)
+  await openProject(page, TWO)
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: made.projects[1],
+    name: 'web',
+    source: { type: 'image', image: 'busybox:1.37' },
+  })
+  try {
+    await page.goto(`/projects/${TWO.slug}?service=web&tab=environment`)
+    const sheet = serviceSheet(page, 'web')
+    await sheet.getByRole('button', { name: 'New variable' }).click()
+    const dialog = page.getByRole('dialog', { name: 'New variable' })
+    const name = dialog.getByRole('combobox', { name: 'Name' })
+    await expect(name).toBeFocused()
+    await name.pressSequentially('postgres_u')
+    // the first project's database has it (and maybe services that other specs left); this project has no variable
+    const list = page.getByRole('listbox', { name: 'Variables in use on this server' })
+    const user = list.getByRole('option').filter({ hasText: 'POSTGRES_USER' })
+    await expect(user).toContainText(/\d+ services?/)
+    await user.click()
+    await expect(name).toHaveValue('POSTGRES_USER')
+    await expect(list).toBeHidden()
+
+    // the secret's name is offered like any other, its value nowhere
+    await name.fill('')
+    await name.pressSequentially('POSTGRES_P')
+    await expect(list.getByRole('option').filter({ hasText: 'POSTGRES_PASSWORD' })).toBeVisible()
+    await expect(list).not.toContainText(SECRET)
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await expect(name).toHaveValue('POSTGRES_PASSWORD')
+    // Enter picked: the dialog is still open
+    await expect(dialog).toBeVisible()
+    expect(await page.content()).not.toContain(SECRET)
+    const bodies = await Promise.all(answers)
+    expect(bodies.length).toBeGreaterThan(0)
+    for (const body of bodies) expect(body).not.toContain(SECRET)
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('typing ${{ in a value completes a shared variable, then a service and one of its variables', async ({
+  page,
+}) => {
+  const answers = suggestionResponses(page)
+  const [one] = made.projects
+  const [, cache] = made.services
+  await openProject(page, ONE)
+  const shared = { kind: 'shared', projectId: one }
+  await call(page, 'variables.upsert', { target: shared, key: 'REGION', value: 'eu-west' })
+  await call(page, 'variables.upsert', { target: shared, key: 'API_TOKEN', value: SECRET, secret: true })
+  // the dialog's first suggestions are held back until `${{` is typed: the list opens once they are there. The route
+  // stays (unrouting it would race the held answer) and lets every later call through
+  const loaded = Promise.withResolvers<void>()
+  let held = false
+  await page.route(/\/api\/trpc\/[^?]*variables\.suggestions/, async (route) => {
+    if (!held) {
+      held = true
+      await loaded.promise
+    }
+    await route.continue()
+  })
+  try {
+    await page.goto(`/projects/${ONE.slug}?service=cache&tab=environment`)
+    const sheet = serviceSheet(page, 'cache')
+    await sheet.getByRole('button', { name: 'New variable' }).click()
+    const dialog = page.getByRole('dialog', { name: 'New variable' })
+    await dialog.getByRole('combobox', { name: 'Name' }).fill('DATABASE_URL')
+    const value = dialog.getByLabel('Value')
+    await value.pressSequentially('postgres://${{')
+    const refs = page.getByRole('listbox', { name: 'References' })
+    const options = refs.getByRole('option')
+    await expect.poll(() => held).toBe(true)
+    await expect(refs).toBeHidden()
+    loaded.resolve()
+    // the shared variables, then the other services: cache's own variables need no `cache.`
+    await expect(options.first()).toContainText('shared.')
+    await expect(options.first()).toContainText('2 shared variables')
+    await expect(options.nth(1)).toContainText('db.')
+    await expect(options.nth(1)).toContainText('2 variables')
+    await expect(options.filter({ hasText: 'cache.' })).toHaveCount(0)
+
+    // Enter takes the first that matches, and a scope goes on to its names
+    await value.pressSequentially('sh')
+    await page.keyboard.press('Enter')
+    await expect(value).toHaveValue('postgres://${{shared.')
+    await expect(options).toHaveText(['API_TOKEN', 'REGION'])
+    await options.filter({ hasText: 'REGION' }).click()
+    await expect(value).toHaveValue('postgres://${{shared.REGION}}')
+    await expect(value).toBeFocused()
+    await expect(refs).toBeHidden()
+
+    await value.pressSequentially('@${{db.')
+    await expect(options.first()).toHaveText('POSTGRES_PASSWORD')
+    await value.pressSequentially('user')
+    await expect(options).toHaveText(['POSTGRES_USER'])
+    await page.keyboard.press('Enter')
+    await expect(value).toHaveValue('postgres://${{shared.REGION}}@${{db.POSTGRES_USER}}')
+    await expect(refs).toBeHidden()
+
+    // a reference typed out closes the list as well, and Escape closes it without closing the dialog
+    await value.pressSequentially('/${{shared.REG')
+    await expect(options).toHaveText(['REGION'])
+    await value.pressSequentially('ION}}')
+    await expect(refs).toBeHidden()
+    await value.pressSequentially('?${{')
+    await expect(refs).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(refs).toBeHidden()
+    await expect(dialog).toBeVisible()
+    await value.press('Backspace')
+    await value.press('Backspace')
+    await value.press('Backspace')
+    await value.press('Backspace')
+
+    const url = 'postgres://${{shared.REGION}}@${{db.POSTGRES_USER}}/${{shared.REGION}}'
+    await expect(value).toHaveValue(url)
+    await dialog.getByRole('button', { name: 'Add variable' }).click()
+    await expect(dialog).toBeHidden()
+    await expect(sheet.getByRole('row').filter({ hasText: 'DATABASE_URL' })).toContainText(url)
+
+    // the raw editor completes references the same way
+    await sheet.getByRole('button', { name: 'Raw editor' }).click()
+    const raw = sheet.getByRole('textbox', { name: 'Raw .env text' })
+    await raw.click()
+    await raw.press('ControlOrMeta+End')
+    await raw.pressSequentially('\nUSER=${{')
+    // a variable of the text is offered, but not the one whose value this is: it would name itself
+    await expect(options.filter({ hasText: 'DATABASE_URL' })).toHaveCount(1)
+    await expect(options.filter({ hasText: /^USER$/ })).toHaveCount(0)
+    await raw.pressSequentially('db.POS')
+    await expect(options).toHaveText(['POSTGRES_PASSWORD', 'POSTGRES_USER'])
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await expect(raw).toHaveValue(/\nUSER=\$\{\{db\.POSTGRES_USER\}\}$/)
+    await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(raw).toBeHidden()
+
+    // the names of the secrets went to the browser, their values never did
+    const suggestions = await query<{ shared: string[]; services: { slug: string; variables: string[] }[] }>(
+      page,
+      'variables.suggestions',
+      { projectId: one },
+    )
+    expect(suggestions.shared).toEqual(['API_TOKEN', 'REGION'])
+    expect(suggestions.services.find((s) => s.slug === 'db')?.variables).toEqual([
+      'POSTGRES_PASSWORD',
+      'POSTGRES_USER',
+    ])
+    expect(JSON.stringify(suggestions)).not.toContain(SECRET)
+    expect(await page.content()).not.toContain(SECRET)
+    for (const body of await Promise.all(answers)) expect(body).not.toContain(SECRET)
+  } finally {
+    loaded.resolve()
+    await call(page, 'variables.remove', {
+      target: { kind: 'service', serviceId: cache },
+      key: 'DATABASE_URL',
+    })
+    await call(page, 'changes.discardShared', { projectId: one })
   }
 })

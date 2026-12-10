@@ -1,4 +1,11 @@
-import { type ExposedPort, groupExposedPorts, resourceUlimits, type ServiceSpec } from './spec.ts'
+import { capabilityWarnings } from './capabilities.ts'
+import {
+  type ExposedPort,
+  type ExposedRange,
+  groupExposedPorts,
+  type PortProtocol,
+  type ServiceSpec,
+} from './spec.ts'
 
 /** Well-known ports that speak something other than HTTP. Proxying them through Caddy is almost always a mistake. */
 export const NON_HTTP_PORTS: Readonly<Record<number, string>> = {
@@ -32,8 +39,8 @@ export const NON_HTTP_PORTS: Readonly<Record<number, string>> = {
 export const HTTP_PORT_PREFERENCE: readonly number[] = [80, 8080, 3000, 8000, 5000, 8081, 4000]
 
 /**
- * Ports that usually speak HTTPS (an image's 443 next to its 80). The proxy forwards plain HTTP, so a subdomain
- * pointed at one of them fails: they are never suggested, only kept when the proxied row is that port itself.
+ * Ports that usually speak HTTPS (an image's 443 next to its 80). The proxy forwards plain HTTP, so an HTTP address
+ * pointed at one of them fails: they are never suggested, only kept when it is the port asked about itself (`own`).
  */
 const TLS_PORTS: ReadonlySet<number> = new Set([443, 8443])
 
@@ -42,7 +49,7 @@ export function isLikelyHttpPort(port: number): boolean {
   return HTTP_PORT_PREFERENCE.includes(port)
 }
 
-/** A valid TCP port that is not a well-known non-HTTP one, so a proxy subdomain may point at it. */
+/** A valid TCP port that is not a well-known non-HTTP one, so an HTTP address may point at it. */
 function proxyable(p: ExposedPort): boolean {
   return (
     p.protocol === 'tcp' &&
@@ -54,10 +61,11 @@ function proxyable(p: ExposedPort): boolean {
 }
 
 /**
- * The port a proxy subdomain most likely belongs on, or null when there is no good guess. `own` is the port of the
- * row being proxied: it wins unless it is UDP or a well-known non-HTTP port. Otherwise it is one of `candidates`
- * (the other rows, the ports the image exposes or the container listens on): the only one, or among several the
- * first in HTTP_PORT_PREFERENCE. UDP ports, NON_HTTP_PORTS and the HTTPS ports 443 and 8443 are never suggested.
+ * The port an HTTP address most likely belongs on, or null when there is no good guess. `own` is a port chosen for it
+ * already (the port of an exposed-ports entry it is added for): it wins unless it is UDP or a well-known non-HTTP
+ * port. Otherwise it is one of `candidates` (the ports the image exposes or the container listens on, those of the
+ * port mappings): the only one, or among several the first in HTTP_PORT_PREFERENCE. UDP ports, NON_HTTP_PORTS and
+ * the HTTPS ports 443 and 8443 are never suggested.
  */
 export function suggestHttpPort(candidates: readonly ExposedPort[], own?: ExposedPort | null): number | null {
   if (own && proxyable(own)) return own.port
@@ -66,58 +74,101 @@ export function suggestHttpPort(candidates: readonly ExposedPort[], own?: Expose
   return HTTP_PORT_PREFERENCE.find((p) => ports.has(p)) ?? null
 }
 
-/** A port a detection found that the ports table does not list yet. */
-export interface PortOffer extends ExposedPort {
-  /** The container listens on it now. */
+/**
+ * The port a new HTTP address or HTTP health check most likely belongs on, from groups of ports the service is known
+ * to have, the most trusted first: the first group `suggestHttpPort` has a guess for decides. The ports its settings
+ * use (port mappings, HTTP addresses), which the user chose, go before the ones its image exposes or a scan found, so
+ * a mapping of 3000 is not outranked by an EXPOSE 80 the image took over from its base image.
+ */
+export function likeliestHttpPort(...groups: readonly (readonly ExposedPort[])[]): number | null {
+  for (const group of groups) {
+    const port = suggestHttpPort(group)
+    if (port !== null) return port
+  }
+  return null
+}
+
+/**
+ * The port an HTTP health check most likely belongs on: the port of the first HTTP address (unless it is a well-known
+ * non-HTTP one), else the likeliest HTTP port among the TCP port mappings, else among `known` (the ports the image
+ * exposes or the container listens on, which an internal service with neither mappings nor addresses only has), else
+ * the first TCP port of those, else 80. Never simply the first port: that is often SSH, a database or a UDP port.
+ */
+export function defaultHttpCheckPort(
+  spec: Pick<ServiceSpec, 'ports' | 'routes'>,
+  known: readonly ExposedPort[] = [],
+): number {
+  const routed = spec.routes.find((r) => !NON_HTTP_PORTS[r.containerPort])
+  if (routed) return routed.containerPort
+  const mapped = spec.ports.map((p) => ({ port: p.containerPort, protocol: p.protocol }))
+  const tcp = [...mapped, ...known].filter((p) => p.protocol === 'tcp')
+  return likeliestHttpPort(mapped, known) ?? tcp[0]?.port ?? 80
+}
+
+/** A port of the container, for reference next to the port mappings and HTTP addresses (an exposed-ports list). */
+export interface PortReference extends ExposedPort {
+  /** The container listens on it now (a scan of the running container found it). */
   listening: boolean
   /** The image EXPOSEs it. */
   exposed: boolean
   /** Every socket on it is bound to a loopback address: other containers and the proxy cannot reach it. */
   loopbackOnly: boolean
+  /** A port mapping forwards a host port to it. */
+  forwarded: boolean
+  /** An HTTP address goes to it (TCP only: HTTP runs over TCP). */
+  routed: boolean
 }
 
 /**
- * What a port detection offers to add: the ports the container listens on and the ones its image exposes, merged
- * per port and protocol, without the ones the table already lists, sorted by port (TCP first). Ranges the image
- * exposes (EXPOSE 49152-65535/udp) are only offered for the ports in them that are listened on: the table has one
- * row per port.
+ * The ports to list for reference: the ones the image exposes and, after a scan, the ones the container listens on,
+ * merged per port and protocol, each with whether a mapping or an HTTP address uses it, sorted by port (TCP first).
+ * Ranges the image exposes (EXPOSE 49152-65535/udp), whether among `exposed` port by port or already grouped in
+ * `ranges` (as `ports.exposed` sends them), are only listed for the ports in them that are listened on: the list has
+ * one entry per port.
  */
-export function portOffers(
-  found: { ports: readonly (ExposedPort & { loopbackOnly: boolean })[]; exposed: readonly ExposedPort[] },
-  table: readonly { containerPort: number | null; protocol: 'tcp' | 'udp' }[],
-): PortOffer[] {
+export function portReference(
+  found: {
+    ports: readonly (ExposedPort & { loopbackOnly: boolean })[]
+    exposed: readonly ExposedPort[]
+    ranges?: readonly ExposedRange[]
+  },
+  used: {
+    ports: readonly { containerPort: number | null; protocol: PortProtocol }[]
+    routes: readonly { containerPort: number | null }[]
+  },
+): PortReference[] {
   const key = (port: number | null, protocol: string) => `${port}/${protocol}`
-  const listed = new Set(table.map((p) => key(p.containerPort, p.protocol)))
+  const forwarded = new Set(used.ports.map((p) => key(p.containerPort, p.protocol)))
+  const routed = new Set(used.routes.map((r) => key(r.containerPort, 'tcp')))
   const exposed = new Set(found.exposed.map((p) => key(p.port, p.protocol)))
-  const offers = new Map<string, PortOffer>()
+  const inRange = (p: ExposedPort) =>
+    (found.ranges ?? []).some((r) => r.protocol === p.protocol && p.port >= r.start && p.port <= r.end)
+  const refs = new Map<string, PortReference>()
+  const entry = (p: ExposedPort, listening: boolean, loopbackOnly: boolean): PortReference => {
+    const k = key(p.port, p.protocol)
+    return {
+      port: p.port,
+      protocol: p.protocol,
+      listening,
+      exposed: exposed.has(k) || inRange(p),
+      loopbackOnly,
+      forwarded: forwarded.has(k),
+      routed: routed.has(k),
+    }
+  }
   for (const p of found.ports) {
     const k = key(p.port, p.protocol)
-    const seen = offers.get(k)
+    const seen = refs.get(k)
     if (seen) seen.loopbackOnly &&= p.loopbackOnly
-    else
-      offers.set(k, {
-        port: p.port,
-        protocol: p.protocol,
-        listening: true,
-        exposed: exposed.has(k),
-        loopbackOnly: p.loopbackOnly,
-      })
+    else refs.set(k, entry(p, true, p.loopbackOnly))
   }
   for (const p of groupExposedPorts(found.exposed).ports) {
     const k = key(p.port, p.protocol)
-    if (!offers.has(k))
-      offers.set(k, {
-        port: p.port,
-        protocol: p.protocol,
-        listening: false,
-        exposed: true,
-        loopbackOnly: false,
-      })
+    if (!refs.has(k)) refs.set(k, entry(p, false, false))
   }
-  return [...offers]
-    .filter(([k]) => !listed.has(k))
-    .map(([, o]) => o)
-    .sort((a, b) => a.port - b.port || (a.protocol === b.protocol ? 0 : a.protocol === 'tcp' ? -1 : 1))
+  return [...refs.values()].sort(
+    (a, b) => a.port - b.port || (a.protocol === b.protocol ? 0 : a.protocol === 'tcp' ? -1 : 1),
+  )
 }
 
 /** A dotted IPv4 address, without leading zeros (as z.ipv4() takes it). */
@@ -221,8 +272,12 @@ export function specWarnings(spec: ServiceSpec, ctx: WarningContext = {}): SpecW
       message:
         'Host network mode: the container shares the host network stack and every port it opens is public on the host',
     })
-  for (const cap of spec.advanced.capAdd)
-    out.push({ level: 'warning', path: 'advanced.capAdd', message: `Adds the ${cap} capability` })
+  // each risky capability added (with why), names Docker would refuse, and what Docker makes of one both added and
+  // dropped; one without a known risk (IPC_LOCK, a default added back after Drop ALL) gets no line
+  for (const w of capabilityWarnings(spec.advanced)) {
+    if (w.list === 'add') out.push({ level: 'warning', path: 'advanced.capAdd', message: w.message })
+    else out.push({ level: 'warning', path: 'advanced.capDrop', message: w.message })
+  }
   if (spec.advanced.devices.length > 0)
     out.push({
       level: 'warning',
@@ -243,30 +298,36 @@ export function specWarnings(spec: ServiceSpec, ctx: WarningContext = {}): SpecW
     else if (SENSITIVE_BIND_PREFIXES.some((p) => src === p || src.startsWith(`${p}/`)))
       out.push({ level: 'warning', path: 'mounts', message: `${m.source} is a sensitive host path` })
   }
-  // a server LAN IP saved as 0.0.0.0 or :: (before settings.update refused them) names no address either
-  const noLanIp = ctx.serverLanIp === '' || (!!ctx.serverLanIp && isUnspecifiedIp(ctx.serverLanIp))
-  for (const p of spec.ports) {
-    if (p.host && isUnspecifiedIp(p.host.hostIp))
-      out.push({
-        level: 'warning',
-        path: 'ports',
-        message: `Port ${p.host.hostPort} is published on every interface; Docker bypasses ufw/firewalld rules`,
-      })
-    // '' means the server LAN IP; while none is set, Docker publishes on every interface instead
-    else if (p.host && p.host.hostIp === '' && noLanIp)
-      out.push({
-        level: 'danger',
-        path: 'ports',
-        message: `Port ${p.host.hostPort} is published on every interface because no server LAN IP is set (Settings); Docker bypasses ufw/firewalld rules`,
-      })
-    if (p.proxy.length > 0 && NON_HTTP_PORTS[p.containerPort])
-      out.push({
-        level: 'warning',
-        path: 'ports',
-        message: `Port ${p.containerPort} usually speaks ${NON_HTTP_PORTS[p.containerPort]}, not HTTP. Expose it on the host instead of proxying it`,
-      })
+  const noLanIp = ctx.serverLanIp === ''
+  // in host network mode a mapping names a port the app opens itself: the host-network warning above covers it
+  if (spec.networking.mode === 'bridge')
+    for (const m of spec.ports) {
+      if (isUnspecifiedIp(m.hostIp))
+        out.push({
+          level: 'warning',
+          path: 'ports',
+          message: `Host port ${m.hostPort} is published on every interface; Docker bypasses ufw/firewalld rules`,
+        })
+      // '' means the server LAN IP; while none is set, Docker publishes on every interface instead
+      else if (m.hostIp === '' && noLanIp)
+        out.push({
+          level: 'danger',
+          path: 'ports',
+          message: `Host port ${m.hostPort} is published on every interface because no server LAN IP is set (Settings); Docker bypasses ufw/firewalld rules`,
+        })
+    }
+  const warned = new Set<number>()
+  for (const r of spec.routes) {
+    const speaks = NON_HTTP_PORTS[r.containerPort]
+    if (!speaks || warned.has(r.containerPort)) continue
+    warned.add(r.containerPort)
+    out.push({
+      level: 'warning',
+      path: 'routes',
+      message: `Port ${r.containerPort} usually speaks ${speaks}, not HTTP. Map it to a host port instead of giving it an HTTP address`,
+    })
   }
-  for (const u of resourceUlimits(spec.resources)) {
+  for (const u of spec.resources.ulimits) {
     if (u.name === 'nofile' && u.soft < DOCKER_NOFILE)
       out.push({
         level: 'warning',

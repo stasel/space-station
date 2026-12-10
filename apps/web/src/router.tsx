@@ -11,18 +11,28 @@ import {
 } from '@tanstack/react-router'
 import { z } from 'zod'
 import { AppLayout } from '@/components/app-layout'
+import { ThemeSync } from '@/components/theme-sync'
 import { Button } from '@/components/ui/button'
+import { SERVICE_TABS } from '@/lib/service-tabs'
 import { errorCode, errorMessage, trpc } from '@/lib/trpc'
 import { LoginPage, SetupPage } from '@/pages/auth'
 import { DomainsPage } from '@/pages/domains'
 import { NetworksPage } from '@/pages/networks'
 import { ProjectPage } from '@/pages/project'
+import { ProjectSettingsPage } from '@/pages/project-settings'
 import { ProjectsPage } from '@/pages/projects'
 import { SettingsPage } from '@/pages/settings'
 import { SystemPage } from '@/pages/system'
 import { VolumesPage } from '@/pages/volumes'
 
-const rootRoute = createRootRouteWithContext<{ queryClient: QueryClient }>()({ component: Outlet })
+const rootRoute = createRootRouteWithContext<{ queryClient: QueryClient }>()({
+  component: () => (
+    <>
+      <ThemeSync />
+      <Outlet />
+    </>
+  ),
+})
 
 /**
  * Whether the browser is signed in, as the server last said; navigations ask again when that is over 5 s old. A
@@ -108,9 +118,6 @@ const projectsRoute = createRoute({
   component: ProjectsPage,
 })
 
-export const serviceTabs = ['deployments', 'variables', 'metrics', 'logs', 'settings'] as const
-export type ServiceTab = (typeof serviceTabs)[number]
-
 export const projectRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/projects/$projectSlug',
@@ -118,11 +125,18 @@ export const projectRoute = createRoute({
   // an outdated or hand-edited link (?tab=log, ?review=1) drops the parameter instead of failing the page
   validateSearch: z.object({
     service: z.string().optional().catch(undefined),
-    tab: z.enum(serviceTabs).optional().catch(undefined),
+    tab: z.enum(SERVICE_TABS).optional().catch(undefined),
     deployment: z.string().optional().catch(undefined),
     review: z.boolean().optional().catch(undefined),
     shared: z.boolean().optional().catch(undefined),
   }),
+})
+
+/** The project's own settings: name, shared variables, network, export, delete (pages/project-settings.tsx). */
+const projectSettingsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/projects/$projectSlug/settings',
+  component: ProjectSettingsPage,
 })
 
 const domainsRoute = createRoute({ getParentRoute: () => appRoute, path: '/domains', component: DomainsPage })
@@ -146,6 +160,7 @@ const routeTree = rootRoute.addChildren([
     indexRoute,
     projectsRoute,
     projectRoute,
+    projectSettingsRoute,
     domainsRoute,
     networksRoute,
     volumesRoute,

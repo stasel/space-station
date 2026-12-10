@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { volumeName } from '#/core/naming.ts'
 import { instanceFilter } from '#/docker/labels.ts'
 import { type RunResult, run } from '#/security/spawn.ts'
 import { bootPanel, type Harness, waitForDeployment } from './harness.ts'
@@ -127,16 +128,9 @@ describe('docker-compose export', () => {
         projectId,
         name: 'db',
         source: { type: 'image', image: 'busybox:1.37' },
-        ports: [
-          {
-            containerPort: 5432,
-            protocol: 'tcp',
-            name: 'pg',
-            proxy: [],
-            host: { hostPort, hostIp: '127.0.0.1' },
-          },
-        ],
-        mounts: [{ type: 'volume', volume: 'data', target: '/data', readOnly: false }],
+        ports: [{ containerPort: 5432, protocol: 'tcp', hostPort, hostIp: '127.0.0.1' }],
+        // volumes are server-wide: a name of this test's own
+        mounts: [{ type: 'volume', volume: `${project}-data`, target: '/data', readOnly: false }],
         variables: [
           ...Object.entries(TRICKY).map(([key, value]) => ({ key, value })),
           { key: 'DB_PASSWORD', value: PASSWORD, secret: true },
@@ -198,7 +192,13 @@ describe('docker-compose export', () => {
     expect(db.ports?.[0]).toMatchObject({ target: 5432, published: String(hostPort), host_ip: '127.0.0.1' })
     // the bare name on the project's own network only
     expect(db.networks?.default?.aliases).toEqual(['db', `db.${project}.internal`])
-    expect(cfg.volumes?.data).toMatchObject({ name: `${project}_data`, external: true })
+    // the Docker volume Space station made, never one Compose would create, with the folder that holds its files
+    expect(cfg.volumes?.[`${project}-data`]).toMatchObject({
+      name: volumeName(`${project}-data`),
+      external: true,
+    })
+    const folder = join(realpathSync(h.panel.app.cfg.dataDir), 'volumes', `${project}-data`)
+    expect(out.yaml).toContain(`  # folder ${folder}\n  ${project}-data:\n`)
     for (const [k, v] of Object.entries(OTHER)) expect(cfg.services[key('db2')]?.environment[k], k).toBe(v)
 
     // the hostname the panel gives the container, and the image digest it runs

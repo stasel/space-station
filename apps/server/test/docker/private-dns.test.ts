@@ -44,7 +44,6 @@ async function service(
       projectId: pid,
       name,
       source: { type: 'image', image: 'busybox:1.37' },
-      ports: opts.http ? [{ containerPort: 80, protocol: 'tcp', name: 'http', proxy: [], host: null }] : [],
       variables: Object.entries(opts.variables ?? {}).map(([key, value]) => ({ key, value, secret: false })),
     })
   ).id
@@ -132,11 +131,12 @@ async function redeployWhileProbing(variables: Record<string, string>) {
   const old = await containerOf(api)
   // its addresses go with it once it has stopped
   const oldIps = Object.values(await endpoints(old)).flatMap((n) => (n?.IPAddress ? [n.IPAddress] : []))
-  const loop = probeLoop([
+  const targets = [
     { from: 'client', container: await containerOf(client), name: 'api' },
     { from: 'client', container: await containerOf(client), name: fqdn },
     { from: 'consumer', container: await containerOf(consumer), name: fqdn },
-  ])
+  ]
+  const loop = probeLoop(targets)
   // a few rounds against the running version first
   await new Promise((r) => setTimeout(r, 1500))
   const { deploymentIds } = await h.api.changes.deploy.mutate({ projectId })
@@ -146,11 +146,21 @@ async function redeployWhileProbing(variables: Record<string, string>) {
   // active as soon as it is activated; the engine then drains and stops the old container
   await h.panel.app.engine.whenDone(id)
   const ended = Date.now()
-  // 3 s more, and at least 6 requests begun after the end: one that ran into the stopping old container can take a
-  // whole wget timeout (3 s) of that time
+  // 3 s more, and at least 6 requests begun after the end, the last of each client and name answered (a client
+  // retries until it reaches the new version): one that ran into the stopping old container can take a whole wget
+  // timeout (3 s) of that time. At most 20 s: the assertions say what is missing then.
   await new Promise((r) => setTimeout(r, 3000))
-  while (loop.results.filter((p) => p.start > ended).length < 6 && Date.now() < ended + 20_000)
-    await new Promise((r) => setTimeout(r, 250))
+  const settled = () => {
+    const after = loop.results.filter((p) => p.start > ended)
+    return (
+      after.length >= 6 &&
+      targets.every((t) => {
+        const last = after.findLast((p) => p.from === t.from && p.name === t.name)
+        return last && !last.out.startsWith('failed:')
+      })
+    )
+  }
+  while (!settled() && Date.now() < ended + 20_000) await new Promise((r) => setTimeout(r, 250))
   await loop.stop()
   const log = readDeploymentLog(h.panel.app, id)
   return { d, old, oldIps, probes: loop.results, log }
@@ -208,7 +218,7 @@ describe('names networks', () => {
     const route = await execCollect(docker, await containerOf(client), ['ip', 'route', 'show', 'default'])
     expect(route.stdout).toMatch(/^default via/)
 
-    // containers from before the names networks: the names still resolve (through the project and shared networks)
+    // containers off their names networks: the names still resolve (through the project and shared networks)
     for (const [id, nets] of [
       [api, [names, sharedNames]],
       [client, [names]],
@@ -263,7 +273,8 @@ describe('names networks', () => {
       all,
     ).toEqual([])
     expect(probes.filter((p) => p.start > stopped).length, all).toBeGreaterThan(5)
-    // so the only failures are new connections to the stopping old container: refused, or unanswered when they came
+    // so the only failures are new connections to the stopping old container: refused, reset when it accepted one
+    // just as it was killed at the end of its stop timeout (this shell ignores SIGTERM), or unanswered when they came
     // just as Docker took its address away (the docs say so). Nothing ever failed on the new one.
     expect(oldIps.length).toBeGreaterThan(0)
     expect(
@@ -272,8 +283,9 @@ describe('names networks', () => {
           p.out !== 'v1' &&
           p.out !== 'v2' &&
           !(
-            /Connection refused|download timed out|Host is unreachable|No route to host/.test(p.out) &&
-            oldIps.some((ip) => p.out.includes(`(${ip}:80)`))
+            /Connection refused|Connection reset by peer|download timed out|Host is unreachable|No route to host/.test(
+              p.out,
+            ) && oldIps.some((ip) => p.out.includes(`(${ip}:80)`))
           ),
       ),
       all,

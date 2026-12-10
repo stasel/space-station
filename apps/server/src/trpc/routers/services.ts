@@ -1,10 +1,12 @@
 import {
   defaultSpec,
   envKeySchema,
+  httpRouteSchema,
   idSchema,
   MAX_PORTS,
+  MAX_ROUTES,
   mountSchema,
-  portSpecSchema,
+  portMappingSchema,
   RESERVED_SERVICE_SLUGS,
   type ServiceSpec,
   sameSpec,
@@ -38,9 +40,8 @@ function validateSpec(app: App, spec: ServiceSpec): ServiceSpec {
   const r = serviceSpecSchema.safeParse(spec)
   if (!r.success) fail(r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n'))
   const domainIds = new Set(app.db.all<{ id: string }>('SELECT id FROM domains').map((d) => d.id))
-  for (const p of r.data.ports)
-    for (const route of p.proxy)
-      if (!domainIds.has(route.domainId)) fail('Unknown domain. Add it on the Domains page first.')
+  for (const route of r.data.routes)
+    if (!domainIds.has(route.domainId)) fail('Unknown domain. Add it on the Domains page first.')
   return r.data
 }
 
@@ -58,6 +59,23 @@ const initialVariable = z.object({
 /** A service staged for deletion is frozen: no setting changes and no new deployments until that is settled. */
 function notStagedForDeletion(svc: Service): void {
   if (svc.pendingDelete) fail('This service is staged for deletion')
+}
+
+/** An audit entry for a staging step on a service, named `<project>/<service>` as `service.stage_create`'s is. */
+function auditService(
+  ctx: { app: App; user: { username: string }; ip: string },
+  svc: Service,
+  action: string,
+  detail?: string,
+): void {
+  const project = getProject(ctx.app, svc.projectId)
+  audit(ctx.app.db, {
+    actor: ctx.user.username,
+    action,
+    target: project ? `${project.slug}/${svc.slug}` : svc.slug,
+    detail,
+    ip: ctx.ip,
+  })
 }
 
 async function guarded<T>(fn: () => Promise<T>): Promise<T> {
@@ -97,7 +115,8 @@ export const servicesRouter = router({
         slug: slugSchema.optional(),
         icon: z.string().max(64).default(''),
         source: sourceSchema,
-        ports: z.array(portSpecSchema).max(MAX_PORTS).default([]),
+        ports: z.array(portMappingSchema).max(MAX_PORTS).default([]),
+        routes: z.array(httpRouteSchema).max(MAX_ROUTES).default([]),
         mounts: z.array(mountSchema).max(64).default([]),
         variables: z.array(initialVariable).max(500).default([]),
       }),
@@ -123,6 +142,7 @@ export const servicesRouter = router({
       const spec = validateSpec(app, {
         ...defaultSpec(input.source),
         ports: input.ports,
+        routes: input.routes,
         mounts: input.mounts,
         variables: Object.fromEntries(
           input.variables.map((v) => [v.key, { value: v.value, secret: v.secret, buildArg: false }]),
@@ -183,14 +203,22 @@ export const servicesRouter = router({
       return { ok: true }
     }),
 
+  /**
+   * Throws away a service's staged settings and staged deletion; a service never deployed has nothing else, and goes.
+   * Audited, as staging and taking back a deletion are, and as the review's other discards are (all of a project's
+   * staged changes, its staged shared variables): nothing brings back what was staged. A settings edit (`update`) is
+   * not audited; the apply's entry lists what it deploys.
+   */
   discard: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
     const svc = requireService(ctx.app, input.id)
     if (svc.spec === null) ctx.app.db.run('DELETE FROM services WHERE id = :id', { id: svc.id })
     else ctx.app.db.run('UPDATE services SET draft = NULL, pending_delete = 0 WHERE id = :id', { id: svc.id })
+    auditService(ctx, svc, svc.spec === null ? 'service.remove' : 'service.discard')
     ctx.app.bus.change({ kind: 'project', projectId: svc.projectId })
     return { removed: svc.spec === null }
   }),
 
+  /** Stages a service's deletion, typed to confirm; one never deployed goes at once. */
   stageDelete: protectedProcedure
     .input(z.object({ id: idSchema, withVolumes: z.boolean().default(false), confirm: z.string() }))
     .mutation(({ ctx, input }) => {
@@ -198,20 +226,24 @@ export const servicesRouter = router({
       if (input.confirm !== svc.slug) fail(`Type ${svc.slug} to confirm`)
       if (svc.spec === null) {
         ctx.app.db.run('DELETE FROM services WHERE id = :id', { id: svc.id })
+        auditService(ctx, svc, 'service.remove')
       } else {
         ctx.app.db.run('UPDATE services SET pending_delete = :v, updated_at = :t WHERE id = :id', {
           v: input.withVolumes ? 2 : 1,
           t: Date.now(),
           id: svc.id,
         })
+        auditService(ctx, svc, 'service.stage_delete', input.withVolumes ? 'with its volumes' : undefined)
       }
       ctx.app.bus.change({ kind: 'project', projectId: svc.projectId })
       return { ok: true }
     }),
 
+  /** Takes back a staged deletion (Keep service). */
   unstageDelete: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
     const svc = requireService(ctx.app, input.id)
     ctx.app.db.run('UPDATE services SET pending_delete = 0 WHERE id = :id', { id: svc.id })
+    auditService(ctx, svc, 'service.unstage_delete')
     ctx.app.bus.change({ kind: 'project', projectId: svc.projectId })
     return { ok: true }
   }),

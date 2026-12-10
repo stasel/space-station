@@ -64,10 +64,7 @@ export function deploymentLogFile(app: App, deploymentId: string): string {
   return join(deploymentLogDir(app), `${deploymentId}.jsonl`)
 }
 
-/**
- * The stored lines of a deployment, oldest first: those of one log, or of both. Lines written before build output
- * had a log of its own carry no kind: they are deploy lines.
- */
+/** The stored lines of a deployment, oldest first: those of one log, or of both. */
 export function readDeploymentLog(app: App, deploymentId: string, kind?: LogKind): LogLine[] {
   const file = deploymentLogFile(app, deploymentId)
   if (!existsSync(file)) return []
@@ -75,8 +72,7 @@ export function readDeploymentLog(app: App, deploymentId: string, kind?: LogKind
   for (const line of readFileSync(file, 'utf8').split('\n')) {
     if (!line) continue
     try {
-      const stored = JSON.parse(line) as Omit<LogLine, 'k'> & { k?: LogKind }
-      const entry: LogLine = { ...stored, k: stored.k === 'build' ? 'build' : 'deploy' }
+      const entry = JSON.parse(line) as LogLine
       if (!kind || entry.k === kind) out.push(entry)
     } catch {
       // a torn last line after a crash

@@ -1,5 +1,5 @@
-import { Check, Copy } from 'lucide-react'
-import { type ReactNode, useEffect, useState } from 'react'
+import { Check, Copy, Info } from 'lucide-react'
+import { type MouseEvent, type PointerEvent, type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   AlertDialog,
@@ -14,12 +14,13 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { errorMessage } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
 /**
  * Copies `text` and says whether that worked; resolves to true only when the clipboard has it. `from` is the
- * element the user clicked, to find the dialog it is in.
+ * element the user clicked, to find the dialog or menu it is in.
  */
 export async function copyText(text: string, what = 'Copied', from?: Element): Promise<boolean> {
   let ok: boolean
@@ -39,7 +40,8 @@ export async function copyText(text: string, what = 'Copied', from?: Element): P
  * The copy command, with the text set by its copy event: a modal dialog's focus trap takes the focus, and the
  * selection with it, back from a helper outside the dialog, and the command then copies nothing while reporting
  * success. It counts only if the event ran. The selected helper is for browsers that copy only with a selection;
- * it goes inside the open dialog, where the trap leaves it alone.
+ * it goes inside the open dialog, or the open menu (a service card's Copy private hostname), where the trap leaves it
+ * alone.
  */
 function copyWithCommand(text: string, from?: Element): boolean {
   let wrote = false
@@ -56,7 +58,8 @@ function copyWithCommand(text: string, from?: Element): boolean {
   ta.setAttribute('aria-hidden', 'true')
   Object.assign(ta.style, { position: 'fixed', top: '0', left: '0', opacity: '0' })
   // not every browser focuses a button on click
-  const host = (from ?? focused)?.closest('[role="dialog"], [role="alertdialog"]') ?? document.body
+  const host =
+    (from ?? focused)?.closest('[role="dialog"], [role="alertdialog"], [role="menu"]') ?? document.body
   host.appendChild(ta)
   ta.select()
   document.addEventListener('copy', onCopy, { once: true })
@@ -110,6 +113,74 @@ export function CopyButton({
   )
 }
 
+/**
+ * A Radix tooltip that a tap toggles too: spread `root` on the Tooltip and `trigger` on its trigger, a button that does
+ * nothing else on a click. Tooltips open on hover and keyboard focus, which a touch screen has neither of. What a click
+ * does is decided when the press begins (the tooltip's own pointerdown handler hides the text): a mouse shows it
+ * (hovering showed it already, a click must not hide it), a tap toggles it, and Enter or Space (detail 0) toggles it,
+ * as focus showed it.
+ */
+export function useTapTooltip() {
+  const [open, setOpen] = useState(false)
+  const clickShows = useRef(true)
+  return {
+    root: { open, onOpenChange: setOpen },
+    trigger: {
+      onPointerDown: (e: PointerEvent<HTMLElement>) => {
+        clickShows.current = e.pointerType === 'mouse' || !open
+      },
+      onClick: (e: MouseEvent<HTMLElement>) => {
+        // the tooltip would only hide on a click
+        e.preventDefault()
+        setOpen(e.detail === 0 ? !open : clickShows.current)
+      },
+    },
+  }
+}
+
+/**
+ * An info icon next to a field's label that explains it in a tooltip. Tooltips open on hover and keyboard focus,
+ * which a touch screen has neither of, so a tap toggles the text too (a click shows it, Enter toggles it). `label` is
+ * the button's accessible name, e.g. "About Build target"; `text` becomes its description while shown. Code in the
+ * text is marked with backticks: it shows in monospace and never breaks across lines (`--target` would break after
+ * its dashes).
+ */
+export function InfoTip({ label, text }: { label: string; text: string }) {
+  const parts = text.split('`')
+  const tip = useTapTooltip()
+  return (
+    <Tooltip {...tip.root}>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={label}
+          className="-my-1 text-muted-foreground"
+          {...tip.trigger}
+        >
+          <Info />
+        </Button>
+      </TooltipTrigger>
+      {/* the plain text for screen readers; one span, as the content lays out its children as flex items */}
+      <TooltipContent className="max-w-xs" aria-label={parts.join('')}>
+        <span>
+          {parts.map((part, i) =>
+            i % 2 === 1 ? (
+              // biome-ignore lint/suspicious/noArrayIndexKey: the parts of a fixed text
+              <span key={i} className="whitespace-nowrap font-mono">
+                {part}
+              </span>
+            ) : (
+              part
+            ),
+          )}
+        </span>
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
 /** Monospace chip for hostnames, image refs, ports. */
 export function Code({ children, className }: { children: ReactNode; className?: string }) {
   return (
@@ -119,7 +190,8 @@ export function Code({ children, className }: { children: ReactNode; className?:
 
 /**
  * A confirmation dialog for destructive actions. With `typeToConfirm`, the action stays disabled until the user
- * types that exact text.
+ * types that exact text. It has no trigger (state opens it), so the focus goes back to what had it when it opened
+ * (useReturnFocus), or to `focusFallback` when that is gone by then (the row of what was just deleted).
  */
 export function ConfirmDialog({
   open,
@@ -129,8 +201,10 @@ export function ConfirmDialog({
   confirmLabel,
   typeToConfirm,
   pending,
+  confirmDisabled,
   destructive = true,
   onConfirm,
+  focusFallback,
   children,
 }: {
   open: boolean
@@ -140,18 +214,23 @@ export function ConfirmDialog({
   confirmLabel: string
   typeToConfirm?: string
   pending?: boolean
+  /** Keeps the confirm button off, e.g. while what the dialog describes still loads. */
+  confirmDisabled?: boolean
   destructive?: boolean
   onConfirm: (typed: string) => void
+  focusFallback?: () => HTMLElement | null | undefined
   children?: ReactNode
 }) {
   const [typed, setTyped] = useState('')
+  const returnFocus = useReturnFocus(focusFallback)
   useEffect(() => {
     if (open) setTyped('')
   }, [open])
-  const ok = !typeToConfirm || typed === typeToConfirm
+  const ok = (!typeToConfirm || typed === typeToConfirm) && !confirmDisabled
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      {/* a long list in it (a project's services) scrolls rather than push the buttons off a short screen */}
+      <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto" {...returnFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           {description && (

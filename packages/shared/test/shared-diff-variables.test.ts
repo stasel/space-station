@@ -3,15 +3,14 @@ import {
   defaultSpec,
   describeNewService,
   diffSpecs,
-  type PortSpec,
   type ResolveScope,
   resolveServiceEnv,
   type ServiceSpec,
   type Source,
 } from '../src/index.ts'
+import { DOMAIN_ID, mapping, route } from './fixtures/ports.ts'
 
-const DOMAIN = 'dom_1234567890'
-const ctx = { domainName: (id: string) => (id === DOMAIN ? 'example.com' : undefined) }
+const ctx = { domainName: (id: string) => (id === DOMAIN_ID ? 'example.com' : undefined) }
 
 const github = (over: Partial<Extract<Source, { type: 'github' }>> = {}): ServiceSpec =>
   defaultSpec({
@@ -92,57 +91,39 @@ describe('describeNewService: where the variables go', () => {
     ])
   })
 
-  it('before the ports, mounts and networking', () => {
+  it('before the port mappings, HTTP addresses, mounts and networking', () => {
     const s = github({ rootDir: 'apps/api' })
-    const port: PortSpec = { containerPort: 8080, protocol: 'tcp', name: '', proxy: [], host: null }
-    expect(rows({ ...s, variables, ports: [port], networking: { mode: 'bridge', shared: ['mon'] } })).toEqual(
-      [
-        ['source', 'Source'],
-        ['source', 'Root directory'],
-        ['variables', 'Variables'],
-        ['ports', 'Port 8080/tcp'],
-        ['networking', 'Shared network mon'],
-      ],
-    )
+    expect(
+      rows({
+        ...s,
+        variables,
+        ports: [mapping(8080)],
+        routes: [route('app', 8080)],
+        networking: { mode: 'bridge', shared: ['mon'] },
+      }),
+    ).toEqual([
+      ['source', 'Source'],
+      ['source', 'Root directory'],
+      ['variables', 'Variables'],
+      ['ports', 'Host port 8080/tcp'],
+      ['routes', 'HTTP app.example.com'],
+      ['networking', 'Shared network mon'],
+    ])
   })
 })
 
-describe('a port label in the review', () => {
-  const port = (over: Partial<PortSpec> = {}): PortSpec => ({
-    containerPort: 8080,
-    protocol: 'tcp',
-    name: '',
-    proxy: [{ domainId: DOMAIN, subdomain: 'app' }],
-    host: null,
-    ...over,
-  })
-  const spec = (ports: PortSpec[]): ServiceSpec => ({
-    ...defaultSpec({ type: 'image', image: 'nginx:1' }),
-    ports,
-  })
-
-  it('shows, so a label-only edit has a visible before and after', () => {
-    expect(diffSpecs(spec([port()]), spec([port({ name: 'admin UI' })]), ctx)).toEqual([
-      {
-        section: 'ports',
-        label: 'Port 8080/tcp',
-        kind: 'changed',
-        before: 'proxy app.example.com',
-        after: 'proxy app.example.com · label "admin UI"',
-        impact: 'live',
-      },
-    ])
-    const changes = diffSpecs(spec([port({ name: 'a', proxy: [] })]), spec([port({ name: 'b', proxy: [] })]))
-    expect(changes.map((c) => [c.before, c.after, c.impact])).toEqual([
-      ['private · label "a"', 'private · label "b"', 'live'],
-    ])
-  })
-
-  it('shows for a new service, after the exposure', () => {
-    const s = spec([port({ name: 'pg', proxy: [], host: { hostPort: 15432, hostIp: '' } })])
+describe('port mappings and HTTP addresses of a new service', () => {
+  it('show where each host port and hostname goes', () => {
+    const s: ServiceSpec = {
+      ...defaultSpec({ type: 'image', image: 'nginx:1' }),
+      ports: [mapping(5432, 15432), mapping(5432, 25432, { hostIp: '127.0.0.1' })],
+      routes: [route('app', 8080)],
+    }
     expect(describeNewService(s, ctx).map((c) => [c.label, c.after])).toEqual([
       ['Source', 'nginx:1'],
-      ['Port 8080/tcp', 'host LAN IP:15432 · label "pg"'],
+      ['Host port 15432/tcp', 'container port 5432'],
+      ['Host port 127.0.0.1:25432/tcp', 'container port 5432'],
+      ['HTTP app.example.com', 'port 8080'],
     ])
   })
 })

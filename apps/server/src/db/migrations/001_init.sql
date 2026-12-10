@@ -1,4 +1,4 @@
--- Key/value settings: instance id, server LAN IP, ACME email, panel hostname, GitHub token (sealed), …
+-- Key/value settings: instance id, server LAN IP, theme colour, panel hostname, GitHub token (sealed), …
 CREATE TABLE settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -32,6 +32,13 @@ CREATE TABLE projects (
   description TEXT NOT NULL DEFAULT '',
   shared_vars TEXT NOT NULL DEFAULT '{}',
   shared_vars_draft TEXT,
+  -- the project network's address settings (packages/shared/src/network.ts) as JSON: subnet and gateway of
+  -- p-<project>, whose _names twin gets the upper half; '{}' = Docker picks
+  network TEXT NOT NULL DEFAULT '{}',
+  -- the volumes a delete of the project with its volumes looks at (JSON array of names; engine/projects.ts), written
+  -- before its first service goes, so the next delete still knows those of the services a cut-short one deleted;
+  -- NULL until such a delete begins, and gone with the row once one is done
+  delete_volumes TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
@@ -101,7 +108,25 @@ CREATE TABLE networks (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
   description TEXT NOT NULL DEFAULT '',
+  -- the shared network's address settings as JSON: subnet, gateway, IP range and Internal of s-<slug>, whose _names
+  -- twin gets the upper half; '{}' = Docker picks
+  settings TEXT NOT NULL DEFAULT '{}',
   created_at INTEGER NOT NULL
+) STRICT;
+
+-- A network recreate in progress (engine/network-recreate.ts), by the name of the pair's network (p-<project>,
+-- s-<slug>), so one a stop cuts short is finished or rolled back at the next start: `old` and `new` are both networks
+-- as Docker had them and as they are recreated (JSON), `containers` the containers taken off them with their aliases
+-- and whether each ran when the recreate began, to start it again after a reboot (JSON), `phase` forward or rollback.
+-- Deleted once the recreate is done.
+CREATE TABLE network_recreates (
+  network TEXT PRIMARY KEY,
+  phase TEXT NOT NULL CHECK (phase IN ('forward', 'rollback')),
+  old TEXT NOT NULL,
+  new TEXT NOT NULL,
+  containers TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  started_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE dns_credentials (

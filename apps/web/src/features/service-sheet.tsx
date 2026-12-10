@@ -3,44 +3,61 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { useBlocker } from '@tanstack/react-router'
 import {
   ChartLine,
-  Ellipsis,
   ExternalLink,
   GitCompareArrows,
+  HardDrive,
   History,
-  Play,
+  type LucideIcon,
+  Network,
   RefreshCw,
   Rocket,
-  RotateCcw,
   ScrollText,
   Settings2,
   Square,
   TriangleAlert,
   Variable,
+  Wrench,
 } from 'lucide-react'
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog, CopyButton, Loading } from '@/components/common'
 import { ServiceStatusBadge } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DeploymentsTab, RuntimeLog } from '@/features/deployments'
 import { MetricsTab } from '@/features/metrics'
-import { SettingsTab, UnstagedEditsContext } from '@/features/service-settings'
-import { VariablesEditor } from '@/features/variables'
+import { heldControl, useRunningControl, useServiceActions } from '@/features/service-actions'
+import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } from '@/features/service-tabs'
+import { UnstagedEditsContext } from '@/features/unstaged-edits'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { ServiceIcon } from '@/lib/icons'
+import { CONTROL_RUNNING } from '@/lib/service-actions'
+import {
+  EDIT_TABS,
+  SERVICE_TAB_LABELS,
+  SERVICE_TABS,
+  type ServiceTab,
+  stagedTabs,
+  warningTab,
+} from '@/lib/service-tabs'
+import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
-import type { ServiceTab } from '@/router'
+
+const TAB_ICONS: Record<ServiceTab, LucideIcon> = {
+  general: Settings2,
+  networking: Network,
+  environment: Variable,
+  volumes: HardDrive,
+  deployments: History,
+  metrics: ChartLine,
+  logs: ScrollText,
+  advanced: Wrench,
+}
+
+type Reporter = (section: string, dirty: boolean) => void
 
 type At = { pathname: string; search: unknown }
 
@@ -49,6 +66,14 @@ function leavesService({ current, next }: { current: At; next: At }): boolean {
   const service = (at: At) => (at.search as { service?: unknown }).service
   return next.pathname !== current.pathname || service(next) !== service(current)
 }
+
+/**
+ * A service's side sheet: its name, status and addresses with the banners, then the tabs (lib/service-tabs.ts). The
+ * tab lives in the URL (`?tab=`). The settings tabs keep edits that are not staged yet across tab switches, mark the
+ * tabs that hold them, and ask before the sheet closes and throws them away.
+ */
+/** The focus ring of a panel that is a Tab stop: Radix makes it one, the generated styles hide its focus. */
+const VIEW_PANEL = 'rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50'
 
 export function ServiceSheet({
   serviceId,
@@ -68,28 +93,35 @@ export function ServiceSheet({
   onReview: () => void
 }) {
   const svc = useQuery(trpc.services.get.queryOptions({ id: serviceId }))
-  const domains = useQuery(trpc.domains.list.queryOptions())
-  const settings = useQuery(trpc.settings.get.queryOptions())
   const s = svc.data
-  // Variables and Settings mount on their first visit and then stay mounted (only hidden), so edits in progress
-  // survive a look at another tab. Not before: the settings look up a GitHub source's repository and branches
+  // The settings tabs mount on their first visit and then stay mounted (only hidden), so edits in progress survive a
+  // look at another tab. Not before: a GitHub source's editor asks GitHub for its repository and branches, the
+  // Networking tab loads the domains, and so on
   const [visited, setVisited] = useState<ReadonlySet<ServiceTab>>(() => new Set([tab]))
   if (!visited.has(tab)) setVisited(new Set([...visited, tab]))
-  const keep = (t: ServiceTab) => visited.has(t) || undefined
-  // titles of the settings sections with edits that are not staged yet. The ref is current at once; the state
-  // (a render later) arms the guard and names the sections
-  const [unstaged, setUnstaged] = useState<ReadonlySet<string>>(() => new Set())
-  const unstagedNow = useRef<ReadonlySet<string>>(unstaged)
-  const reportUnstaged = useCallback((section: string, dirty: boolean) => {
+  const keep = (t: ServiceTab) => (EDIT_TABS.has(t) && visited.has(t)) || undefined
+  // the titles of the settings sections with edits that are not staged yet, and the tab of each. The ref is current
+  // at once; the state (a render later) arms the guard, names the sections and marks the tabs
+  const [unstaged, setUnstaged] = useState<ReadonlyMap<string, ServiceTab>>(() => new Map())
+  const unstagedNow = useRef(unstaged)
+  const reportUnstaged = useCallback((t: ServiceTab, section: string, dirty: boolean) => {
     if (unstagedNow.current.has(section) === dirty) return
-    const next = new Set(unstagedNow.current)
-    if (dirty) next.add(section)
+    const next = new Map(unstagedNow.current)
+    if (dirty) next.set(section, t)
     else next.delete(section)
     unstagedNow.current = next
     setUnstaged(next)
   }, [])
+  // one reporter per tab, the same for the sheet's whole life: a section reports again whenever its reporter changes
+  const reporters = useMemo(
+    () =>
+      Object.fromEntries(
+        SERVICE_TABS.map((t) => [t, (section: string, dirty: boolean) => reportUnstaged(t, section, dirty)]),
+      ) as Record<ServiceTab, Reporter>,
+    [reportUnstaged],
+  )
   // the edits live in the sheet: closing it (Escape, the overlay, X), Back or another page would throw them away.
-  // Switching tabs keeps them (the settings stay mounted)
+  // Switching tabs keeps them (the settings tabs stay mounted)
   const hasUnstaged = useCallback(() => unstagedNow.current.size > 0, [])
   const leaving = useBlocker({
     shouldBlockFn: useCallback((args) => hasUnstaged() && leavesService(args), [hasUnstaged]),
@@ -97,6 +129,46 @@ export function ServiceSheet({
     enableBeforeUnload: hasUnstaged,
     withResolver: true,
   })
+  // a deploy, a redeploy or a banner's View logs shows the deployment on its tab
+  const showDeployment = (id: string) => {
+    onTab('deployments')
+    onDeployment(id)
+  }
+  const tabList = useRef<HTMLDivElement>(null)
+  // on a narrow screen the tabs scroll sideways: keep the open one in view (a link to Advanced, arrow keys)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the list renders once the service has loaded
+  useEffect(() => {
+    const box = tabList.current
+    const active = box?.querySelector<HTMLElement>('[role="tab"][data-state="active"]')
+    if (!box || !active) return
+    // offsets within the list (it is positioned), with room for its padding on either side
+    const margin = 24
+    const left = active.offsetLeft - margin
+    const right = active.offsetLeft + active.offsetWidth + margin
+    if (left < box.scrollLeft) box.scrollLeft = left
+    else if (right > box.scrollLeft + box.clientWidth) box.scrollLeft = right - box.clientWidth
+  }, [tab, !!s])
+  // the tabs share one scroller. The settings tabs stay mounted, so each keeps its own place: coming back finds an
+  // edit where it was left. The others render afresh and open at the top, as does a tab not visited yet
+  const panels = useRef<HTMLDivElement>(null)
+  const scrolled = useRef(new Map<ServiceTab, number>())
+  // before the paint, so neither the previous tab's place nor a lost focus shows for a frame
+  useLayoutEffect(() => {
+    const box = panels.current
+    if (!box) return
+    // a switch the sheet makes itself (General's redeploy opens the Deployments tab) hides the button that was
+    // pressed: the focus goes to the open tab, rather than out of the sheet where the next Tab key starts over.
+    // Read before the scroll below lays the page out, which can make the browser drop the hidden focus. A focus
+    // already lost (on the page, or on the sheet, where the dialog's focus trap puts it) goes there too
+    const focused = document.activeElement
+    const panel = [...box.children].find((p) => p.contains(focused))
+    if (!focused || focused.contains(box) || panel?.getAttribute('data-state') === 'inactive')
+      tabList.current?.querySelector<HTMLElement>('[role="tab"][data-state="active"]')?.focus()
+    box.scrollTop = (EDIT_TABS.has(tab) && scrolled.current.get(tab)) || 0
+  }, [tab])
+  const unsavedTabs = new Set(unstaged.values())
+  const staged = s ? stagedTabs(s) : new Set<ServiceTab>()
+  const warningTabs = new Set((s?.warnings ?? []).map((w) => warningTab(w.path)))
   // opened by a card (a navigation), not a trigger of its own: closing it sends the focus back to that card
   const returnFocus = useReturnFocus()
   return (
@@ -104,6 +176,16 @@ export function ServiceSheet({
       <SheetContent
         className="w-full gap-0 overflow-hidden p-0 sm:max-w-[min(66rem,calc(100vw-3rem))]"
         {...returnFocus}
+        // Radix would focus the first focusable, the header's Copy private hostname button, whose tooltip then opens
+        // on every opening and takes the first Escape. Start on the open tab instead; with the service still
+        // loading there is none yet, and the effect above moves the focus there once it shows.
+        onOpenAutoFocus={(e) => {
+          returnFocus.onOpenAutoFocus()
+          const active = tabList.current?.querySelector<HTMLElement>('[role="tab"][data-state="active"]')
+          if (!active) return
+          e.preventDefault()
+          active.focus()
+        }}
       >
         <ConfirmDialog
           open={leaving.status === 'blocked'}
@@ -111,8 +193,12 @@ export function ServiceSheet({
           title="Discard unstaged changes?"
           description={
             <p>
-              {[...unstaged].join(', ')} {unstaged.size === 1 ? 'has' : 'have'} edits that are not staged yet.
-              Leaving throws them away.
+              {[...unstaged]
+                .map(([section, t]) =>
+                  section === SERVICE_TAB_LABELS[t] ? section : `${section} (${SERVICE_TAB_LABELS[t]})`,
+                )
+                .join(', ')}{' '}
+              {unstaged.size === 1 ? 'has' : 'have'} edits that are not staged yet. Leaving throws them away.
             </p>
           }
           confirmLabel="Discard"
@@ -170,54 +256,98 @@ export function ServiceSheet({
                     </div>
                   )}
                 </div>
-                <ServiceActions
-                  service={s}
-                  onDeployment={(id) => {
-                    onTab('deployments')
-                    onDeployment(id)
-                  }}
-                />
               </div>
-              <ServiceBanner
-                service={s}
-                onReview={onReview}
-                onDeployment={(id) => {
-                  onTab('deployments')
-                  onDeployment(id)
-                }}
-              />
-              <DriftBanner
-                service={s}
-                onDeployment={(id) => {
-                  onTab('deployments')
-                  onDeployment(id)
-                }}
-              />
-              <TabsList variant="line" className="-mb-px h-10">
-                <TabsTrigger value="deployments">
-                  <History />
-                  Deployments
-                </TabsTrigger>
-                <TabsTrigger value="variables">
-                  <Variable />
-                  Variables
-                </TabsTrigger>
-                <TabsTrigger value="metrics" disabled={s.isNew}>
-                  <ChartLine />
-                  Metrics
-                </TabsTrigger>
-                <TabsTrigger value="logs" disabled={s.isNew}>
-                  <ScrollText />
-                  Logs
-                </TabsTrigger>
-                <TabsTrigger value="settings">
-                  <Settings2 />
-                  Settings
-                </TabsTrigger>
-              </TabsList>
+              <ServiceBanner service={s} onReview={onReview} onDeployment={showDeployment} />
+              <DriftBanner service={s} onDeployment={showDeployment} />
+              {/* edge to edge, and scrolled sideways when the tabs don't fit; the padding below keeps the active
+                  tab's underline, which overlaps the header's border, inside the scroller */}
+              <div
+                ref={tabList}
+                className="relative -mx-6 -mb-[2px] overflow-x-auto overflow-y-hidden px-6 pb-px [scrollbar-width:thin]"
+              >
+                <TabsList variant="line" className="flex h-10 w-max">
+                  {SERVICE_TABS.map((t) => {
+                    const Icon = TAB_ICONS[t]
+                    const marks = {
+                      warning: warningTabs.has(t),
+                      staged: staged.has(t),
+                      unsaved: unsavedTabs.has(t),
+                    }
+                    return (
+                      <TabsTrigger
+                        key={t}
+                        value={t}
+                        aria-label={tabName(SERVICE_TAB_LABELS[t], marks)}
+                        className="flex-none"
+                        // nothing has run yet: no metrics or logs to show
+                        disabled={(t === 'metrics' || t === 'logs') && s.isNew}
+                      >
+                        <Icon />
+                        {SERVICE_TAB_LABELS[t]}
+                        <TabMarks {...marks} />
+                      </TabsTrigger>
+                    )
+                  })}
+                </TabsList>
+              </div>
             </SheetHeader>
-            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-              <TabsContent value="deployments">
+            {/* The settings tabs open on a field, so their panels are no Tab stop of their own (Radix makes every panel
+                one, with no visible focus). The others keep the stop, with a ring, to scroll a log or reach a chart. */}
+            <div
+              ref={panels}
+              className="min-h-0 flex-1 overflow-y-auto px-6 py-5"
+              onScroll={(e) => scrolled.current.set(tab, e.currentTarget.scrollTop)}
+            >
+              <TabsContent
+                value="general"
+                forceMount={keep('general')}
+                tabIndex={-1}
+                className="data-[state=inactive]:hidden"
+              >
+                <UnstagedEditsContext.Provider value={reporters.general}>
+                  <GeneralTab
+                    service={s}
+                    onDeployment={showDeployment}
+                    onDeleted={() => {
+                      if (!s.isNew) return
+                      // the service is gone: its unstaged edits have nothing left to ask about
+                      unstagedNow.current = new Map()
+                      onClose()
+                    }}
+                  />
+                </UnstagedEditsContext.Provider>
+              </TabsContent>
+              <TabsContent
+                value="networking"
+                forceMount={keep('networking')}
+                tabIndex={-1}
+                className="data-[state=inactive]:hidden"
+              >
+                <UnstagedEditsContext.Provider value={reporters.networking}>
+                  <NetworkingTab service={s} />
+                </UnstagedEditsContext.Provider>
+              </TabsContent>
+              <TabsContent
+                value="environment"
+                forceMount={keep('environment')}
+                tabIndex={-1}
+                className="data-[state=inactive]:hidden"
+              >
+                <UnstagedEditsContext.Provider value={reporters.environment}>
+                  <EnvironmentTab service={s} />
+                </UnstagedEditsContext.Provider>
+              </TabsContent>
+              <TabsContent
+                value="volumes"
+                forceMount={keep('volumes')}
+                tabIndex={-1}
+                className="data-[state=inactive]:hidden"
+              >
+                <UnstagedEditsContext.Provider value={reporters.volumes}>
+                  <VolumesTab service={s} />
+                </UnstagedEditsContext.Provider>
+              </TabsContent>
+              <TabsContent value="deployments" className={VIEW_PANEL}>
                 <DeploymentsTab
                   serviceId={s.id}
                   deploymentId={deploymentId}
@@ -227,21 +357,10 @@ export function ServiceSheet({
                   onOpen={onDeployment}
                 />
               </TabsContent>
-              <TabsContent
-                value="variables"
-                forceMount={keep('variables')}
-                className="data-[state=inactive]:hidden"
-              >
-                <VariablesEditor
-                  target={{ kind: 'service', serviceId: s.id }}
-                  buildArgs={s.sourceType === 'github'}
-                  disabled={s.pendingDelete ? 'This service is staged for deletion.' : undefined}
-                />
-              </TabsContent>
-              <TabsContent value="metrics">
+              <TabsContent value="metrics" className={VIEW_PANEL}>
                 {tab === 'metrics' && !s.isNew && <MetricsTab serviceId={s.id} />}
               </TabsContent>
-              <TabsContent value="logs">
+              <TabsContent value="logs" className={VIEW_PANEL}>
                 {tab === 'logs' && !s.isNew && (
                   <RuntimeLog
                     key={s.activeDeployment?.id ?? 'none'}
@@ -253,22 +372,13 @@ export function ServiceSheet({
                 )}
               </TabsContent>
               <TabsContent
-                value="settings"
-                forceMount={keep('settings')}
+                value="advanced"
+                forceMount={keep('advanced')}
+                tabIndex={-1}
                 className="data-[state=inactive]:hidden"
               >
-                <UnstagedEditsContext.Provider value={reportUnstaged}>
-                  <SettingsTab
-                    service={s}
-                    domains={(domains.data ?? []).map((d) => ({ id: d.id, name: d.name, scheme: d.scheme }))}
-                    serverLanIp={settings.data?.serverLanIp ?? ''}
-                    onDeleted={() => {
-                      if (!s.isNew) return
-                      // the service is gone: its unstaged edits have nothing left to ask about
-                      unstagedNow.current = new Set()
-                      onClose()
-                    }}
-                  />
+                <UnstagedEditsContext.Provider value={reporters.advanced}>
+                  <AdvancedTab service={s} />
                 </UnstagedEditsContext.Provider>
               </TabsContent>
             </div>
@@ -281,83 +391,33 @@ export function ServiceSheet({
 
 type Detail = RouterOutputs['services']['get']
 
-function ServiceActions({
-  service: s,
-  onDeployment,
-}: {
-  service: Detail
-  onDeployment: (id: string) => void
-}) {
-  const redeploy = useMutation(
-    trpc.services.redeploy.mutationOptions({
-      onSuccess: (r) => {
-        toast.success('Redeploying')
-        onDeployment(r.deploymentId)
-      },
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
-  const restart = useMutation(
-    trpc.services.restart.mutationOptions({
-      onSuccess: () => toast.success('Restarted'),
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
-  const start = useMutation(
-    trpc.services.start.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const stop = useMutation(
-    trpc.services.stop.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const running = s.status !== 'stopped' && s.desiredState === 'running'
-  const busy = s.status === 'deploying' || s.status === 'recovering'
-  // the same rule for the button and the menu item
-  const canRedeploy = !redeploy.isPending && !busy && s.pendingDelete === 0
-  if (s.isNew) return null
+type Marks = { warning: boolean; staged: boolean; unsaved: boolean }
+
+/** A tab's name with what its marks say, for screen readers: "Advanced, staged changes, unsaved changes". */
+function tabName(label: string, m: Marks): string {
+  return [label, m.warning && 'risky settings', m.staged && 'staged changes', m.unsaved && 'unsaved changes']
+    .filter(Boolean)
+    .join(', ')
+}
+
+/**
+ * What a tab holds beyond what it shows at a glance: risky settings, staged changes, edits not staged yet. Each has a
+ * shape of its own (a warning sign, a ring, a dot) and a tooltip, and the tab's name says them (tabName), so colour
+ * alone carries nothing.
+ */
+function TabMarks({ warning, staged, unsaved }: Marks) {
   return (
-    <div className="flex shrink-0 items-center gap-2">
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!canRedeploy}
-        onClick={() => redeploy.mutate({ id: s.id })}
-      >
-        {redeploy.isPending ? <Spinner /> : <Rocket />}
-        Redeploy
-      </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button size="icon-sm" variant="outline" aria-label="Service actions">
-            <Ellipsis />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-52">
-          <DropdownMenuItem
-            disabled={!s.activeDeployment || restart.isPending}
-            onSelect={() => restart.mutate({ id: s.id })}
-          >
-            <RotateCcw />
-            Restart container
-          </DropdownMenuItem>
-          {running ? (
-            <DropdownMenuItem disabled={!s.activeDeployment} onSelect={() => stop.mutate({ id: s.id })}>
-              <Square />
-              Stop
-            </DropdownMenuItem>
-          ) : (
-            <DropdownMenuItem disabled={!s.activeDeployment} onSelect={() => start.mutate({ id: s.id })}>
-              <Play />
-              Start
-            </DropdownMenuItem>
-          )}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={!canRedeploy} onSelect={() => redeploy.mutate({ id: s.id })}>
-            <RefreshCw />
-            {s.sourceType === 'github' ? 'Build and redeploy' : 'Pull and redeploy'}
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
+    <>
+      {warning && (
+        <span aria-hidden title="Risky settings">
+          <TriangleAlert className="size-3.5 text-warning" />
+        </span>
+      )}
+      {staged && (
+        <span aria-hidden title="Staged changes" className="size-2 rounded-full border-2 border-staged" />
+      )}
+      {unsaved && <span aria-hidden title="Unsaved changes" className="size-2 rounded-full bg-primary" />}
+    </>
   )
 }
 
@@ -461,31 +521,22 @@ function ServiceBanner({
  * How the running container differs from its deployment (the reconciler's drift check), with the fix: a redeploy, or
  * a stop when the container of a stopped service was started outside the panel (a redeploy would start the service).
  * A redeploy always starts the service: for a stopped one the banner says so. Items a redeploy does not fix
- * (`fixable: false`, their message says what does) offer no redeploy.
+ * (`fixable: false`, their message says what does) offer no redeploy. The stop and the redeploy are the service's
+ * controls (useServiceActions), as on the General tab and the card's menu: while one of them runs, wherever it was
+ * started (useRunningControl), the fixes wait and say what runs.
  */
 function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployment: (id: string) => void }) {
-  const redeploy = useMutation(
-    trpc.services.redeploy.mutationOptions({
-      onSuccess: (r) => {
-        toast.success('Redeploying')
-        onDeployment(r.deploymentId)
-      },
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
+  const { redeploy, stop } = useServiceActions(s.id, { onDeployment })
+  const running = useRunningControl(s.id)
+  const held = running !== null
+  const id = useId()
   const check = useMutation(
     trpc.services.checkDrift.mutationOptions({
       onSuccess: (r) => {
         if (!r.checked) toast.info('The service is busy; it is checked again once it is done')
         else if (!r.drift) toast.success('The container matches its deployment again')
       },
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
-  const stop = useMutation(
-    trpc.services.stop.mutationOptions({
-      onSuccess: () => toast.success('Stopped'),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const drift = s.drift
@@ -519,10 +570,10 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
               <Button
                 size="xs"
                 variant="outline"
-                disabled={stop.isPending}
-                onClick={() => stop.mutate({ id: s.id })}
+                {...heldControl(held, () => stop.mutate({ id: s.id }))}
+                aria-describedby={held ? `${id}-running` : undefined}
               >
-                {stop.isPending ? <Spinner /> : <Square />}
+                {running === 'stop' ? <Spinner /> : <Square />}
                 Stop to fix
               </Button>
             </>
@@ -537,14 +588,20 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
               <Button
                 size="xs"
                 variant="outline"
-                disabled={redeploy.isPending || s.pendingDelete > 0}
-                onClick={() => redeploy.mutate({ id: s.id })}
+                disabled={s.pendingDelete > 0}
+                {...heldControl(held, () => redeploy.mutate({ id: s.id }))}
+                aria-describedby={held ? `${id}-running` : undefined}
               >
-                {redeploy.isPending ? <Spinner /> : <Rocket />}
+                {running === 'redeploy' ? <Spinner /> : <Rocket />}
                 {stopped ? 'Redeploy and start' : 'Redeploy to fix'}
               </Button>
             </>
           ) : null}
+          {running && (startedByHand || redeployFixes) && (
+            <span id={`${id}-running`} className="text-xs">
+              {CONTROL_RUNNING[running]}
+            </span>
+          )}
           <Button
             size="xs"
             variant="ghost"

@@ -1,14 +1,23 @@
+/**
+ * The settings sections of the service sheet. Each edits one part of the service's spec and stages it on its own
+ * ("Stage changes"); the General section saves the name and icon at once. features/service-tabs.tsx puts them on the
+ * sheet's tabs.
+ */
 import {
   type Advanced,
+  capabilityWarnings,
   type DeploySettings,
   deepEqual,
+  defaultHttpCheckPort,
   deployIssues,
   formatShellWords,
+  type GithubSource,
   type Healthcheck,
+  likeliestHttpPort,
+  MAX_PORTS,
+  MAX_ROUTES,
   type Mount,
   type Networking,
-  NON_HTTP_PORTS,
-  type PortSpec,
   parseShellWords,
   type Resources,
   resourceIssues,
@@ -16,18 +25,17 @@ import {
   type ServiceSpec,
   type Source,
   sameSpec,
+  shortSha,
   stableStringify,
-  suggestHttpPort,
 } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Check, Play, Square, Trash2, TriangleAlert } from 'lucide-react'
-import { createContext, type ReactNode, useContext, useEffect, useState } from 'react'
+import { Check, ExternalLink, Pencil, Trash2 } from 'lucide-react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, CopyButton } from '@/components/common'
+import { Code, CopyButton } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { TonePill } from '@/components/status'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -47,23 +55,56 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { CapabilityPicker } from '@/features/capability-picker'
+import { ExposedPorts, useScannedPorts } from '@/features/exposed-ports'
 import { GithubSourceFields, githubSourceValid } from '@/features/github-source'
+import { type DomainOption, HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
+import { LimitField } from '@/features/limit-field'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
-import {
-  type DomainOption,
-  type DraftPort,
-  PortsEditor,
-  portsValid,
-  withoutIpMode,
-} from '@/features/ports-editor'
+import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
+import { DeleteServiceDialog, useServiceActions } from '@/features/service-actions'
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
+import { useReportUnstaged } from '@/features/unstaged-edits'
+import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
 import { dateTime } from '@/lib/format'
 import { SERVICE_ICONS, ServiceIcon } from '@/lib/icons'
-import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
+import {
+  cpuLimitProblem,
+  cpuScale,
+  FALLBACK_HOST,
+  formatCpus,
+  formatMemory,
+  hostMemoryMb,
+  memoryAboveHost,
+  memoryBelowMinimum,
+  memoryScale,
+  startingValue,
+} from '@/lib/limits'
+import {
+  type DraftMapping,
+  type DraftRoute,
+  draftPorts,
+  hostModeProblems,
+  mappingsValid,
+  newMapping,
+  routesValid,
+  stagedMappings,
+  stagedRoutes,
+} from '@/lib/port-drafts'
+import { toastError } from '@/lib/toast-error'
+import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
 export type ServiceDetail = RouterOutputs['services']['get']
-type SectionName = 'source' | 'deploy' | 'resources' | 'ports' | 'mounts' | 'networking' | 'advanced'
+type SectionName =
+  | 'source'
+  | 'deploy'
+  | 'resources'
+  | 'ports'
+  | 'routes'
+  | 'mounts'
+  | 'networking'
+  | 'advanced'
 
 /** Like JSON, but tells NaN (invalid number text) apart from null (an empty field). */
 const fingerprint = (v: unknown) =>
@@ -91,16 +132,13 @@ function useStage(edits: unknown) {
   return stage
 }
 
-/**
- * Settings sections report here whether they hold edits that are not staged (or saved) yet, so the sheet can ask
- * before it closes and throws them away.
- */
-export const UnstagedEditsContext = createContext<((section: string, dirty: boolean) => void) | null>(null)
-
 /** The settings a service shows (its variables have their own tab and endpoint). */
 type SpecView = Omit<ServiceSpec, 'variables'>
 
-/** Ports, mounts, shared networks and ulimits compare as sets (see sameSpec): reordering alone stages nothing. */
+/**
+ * Port mappings, HTTP addresses, mounts, shared networks, ulimits and the added and dropped capabilities compare as
+ * sets (see sameSpec): reordering alone stages nothing.
+ */
 const sameView = (a: SpecView, b: SpecView) => sameSpec({ ...a, variables: {} }, { ...b, variables: {} })
 
 function isStaged(s: ServiceDetail, section: SectionName): boolean {
@@ -109,49 +147,56 @@ function isStaged(s: ServiceDetail, section: SectionName): boolean {
 
 /**
  * Whether a section's edits differ from the staged (or applied) settings. Like isStaged, an edit that only reorders
- * ports, mounts, shared networks or ulimits is none: staging it would store no draft, and the section would stay
- * unsaved.
+ * port mappings, HTTP addresses, mounts, shared networks, ulimits or capabilities is none: staging it would store no
+ * draft, and the section would stay unsaved.
  */
 function differs(s: ServiceDetail, edit: Partial<SpecView>): boolean {
   return !s.effective || !sameView(s.effective, { ...s.effective, ...edit })
 }
 
 function SectionCard({
+  id,
   title,
   description,
   staged,
   dirty,
   valid = true,
+  invalidText = 'Fix the highlighted fields',
   pending,
   error,
   onSave,
   onReset,
   children,
   saveLabel = 'Stage changes',
+  actions,
 }: {
+  /** For links to the section from another one. */
+  id?: string
   title: string
   description?: ReactNode
   staged?: boolean
   dirty?: boolean
   valid?: boolean
+  /** What the footer says while the edits cannot be staged. */
+  invalidText?: string
   pending?: boolean
   error?: string | null
   onSave?: () => void
   onReset?: () => void
   children: ReactNode
   saveLabel?: string
+  /** Buttons at the right of the title. */
+  actions?: ReactNode
 }) {
-  const report = useContext(UnstagedEditsContext)
-  useEffect(() => {
-    report?.(title, !!dirty)
-    return () => report?.(title, false)
-  }, [report, title, dirty])
+  // the sheet marks the tab of a section with edits not staged yet, and asks before it throws them away
+  useReportUnstaged(title, !!dirty)
   return (
-    <section className={cn('rounded-xl border bg-card/40', dirty && 'border-primary/40')}>
+    <section id={id} className={cn('rounded-xl border bg-card/40', dirty && 'border-primary/40')}>
       <header className="px-5 pt-4">
         <div className="flex items-center gap-2">
           <h3 className="font-medium">{title}</h3>
           {staged && <TonePill tone="staged">Staged</TonePill>}
+          {actions && <div className="ml-auto flex items-center gap-2">{actions}</div>}
         </div>
         {description && <p className="mt-0.5 text-muted-foreground text-sm">{description}</p>}
       </header>
@@ -163,7 +208,7 @@ function SectionCard({
             <span className="mr-auto whitespace-pre-line text-destructive text-xs">{error}</span>
           ) : (
             <span className="mr-auto text-muted-foreground text-xs">
-              {valid ? 'Not staged yet' : 'Fix the highlighted fields'}
+              {valid ? 'Not staged yet' : invalidText}
             </span>
           )}
           <Button size="sm" variant="ghost" onClick={onReset}>
@@ -179,86 +224,13 @@ function SectionCard({
   )
 }
 
-export function SettingsTab({
-  service,
-  domains,
-  serverLanIp,
-  onDeleted,
-}: {
-  service: ServiceDetail
-  domains: DomainOption[]
-  serverLanIp: string
-  onDeleted: () => void
-}) {
-  const eff = service.effective
-  const locked = service.pendingDelete > 0
-  return (
-    <div className="space-y-5">
-      {locked && (
-        <Alert variant="destructive">
-          <Trash2 />
-          <AlertTitle>Staged for deletion</AlertTitle>
-          <AlertDescription>
-            Settings cannot change until the deletion is deployed or discarded.
-          </AlertDescription>
-        </Alert>
-      )}
-      {service.warnings.length > 0 && (
-        <Alert variant="warning">
-          <TriangleAlert />
-          <AlertTitle>Risky settings</AlertTitle>
-          <AlertDescription>
-            <ul className="list-disc pl-4">
-              {service.warnings.map((w) => (
-                <li key={w.message}>{w.message}</li>
-              ))}
-            </ul>
-          </AlertDescription>
-        </Alert>
-      )}
-      <GeneralSection service={service} />
-      {eff && !locked && (
-        <>
-          <SourceSection key={`src-${stableStringify(eff.source)}`} service={service} initial={eff.source} />
-          <PortsSection
-            key={`ports-${stableStringify(eff.ports)}`}
-            service={service}
-            initial={eff.ports}
-            domains={domains}
-            serverLanIp={serverLanIp}
-            hostMode={eff.networking.mode === 'host'}
-          />
-          <NetworkingSection
-            key={`net-${stableStringify(eff.networking)}`}
-            service={service}
-            initial={eff.networking}
-          />
-          <MountsSection key={`mnt-${stableStringify(eff.mounts)}`} service={service} initial={eff.mounts} />
-          <DeploySection key={`dep-${stableStringify(eff.deploy)}`} service={service} initial={eff.deploy} />
-          <ResourcesSection
-            key={`res-${stableStringify(eff.resources)}`}
-            service={service}
-            initial={eff.resources}
-          />
-          <AdvancedSection
-            key={`adv-${stableStringify(eff.advanced)}`}
-            service={service}
-            initial={eff.advanced}
-          />
-        </>
-      )}
-      <DangerZone service={service} onDeleted={onDeleted} />
-    </div>
-  )
-}
-
-function GeneralSection({ service }: { service: ServiceDetail }) {
+export function GeneralSection({ service }: { service: ServiceDetail }) {
   const [name, setName] = useState(service.name)
   const [icon, setIcon] = useState(service.icon)
   const rename = useMutation(
     trpc.services.rename.mutationOptions({
       onSuccess: () => toast.success('Saved'),
-      onError: (e) => toast.error(errorMessage(e)),
+      onError: (e) => toastError(e),
     }),
   )
   const dirty = name.trim() !== service.name || icon !== service.icon
@@ -349,8 +321,15 @@ export function IconPicker({
   )
 }
 
-function SourceSection({ service, initial }: { service: ServiceDetail; initial: Source }) {
+/**
+ * The image, or the GitHub repository, branch and build settings. A GitHub source shows as a summary until "Change
+ * source": its editor looks up the repository, branches and commits on GitHub, which opening the General tab must
+ * not do. An image is a plain field with nothing to look up, so it is edited in place.
+ */
+export function SourceSection({ service, initial }: { service: ServiceDetail; initial: Source }) {
   const [source, setSource] = useState<Source>(initial)
+  // staging remounts the section (its key is the source): it opens as a summary of the staged source again
+  const [editing, setEditing] = useState(initial.type === 'image')
   /** "Pin a commit" is on but no commit is chosen yet. */
   const [pinPending, setPinPending] = useState(false)
   const stage = useStage(source)
@@ -362,8 +341,8 @@ function SourceSection({ service, initial }: { service: ServiceDetail; initial: 
       title="Source"
       description={
         source.type === 'image'
-          ? 'Redeploy pulls the image again, so a moving tag like latest picks up new versions.'
-          : 'Redeploy builds the newest commit of the branch, unless a commit is pinned.'
+          ? 'Pull and redeploy pulls the image again, so a moving tag like latest picks up new versions.'
+          : 'Build and redeploy builds the newest commit of the branch, unless a commit is pinned.'
       }
       staged={isStaged(service, 'source')}
       dirty={dirty}
@@ -372,6 +351,22 @@ function SourceSection({ service, initial }: { service: ServiceDetail; initial: 
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'source', value: source } })}
       onReset={() => setSource(initial)}
+      actions={
+        // one button that turns into Cancel and back, so the keyboard's focus stays on it
+        initial.type === 'github' && (
+          <Button
+            size="sm"
+            variant={editing ? 'ghost' : 'outline'}
+            onClick={() => {
+              if (editing) setSource(initial)
+              setEditing(!editing)
+            }}
+          >
+            {!editing && <Pencil />}
+            {editing ? 'Cancel' : 'Change source'}
+          </Button>
+        )
+      }
     >
       {source.type === 'image' ? (
         <Field>
@@ -387,68 +382,237 @@ function SourceSection({ service, initial }: { service: ServiceDetail; initial: 
             Docker Hub names (postgres:17) or full registry paths. Pin a version tag to control upgrades.
           </FieldDescription>
         </Field>
-      ) : (
+      ) : editing ? (
         <GithubSourceFields
           value={source}
           onChange={setSource}
           onPinPendingChange={setPinPending}
           idPrefix="src-gh"
         />
+      ) : (
+        <GithubSourceSummary source={source} />
       )}
     </SectionCard>
   )
 }
 
-function PortsSection({
+/** A GitHub source as it is stored, without asking GitHub anything. */
+function GithubSourceSummary({ source }: { source: GithubSource }) {
+  const item = (label: string, value: ReactNode, empty: string) => (
+    <div>
+      <dt className="text-muted-foreground text-xs">{label}</dt>
+      <dd className={cn('break-all font-mono text-[13px]', !value && 'font-sans text-muted-foreground')}>
+        {value || empty}
+      </dd>
+    </div>
+  )
+  return (
+    <dl className="grid gap-3 text-sm sm:grid-cols-2">
+      {item(
+        'Repository',
+        <a
+          href={`https://github.com/${source.repo}`}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1 hover:underline"
+        >
+          {source.repo}
+          <ExternalLink className="size-3 text-muted-foreground" />
+        </a>,
+        '',
+      )}
+      {item('Branch', source.branch, '')}
+      {item('Commit', source.commit && `${shortSha(source.commit)} (pinned)`, 'The newest of the branch')}
+      {item('Root directory', source.rootDir, 'The repository root')}
+      {item('Dockerfile', source.dockerfile, 'Dockerfile')}
+      {item('Build target', source.target, 'The last stage')}
+    </dl>
+  )
+}
+
+/**
+ * A section's edits that start again from `initial` whenever it changes (staged, discarded or deployed, here or in
+ * another tab), as a section keyed by its settings would. For sections that share a parent: the exposed ports add
+ * lines to both the port mappings and the HTTP addresses.
+ */
+function useDraft<T>(initial: T): [T, (next: T) => void] {
+  const key = stableStringify(initial)
+  const [draft, setDraft] = useState({ key, value: initial })
+  const set = (value: T) => setDraft({ key, value })
+  if (draft.key !== key) {
+    setDraft({ key, value: initial })
+    return [initial, set]
+  }
+  return [draft.value, set]
+}
+
+/** The exposed ports list while the image's are not known (loading, failed). */
+const NO_PORTS = { ports: [], ranges: [] }
+
+/**
+ * The ports the image of the service exposes (`ports.exposed`), and those the latest scan of its running container
+ * found (`useScannedPorts`). The image is the one the staged settings name when there are any, as the tabs edit them;
+ * read from the server's copy, never pulled; refetched on every change of the service or its deployments
+ * (lib/live.ts). The scan read the container that runs the deployed image: once the staged settings name another
+ * image (`otherImage`), its ports are not that image's and are left out.
+ */
+function useServicePorts(serviceId: string) {
+  // Docker may be slow to answer: the sheet's other queries don't wait for it
+  const image = useQuery(trpc.ports.exposed.queryOptions({ serviceId }, UNBATCHED))
+  const scanned = useScannedPorts(serviceId)
+  const otherImage = !scanMatchesImage(image.data)
+  return { image, otherImage, scanned: otherImage ? [] : scanned }
+}
+
+/**
+ * The Networking tab's ports: the exposed ports for reference (the image's, without a scan, and what a scan of the
+ * running container adds), then the port mappings and the HTTP addresses, each staged on its own (sections `ports`
+ * and `routes`).
+ */
+export function PortsSections({
   service,
-  initial,
+  mappings: savedMappings,
+  routes: savedRoutes,
   domains,
   serverLanIp,
   hostMode,
 }: {
   service: ServiceDetail
-  initial: DraftPort[]
-  domains: DomainOption[]
+  mappings: DraftMapping[]
+  routes: DraftRoute[]
+  /** The server's domains, undefined while they load. */
+  domains: DomainOption[] | undefined
   serverLanIp: string
   hostMode: boolean
 }) {
-  const [ports, setPorts] = useState<DraftPort[]>(initial)
-  const stage = useStage(ports)
-  const dirty = differs(service, { ports: withoutIpMode(ports) as ServiceSpec['ports'] })
-  const valid = portsValid(ports)
+  const [mappings, setMappings] = useDraft(savedMappings)
+  const [routes, setRoutes] = useDraft(savedRoutes)
+  // the exposed ports add their HTTP addresses through the list, which asks for a domain first when there is none
+  const addresses = useRef<HttpAddressesHandle>(null)
+  const forwarding = useRef<PortForwardingHandle>(null)
+  const stagePorts = useStage(mappings)
+  const stageRoutes = useStage(routes)
+  const portsOk = mappingsValid(mappings, hostMode)
+  // an address on a domain removed since is refused by the server: not offered to stage
+  const routesOk = routesValid(routes, domains?.map((d) => d.id) ?? null)
+  const { image, otherImage, scanned } = useServicePorts(service.id)
+  const running = service.container?.state === 'running'
+  const source = service.effective?.source
+  // where a new HTTP address points: a port the user mapped or gave an address already, else one the image exposes or
+  // the container listens on (not at 127.0.0.1 only: the proxy can't reach that)
+  const httpPort = likeliestHttpPort(
+    draftPorts(mappings, routes),
+    knownPorts(image.data, scanned, { proxied: true }),
+  )
   return (
-    <SectionCard
-      title="Ports"
-      description="Each port is private by default. Tunnel web ports through the proxy; expose others (databases, game servers) on the host."
-      staged={isStaged(service, 'ports')}
-      dirty={dirty}
-      valid={valid}
-      pending={stage.isPending}
-      error={stage.error ? errorMessage(stage.error) : null}
-      onSave={() =>
-        portsValid(ports) &&
-        stage.mutate({ id: service.id, change: { section: 'ports', value: withoutIpMode(ports) } })
-      }
-      onReset={() => setPorts(initial)}
-    >
-      <PortsEditor
-        ports={ports}
-        onChange={setPorts}
-        domains={domains}
-        privateHost={service.privateDomain}
-        hostMode={hostMode}
-        serverLanIp={serverLanIp}
-        detect={{ serviceId: service.id, running: service.container?.state === 'running' }}
-      />
-    </SectionCard>
+    <>
+      <SectionCard
+        title="Exposed ports"
+        description="The ports of the container, for reference: forward one to a host port, or give it an HTTP address."
+      >
+        <ExposedPorts
+          exposed={image.data ?? NO_PORTS}
+          origin={exposedPortsOrigin(image.data)}
+          scan={{ serviceId: service.id, running, hostNetwork: hostMode, otherImage }}
+          mappings={mappings}
+          routes={routes}
+          canForward={mappings.length < MAX_PORTS}
+          canRoute={routes.length < MAX_ROUTES}
+          onForward={(p) => forwarding.current?.add(newMapping(p.port, p.protocol))}
+          onAddAddress={(p) => addresses.current?.addFor(p.port)}
+          empty={(canScan) =>
+            exposedPortsEmpty({
+              view: image.data,
+              error: image.error ? errorMessage(image.error) : null,
+              hostMode,
+              canScan,
+              image: source?.type === 'image' ? source.image : null,
+            })
+          }
+        />
+      </SectionCard>
+      <SectionCard
+        id={PORT_MAPPINGS_ID}
+        title="Port mappings"
+        description={
+          hostMode
+            ? 'In host network mode the app opens its ports on the server itself: list them so that no other service takes them.'
+            : 'Forward a port of the container to a host port, for clients outside Docker such as a database tool on your LAN.'
+        }
+        staged={isStaged(service, 'ports')}
+        dirty={differs(service, { ports: stagedMappings(mappings, hostMode) })}
+        valid={portsOk}
+        pending={stagePorts.isPending}
+        error={stagePorts.error ? errorMessage(stagePorts.error) : null}
+        onSave={() =>
+          portsOk &&
+          stagePorts.mutate({
+            id: service.id,
+            change: { section: 'ports', value: stagedMappings(mappings, hostMode) },
+          })
+        }
+        onReset={() => setMappings(savedMappings)}
+      >
+        <PortForwarding
+          ref={forwarding}
+          mappings={mappings}
+          onChange={setMappings}
+          hostMode={hostMode}
+          serverLanIp={serverLanIp}
+        />
+      </SectionCard>
+      <SectionCard
+        title="HTTP addresses"
+        description="Hostnames on your domains that the proxy serves and forwards to a port of the container. HTTP runs over TCP, so these are TCP ports."
+        staged={isStaged(service, 'routes')}
+        dirty={differs(service, { routes: stagedRoutes(routes) })}
+        valid={routesOk}
+        pending={stageRoutes.isPending}
+        error={stageRoutes.error ? errorMessage(stageRoutes.error) : null}
+        onSave={() =>
+          routesOk &&
+          stageRoutes.mutate({ id: service.id, change: { section: 'routes', value: stagedRoutes(routes) } })
+        }
+        onReset={() => setRoutes(savedRoutes)}
+      >
+        <HttpAddresses
+          ref={addresses}
+          routes={routes}
+          onChange={setRoutes}
+          domains={domains}
+          suggestedPort={httpPort}
+        />
+      </SectionCard>
+    </>
   )
 }
 
-function NetworkingSection({ service, initial }: { service: ServiceDetail; initial: Networking }) {
+/** The Port mappings section of the Networking tab, which the Networks section links to. */
+const PORT_MAPPINGS_ID = 'service-port-mappings'
+
+/**
+ * Scrolls to the Port mappings section and puts the focus on the host port of mapping `index`, selected so typing
+ * replaces it (the field host network mode needs changed); its first field or its Add button when that line is not
+ * there (edited away meanwhile).
+ */
+function goToPortMappings(index: number) {
+  const section = document.getElementById(PORT_MAPPINGS_ID)
+  section?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  const line = section?.querySelectorAll<HTMLElement>('[data-mapping]')[index]
+  const field =
+    line?.querySelector<HTMLInputElement>('input[data-host-port]') ??
+    section?.querySelector<HTMLElement>('input, button')
+  field?.focus({ preventScroll: true })
+  if (field instanceof HTMLInputElement) field.select()
+}
+
+export function NetworkingSection({ service, initial }: { service: ServiceDetail; initial: Networking }) {
   const [net, setNet] = useState<Networking>(initial)
   const networks = useQuery(trpc.networks.list.queryOptions())
   const stage = useStage(net)
   const dirty = differs(service, { networking: net })
+  // the server checks host network mode against the staged port mappings: said here before Stage changes is pressed
+  const portProblems = net.mode === 'host' ? hostModeProblems(service.effective?.ports ?? []) : []
   return (
     <SectionCard
       title="Networks"
@@ -460,6 +624,8 @@ function NetworkingSection({ service, initial }: { service: ServiceDetail; initi
       }
       staged={isStaged(service, 'networking')}
       dirty={dirty}
+      valid={portProblems.length === 0}
+      invalidText="Change the port mappings first"
       pending={stage.isPending}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'networking', value: net } })}
@@ -509,29 +675,61 @@ function NetworkingSection({ service, initial }: { service: ServiceDetail; initi
           <FieldContent>
             <FieldLabel htmlFor="host-mode">Host network mode</FieldLabel>
             <FieldDescription>
-              Shares the server's network stack: no private DNS, no port rows needed, every open port is on
-              the host. Only for tools that need it (some VPNs, DHCP, Home Assistant discovery).
+              Shares the server's network stack: no private DNS, every open port is on the host and port
+              mappings publish nothing (list the ports the app opens, so that no other service takes them).
+              Only for tools that need it (some VPNs, DHCP, Home Assistant discovery).
             </FieldDescription>
           </FieldContent>
           <Switch
             id="host-mode"
             checked={net.mode === 'host'}
+            aria-describedby={portProblems.length ? 'host-mode-ports' : undefined}
             onCheckedChange={(v) => setNet({ mode: v ? 'host' : 'bridge', shared: v ? [] : net.shared })}
           />
         </Field>
+        {/* always there, so a screen reader reads the block when switching host network mode on brings it */}
+        <div aria-live="polite">
+          {portProblems.length > 0 && (
+            <div id="host-mode-ports" className="space-y-1 text-destructive text-sm">
+              <p>
+                In host network mode the app opens its ports on the server itself, so these port mappings must
+                change first:
+              </p>
+              <ul className="list-disc pl-5">
+                {portProblems.map((p) => (
+                  <li key={p.text}>{p.text}</li>
+                ))}
+              </ul>
+              <p>
+                Change them in{' '}
+                <a
+                  href={`#${PORT_MAPPINGS_ID}`}
+                  className="text-primary underline-offset-4 hover:underline"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    goToPortMappings(portProblems[0]?.index ?? 0)
+                  }}
+                >
+                  Port mappings
+                </a>{' '}
+                and stage that first.
+              </p>
+            </div>
+          )}
+        </div>
       </div>
     </SectionCard>
   )
 }
 
-function MountsSection({ service, initial }: { service: ServiceDetail; initial: Mount[] }) {
+export function MountsSection({ service, initial }: { service: ServiceDetail; initial: Mount[] }) {
   const [mounts, setMounts] = useState<Mount[]>(initial)
   const stage = useStage(mounts)
   const dirty = differs(service, { mounts })
   return (
     <SectionCard
       title="Volumes"
-      description="Volumes keep data across deploys. A service with a volume restarts on deploy (two containers never write to one volume)."
+      description="Volumes keep data across deploys. A service with a volume restarts on deploy: its old and new containers never write to the volume at once."
       staged={isStaged(service, 'mounts')}
       dirty={dirty}
       valid={mountsValid(mounts)}
@@ -540,7 +738,12 @@ function MountsSection({ service, initial }: { service: ServiceDetail; initial: 
       onSave={() => stage.mutate({ id: service.id, change: { section: 'mounts', value: mounts } })}
       onReset={() => setMounts(initial)}
     >
-      <MountsEditor mounts={mounts} onChange={setMounts} projectSlug={service.projectSlug} />
+      <MountsEditor
+        mounts={mounts}
+        onChange={setMounts}
+        projectSlug={service.projectSlug}
+        serviceId={service.id}
+      />
     </SectionCard>
   )
 }
@@ -558,23 +761,11 @@ function tryWords(text: string): { value: string[] | null; error: string | null 
   }
 }
 
-/**
- * The port an HTTP health check most likely belongs on: the first TCP port the proxy tunnels to (unless it is a
- * well-known non-HTTP one), else the likeliest HTTP port among the TCP rows, else the first TCP port, else 80. Never
- * simply the first row: the rows are sorted by port, so that is often SSH, DNS or a UDP port.
- */
-function healthcheckHttpPort(ports: readonly PortSpec[]): number {
-  const tcp = ports.filter((p) => p.protocol === 'tcp')
-  return (
-    tcp.find((p) => p.proxy.length > 0 && !NON_HTTP_PORTS[p.containerPort])?.containerPort ??
-    suggestHttpPort(tcp.map((p) => ({ port: p.containerPort, protocol: p.protocol }))) ??
-    tcp[0]?.containerPort ??
-    80
-  )
-}
-
-function DeploySection({ service, initial }: { service: ServiceDetail; initial: DeploySettings }) {
+export function DeploySection({ service, initial }: { service: ServiceDetail; initial: DeploySettings }) {
   const [d, setD] = useState<DeploySettings>(initial)
+  // an HTTP check of a service with neither port mappings nor HTTP addresses goes to a port its image exposes or its
+  // container was found listening on, rather than to 80 (at 127.0.0.1 too: the probe shares the container's network)
+  const { image, scanned } = useServicePorts(service.id)
   const [cmd, setCmd] = useState(words(initial.command))
   const [entry, setEntry] = useState(words(initial.entrypoint))
   const [hcCmd, setHcCmd] = useState(
@@ -610,7 +801,8 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
   const timeoutIssue = deployIssues(next).find((i) => i.field === 'healthTimeoutSeconds')
   const valid = readable && (hc.type !== 'command' || hc.command.length > 0) && !timeoutIssue
   // unreadable text is left out of next (a command that does not parse is null, like the image default): it is an
-  // edit too. Settings saved before a rule are not: they show the rule's error, but nothing to stage until edited
+  // edit too. Stored settings that break a rule are not: they show the rule's error, but nothing to stage until
+  // edited
   const dirty = !deepEqual(next, initial) || !readable
   const setHc = (type: Healthcheck['type']) =>
     setD({
@@ -619,7 +811,14 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
         type === 'uptime'
           ? { type, seconds: 5 }
           : type === 'http'
-            ? { type, port: healthcheckHttpPort(service.effective?.ports ?? []), path: '/' }
+            ? {
+                type,
+                port: defaultHttpCheckPort(
+                  service.effective ?? { ports: [], routes: [] },
+                  knownPorts(image.data, scanned),
+                ),
+                path: '/',
+              }
             : type === 'image'
               ? { type }
               : { type, command: [], intervalSeconds: 10 },
@@ -747,9 +946,9 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
 
         <div className="space-y-3 rounded-lg border p-4 sm:col-span-2">
           <div className="flex flex-wrap items-center gap-3">
-            <Label>Health check</Label>
+            <Label htmlFor="dep-hc">Health check</Label>
             <Select value={d.healthcheck.type} onValueChange={(v) => setHc(v as Healthcheck['type'])}>
-              <SelectTrigger size="sm" className="w-64">
+              <SelectTrigger id="dep-hc" size="sm" className="w-64">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -765,6 +964,7 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
               Healthy after
               <NumberInput
                 className="h-8 w-20"
+                aria-label="Healthy after (seconds)"
                 value={hc.seconds}
                 aria-invalid={!!timeoutIssue}
                 onValueChange={(v) =>
@@ -780,11 +980,13 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
               <span className="font-mono text-muted-foreground">http://container:</span>
               <NumberInput
                 className="h-8 w-20 font-mono"
+                aria-label="Health check port"
                 value={hc.port}
                 onValueChange={(v) => setD({ ...d, healthcheck: { ...hc, port: v ?? Number.NaN } })}
               />
               <Input
                 className="h-8 w-48 font-mono"
+                aria-label="Health check path"
                 value={hc.path}
                 onChange={(ev) => setD({ ...d, healthcheck: { ...hc, path: ev.target.value || '/' } })}
               />
@@ -799,6 +1001,7 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
               <Input
                 className="font-mono"
                 placeholder="pg_isready -U postgres"
+                aria-label="Health check command"
                 value={hcCmd}
                 onChange={(ev) => setHcCmd(ev.target.value)}
                 aria-invalid={!!h.error}
@@ -808,6 +1011,7 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
                 Every
                 <NumberInput
                   className="h-8 w-20"
+                  aria-label="Health check interval (seconds)"
                   value={hc.intervalSeconds}
                   onValueChange={(v) =>
                     setD({ ...d, healthcheck: { ...hc, intervalSeconds: v ?? Number.NaN } })
@@ -843,40 +1047,50 @@ function DeploySection({ service, initial }: { service: ServiceDetail; initial: 
   )
 }
 
-function ResourcesSection({ service, initial }: { service: ServiceDetail; initial: Resources }) {
+export function ResourcesSection({ service, initial }: { service: ServiceDetail; initial: Resources }) {
   const [r, setR] = useState<Resources>(initial)
   const stage = useStage(r)
+  // The server's CPUs and memory: where the sliders end, and what is more than it has. A request of its own: `docker
+  // info` can wait out its deadline while Docker does not answer, and a batch would hold the sheet's other queries
+  // as long. Fresh as long as the server keeps it (docker/host.ts); Docker connecting refreshes it sooner (lib/live.ts)
+  const host = useQuery({ ...trpc.system.host.queryOptions(undefined, UNBATCHED), staleTime: 30_000 })
+  // A refetch that fails keeps the last answer (the server's size seldom changes): the scales, the checks and the
+  // note all go by this one value, null while the fallback sizes are in use
+  const known = host.data ?? null
+  const hostCpus = known?.cpus ?? null
+  const hostMb = known ? hostMemoryMb(known.memoryBytes) : null
+  const unknownHost = known === null && !host.isPending
+  const cpus = cpuScale(hostCpus ?? FALLBACK_HOST.cpus)
+  const memory = memoryScale(hostMb ?? FALLBACK_HOST.memoryMb)
   /** No number field holds invalid text (NaN), and every ulimit is valid. */
   const readable =
     Object.values(r).every((v) => typeof v !== 'number' || Number.isFinite(v)) && ulimitsValid(r.ulimits)
   const issues = resourceIssues(r)
-  const valid = readable && issues.length === 0
-  // sameSpec sees NaN (invalid text) as null: invalid text in an empty "No limit" field is an edit too. Settings
-  // saved before a rule are not: they show the rule's error, but nothing to stage until edited
+  // Docker refuses more CPUs than the server has (the review does too): not stageable. More memory, which Docker
+  // takes, is only a warning
+  const cpuProblem = cpuLimitProblem(r.cpus, hostCpus)
+  // Docker refuses less than 6 MB of either, and so does the spec: never staged, and said under the field before
+  // Stage, though not while a value is typed (LimitField's settledError): 512 and 2048 start with a digit under 6. A
+  // reservation above the limit only grows as it is typed: said at once
+  const limitBelow = memoryBelowMinimum(r.memoryMb)
+  const reservationBelow = memoryBelowMinimum(r.memoryReservationMb)
+  const limitMb = r.memoryMb !== null && Number.isFinite(r.memoryMb) ? r.memoryMb : null
+  const valid = readable && issues.length === 0 && !cpuProblem && !limitBelow && !reservationBelow
+  // sameSpec sees NaN (invalid text) as null: invalid text in an empty "No limit" field is an edit too. Stored
+  // settings that break a rule are not: they show the rule's error, but nothing to stage until edited
   const dirty = differs(service, { resources: r }) || !readable
-  const num = (
-    key: 'cpus' | 'memoryMb' | 'memoryReservationMb' | 'pidsLimit' | 'shmSizeMb',
-    label: string,
-    hint: string,
-    integer = true,
-  ) => {
-    const issue = issues.find((i) => i.field === key)
-    return (
-      <Field data-invalid={!!issue}>
-        <FieldLabel htmlFor={`res-${key}`}>{label}</FieldLabel>
-        <NumberInput
-          id={`res-${key}`}
-          integer={integer}
-          placeholder="No limit"
-          value={r[key]}
-          aria-invalid={!!issue}
-          onValueChange={(v) => setR({ ...r, [key]: v })}
-        />
-        <FieldDescription>{hint}</FieldDescription>
-        {issue && <FieldError>{issue.message}</FieldError>}
-      </Field>
-    )
-  }
+  const num = (key: 'pidsLimit' | 'shmSizeMb', label: string, hint: string) => (
+    <Field>
+      <FieldLabel htmlFor={`res-${key}`}>{label}</FieldLabel>
+      <NumberInput
+        id={`res-${key}`}
+        placeholder="No limit"
+        value={r[key]}
+        onValueChange={(v) => setR({ ...r, [key]: v })}
+      />
+      <FieldDescription>{hint}</FieldDescription>
+    </Field>
+  )
   return (
     <SectionCard
       title="Resources"
@@ -889,13 +1103,64 @@ function ResourcesSection({ service, initial }: { service: ServiceDetail; initia
       onSave={() => stage.mutate({ id: service.id, change: { section: 'resources', value: r } })}
       onReset={() => setR(initial)}
     >
-      <FieldGroup className="grid gap-4 sm:grid-cols-3">
-        {num('cpus', 'CPU cores', 'e.g. 0.5 or 2', false)}
-        {num('memoryMb', 'Memory limit (MB)', 'Killed (out of memory) above this')}
-        {num('memoryReservationMb', 'Memory reservation (MB)', 'Soft limit under memory pressure')}
+      <FieldGroup className="grid gap-4 sm:grid-cols-2">
+        {unknownHost && (
+          <p className="text-muted-foreground text-sm sm:col-span-2">
+            {host.isError ? "The server's size could not be read" : 'Docker is not reachable'}, so the sliders
+            go up to {formatCpus(FALLBACK_HOST.cpus)} and {formatMemory(FALLBACK_HOST.memoryMb)}, and nothing
+            is checked against the server's size. Type a larger value if it has more.
+          </p>
+        )}
+        <LimitField
+          id="res-cpus"
+          className="sm:col-span-2"
+          label="CPU limit"
+          inputLabel="CPU limit (CPUs)"
+          unit="CPUs"
+          scale={cpus}
+          format={formatCpus}
+          integer={false}
+          value={r.cpus}
+          onChange={(v) => setR({ ...r, cpus: v })}
+          startAt={startingValue(cpus, 1)}
+          hint="How many of the server's CPUs the container may keep busy, e.g. 0.5 or 2"
+          error={cpuProblem}
+        />
+        <LimitField
+          id="res-memoryMb"
+          className="sm:col-span-2"
+          label="Memory limit"
+          inputLabel="Memory limit (MB)"
+          unit="MB"
+          scale={memory}
+          format={formatMemory}
+          value={r.memoryMb}
+          onChange={(v) => setR({ ...r, memoryMb: v })}
+          startAt={startingValue(memory, 512)}
+          hint="Killed (out of memory) above this"
+          settledError={limitBelow}
+          warning={memoryAboveHost(r.memoryMb, hostMb, 'limit')}
+        />
+        <LimitField
+          id="res-memoryReservationMb"
+          className="sm:col-span-2"
+          label="Memory reservation"
+          inputLabel="Memory reservation (MB)"
+          unit="MB"
+          scale={memory}
+          format={formatMemory}
+          value={r.memoryReservationMb}
+          onChange={(v) => setR({ ...r, memoryReservationMb: v })}
+          // not above the limit, which a larger reservation breaks
+          startAt={startingValue(memory, Math.min(256, limitMb ?? 256))}
+          hint="Soft limit under memory pressure"
+          error={issues.find((i) => i.field === 'memoryReservationMb')?.message}
+          settledError={reservationBelow}
+          warning={memoryAboveHost(r.memoryReservationMb, hostMb, 'reservation')}
+        />
         {num('pidsLimit', 'Process limit', 'Stops fork bombs')}
         {num('shmSizeMb', '/dev/shm size (MB)', 'Default 64; Postgres and browsers may need more')}
-        <Field orientation="horizontal" className="sm:col-span-3">
+        <Field orientation="horizontal" className="sm:col-span-2">
           <FieldContent>
             <FieldLabel htmlFor="res-swap">Allow swap</FieldLabel>
             <FieldDescription>
@@ -904,7 +1169,7 @@ function ResourcesSection({ service, initial }: { service: ServiceDetail; initia
           </FieldContent>
           <Switch id="res-swap" checked={r.allowSwap} onCheckedChange={(v) => setR({ ...r, allowSwap: v })} />
         </Field>
-        <FieldSet className="gap-2 sm:col-span-3">
+        <FieldSet className="gap-2 sm:col-span-2">
           <FieldLegend variant="label" className="mb-0">
             Ulimits
           </FieldLegend>
@@ -953,10 +1218,11 @@ function parseTmpfs(text: string): { value: Advanced['tmpfs']; invalid: string[]
   return { value, invalid }
 }
 
-function AdvancedSection({ service, initial }: { service: ServiceDetail; initial: Advanced }) {
+export function AdvancedSection({ service, initial }: { service: ServiceDetail; initial: Advanced }) {
   const [privileged, setPrivileged] = useState(initial.privileged)
-  const [capAdd, setCapAdd] = useState(initial.capAdd.join(', '))
-  const [capDrop, setCapDrop] = useState(initial.capDrop.join(', '))
+  // as stored: a picker adds and removes names, never rewrites one (CAP_NET_ADMIN stays CAP_NET_ADMIN)
+  const [capAdd, setCapAdd] = useState<string[]>(initial.capAdd)
+  const [capDrop, setCapDrop] = useState<string[]>(initial.capDrop)
   const [devices, setDevices] = useState(
     initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'),
   )
@@ -968,16 +1234,11 @@ function AdvancedSection({ service, initial }: { service: ServiceDetail; initial
   const [labels, setLabels] = useState(kvText(initial.labels))
   const stage = useStage([privileged, capAdd, capDrop, devices, hosts, tmpfs, sysctls, labels])
 
-  const caps = (s: string) =>
-    s
-      .split(/[\s,]+/)
-      .map((c) => c.trim().toUpperCase())
-      .filter(Boolean)
   const tmpfsLines = parseTmpfs(tmpfs)
   const next: Advanced = {
     privileged,
-    capAdd: caps(capAdd),
-    capDrop: caps(capDrop),
+    capAdd,
+    capDrop,
     devices: lines(devices).map((l) => {
       const [hostPath = '', containerPath, permissions] = l.split(':')
       return { hostPath, containerPath: containerPath || hostPath, permissions: permissions || 'rwm' }
@@ -987,13 +1248,15 @@ function AdvancedSection({ service, initial }: { service: ServiceDetail; initial
     sysctls: kv(sysctls),
     labels: kv(labels),
   }
+  const capWarnings = capabilityWarnings({ privileged, capAdd, capDrop })
   const valid = tmpfsLines.invalid.length === 0
-  // invalid lines are left out of next: they still count as an edit
-  const dirty = !deepEqual(next, initial) || !valid
+  // invalid lines are left out of next: they still count as an edit. A capability unticked and ticked again goes to
+  // the end of its list, which is none (differs).
+  const dirty = differs(service, { advanced: next }) || !valid
   const reset = () => {
     setPrivileged(initial.privileged)
-    setCapAdd(initial.capAdd.join(', '))
-    setCapDrop(initial.capDrop.join(', '))
+    setCapAdd(initial.capAdd)
+    setCapDrop(initial.capDrop)
     setDevices(initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'))
     setHosts(initial.extraHosts.join('\n'))
     setTmpfs(initial.tmpfs.map((t) => (t.sizeMb ? `${t.target}:${t.sizeMb}` : t.target)).join('\n'))
@@ -1046,26 +1309,34 @@ function AdvancedSection({ service, initial }: { service: ServiceDetail; initial
           </FieldContent>
           <Switch id="adv-priv" checked={privileged} onCheckedChange={setPrivileged} />
         </Field>
-        <Field>
-          <FieldLabel htmlFor="adv-capadd">Add capabilities</FieldLabel>
-          <Input
-            id="adv-capadd"
-            className="font-mono"
-            placeholder="NET_ADMIN, SYS_TIME"
-            value={capAdd}
-            onChange={(e) => setCapAdd(e.target.value)}
-          />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="adv-capdrop">Drop capabilities</FieldLabel>
-          <Input
-            id="adv-capdrop"
-            className="font-mono"
-            placeholder="ALL"
-            value={capDrop}
-            onChange={(e) => setCapDrop(e.target.value)}
-          />
-        </Field>
+        <CapabilityPicker
+          list="add"
+          value={capAdd}
+          other={capDrop}
+          privileged={privileged}
+          onChange={setCapAdd}
+          warnings={capWarnings.filter((w) => w.list === 'add').map((w) => w.message)}
+        />
+        <CapabilityPicker
+          list="drop"
+          value={capDrop}
+          other={capAdd}
+          privileged={privileged}
+          onChange={setCapDrop}
+          warnings={capWarnings.filter((w) => w.list === 'drop').map((w) => w.message)}
+        />
+        {/* what Docker makes of the two lists together, said where both are in view */}
+        {capWarnings.some((w) => w.list === 'both') && (
+          <FieldDescription className="text-warning sm:col-span-2">
+            {capWarnings
+              .filter((w) => w.list === 'both')
+              .map((w) => (
+                <span key={w.message} className="block">
+                  {w.message}
+                </span>
+              ))}
+          </FieldDescription>
+        )}
         {area(
           'adv-dev',
           'Devices',
@@ -1105,149 +1376,45 @@ function AdvancedSection({ service, initial }: { service: ServiceDetail; initial
   )
 }
 
-function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted: () => void }) {
+/**
+ * Deleting the service, staged like any change (a never-deployed one goes at once), or taking a staged deletion back.
+ * Stop and start are not here: they are everyday controls, at the top of the General tab.
+ */
+export function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted: () => void }) {
   const [open, setOpen] = useState(false)
-  const [withVolumes, setWithVolumes] = useState(false)
-  const stageDelete = useMutation(
-    trpc.services.stageDelete.mutationOptions({
-      onSuccess: () => {
-        setOpen(false)
-        toast.success(service.isNew ? 'Service removed' : 'Deletion staged', {
-          description: service.isNew ? undefined : 'Deploy the staged changes to remove it.',
-        })
-        onDeleted()
-      },
-      onError: (e) => toast.error(errorMessage(e)),
-    }),
-  )
-  const unstage = useMutation(
-    trpc.services.unstageDelete.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const start = useMutation(
-    trpc.services.start.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const stop = useMutation(
-    trpc.services.stop.mutationOptions({ onError: (e) => toast.error(errorMessage(e)) }),
-  )
-  const running = service.desiredState === 'running' && !!service.activeDeployment
-  // Deleting the service removes the volumes its applied settings mount, not a staged edit's: a volume only staged
-  // never held data, and one a staged edit unmounts still does
-  const appliedVolumes = [
-    ...new Set((service.spec?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : []))),
-  ]
-  // the dialog offers to delete the volumes only for these; a choice made earlier is never sent unseen
-  const offerVolumes = !service.isNew && appliedVolumes.length > 0
+  const { keep } = useServiceActions(service.id)
   return (
     <section className="rounded-xl border border-destructive/30">
       <header className="px-5 pt-4">
         <h3 className="font-medium text-destructive">Danger zone</h3>
       </header>
-      <div className="divide-y px-5 py-2">
-        {service.activeDeployment && (
-          <div className="flex items-center gap-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="font-medium text-sm">{running ? 'Stop the service' : 'Start the service'}</div>
-              <div className="text-muted-foreground text-xs">
-                {running
-                  ? 'Stops the container now. It stays stopped across reboots until started.'
-                  : 'Starts the active deployment again.'}
-              </div>
-            </div>
-            {running ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={stop.isPending}
-                onClick={() => stop.mutate({ id: service.id })}
-              >
-                {stop.isPending ? <Spinner /> : <Square />}
-                Stop
-              </Button>
-            ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={start.isPending}
-                onClick={() => start.mutate({ id: service.id })}
-              >
-                {start.isPending ? <Spinner /> : <Play />}
-                Start
-              </Button>
-            )}
+      <div className="flex items-center gap-4 px-5 py-4">
+        <div className="min-w-0 flex-1">
+          <div className="font-medium text-sm">Delete service</div>
+          <div className="text-muted-foreground text-xs">
+            {service.pendingDelete
+              ? 'Deletion is staged.'
+              : 'Staged like any change. Removes its containers and HTTP addresses; volumes are kept unless you choose otherwise.'}
           </div>
-        )}
-        <div className="flex items-center gap-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="font-medium text-sm">Delete service</div>
-            <div className="text-muted-foreground text-xs">
-              {service.pendingDelete
-                ? 'Deletion is staged.'
-                : 'Staged like any change. Removes its containers and subdomains; volumes are kept unless you choose otherwise.'}
-            </div>
-          </div>
-          {service.pendingDelete ? (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={unstage.isPending}
-              onClick={() => unstage.mutate({ id: service.id })}
-            >
-              <Check />
-              Keep service
-            </Button>
-          ) : (
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => {
-                // every opening starts with the volumes kept
-                setWithVolumes(false)
-                setOpen(true)
-              }}
-            >
-              <Trash2 />
-              Delete…
-            </Button>
-          )}
         </div>
-      </div>
-      <ConfirmDialog
-        open={open}
-        onOpenChange={setOpen}
-        title={`Delete ${service.name}?`}
-        description={
-          service.isNew ? (
-            <p>The service was never deployed; it is removed right away.</p>
-          ) : (
-            <p>The deletion is staged. Nothing stops until you deploy the staged changes.</p>
-          )
-        }
-        typeToConfirm={service.slug}
-        confirmLabel={service.isNew ? 'Remove' : 'Stage deletion'}
-        pending={stageDelete.isPending}
-        onConfirm={(typed) =>
-          stageDelete.mutate({ id: service.id, withVolumes: offerVolumes && withVolumes, confirm: typed })
-        }
-      >
-        {offerVolumes && (
-          <label className="flex items-start gap-2.5 rounded-lg border border-destructive/30 p-3 text-sm">
-            <Checkbox
-              className="mt-0.5"
-              checked={withVolumes}
-              onCheckedChange={(v) => setWithVolumes(v === true)}
-            />
-            <span>
-              Also delete its volumes
-              <span className="block font-mono text-xs">
-                {appliedVolumes.map((v) => `${service.projectSlug}_${v}`).join(', ')}
-              </span>
-              <span className="block text-muted-foreground text-xs">
-                The data in them is gone for good. A volume another service also mounts is kept.
-              </span>
-            </span>
-          </label>
+        {service.pendingDelete ? (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={keep.isPending}
+            onClick={() => keep.mutate({ id: service.id })}
+          >
+            <Check />
+            Keep service
+          </Button>
+        ) : (
+          <Button variant="destructive" size="sm" onClick={() => setOpen(true)}>
+            <Trash2 />
+            Delete…
+          </Button>
         )}
-      </ConfirmDialog>
+      </div>
+      <DeleteServiceDialog service={service} open={open} onOpenChange={setOpen} onDeleted={onDeleted} />
     </section>
   )
 }

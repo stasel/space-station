@@ -15,7 +15,7 @@ export const BUILTIN_VARIABLES = {
   SPACE_STATION_PROJECT: 'Project slug',
   SPACE_STATION_SERVICE: 'Service slug',
   SPACE_STATION_PRIVATE_DOMAIN: 'Private DNS name, e.g. api.myproject.internal',
-  SPACE_STATION_PUBLIC_DOMAIN: 'First public hostname (reference only, not injected)',
+  SPACE_STATION_PUBLIC_DOMAIN: "The first HTTP address's hostname (reference only, not injected)",
   SPACE_STATION_GIT_SHA: 'Commit SHA of GitHub builds',
 } as const
 

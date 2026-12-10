@@ -6,7 +6,11 @@ export interface PaletteEntry {
   value: string
   /** What the search matches: names, slugs, the project. */
   keywords: readonly string[]
-  /** It does something (signs out, opens a dialog) rather than going to a project, service or page. */
+  /**
+   * Matched on its words only (`ACTION_MIN_SCORE`): it does something (signs out, opens a dialog) rather than going
+   * to a project, service or page, or it has many keywords (a section of a page), whose letters a search would
+   * otherwise find strewn across them.
+   */
   action?: boolean
 }
 
@@ -14,6 +18,14 @@ export interface PaletteGroup<E extends PaletteEntry> {
   heading: string
   entries: E[]
 }
+
+/**
+ * The words the palette's Project settings action is found by besides its name: what the project's settings page
+ * holds, as people look for it (its name and description, its network's subnet and gateway, the shared variables,
+ * the compose export and the delete). The palette and its unit test share them.
+ */
+export const PROJECT_SETTINGS_WORDS =
+  'rename description network subnet gateway shared variables export compose delete'
 
 /**
  * The least an action needs to score. cmdk's score drops below it once a letter of the search is found inside a word
