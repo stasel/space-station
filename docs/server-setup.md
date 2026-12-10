@@ -424,6 +424,13 @@ A service's **Resources** settings hold its limits:
 
 - **CPU, memory, memory reservation, swap and the process limit** apply live with `docker update`. Removing one
   needs a new container, as Docker cannot take a limit away from a running one.
+- **CPU, memory and memory reservation** each have a slider that ends at the server's own CPUs and memory (as
+  `docker info` reports them; on Docker Desktop, its VM's), a number field for any other value, and **No limit**.
+  Memory moves from 64 MB up in steps (1 GB, 1.5 GB, 2 GB, 3 GB, 4 GB, 6 GB…), CPUs by tenths. Docker refuses more
+  CPUs than the server has, so the field and the review do too, and it refuses less than 6 MB of memory or of a
+  memory reservation, so those fields do too. A memory limit above the server's memory is only a warning: Docker
+  takes it, but it holds nothing back. While Docker does not answer, the sliders go up to 8 CPUs and 16 GB and
+  nothing is checked against the server.
 - **`/dev/shm` size and ulimits** need a new container: the review marks them so, and the deploy starts one.
 
 **Ulimits** are the limits the kernel sets per process (`docker run --ulimit`). Each row names one of Docker's

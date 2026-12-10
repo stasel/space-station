@@ -559,6 +559,26 @@ describe('compose export: what runs', () => {
     expect(out.yaml).toContain('so not included: never')
   })
 
+  it('does not flag settings that list the same capabilities in another order, which run the same', () => {
+    const p = addProject('order')
+    const busybox = image('busybox:1.37')
+    const caps = (capAdd: string[]) =>
+      specOf(busybox, {}, { advanced: { ...defaultSpec(busybox).advanced, capAdd } })
+    addService(p, 'net', {
+      deployed: caps(['NET_ADMIN', 'SYS_TIME']),
+      env: {},
+      current: caps(['SYS_TIME', 'NET_ADMIN']),
+    })
+    addService(p, 'clock', {
+      deployed: caps(['SYS_TIME']),
+      env: {},
+      current: caps(['SYS_TIME', 'NET_ADMIN']),
+    })
+    expect(exported(p).yaml).toContain(
+      'Settings changed since the running deployment (a failed deploy, say): clock (#1).',
+    )
+  })
+
   it('names the Compose project apart from Space station and keeps the hostname Space station gives', () => {
     const p = addProject('hosts')
     const bridge = specOf(image('busybox:1.37'))

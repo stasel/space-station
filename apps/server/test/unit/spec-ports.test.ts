@@ -1,10 +1,11 @@
-import { defaultSpec, diffSpecs, type ServiceSpec } from '@space-station/shared'
+import { chooseStrategy, defaultSpec, diffSpecs, type ServiceSpec } from '@space-station/shared'
 import { describe, expect, it } from 'vitest'
 import { containerCreateOptions, containerFingerprint } from '#/engine/spec-to-container.ts'
 import { mapping, route } from '../../../../packages/shared/test/fixtures/ports.ts'
 
-// Port mappings and HTTP addresses on the server: a change needs a new container exactly when the container's
-// fingerprint changes. No database, no Docker.
+// Port mappings, HTTP addresses and capabilities on the server: a change needs a new container exactly when the
+// container's fingerprint changes, and a list Docker takes as a set changes neither in another order. No database,
+// no Docker.
 
 const base = defaultSpec({ type: 'image', image: 'postgres:18' })
 const bridge = (ports: ServiceSpec['ports'], routes: ServiceSpec['routes'] = []): ServiceSpec => ({
@@ -16,9 +17,21 @@ const host = (ports: ServiceSpec['ports'], routes: ServiceSpec['routes'] = []): 
   ...bridge(ports, routes),
   networking: { mode: 'host', shared: [] },
 })
+/**
+ * Added and dropped capabilities, with a memory limit (a live change) of `memoryMb`. Every one has a limit: removing
+ * one needs a new container (removesLiveLimit), which the engine sees apart from the fingerprint.
+ */
+const caps = (capAdd: string[], capDrop: string[], memoryMb = 256): ServiceSpec => ({
+  ...base,
+  resources: { ...base.resources, memoryMb },
+  advanced: { ...base.advanced, capAdd, capDrop },
+})
 
-describe('the impact of a change to mappings or HTTP addresses', () => {
-  /** Valid specs that differ only in their mappings, HTTP addresses and network mode, a few only in their order. */
+describe('the impact of a change to mappings, HTTP addresses or capabilities', () => {
+  /**
+   * Valid specs that differ only in their mappings, HTTP addresses, network mode or capabilities, a few only in their
+   * order.
+   */
   const specs: Record<string, ServiceSpec> = {
     none: bridge([]),
     'one mapping': bridge([mapping(5432, 15432)]),
@@ -41,6 +54,10 @@ describe('the impact of a change to mappings or HTTP addresses', () => {
     'host network, a port on loopback': host([mapping(8123, 8123, { hostIp: '127.0.0.1' })]),
     'host network, a port and an address': host([mapping(8123)], [route('home', 8123)]),
     'host network, udp': host([mapping(5353, 5353, { protocol: 'udp' })]),
+    capabilities: caps(['NET_ADMIN', 'SYS_TIME'], ['MKNOD', 'CHOWN']),
+    'capabilities, reordered': caps(['SYS_TIME', 'NET_ADMIN'], ['CHOWN', 'MKNOD']),
+    'capabilities, reordered, another memory limit': caps(['SYS_TIME', 'NET_ADMIN'], ['MKNOD', 'CHOWN'], 512),
+    'another capability': caps(['NET_ADMIN'], ['MKNOD', 'CHOWN']),
   }
   const fp = (s: ServiceSpec) => containerFingerprint(s, { A: '1' }, 'sha256:img')
 
@@ -82,5 +99,27 @@ describe('the impact of a change to mappings or HTTP addresses', () => {
     })
     expect(lan(specs['an address'] as ServiceSpec)).toEqual({})
     expect(lan(specs['host network, a port'] as ServiceSpec)).toEqual({})
+  })
+})
+
+describe('capabilities in another order', () => {
+  it('keep the fingerprint, so a live change with them is live in the review and in the deploy', () => {
+    const before = caps(['NET_ADMIN', 'SYS_TIME'], ['MKNOD', 'CHOWN'])
+    // NET_ADMIN unticked and ticked again in the picker goes to the end; the memory limit goes up
+    const after = caps(['SYS_TIME', 'NET_ADMIN'], ['CHOWN', 'MKNOD'], 512)
+    const changes = diffSpecs(before, after)
+    expect(changes.map((c) => [c.label, c.impact])).toEqual([['Memory limit', 'live']])
+    // the review predicts it from the diff; the engine goes live only when the fingerprints match
+    expect(
+      chooseStrategy(
+        changes.some((c) => c.impact === 'restart'),
+        after,
+        before,
+      ),
+    ).toBe('live')
+    const fp = (s: ServiceSpec) => containerFingerprint(s, { A: '1' }, 'sha256:img')
+    expect(fp(after)).toBe(fp(before))
+    // another set is another container
+    expect(fp(caps(['NET_ADMIN'], ['MKNOD', 'CHOWN']))).not.toBe(fp(before))
   })
 })

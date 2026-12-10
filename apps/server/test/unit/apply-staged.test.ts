@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type ContainerSnapshot, defaultSpec, type ServiceSpec, type Variables } from '@space-station/shared'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { resolveEnv } from '#/core/env.ts'
 import { getProject, getService, listServices, saveDraft, saveSharedDraft, saveSpec } from '#/core/records.ts'
@@ -490,9 +490,11 @@ describe('the predicted strategy', () => {
 })
 
 describe('resource limits Docker refuses', () => {
-  const withInfo = (info: () => Promise<{ NCPU: number }>) => {
+  /** A new connection each time: docker/host.ts keeps an answer per connection. */
+  const withInfo = (info: () => Promise<{ NCPU: number; MemTotal: number }>) => {
     app.docker.conn = { docker: { info, listContainers: async () => [] } } as never
   }
+  const GB = 1024 ** 3
 
   it('flags more CPUs than the server has, and skips the check while Docker does not answer', async () => {
     const shop = addProject('shop')
@@ -502,12 +504,75 @@ describe('resource limits Docker refuses', () => {
       throw new Error('connect ENOENT /var/run/docker.sock')
     })
     expect((await summaryOf(shop)).items[0]?.errors).toEqual([])
-    withInfo(async () => ({ NCPU: 8 }))
+    withInfo(async () => ({ NCPU: 8, MemTotal: 16 * GB }))
     expect((await summaryOf(shop)).items[0]?.errors).toEqual([
       'CPU limit 16 is above the 8 CPUs of this server',
     ])
     stage(web, (s) => ({ ...s, resources: { ...s.resources, cpus: 8 } }))
     expect((await summaryOf(shop)).items[0]?.errors).toEqual([])
+  })
+
+  it('warns of more memory than the server has, which Docker takes', async () => {
+    const shop = addProject('shop')
+    const web = addDeployed(shop, 'web', spec())
+    withInfo(async () => ({ NCPU: 8, MemTotal: 4 * GB }))
+    stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 6144, memoryReservationMb: 5120 } }))
+    const item = (await summaryOf(shop)).items[0]
+    expect(item?.errors).toEqual([])
+    expect(item?.warnings.filter((w) => w.path === 'resources')).toEqual([
+      {
+        level: 'warning',
+        path: 'resources',
+        message:
+          'Memory limit 6144 MB is above the 4096 MB of memory of this server: the container can use all of it',
+      },
+      {
+        level: 'warning',
+        path: 'resources',
+        message: 'Memory reservation 5120 MB is above the 4096 MB of memory of this server',
+      },
+    ])
+    // all of it is no more than it has
+    stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 4096, memoryReservationMb: null } }))
+    expect((await summaryOf(shop)).items[0]?.warnings.filter((w) => w.path === 'resources')).toEqual([])
+  })
+
+  it('asks Docker for the server size once per review, however many services have a limit', async () => {
+    // a Docker that does not answer keeps no answer: asked per service, each would wait out the deadline in turn
+    const shop = addProject('shop')
+    for (const slug of ['web', 'api', 'worker'])
+      stage(addDeployed(shop, slug, spec()), (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512 } }))
+    const info = vi.fn(async () => {
+      throw new Error('context deadline exceeded')
+    })
+    withInfo(info)
+    expect((await summaryOf(shop)).items.map((i) => i.errors)).toEqual([[], [], []])
+    expect(info).toHaveBeenCalledTimes(1)
+  })
+
+  it('checks a rollback the same way: more CPUs refuses it, more memory is a warning', async () => {
+    const shop = addProject('shop')
+    const web = addDeployed(
+      shop,
+      'web',
+      spec({ resources: { ...spec().resources, cpus: 16, memoryMb: 6144 } }),
+    )
+    const first = must(getService(app, web)?.activeDeploymentId)
+    saveSpec(app, web, spec())
+    record(web, 'active')
+    withInfo(async () => ({ NCPU: 8, MemTotal: 4 * GB }))
+    const cpus = 'CPU limit 16 is above the 8 CPUs of this server'
+    const preview = await api().deployments.rollbackPreview({ deploymentId: first })
+    expect(preview.problems).toEqual([cpus])
+    expect(preview.warnings).toEqual([
+      'Memory limit 6144 MB is above the 4096 MB of memory of this server: the container can use all of it',
+    ])
+    // the memory warning does not stop it, the CPUs do
+    await expect(api().services.rollback({ deploymentId: first })).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+      message: cpus,
+    })
+    expect(must(getService(app, web)).spec?.resources).toEqual(spec().resources)
   })
 
   it('refuses the edit when it is staged', async () => {

@@ -25,6 +25,14 @@ describe('a memory reservation', () => {
     expect(issues(withMemory(512, null))).toEqual([])
   })
 
+  it('under 6 MB is refused, as a memory limit is: Docker refuses both', () => {
+    expect(issues(withMemory(null, 5))).toEqual([
+      ['resources.memoryReservationMb', 'Docker needs at least 6 MB'],
+    ])
+    expect(issues(withMemory(5, null))).toEqual([['resources.memoryMb', 'Docker needs at least 6 MB']])
+    expect(issues(withMemory(6, 6))).toEqual([])
+  })
+
   it('above the limit in a stored spec still loads (it was accepted before)', () => {
     expect(serviceSpecObject.safeParse(withMemory(512, 1024)).success).toBe(true)
   })

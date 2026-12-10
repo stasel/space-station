@@ -1,11 +1,12 @@
 import { type Browser, expect, type Page, test } from '@playwright/test'
 import { AUTH_FILE, BASE_URL, RUN } from './fixtures.ts'
-import { call, openProject, openReview, serviceCard, serviceSheet } from './helpers.ts'
+import { call, openProject, openReview, query, serviceCard, serviceSheet } from './helpers.ts'
 
 // The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, how
-// the page keeps its place around its sheets and dialogs (history, scroll position, focus, a project switch), and the
-// service sheet's tabs. Two projects of its own, with staged services that are never deployed: nothing of it reaches
-// Docker.
+// the page keeps its place around its sheets and dialogs (history, scroll position, focus, a project switch), the
+// service sheet's tabs, and the environment editor's suggestions (names from another project, `${{…}}` references,
+// never a secret's value). Two projects of its own, with staged services that are never deployed: nothing of it
+// reaches Docker.
 
 test.describe.configure({ mode: 'serial' })
 
@@ -557,4 +558,179 @@ test('on a narrow screen the tabs scroll sideways in one row, with the open one 
   await general.click()
   await expect(general).toBeInViewport()
   await expect(sheet.getByLabel('Name', { exact: true })).toHaveValue('db')
+})
+
+/** Every answer of variables.suggestions the page gets from now on, to check that none holds a value. */
+function suggestionResponses(page: Page): Promise<string>[] {
+  const bodies: Promise<string>[] = []
+  page.on('response', (r) => {
+    if (r.url().includes('variables.suggestions')) bodies.push(r.text().catch(() => ''))
+  })
+  return bodies
+}
+
+test('the name field of a variable suggests the names other projects use, and never a value', async ({
+  page,
+}) => {
+  const answers = suggestionResponses(page)
+  await openProject(page, TWO)
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: made.projects[1],
+    name: 'web',
+    source: { type: 'image', image: 'busybox:1.37' },
+  })
+  try {
+    await page.goto(`/projects/${TWO.slug}?service=web&tab=environment`)
+    const sheet = serviceSheet(page, 'web')
+    await sheet.getByRole('button', { name: 'New variable' }).click()
+    const dialog = page.getByRole('dialog', { name: 'New variable' })
+    const name = dialog.getByRole('combobox', { name: 'Name' })
+    await expect(name).toBeFocused()
+    await name.pressSequentially('postgres_u')
+    // the first project's database has it (and maybe services that other specs left); this project has no variable
+    const list = page.getByRole('listbox', { name: 'Variables in use on this server' })
+    const user = list.getByRole('option').filter({ hasText: 'POSTGRES_USER' })
+    await expect(user).toContainText(/\d+ services?/)
+    await user.click()
+    await expect(name).toHaveValue('POSTGRES_USER')
+    await expect(list).toBeHidden()
+
+    // the secret's name is offered like any other, its value nowhere
+    await name.fill('')
+    await name.pressSequentially('POSTGRES_P')
+    await expect(list.getByRole('option').filter({ hasText: 'POSTGRES_PASSWORD' })).toBeVisible()
+    await expect(list).not.toContainText(SECRET)
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await expect(name).toHaveValue('POSTGRES_PASSWORD')
+    // Enter picked: the dialog is still open
+    await expect(dialog).toBeVisible()
+    expect(await page.content()).not.toContain(SECRET)
+    const bodies = await Promise.all(answers)
+    expect(bodies.length).toBeGreaterThan(0)
+    for (const body of bodies) expect(body).not.toContain(SECRET)
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('typing ${{ in a value completes a shared variable, then a service and one of its variables', async ({
+  page,
+}) => {
+  const answers = suggestionResponses(page)
+  const [one] = made.projects
+  const [, cache] = made.services
+  await openProject(page, ONE)
+  const shared = { kind: 'shared', projectId: one }
+  await call(page, 'variables.upsert', { target: shared, key: 'REGION', value: 'eu-west' })
+  await call(page, 'variables.upsert', { target: shared, key: 'API_TOKEN', value: SECRET, secret: true })
+  // the dialog's first suggestions are held back until `${{` is typed: the list opens once they are there. The route
+  // stays (unrouting it would race the held answer) and lets every later call through
+  const loaded = Promise.withResolvers<void>()
+  let held = false
+  await page.route(/\/api\/trpc\/[^?]*variables\.suggestions/, async (route) => {
+    if (!held) {
+      held = true
+      await loaded.promise
+    }
+    await route.continue()
+  })
+  try {
+    await page.goto(`/projects/${ONE.slug}?service=cache&tab=environment`)
+    const sheet = serviceSheet(page, 'cache')
+    await sheet.getByRole('button', { name: 'New variable' }).click()
+    const dialog = page.getByRole('dialog', { name: 'New variable' })
+    await dialog.getByRole('combobox', { name: 'Name' }).fill('DATABASE_URL')
+    const value = dialog.getByLabel('Value')
+    await value.pressSequentially('postgres://${{')
+    const refs = page.getByRole('listbox', { name: 'References' })
+    const options = refs.getByRole('option')
+    await expect.poll(() => held).toBe(true)
+    await expect(refs).toBeHidden()
+    loaded.resolve()
+    // the shared variables, then the other services: cache's own variables need no `cache.`
+    await expect(options.first()).toContainText('shared.')
+    await expect(options.first()).toContainText('2 shared variables')
+    await expect(options.nth(1)).toContainText('db.')
+    await expect(options.nth(1)).toContainText('2 variables')
+    await expect(options.filter({ hasText: 'cache.' })).toHaveCount(0)
+
+    // Enter takes the first that matches, and a scope goes on to its names
+    await value.pressSequentially('sh')
+    await page.keyboard.press('Enter')
+    await expect(value).toHaveValue('postgres://${{shared.')
+    await expect(options).toHaveText(['API_TOKEN', 'REGION'])
+    await options.filter({ hasText: 'REGION' }).click()
+    await expect(value).toHaveValue('postgres://${{shared.REGION}}')
+    await expect(value).toBeFocused()
+    await expect(refs).toBeHidden()
+
+    await value.pressSequentially('@${{db.')
+    await expect(options.first()).toHaveText('POSTGRES_PASSWORD')
+    await value.pressSequentially('user')
+    await expect(options).toHaveText(['POSTGRES_USER'])
+    await page.keyboard.press('Enter')
+    await expect(value).toHaveValue('postgres://${{shared.REGION}}@${{db.POSTGRES_USER}}')
+    await expect(refs).toBeHidden()
+
+    // a reference typed out closes the list as well, and Escape closes it without closing the dialog
+    await value.pressSequentially('/${{shared.REG')
+    await expect(options).toHaveText(['REGION'])
+    await value.pressSequentially('ION}}')
+    await expect(refs).toBeHidden()
+    await value.pressSequentially('?${{')
+    await expect(refs).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(refs).toBeHidden()
+    await expect(dialog).toBeVisible()
+    await value.press('Backspace')
+    await value.press('Backspace')
+    await value.press('Backspace')
+    await value.press('Backspace')
+
+    const url = 'postgres://${{shared.REGION}}@${{db.POSTGRES_USER}}/${{shared.REGION}}'
+    await expect(value).toHaveValue(url)
+    await dialog.getByRole('button', { name: 'Add variable' }).click()
+    await expect(dialog).toBeHidden()
+    await expect(sheet.getByRole('row').filter({ hasText: 'DATABASE_URL' })).toContainText(url)
+
+    // the raw editor completes references the same way
+    await sheet.getByRole('button', { name: 'Raw editor' }).click()
+    const raw = sheet.getByRole('textbox', { name: 'Raw .env text' })
+    await raw.click()
+    await raw.press('ControlOrMeta+End')
+    await raw.pressSequentially('\nUSER=${{')
+    // a variable of the text is offered, but not the one whose value this is: it would name itself
+    await expect(options.filter({ hasText: 'DATABASE_URL' })).toHaveCount(1)
+    await expect(options.filter({ hasText: /^USER$/ })).toHaveCount(0)
+    await raw.pressSequentially('db.POS')
+    await expect(options).toHaveText(['POSTGRES_PASSWORD', 'POSTGRES_USER'])
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await expect(raw).toHaveValue(/\nUSER=\$\{\{db\.POSTGRES_USER\}\}$/)
+    await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(raw).toBeHidden()
+
+    // the names of the secrets went to the browser, their values never did
+    const suggestions = await query<{ shared: string[]; services: { slug: string; variables: string[] }[] }>(
+      page,
+      'variables.suggestions',
+      { projectId: one },
+    )
+    expect(suggestions.shared).toEqual(['API_TOKEN', 'REGION'])
+    expect(suggestions.services.find((s) => s.slug === 'db')?.variables).toEqual([
+      'POSTGRES_PASSWORD',
+      'POSTGRES_USER',
+    ])
+    expect(JSON.stringify(suggestions)).not.toContain(SECRET)
+    expect(await page.content()).not.toContain(SECRET)
+    for (const body of await Promise.all(answers)) expect(body).not.toContain(SECRET)
+  } finally {
+    loaded.resolve()
+    await call(page, 'variables.remove', {
+      target: { kind: 'service', serviceId: cache },
+      key: 'DATABASE_URL',
+    })
+    await call(page, 'changes.discardShared', { projectId: one })
+  }
 })

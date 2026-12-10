@@ -41,8 +41,14 @@ const imagePorts = () => [trpc.ports.exposed.queryKey()]
 /** Which query groups to refetch for each kind of server-side change. */
 const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // a project deleted or renamed takes its routes, or their links, with it; a deleted one its network's addresses,
-  // which other networks' overlap checks count
-  projects: () => [trpc.projects.pathKey(), ...domainRoutes(), trpc.networks.list.queryKey()],
+  // which other networks' overlap checks count, and its variables' names, which the environment editor suggests in
+  // the other projects (a variable or service edit refreshes them through the variables path below)
+  projects: () => [
+    trpc.projects.pathKey(),
+    ...domainRoutes(),
+    trpc.networks.list.queryKey(),
+    trpc.variables.suggestions.queryKey(),
+  ],
   // a staged deletion, a discard or a deploy of the project changes what an open service sheet shows too
   project: () => [
     trpc.projects.pathKey(),
@@ -98,6 +104,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.changes.pathKey(),
     trpc.auth.state.queryKey(),
   ],
+  // Docker connected: the System page, and system.host, the server's size the resource sliders end at
   system: () => [trpc.system.pathKey()],
 }
 

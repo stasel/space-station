@@ -198,10 +198,22 @@ function byKey<T>(key: (x: T) => string): (a: T, b: T) => number {
 const hasRoute = (spec: ServiceSpec, r: HttpRoute) => spec.routes.some((x) => routeKey(x) === routeKey(r))
 
 /**
+ * The advanced settings as they act. Docker takes the added and dropped capabilities as sets, so their order is left
+ * out: a name unticked and ticked again in a picker, which puts it at the end, is no change. The names stay as they
+ * are written (CAP_NET_ADMIN is not NET_ADMIN here), as the stored lists do. The container's fingerprint
+ * (`containerFingerprint` on the server) hashes this too, so the review's "no change" and the deploy's never part.
+ */
+export const advancedOf = (spec: ServiceSpec): ServiceSpec['advanced'] => ({
+  ...spec.advanced,
+  capAdd: [...spec.advanced.capAdd].sort(),
+  capDrop: [...spec.advanced.capDrop].sort(),
+})
+
+/**
  * Whether two specs run the same way, so a staged draft that only reorders lists is no change. Port mappings, HTTP
- * addresses, mounts, ulimits and shared networks compare as sets, except that the first HTTP address still counts
- * (primaryRoute). The order of every other list counts (commands, health check commands, devices…). Object keys never
- * do: deepEqual sorts them.
+ * addresses, mounts, ulimits, shared networks and the added and dropped capabilities compare as sets, except that the
+ * first HTTP address still counts (primaryRoute). The order of every other list counts (commands, health check
+ * commands, devices…). Object keys never do: deepEqual sorts them.
  */
 export function sameSpec(a: ServiceSpec, b: ServiceSpec): boolean {
   return deepEqual(canonicalSpec(a), canonicalSpec(b))
@@ -215,6 +227,7 @@ function canonicalSpec(spec: ServiceSpec) {
     routes: [...spec.routes].sort(byKey((r) => `${routeKey(r)}|${r.containerPort}`)),
     mounts: [...spec.mounts].sort(byKey((m) => m.target)),
     networking: { ...spec.networking, shared: [...new Set(spec.networking.shared)].sort() },
+    advanced: advancedOf(spec),
     firstRoute: primaryRoute(spec),
   }
 }
@@ -471,8 +484,11 @@ export function diffSpecs(
         impact: 'live',
       })
 
+  // compared as they act (a capability list only reordered is no change), shown as they are stored
+  const bAdvanced = advancedOf(before)
+  const aAdvanced = advancedOf(after)
   for (const key of Object.keys(ADVANCED_LABELS) as (keyof ServiceSpec['advanced'])[]) {
-    if (deepEqual(before.advanced[key], after.advanced[key])) continue
+    if (deepEqual(bAdvanced[key], aAdvanced[key])) continue
     push({
       section: 'advanced',
       label: ADVANCED_LABELS[key] ?? key,

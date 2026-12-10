@@ -28,7 +28,7 @@ if (!/^[a-z0-9]{1,8}$/.test(run))
 process.env.SPACE_STATION_E2E_RUN = run
 export const RUN = run
 
-/** The project the dependent specs share: deploy → rollback → delete, and deploy → palette, volumes. */
+/** The project the dependent specs share: deploy → rollback → delete, and deploy → palette, volumes, context-menus. */
 export const PROJECT = { name: `E2E ${RUN}`, slug: `e2e-${RUN}` } as const
 /** The Docker prefix of this run's panel (server.ts): its own Docker objects and its volumes are named with it. */
 export const DOCKER_PREFIX = `statione2e${RUN}`

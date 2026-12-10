@@ -11,12 +11,18 @@ import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { serviceCard } from '#/trpc/views.ts'
-import { type ServiceActionInput, serviceActionState } from '../../../web/src/lib/service-actions.ts'
+import {
+  type ServiceActionInput,
+  type ServiceMenuInput,
+  type ServiceMenuItem,
+  serviceActionState,
+  serviceMenu,
+} from '../../../web/src/lib/service-actions.ts'
 
 // The service card the project page and the service sheet show: its links carry the proxy's port when Caddy does
 // not publish 80/443, its host ports are listed once each, and it says whether there is an active deployment to
-// start, stop or restart. Also the web
-// app's rule for which service actions apply (apps/web/src/lib/service-actions.ts). A throwaway database; no Docker.
+// start, stop or restart. Also the web app's rule for which service actions apply, and the items of a card's context
+// menu with why one cannot run (apps/web/src/lib/service-actions.ts). A throwaway database; no Docker.
 
 const quiet = {
   info() {},
@@ -149,5 +155,135 @@ describe('serviceActionState (web app)', () => {
       const busy = serviceActionState({ ...base, status })
       expect([busy.busy, busy.canRedeploy], status).toEqual([true, false])
     }
+  })
+})
+
+describe("serviceMenu (web app): a service card's context menu", () => {
+  const base: ServiceMenuInput = {
+    status: 'online',
+    desiredState: 'running',
+    hasActiveDeployment: true,
+    isNew: false,
+    pendingDelete: 0,
+    sourceType: 'image',
+    staged: false,
+    urls: [],
+  }
+  /** The groups as "label" or "label (why it cannot run)". */
+  const shown = (items: ServiceMenuItem[][]) =>
+    items.map((group) => group.map((i) => (i.unavailable ? `${i.label} (${i.unavailable})` : i.label)))
+  const item = (items: ServiceMenuItem[][], action: ServiceMenuItem['action']) =>
+    items.flat().find((i) => i.action === action)
+
+  it('offers the tabs, the controls, the private hostname and Delete for a running service', () => {
+    expect(shown(serviceMenu(base))).toEqual([
+      ['Open', 'Logs', 'Deployments'],
+      ['Stop', 'Restart', 'Pull and redeploy'],
+      ['Copy private hostname'],
+      ['Delete…'],
+    ])
+  })
+
+  it('has Start for a stopped service, Build and redeploy for a GitHub one, and Open URL with an address', () => {
+    const items = serviceMenu({
+      ...base,
+      status: 'stopped',
+      desiredState: 'stopped',
+      sourceType: 'github',
+      urls: ['https://app.example.com'],
+    })
+    expect(shown(items)[1]).toEqual(['Start', 'Restart', 'Build and redeploy'])
+    expect(shown(items)[2]).toEqual(['Open URL', 'Copy private hostname'])
+  })
+
+  it('enables each control exactly when the service sheet does (serviceActionState)', () => {
+    const cases: ServiceMenuInput[] = [
+      base,
+      { ...base, status: 'stopped', desiredState: 'stopped' },
+      { ...base, hasActiveDeployment: false, status: 'missing' },
+      { ...base, status: 'deploying' },
+      { ...base, status: 'recovering' },
+      { ...base, pendingDelete: 1 },
+      { ...base, status: 'crashed' },
+    ]
+    for (const s of cases) {
+      const state = serviceActionState(s)
+      const items = serviceMenu(s)
+      const label = JSON.stringify(s)
+      expect(item(items, state.running ? 'stop' : 'start')?.unavailable === null, label).toBe(
+        state.canControl,
+      )
+      expect(item(items, 'restart')?.unavailable === null, label).toBe(state.canControl)
+      expect(item(items, 'redeploy')?.unavailable === null, label).toBe(state.canRedeploy)
+    }
+  })
+
+  it('says why a control cannot run', () => {
+    const none = serviceMenu({ ...base, hasActiveDeployment: false, status: 'missing' })
+    expect(item(none, 'start')?.unavailable).toBe('No deployment is active')
+    expect(item(none, 'restart')?.unavailable).toBe('No deployment is active')
+    // the redeploy needs no active deployment
+    expect(item(none, 'redeploy')?.unavailable).toBeNull()
+    expect(item(serviceMenu({ ...base, status: 'deploying' }), 'redeploy')?.unavailable).toBe(
+      'A deployment is under way',
+    )
+    expect(item(serviceMenu({ ...base, status: 'recovering' }), 'redeploy')?.unavailable).toBe(
+      'Recovering after a Space station restart',
+    )
+    // a control the menu started holds the others until it is done
+    expect(shown(serviceMenu(base, 'stop'))[1]).toEqual([
+      'Stop (Stopping…)',
+      'Restart (Stopping…)',
+      'Pull and redeploy (Stopping…)',
+    ])
+  })
+
+  it('says under the redeploy what it does beyond its name, as the sheet does, while it can run', () => {
+    expect(item(serviceMenu(base), 'redeploy')?.note).toBeUndefined()
+    const stopped = { ...base, status: 'stopped', desiredState: 'stopped' } as const
+    expect(item(serviceMenu(stopped), 'redeploy')?.note).toBe('Starts the service too')
+    expect(item(serviceMenu({ ...base, staged: true }), 'redeploy')?.note).toBe(
+      'The staged changes wait for Review & deploy',
+    )
+    expect(item(serviceMenu({ ...stopped, staged: true }), 'redeploy')?.note).toBe(
+      'Starts the service too. The staged changes wait for Review & deploy',
+    )
+    // a redeploy that cannot run says why instead
+    expect(item(serviceMenu({ ...stopped, status: 'deploying' }), 'redeploy')?.note).toBeUndefined()
+    expect(item(serviceMenu(stopped, 'start'), 'redeploy')?.note).toBeUndefined()
+    // nothing else has one
+    expect(
+      serviceMenu({ ...stopped, staged: true, urls: ['https://app.example.com'] })
+        .flat()
+        .filter((i) => i.note !== undefined)
+        .map((i) => i.action),
+    ).toEqual(['redeploy'])
+  })
+
+  it('has nothing to control or show logs of for a service never deployed, and removes it with Delete…', () => {
+    const items = serviceMenu({
+      ...base,
+      isNew: true,
+      staged: true,
+      hasActiveDeployment: false,
+      status: 'new',
+    })
+    const why = 'Not deployed yet: deploy the staged changes first'
+    expect(shown(items)).toEqual([
+      ['Open', `Logs (${why})`, 'Deployments'],
+      [`Start (${why})`, `Restart (${why})`, `Pull and redeploy (${why})`],
+      ['Copy private hostname'],
+      // Discard would remove it too, without the typed confirmation of Delete…
+      ['Delete…'],
+    ])
+  })
+
+  it('offers Discard for staged settings, and Keep service in place of Delete for a staged deletion', () => {
+    expect(shown(serviceMenu({ ...base, staged: true }))[3]).toEqual(['Discard staged changes…', 'Delete…'])
+    const deleting = serviceMenu({ ...base, pendingDelete: 2 })
+    expect(shown(deleting)[3]).toEqual(['Keep service'])
+    expect(item(deleting, 'redeploy')?.unavailable).toBe('Deletion staged: keep the service first')
+    // Stop and Restart still act on the container that runs until the deletion is deployed, as in the sheet
+    expect(item(deleting, 'stop')?.unavailable).toBeNull()
   })
 })

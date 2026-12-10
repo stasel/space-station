@@ -1,3 +1,4 @@
+import { capabilityWarnings } from './capabilities.ts'
 import {
   type ExposedPort,
   type ExposedRange,
@@ -271,8 +272,12 @@ export function specWarnings(spec: ServiceSpec, ctx: WarningContext = {}): SpecW
       message:
         'Host network mode: the container shares the host network stack and every port it opens is public on the host',
     })
-  for (const cap of spec.advanced.capAdd)
-    out.push({ level: 'warning', path: 'advanced.capAdd', message: `Adds the ${cap} capability` })
+  // each risky capability added (with why), names Docker would refuse, and what Docker makes of one both added and
+  // dropped; one without a known risk (IPC_LOCK, a default added back after Drop ALL) gets no line
+  for (const w of capabilityWarnings(spec.advanced)) {
+    if (w.list === 'add') out.push({ level: 'warning', path: 'advanced.capAdd', message: w.message })
+    else out.push({ level: 'warning', path: 'advanced.capDrop', message: w.message })
+  }
   if (spec.advanced.devices.length > 0)
     out.push({
       level: 'warning',

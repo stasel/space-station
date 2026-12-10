@@ -10,8 +10,9 @@ import {
   stageImageService,
 } from './helpers.ts'
 
-// each test builds on the one before; rollback.spec.ts, delete.spec.ts, palette.spec.ts and volumes.spec.ts continue
-// with this project
+// each test builds on the one before; rollback.spec.ts, delete.spec.ts, palette.spec.ts, volumes.spec.ts and
+// context-menus.spec.ts continue with this project (context-menus reads busybox's heartbeat logs, its data volume and
+// its menu, which has no Open URL while busybox has no HTTP address)
 test.describe.configure({ mode: 'serial' })
 
 /**

@@ -80,7 +80,8 @@ export function StagedBar({
   return (
     <>
       <div className="pointer-events-none sticky bottom-6 z-10 mt-8 flex justify-center">
-        <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-staged/40 bg-popover/95 py-1.5 pr-1.5 pl-4 shadow-lg shadow-staged/10 backdrop-blur animate-in fade-in slide-in-from-bottom-4">
+        {/* clickable again, but not under an open menu: a click that closes the menu stops there */}
+        <div className="pointer-events-auto-unless-modal flex items-center gap-3 rounded-full border border-staged/40 bg-popover/95 py-1.5 pr-1.5 pl-4 shadow-lg shadow-staged/10 backdrop-blur animate-in fade-in slide-in-from-bottom-4">
           <span className="relative flex size-2">
             <span className="absolute inline-flex size-full animate-ping rounded-full bg-staged opacity-60" />
             <span className="relative inline-flex size-2 rounded-full bg-staged" />

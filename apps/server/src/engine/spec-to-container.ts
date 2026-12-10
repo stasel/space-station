@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { type ServiceSpec, stableStringify } from '@space-station/shared'
+import { advancedOf, type ServiceSpec, stableStringify } from '@space-station/shared'
 import type Docker from 'dockerode'
 import {
   containerName,
@@ -270,7 +270,8 @@ const byKey =
  *   in host network mode they publish nothing. HTTP addresses are not hashed: they only change Caddy's routes.
  * - The hostname follows from the slugs (immutable) and the network mode, which is hashed.
  * - Networks are not hashed: the shared, edge and names networks are joined and left in place.
- * - Ulimits hash as a set.
+ * - Ulimits hash as a set, and so do the added and dropped capabilities (`advancedOf`, which diffSpecs and sameSpec
+ *   compare too): Docker takes them as sets, and a name unticked and ticked again in a picker goes to the end.
  */
 export function containerFingerprint(
   spec: ServiceSpec,
@@ -298,7 +299,7 @@ export function containerFingerprint(
         : [],
     mounts: [...spec.mounts].sort(byKey((m) => m.target)),
     mode: spec.networking.mode,
-    advanced: spec.advanced,
+    advanced: advancedOf(spec),
   }
   return createHash('sha256').update(stableStringify(material)).digest('hex')
 }

@@ -5,7 +5,8 @@ import { AUTH_FILE, BASE_URL } from './e2e/fixtures.ts'
 /**
  * End-to-end tests against a throwaway panel (e2e/server.ts) and the local Docker daemon, in the installed Google
  * Chrome. `npm run test:e2e` builds the web app first. The specs depend on each other through projects:
- * auth → deploy → rollback → delete, deploy → palette and deploy → volumes, auth → github, auth → staged-shell,
+ * auth → deploy → rollback → delete, deploy → palette, deploy → volumes and deploy → context-menus, auth → github,
+ * auth → staged-shell,
  * auth → dialog-forms, auth → project-settings, auth → tests-coverage → domains-cards (which needs no domain:
  * tests-coverage removes its own at the end, and ui-coverage, which may run before it, the one it creates), auth →
  * lan-ip, auth → ui-coverage and auth → appearance. lan-ip clears the server LAN IP while it
@@ -58,6 +59,12 @@ const config = defineConfig({
     {
       name: 'volumes',
       testMatch: 'volumes.spec.ts',
+      dependencies: ['deploy'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'context-menus',
+      testMatch: 'context-menus.spec.ts',
       dependencies: ['deploy'],
       use: { storageState: AUTH_FILE },
     },

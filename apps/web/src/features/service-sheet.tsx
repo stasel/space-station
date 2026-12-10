@@ -18,7 +18,7 @@ import {
   Variable,
   Wrench,
 } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog, CopyButton, Loading } from '@/components/common'
 import { ServiceStatusBadge } from '@/components/status'
@@ -29,10 +29,12 @@ import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DeploymentsTab, RuntimeLog } from '@/features/deployments'
 import { MetricsTab } from '@/features/metrics'
+import { heldControl, useRunningControl, useServiceActions } from '@/features/service-actions'
 import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } from '@/features/service-tabs'
 import { UnstagedEditsContext } from '@/features/unstaged-edits'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { ServiceIcon } from '@/lib/icons'
+import { CONTROL_RUNNING } from '@/lib/service-actions'
 import {
   EDIT_TABS,
   SERVICE_TAB_LABELS,
@@ -174,6 +176,16 @@ export function ServiceSheet({
       <SheetContent
         className="w-full gap-0 overflow-hidden p-0 sm:max-w-[min(66rem,calc(100vw-3rem))]"
         {...returnFocus}
+        // Radix would focus the first focusable, the header's Copy private hostname button, whose tooltip then opens
+        // on every opening and takes the first Escape. Start on the open tab instead; with the service still
+        // loading there is none yet, and the effect above moves the focus there once it shows.
+        onOpenAutoFocus={(e) => {
+          returnFocus.onOpenAutoFocus()
+          const active = tabList.current?.querySelector<HTMLElement>('[role="tab"][data-state="active"]')
+          if (!active) return
+          e.preventDefault()
+          active.focus()
+        }}
       >
         <ConfirmDialog
           open={leaving.status === 'blocked'}
@@ -509,30 +521,21 @@ function ServiceBanner({
  * How the running container differs from its deployment (the reconciler's drift check), with the fix: a redeploy, or
  * a stop when the container of a stopped service was started outside the panel (a redeploy would start the service).
  * A redeploy always starts the service: for a stopped one the banner says so. Items a redeploy does not fix
- * (`fixable: false`, their message says what does) offer no redeploy.
+ * (`fixable: false`, their message says what does) offer no redeploy. The stop and the redeploy are the service's
+ * controls (useServiceActions), as on the General tab and the card's menu: while one of them runs, wherever it was
+ * started (useRunningControl), the fixes wait and say what runs.
  */
 function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployment: (id: string) => void }) {
-  const redeploy = useMutation(
-    trpc.services.redeploy.mutationOptions({
-      onSuccess: (r) => {
-        toast.success('Redeploying')
-        onDeployment(r.deploymentId)
-      },
-      onError: (e) => toastError(e),
-    }),
-  )
+  const { redeploy, stop } = useServiceActions(s.id, { onDeployment })
+  const running = useRunningControl(s.id)
+  const held = running !== null
+  const id = useId()
   const check = useMutation(
     trpc.services.checkDrift.mutationOptions({
       onSuccess: (r) => {
         if (!r.checked) toast.info('The service is busy; it is checked again once it is done')
         else if (!r.drift) toast.success('The container matches its deployment again')
       },
-      onError: (e) => toastError(e),
-    }),
-  )
-  const stop = useMutation(
-    trpc.services.stop.mutationOptions({
-      onSuccess: () => toast.success('Stopped'),
       onError: (e) => toastError(e),
     }),
   )
@@ -567,10 +570,10 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
               <Button
                 size="xs"
                 variant="outline"
-                disabled={stop.isPending}
-                onClick={() => stop.mutate({ id: s.id })}
+                {...heldControl(held, () => stop.mutate({ id: s.id }))}
+                aria-describedby={held ? `${id}-running` : undefined}
               >
-                {stop.isPending ? <Spinner /> : <Square />}
+                {running === 'stop' ? <Spinner /> : <Square />}
                 Stop to fix
               </Button>
             </>
@@ -585,14 +588,20 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
               <Button
                 size="xs"
                 variant="outline"
-                disabled={redeploy.isPending || s.pendingDelete > 0}
-                onClick={() => redeploy.mutate({ id: s.id })}
+                disabled={s.pendingDelete > 0}
+                {...heldControl(held, () => redeploy.mutate({ id: s.id }))}
+                aria-describedby={held ? `${id}-running` : undefined}
               >
-                {redeploy.isPending ? <Spinner /> : <Rocket />}
+                {running === 'redeploy' ? <Spinner /> : <Rocket />}
                 {stopped ? 'Redeploy and start' : 'Redeploy to fix'}
               </Button>
             </>
           ) : null}
+          {running && (startedByHand || redeployFixes) && (
+            <span id={`${id}-running`} className="text-xs">
+              {CONTROL_RUNNING[running]}
+            </span>
+          )}
           <Button
             size="xs"
             variant="ghost"

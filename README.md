@@ -33,7 +33,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   previous container back. Space station is reachable at once while this runs in the background; the service shows as
   Recovering, and its deploys and actions wait until it is done.
 - **Variables**: per service and shared per project, with references (`${{shared.KEY}}`, `${{db.PASSWORD}}`). They
-  are encrypted at rest, and secrets never come back to the browser or show up in logs.
+  are encrypted at rest, and secrets never come back to the browser or show up in logs. The editor suggests the
+  names your other services use, and completes a reference as you type `${{` (names only, never a value).
 - **Ports**: other containers on a service's networks reach all its ports. Port mappings forward a host port to a
   container port (TCP/UDP, e.g. Postgres for LAN clients); HTTP addresses are hostnames on your domains (HTTPS) that
   the proxy forwards to a TCP port. The ports the image exposes, and those a scan of the running container finds, are
@@ -54,9 +55,10 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   server's own folders as you type, also when Space station runs in a container. The Volumes page shows each one's
   folder, size, state and the services that use it
   ([details](docs/server-setup.md#the-data-folder-and-volumes)).
-- **Limits**: CPU, memory, swap, processes and `/dev/shm`, plus any of Docker's ulimits with a soft and a hard limit
-  (`nofile`, `nproc`, `memlock`, `core`, `stack`…; -1 is unlimited), e.g. more open files for a database: Docker 29
-  starts containers with 1024 ([details](docs/server-setup.md#limits-and-ulimits)).
+- **Limits**: CPU, memory (sliders up to what the server has), swap, processes and `/dev/shm`, plus any of Docker's
+  ulimits with a soft and a hard limit (`nofile`, `nproc`, `memlock`, `core`, `stack`…; -1 is unlimited), e.g. more
+  open files for a database: Docker 29 starts containers with 1024
+  ([details](docs/server-setup.md#limits-and-ulimits)).
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
 - **Accent colour**: pick one of eight gentle colours in Settings → Appearance; every browser and the sign-in page
@@ -66,6 +68,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   tick "Also delete its volumes", and even then one a service of another project mounts stays; the dialog lists which.
 - **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
   service, open the project's settings, review the staged changes or sign out.
+- **Context menus**: right-click a service card (or press Shift+F10 on it) to open its logs or deployments, stop,
+  start, restart or redeploy it, open its address, copy its private hostname, or discard or delete it; right-click
+  the project's empty space to add a service from an image or a GitHub repository, or open the project's settings.
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
   (Project settings → Export).
 

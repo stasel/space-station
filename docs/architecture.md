@@ -131,12 +131,24 @@ a draft and no spec. Nothing touches Docker until an apply.
 - `engine/apply.ts` `stagedSummary()` lists a project's staged items (create, update, delete, redeploy) with their
   field changes (`diffSpecs`, `diffVariables` in `packages/shared/src/diff.ts`), the strategy each needs
   (`chooseStrategy`), warnings (`specWarnings`) and errors: host-port clashes (`engine/ports.ts`), hostnames used
-  twice, broken variable references (`crossServiceProblems`). A service whose resolved variables change because of
-  staged edits elsewhere (a shared variable, a service it refers to) gets a staged redeploy (`derivedRedeploys`).
+  twice, broken variable references (`crossServiceProblems`), and a CPU limit above the server's CPU count, which
+  Docker refuses (`resourceChecks`; a memory limit or reservation above the server's memory is a warning, as Docker
+  takes it). The server's size is `docker/host.ts` `hostResources()`: `docker info`'s CPUs and memory, kept per
+  connection for 30 s, null while Docker does not answer (the check is then skipped; a failure is not kept, so a
+  review asks once for all its services); the System page and `system.host` read it too. A service whose resolved
+  variables change because of staged edits elsewhere (a shared variable, a service it refers to) gets a staged
+  redeploy (`derivedRedeploys`).
 - `applyStaged()` holds the project's lock (`withProjectLocks` in `engine/locks.ts`, which `rollbackTo()` and the
   project delete take too). It refuses while there are errors, promotes the drafts to specs, queues the deployments
   in dependency order (a service deploys after the services its variables refer to), then runs the staged deletes.
-- `discardStaged()` drops the drafts. `rollbackTo()` queues a deployment of an old deployment's snapshot.
+- `discardStaged()` drops the drafts (audited, `changes.discard`); `changes.discardShared` only the staged shared
+  variables (audited, `changes.discard_shared`, by the project's slug and without the variables). `rollbackTo()`
+  queues a deployment of an old deployment's snapshot.
+- One service's staging steps are `trpc/routers/services.ts` procedures, each audited with its target
+  `<project>/<service>`: `create` (`service.stage_create`), `discard` (its draft and staged deletion,
+  `service.discard`), `stageDelete` (`service.stage_delete`, typed to confirm), `unstageDelete`
+  (`service.unstage_delete`); a service never deployed is removed at once by `discard` or `stageDelete`
+  (`service.remove`). A settings edit (`update`) is not: the apply's entry (`changes.apply`) lists what it deploys.
 - The web shows this in `apps/web/src/features/staged-changes.tsx` (the review sheet) and
   `components/staged-pill.tsx`; `trpc/routers/changes.ts` serves it.
 
@@ -188,7 +200,8 @@ steps, each recorded in `deployment_steps` and logged (`engine/logger.ts`):
    their passwords and query strings (registries sign download links there).
 2. **infrastructure**: make sure the service's networks and volumes exist (`engine/infra.ts`; volumes below).
 3. **Strategy**: `live` when only things `docker update`, network changes or Caddy can apply changed (same
-   container fingerprint, `spec-to-container.ts`); `start-first` when `canStartFirst(spec, prevSpec)` in
+   container fingerprint, `spec-to-container.ts`, which hashes the lists Docker takes as sets in a fixed order, as
+   `diffSpecs` compares them); `start-first` when `canStartFirst(spec, prevSpec)` in
    `packages/shared/src/diff.ts` allows it and the old container runs; else `recreate`. Start-first needs bridge
    networking, no port mappings, no mounts, and no devices or privileged mode on the new spec or the previous one.
    A change to the port mappings needs a new container (in host network mode they publish nothing, so there it is
@@ -530,6 +543,22 @@ never renamed, and a new one carries nothing).
 - `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log.
 - `packages/shared/src/dotenv.ts` parses the raw .env editor without interpolation, so `$`, `#`, quotes and newlines
   stay as written. Env values go into the container's `Env` array as they are.
+- Suggestions in the editor (`variables.suggestions`, `core/variable-names.ts`): the names in use on the server
+  (every project's services, applied or staged, and shared variables; the most used first, with how many services
+  and projects use each), and for references this project's shared variables, its services but those staged for
+  deletion, with their variables' names as the next apply resolves them (staged settings first), and the built-ins.
+  Names only: they are the plain keys of the stored JSON, read without the master key, so no value is opened, sent
+  or shown. Reading them through `core/records.ts` would open every value. The web side
+  (`features/variable-suggest.tsx`, `lib/variable-suggest.ts`): the name field is an `AutocompleteInput` that leaves
+  out the names the variables have already; a value field (the dialog's, and the raw editor's) completes a reference
+  as it is typed: `${{` opens a list under it with `shared.` and the other services, which go on to their names (a
+  service's built-ins too), then the same service's names and built-ins (a shared value has none); a picked variable
+  closes it with `}}`, as typing one does, and a picked scope changes only the scope of a name already there. The
+  variable the value is of is never offered where it would name itself (a circular reference); in the raw editor
+  that is the entry whose value the `${{` is in. The textarea stays a textbox (`useAutocomplete` for the list) and the
+  list opens at the `${{`, found with a hidden copy of the textarea, also while the suggestions load: it shows when
+  they arrive. The list refreshes on the variables path's live updates and when a project is deleted. Unknown
+  references are still warned about where they were.
 
 ### GitHub builds
 
@@ -650,6 +679,77 @@ name proved to be this instance's (or there is none).
   (`features/unstaged-edits.ts`), their tabs show a dot, and closing the sheet asks first.
   Tabs also mark staged changes (`stagedTabs`, from the service's `changes`) and risky settings (`warningTab`, from
   `specWarnings`).
+- Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A
+  service card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10
+  on the focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or
+  Start, Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private
+  hostname, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
+  `lib/service-actions.ts` lists them, by the rule of the sheet's General tab (`serviceActionState`), and the actions
+  and dialogs are the sheet's (`features/service-actions.tsx`: `useServiceActions`, `DeleteServiceDialog`,
+  `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu
+  has closed by the time they are done). An item that cannot run stays, `aria-disabled` with its reason under it, in
+  full, as its description, and keeps the focus on the arrow keys (Radix's `disabled` would skip it, and a screen
+  reader would never get to the reason). The redeploy says there what it does beyond its name, as the sheet's note
+  does (it starts a stopped service; staged changes wait). A control running on a service, started from its card's
+  menu, the sheet's General tab or the sheet's drift banner (Stop to fix, Redeploy to fix), shows on the card (and as
+  a spinner on the sheet's button) while it runs, and holds the controls of all three, each saying what runs as its
+  reason (`CONTROL_RUNNING`; the sheet's are `aria-disabled` with no click, `heldControl`, so the pressed one keeps
+  the focus): each has its own mutations (`useServiceActions`), keyed per service and control, and each reads the one
+  running from the mutation cache (`useRunningControl`), so a second one is not sent from another. The canvas's menu (`features/project-canvas-menu.tsx`) offers a new service from a
+  Docker image or a GitHub repository (`NewServiceDialog`'s `initialKind`) and the project's settings. Its trigger is
+  a layer under the page's content, which is `pointer-events-none` where it shows nothing: it is nobody's ancestor, so
+  the cards' menus, links, text and what the page opens in portals keep their own menus, and a long press on a card
+  never starts the canvas's. What the content shows takes the pointer back with `pointer-events-auto-unless-modal`
+  (`styles.css`), which leaves it off while a modal layer has turned it off on `<body>`, as for the rest of the page:
+  a click that closes a menu does nothing else. A link on a card stops the right click and a touch's pointerdown
+  (the long press), and has its touch callout back, which keeps the browser's own menu for it (a new tab, copy the
+  link), and so do Shift+F10 and the context-menu key pressed on the focused link (`openMenuFromKeyboard` acts only
+  on a key pressed on the card itself); an open menu keeps the browser's off itself (Windows fires the context-menu
+  key's event as the key comes up, at the menu's first item by then). Items run once the menu has closed
+  (`useMenuActions` in `hooks/use-menu-actions.ts`): the focus goes back to the card (to the project's heading from
+  the canvas) first, so the sheet or dialog an item opens gives it back there in turn. A card that goes while it has
+  the focus (a new service deleted) hands it to the project's heading.
+- Resource limits (Advanced tab, `ResourcesSection`): the CPU limit, memory limit and memory reservation are each a
+  `LimitField` (`features/limit-field.tsx`): a slider (`components/ui/slider.tsx`, shadcn/ui's shape on the
+  `radix-ui` package's Slider), a number field kept in step with it, and "No limit" (null, the slider dimmed at its
+  far end; an empty number field is no limit too). `lib/limits.ts` has the stops: memory doubles from 64 MB, with one
+  and a half times each from 1 GB on (1, 1.5, 2, 3, 4, 6 GB…), CPUs go by tenths, and each ends at the server's own
+  amount (`system.host`, a request of its own as `docker info` can wait out its deadline; its last answer is kept
+  when a refetch fails; 8 CPUs and 16 GB while there is none, which the section says). The slider snaps to the stops;
+  the number field takes any value, which the slider shows at its nearest stop. More CPUs than the server has is an
+  error (the section does not stage it; the review refuses it), more memory a warning. Less than 6 MB of memory or
+  of a reservation is not staged either (`memoryBelowMinimum`, in the spec's words, `MIN_MEMORY_MB`): Docker refuses
+  both, and `resourcesSchema` does. The field says so once a value typed in it is left, and not while one is typed
+  (`LimitField`'s `settledError`, with `useLeftField`): most values start with a digit under 6 (512, 2048), and the
+  line would otherwise come and go, and be announced, at their first key. A slider with nothing to slide (No limit, text that is no number)
+  is `aria-disabled` on its thumb, which is the element with the slider role. The process limit, `/dev/shm` and the
+  ulimits stay number fields.
+- Capabilities (Advanced tab, `AdvancedSection`): Add capabilities and Drop capabilities are pickers
+  (`features/capability-picker.tsx`): the chosen ones as chips (what each allows in a tooltip, on hover, focus or a
+  tap; a cross to remove it, which hands the focus to the next chip's cross or the button) and a button that opens the
+  catalog to search by name or by the words of what one allows ("clock" finds SYS_TIME). A pick toggles and the list
+  stays open. An empty list says what the container has then (`noneText`: Docker's defaults, none with Drop ALL, every
+  one with Add ALL or privileged mode). The catalog (`packages/shared/src/capabilities.ts`, `CAPABILITIES`) is every
+  capability Docker accepts (capabilities(7) up to CHECKPOINT_RESTORE), each with a plain line, whether Docker grants
+  it by default (its 14 defaults, as Docker Engine 29 has them) and, for the dangerous ones, why (written for the
+  container: SYS_BOOT only stops it, and the kernel refuses AUDIT_CONTROL there). `lib/capabilities.ts` orders it: Add
+  lists what Docker does not grant first and its defaults after ("adding one changes nothing"), unless Drop has ALL,
+  when the defaults are the ones to add back and come first; Drop lists ALL first, then the defaults, then the rest
+  ("dropping one changes nothing", unless Add has ALL). A typed name the catalog lacks can still be added if the spec
+  takes it (`CAP_NAME_RE`, the same rule `capName` in `spec.ts` checks; not `CAP_ALL`, which Docker does not know:
+  every capability is the bare `ALL`, which a typed `CAP_ALL` finds), and shows as unknown to Space station. A search
+  that finds nothing says how to add one in the list (hidden from screen readers there) and in a status region, as
+  the list only reports options; names
+  are compared through `normalizeCap` (upper case, no `CAP_`) and never rewritten, so a stored `CAP_NET_ADMIN` stays
+  as it is. Docker takes both lists as sets, so their order is no change (`advancedOf`, which `sameSpec`, `diffSpecs`
+  and the container's fingerprint share, and so the compose export's "settings changed" note): a name unticked and
+  ticked again, which goes to the end, stages nothing, and with a live change the deploy stays live.
+  `capabilityWarnings` says, under the pickers and among the risky settings (`specWarnings`, paths `advanced.capAdd`
+  and `advanced.capDrop`): each risky one added, each unknown name (once, in whichever list has it first), one known
+  name both added and dropped with what Docker makes of it (`effectiveCapabilities`, after Moby's
+  TweakCapabilities: privileged mode gets every capability and ignores both lists, Add ALL gets all but the dropped
+  ones, Drop ALL only the added ones, otherwise the dropped ones come off the defaults first and the added ones go on
+  after, so one in both is kept), and lists that privileged mode makes pointless. All are warnings, never errors.
 - Ports, in the Networking tab and the New service dialog alike: the exposed ports (`features/exposed-ports.tsx`, the
   ports the image exposes and those "Scan the running container" finds, read-only, each with Forward and, for TCP, Add
   an HTTP address; the dialog has the pulled image's ports, the Networking tab `ports.exposed`, and
@@ -763,7 +863,8 @@ name proved to be this instance's (or there is none).
   faint tint of the accent through `--tint-h` and `--tint`.
 - `pages/`: one file per page. `features/`: the larger parts (service sheet, its tabs and settings sections, staged
   changes, variables, deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts.
-  `components/ui/` is shadcn/ui, kept as generated and excluded from Biome.
+  `components/ui/` is shadcn/ui, kept as generated and excluded from Biome; a component added there without the
+  shadcn CLI (`context-menu.tsx`) is written in the shape the CLI generates, from the installed `radix-ui`.
 
 ## Design decisions
 
@@ -789,8 +890,9 @@ name proved to be this instance's (or there is none).
   a settings page per project, which deletes a project with its services, and network settings (a project's and a
   shared network's addresses, Internal, members and state), and recreating a network to apply changed settings,
   its containers reconnected in place, and Continue in the New service dialog always pulling the image (progress,
-  Cancel, a fallback to the server's copy). Agreed with the owner but not built yet: context menus, resource limit
-  sliders, a capabilities picker and environment variable autocomplete.
+  Cancel, a fallback to the server's copy), context menus on the service cards and the project canvas, and the
+  resource limits as sliders up to the server's CPUs and memory, the capabilities as pickers from a catalog that
+  says what each allows, and the environment editor's suggestions (names used elsewhere, `${{…}}` references).
 - Volume sizes are walked in Space station's own process: where it runs as a user rather than root (Linux
   development), folders a container made for another user cannot be read, and their sizes show "at least".
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.

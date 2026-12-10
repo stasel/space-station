@@ -195,6 +195,21 @@
 }
 
 /*
+ * Takes the pointer back inside a part that lets it through (`pointer-events-none`: the project page's content over
+ * its canvas menu's layer, the staged changes bar's wrapper), as `pointer-events-auto` would, except while a modal
+ * layer is open (a menu, a dialog). Radix then turns the pointer off on <body>, by an inline style, for the page to
+ * inherit; an element's own `auto` would keep it clickable under an open menu, so a click meant to close the menu
+ * would also open a service's sheet.
+ */
+@utility pointer-events-auto-unless-modal {
+  pointer-events: auto;
+
+  body[style*="pointer-events: none"] & {
+    pointer-events: none;
+  }
+}
+
+/*
  * A progress bar whose share is not known yet (the New service dialog's pull before Docker has said every layer's
  * size): a segment a third of the track wide sweeps across it. With reduced motion it is a striped bar that only
  * fades (animate-pulse changes the opacity, nothing moves); the stripes keep it from reading as a full, finished bar.

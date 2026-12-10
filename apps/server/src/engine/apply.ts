@@ -32,7 +32,7 @@ import {
 import { storeVars } from '#/core/specs.ts'
 import { type ResourceUse, usage } from '#/core/usage.ts'
 import { audit } from '#/db/audit.ts'
-import { CALL_TIMEOUT_MS } from '#/docker/client.ts'
+import { type HostResources, hostResources } from '#/docker/host.ts'
 import { withProjectLocks } from './locks.ts'
 import { hostPortConflicts, type PortCheck } from './ports.ts'
 
@@ -180,36 +180,40 @@ export function derivedRedeploys(
   return out
 }
 
-/** The daemon's CPU count per connection (it does not change while connected); null while Docker does not answer. */
-const daemonCpus = new WeakMap<object, Promise<number | null>>()
-
-function hostCpus(app: App): Promise<number | null> {
-  const conn = app.docker.conn
-  if (!conn) return Promise.resolve(null)
-  let cpus = daemonCpus.get(conn)
-  if (!cpus) {
-    // @types/dockerode leaves out info()'s options; dockerode passes the abortSignal on. With a deadline: the answer
-    // is kept, and one that never comes would hold up every review and apply of a CPU limit (the project lock too)
-    const info = conn.docker.info as (o: { abortSignal: AbortSignal }) => Promise<{ NCPU?: number }>
-    cpus = Promise.resolve()
-      .then(() => info.call(conn.docker, { abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS) }))
-      .then((r) => Number(r.NCPU) || null)
-      .catch(() => {
-        daemonCpus.delete(conn)
-        return null
-      })
-    daemonCpus.set(conn, cpus)
-  }
-  return cpus
+/** Whether a spec has a limit that resourceChecks measures against the server's size. */
+function hasSizedLimits(spec: ServiceSpec): boolean {
+  const { cpus, memoryMb, memoryReservationMb } = spec.resources
+  return cpus !== null || memoryMb !== null || memoryReservationMb !== null
 }
 
-/** Docker refuses a CPU limit above the server's CPU count, at create and at a live update. */
-async function cpuProblems(app: App, spec: ServiceSpec): Promise<string[]> {
-  const want = spec.resources.cpus
-  const have = want === null ? null : await hostCpus(app)
-  return want !== null && have !== null && want > have
-    ? [`CPU limit ${want} is above the ${have} CPUs of this server`]
-    : []
+/**
+ * What the server's size (`host`, hostResources) allows in a service's resources; the schema cannot know how big it
+ * is. Docker refuses a CPU limit above the server's CPU count, at create and at a live update: an error. It takes a
+ * memory limit or reservation above the server's memory, which then holds nothing back: a warning. Neither while
+ * Docker does not say how big the server is (`host` null): a check that cannot run is no reason to refuse a change.
+ * The callers ask for the size once, not once per service: while Docker does not answer, each asking waits out the
+ * deadline (a failure is not kept), under the project's lock in an apply.
+ */
+function resourceChecks(
+  spec: ServiceSpec,
+  host: HostResources | null,
+): { errors: string[]; warnings: string[] } {
+  const { cpus, memoryMb, memoryReservationMb } = spec.resources
+  const out = { errors: [] as string[], warnings: [] as string[] }
+  if (!host) return out
+  if (cpus !== null && cpus > host.cpus)
+    out.errors.push(`CPU limit ${cpus} is above the ${host.cpus} CPUs of this server`)
+  // Docker's MB are MiB, as the spec's
+  const hostMb = Math.floor(host.memoryBytes / 2 ** 20)
+  if (memoryMb !== null && memoryMb > hostMb)
+    out.warnings.push(
+      `Memory limit ${memoryMb} MB is above the ${hostMb} MB of memory of this server: the container can use all of it`,
+    )
+  if (memoryReservationMb !== null && memoryReservationMb > hostMb)
+    out.warnings.push(
+      `Memory reservation ${memoryReservationMb} MB is above the ${hostMb} MB of memory of this server`,
+    )
+  return out
 }
 
 export interface PlannedSpec {
@@ -516,6 +520,8 @@ async function summarize(
       .map((s) => ({ service: s, spec: after(s) as ServiceSpec }))
     // This project's staged deletes run before its deploys start, so their ports and hostnames are free by then.
     const deleted = new Set(items.filter((i) => i.kind === 'delete').map((i) => i.serviceId))
+    // the server's size for the resource checks below: asked once for all of them, while the next checks run
+    const host = planned.some((p) => hasSizedLimits(p.spec)) ? hostResources(app) : null
     const check = await crossServiceProblems(app, project, planned, {
       removed: deleted,
       strict: opts.forApply,
@@ -528,8 +534,17 @@ async function summarize(
       )
     handoffs = check.handoffs
 
-    // CPUs this server does not have: the schema cannot know how many there are
-    for (const { service: s, spec } of planned) itemOf(s.id)?.errors.push(...(await cpuProblems(app, spec)))
+    // more CPUs (an error) or memory (a warning) than this server has
+    const size = await host
+    for (const { service: s, spec } of planned) {
+      const item = itemOf(s.id)
+      if (!item) continue
+      const checked = resourceChecks(spec, size)
+      item.errors.push(...checked.errors)
+      item.warnings.push(
+        ...checked.warnings.map((message) => ({ level: 'warning' as const, path: 'resources', message })),
+      )
+    }
 
     // A host port that moves between two services of this apply is free once the service that gives it up has
     // replaced its container: the one that takes it deploys after it. That cannot be ordered when the giver waits
@@ -731,9 +746,10 @@ export class ApplyError extends Error {
 
 /**
  * What an apply would refuse in a rollback of `svc` to `spec` (an earlier deployment's snapshot), the only change it
- * makes: the rules a spec must pass now, and the host ports, hostnames, shared networks and CPUs it needs. Every other
- * service keeps its applied spec, its running deployment and its staged edit, and this project's staged deletes do
- * not run. `strict`: what could not be checked (Docker did not answer) is a problem, as for an apply.
+ * makes: the rules a spec must pass now, and the host ports, hostnames, shared networks and CPUs it needs (memory
+ * above the server's is a warning). Every other service keeps its applied spec, its running deployment and its
+ * staged edit, and this project's staged deletes do not run. `strict`: what could not be checked (Docker did not
+ * answer) is a problem, as for an apply.
  */
 export async function rollbackProblems(
   app: App,
@@ -744,9 +760,11 @@ export async function rollbackProblems(
 ): Promise<{ problems: string[]; warnings: string[] }> {
   const parsed = serviceSpecSchema.safeParse(spec)
   const problems = parsed.success ? [] : parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
+  const host = hasSizedLimits(spec) ? hostResources(app) : null
   const check = await crossServiceProblems(app, project, [{ service: svc, spec }], { strict: opts.strict })
-  problems.push(...(check.problems.get(svc.id) ?? []), ...(await cpuProblems(app, spec)))
-  return { problems, warnings: check.warnings.get(svc.id) ?? [] }
+  const resources = resourceChecks(spec, await host)
+  problems.push(...(check.problems.get(svc.id) ?? []), ...resources.errors)
+  return { problems, warnings: [...(check.warnings.get(svc.id) ?? []), ...resources.warnings] }
 }
 
 /**

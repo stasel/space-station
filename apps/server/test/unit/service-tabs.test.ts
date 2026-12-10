@@ -122,6 +122,7 @@ describe('warningTab', () => {
   const expected: Record<string, string> = {
     'advanced.privileged': 'advanced',
     'advanced.capAdd': 'advanced',
+    'advanced.capDrop': 'advanced',
     'advanced.devices': 'advanced',
     'networking.mode': 'networking',
     mounts: 'volumes',
@@ -155,6 +156,8 @@ describe('warningTab', () => {
         ...base.advanced,
         privileged: true,
         capAdd: ['NET_ADMIN'],
+        // privileged mode makes it pointless, which is said about the dropped capabilities
+        capDrop: ['NET_RAW'],
         devices: [{ hostPath: '/dev/dri', containerPath: '/dev/dri', permissions: 'rwm' }],
       },
       networking: { mode: 'host', shared: [] },

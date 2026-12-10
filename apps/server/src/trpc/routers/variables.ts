@@ -15,8 +15,9 @@ import {
 import { z } from 'zod'
 import type { App } from '#/app.ts'
 import { saveDraft, saveSharedDraft } from '#/core/records.ts'
+import { variableSuggestions } from '#/core/variable-names.ts'
 import { audit } from '#/db/audit.ts'
-import { fail, protectedProcedure, router } from '../init.ts'
+import { fail, notFound, protectedProcedure, router } from '../init.ts'
 import { requireProject, requireService } from '../views.ts'
 
 const targetSchema = z.discriminatedUnion('kind', [
@@ -202,6 +203,17 @@ export const variablesRouter = router({
       if (old && !own(set.current, input.key)) set.save({ ...set.current, [input.key]: old })
       return { ok: true }
     }),
+
+  /**
+   * What the environment editor suggests for the variables of a project: the names in use on the server (every
+   * project's), this project's shared variables and services with their variables' names, and the built-ins. Names
+   * only: it never opens a value (core/variable-names.ts).
+   */
+  suggestions: protectedProcedure.input(z.object({ projectId: idSchema })).query(({ ctx, input }) => {
+    const found = variableSuggestions(ctx.app, input.projectId)
+    if (!found) notFound('Project')
+    return found
+  }),
 
   /** The non-secret variables as a .env text (secrets are never sent to the browser). */
   raw: protectedProcedure

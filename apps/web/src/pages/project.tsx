@@ -19,6 +19,7 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Spinner } from '@/components/ui/spinner'
 import { NewServiceDialog } from '@/features/new-service-dialog'
+import { ProjectCanvasMenu } from '@/features/project-canvas-menu'
 import { ServiceCard } from '@/features/service-card'
 import { ServiceSheet } from '@/features/service-sheet'
 import { ReviewDialog, StagedBar } from '@/features/staged-changes'
@@ -36,6 +37,12 @@ export function ProjectPage() {
   const qc = useQueryClient()
   const project = useQuery(trpc.projects.get.queryOptions({ slug: projectSlug }))
   const [adding, setAdding] = useState(false)
+  // the New service dialog's tab: the canvas menu offers a GitHub repository too
+  const [addKind, setAddKind] = useState<'image' | 'github'>('image')
+  const newService = (kind: 'image' | 'github') => {
+    setAddKind(kind)
+    setAdding(true)
+  }
   // The page stays mounted when the project changes underneath it (Back, the palette): its dialogs close instead of
   // going on with the other project
   const [dialogsOf, setDialogsOf] = useState(projectSlug)
@@ -103,7 +110,7 @@ export function ProjectPage() {
                 Shared variables
                 {p.sharedCount > 0 && <span className="text-muted-foreground">{p.sharedCount}</span>}
               </Button>
-              <Button size="sm" onClick={() => setAdding(true)}>
+              <Button size="sm" onClick={() => newService('image')}>
                 <Plus />
                 New service
               </Button>
@@ -123,12 +130,17 @@ export function ProjectPage() {
         }
       />
       <div className="canvas-dots relative flex flex-1 flex-col">
+        {p && <ProjectCanvasMenu project={p} onNewService={newService} />}
         {!p ? (
           <Loading className="flex-1" />
         ) : (
-          <div className="mx-auto w-full max-w-7xl flex-1 px-6 py-8">
+          // Over the canvas menu's trigger, and transparent to the pointer where it shows nothing: a right click there
+          // is on the canvas's empty space. What it shows takes the pointer again, but not while a menu or a dialog is
+          // open (pointer-events-auto-unless-modal); the cards do too, and the staged changes bar's own wrapper lets it
+          // through around the bar
+          <div className="pointer-events-none relative mx-auto w-full max-w-7xl flex-1 px-6 py-8">
             {project.error && (
-              <Alert variant="destructive" className="mb-6 py-2">
+              <Alert variant="destructive" className="pointer-events-auto-unless-modal mb-6 py-2">
                 <TriangleAlert />
                 <AlertTitle>Could not refresh the project; showing what was last loaded</AlertTitle>
                 <AlertDescription className="flex flex-wrap items-center gap-2">
@@ -147,10 +159,17 @@ export function ProjectPage() {
             )}
             <div className="mb-6">
               {/* can take the focus, like PageTitle's (pageHeading) */}
-              <h1 tabIndex={-1} className="font-semibold text-2xl tracking-tight outline-none">
+              <h1
+                tabIndex={-1}
+                className="pointer-events-auto-unless-modal w-fit font-semibold text-2xl tracking-tight outline-none"
+              >
                 {p.name}
               </h1>
-              {p.description && <p className="mt-1 text-muted-foreground text-sm">{p.description}</p>}
+              {p.description && (
+                <p className="pointer-events-auto-unless-modal mt-1 w-fit text-muted-foreground text-sm">
+                  {p.description}
+                </p>
+              )}
             </div>
             {p.services.length === 0 ? (
               <Empty className="border border-dashed bg-background/60">
@@ -165,7 +184,7 @@ export function ProjectPage() {
                   </EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent>
-                  <Button onClick={() => setAdding(true)}>
+                  <Button className="pointer-events-auto-unless-modal" onClick={() => newService('image')}>
                     <Plus />
                     New service
                   </Button>
@@ -178,12 +197,12 @@ export function ProjectPage() {
                     key={s.id}
                     s={s}
                     selected={s.slug === search.service}
-                    // on the General tab, whichever tab was open before
-                    onOpen={() =>
+                    // on the General tab, whichever tab was open before, or on the tab its menu chose
+                    onOpen={(tab) =>
                       setSearch((prev) => ({
                         ...prev,
                         service: s.slug,
-                        tab: undefined,
+                        tab,
                         deployment: undefined,
                       }))
                     }
@@ -211,6 +230,7 @@ export function ProjectPage() {
             existingSlugs={p.services.map((s) => s.slug)}
             open={adding}
             onOpenChange={setAdding}
+            initialKind={addKind}
             onCreated={async (slug) => {
               // the effect above closes the sheet of a service the list doesn't have yet: refetch the list first
               await qc.invalidateQueries({ queryKey: trpc.projects.get.queryKey({ slug: p.slug }) })

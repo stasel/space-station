@@ -1,9 +1,9 @@
 import { posix } from 'node:path'
 import {
-  deepEqual,
   ENV_KEY_RE,
   hostnameFor,
   type ServiceSpec,
+  sameSpec,
   shortSha,
   splitImageRef,
 } from '@space-station/shared'
@@ -366,7 +366,9 @@ export function exportCompose(
     const body = serviceBody(spec, project, svc.slug, kept, buildArgs, lanIp, ref)
     if (svc.desiredState === 'stopped') stopped.push(svc.slug)
     out[key] = svc.desiredState === 'stopped' ? { profiles: ['stopped'], ...body } : body
-    if (svc.spec && !deepEqual(svc.spec, spec)) behind.push(`${svc.slug} (#${dep.seq})`)
+    // as the review compares them (sameSpec): settings that only list the same ports or capabilities in another
+    // order run the same, so they are not behind
+    if (svc.spec && !sameSpec(svc.spec, spec)) behind.push(`${svc.slug} (#${dep.seq})`)
     for (const m of spec.mounts) if (m.type === 'volume') volumes.add(m.volume)
     for (const n of spec.networking.shared) shared.add(n)
     for (const route of spec.routes) {

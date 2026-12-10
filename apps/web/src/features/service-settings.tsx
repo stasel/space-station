@@ -5,6 +5,7 @@
  */
 import {
   type Advanced,
+  capabilityWarnings,
   type DeploySettings,
   deepEqual,
   defaultHttpCheckPort,
@@ -54,9 +55,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { CapabilityPicker } from '@/features/capability-picker'
 import { ExposedPorts, useScannedPorts } from '@/features/exposed-ports'
 import { GithubSourceFields, githubSourceValid } from '@/features/github-source'
 import { type DomainOption, HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
+import { LimitField } from '@/features/limit-field'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
 import { DeleteServiceDialog, useServiceActions } from '@/features/service-actions'
@@ -65,6 +68,18 @@ import { useReportUnstaged } from '@/features/unstaged-edits'
 import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
 import { dateTime } from '@/lib/format'
 import { SERVICE_ICONS, ServiceIcon } from '@/lib/icons'
+import {
+  cpuLimitProblem,
+  cpuScale,
+  FALLBACK_HOST,
+  formatCpus,
+  formatMemory,
+  hostMemoryMb,
+  memoryAboveHost,
+  memoryBelowMinimum,
+  memoryScale,
+  startingValue,
+} from '@/lib/limits'
 import {
   type DraftMapping,
   type DraftRoute,
@@ -121,8 +136,8 @@ function useStage(edits: unknown) {
 type SpecView = Omit<ServiceSpec, 'variables'>
 
 /**
- * Port mappings, HTTP addresses, mounts, shared networks and ulimits compare as sets (see sameSpec): reordering alone
- * stages nothing.
+ * Port mappings, HTTP addresses, mounts, shared networks, ulimits and the added and dropped capabilities compare as
+ * sets (see sameSpec): reordering alone stages nothing.
  */
 const sameView = (a: SpecView, b: SpecView) => sameSpec({ ...a, variables: {} }, { ...b, variables: {} })
 
@@ -132,8 +147,8 @@ function isStaged(s: ServiceDetail, section: SectionName): boolean {
 
 /**
  * Whether a section's edits differ from the staged (or applied) settings. Like isStaged, an edit that only reorders
- * port mappings, HTTP addresses, mounts, shared networks or ulimits is none: staging it would store no draft, and the
- * section would stay unsaved.
+ * port mappings, HTTP addresses, mounts, shared networks, ulimits or capabilities is none: staging it would store no
+ * draft, and the section would stay unsaved.
  */
 function differs(s: ServiceDetail, edit: Partial<SpecView>): boolean {
   return !s.effective || !sameView(s.effective, { ...s.effective, ...edit })
@@ -1035,37 +1050,47 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
 export function ResourcesSection({ service, initial }: { service: ServiceDetail; initial: Resources }) {
   const [r, setR] = useState<Resources>(initial)
   const stage = useStage(r)
+  // The server's CPUs and memory: where the sliders end, and what is more than it has. A request of its own: `docker
+  // info` can wait out its deadline while Docker does not answer, and a batch would hold the sheet's other queries
+  // as long. Fresh as long as the server keeps it (docker/host.ts); Docker connecting refreshes it sooner (lib/live.ts)
+  const host = useQuery({ ...trpc.system.host.queryOptions(undefined, UNBATCHED), staleTime: 30_000 })
+  // A refetch that fails keeps the last answer (the server's size seldom changes): the scales, the checks and the
+  // note all go by this one value, null while the fallback sizes are in use
+  const known = host.data ?? null
+  const hostCpus = known?.cpus ?? null
+  const hostMb = known ? hostMemoryMb(known.memoryBytes) : null
+  const unknownHost = known === null && !host.isPending
+  const cpus = cpuScale(hostCpus ?? FALLBACK_HOST.cpus)
+  const memory = memoryScale(hostMb ?? FALLBACK_HOST.memoryMb)
   /** No number field holds invalid text (NaN), and every ulimit is valid. */
   const readable =
     Object.values(r).every((v) => typeof v !== 'number' || Number.isFinite(v)) && ulimitsValid(r.ulimits)
   const issues = resourceIssues(r)
-  const valid = readable && issues.length === 0
+  // Docker refuses more CPUs than the server has (the review does too): not stageable. More memory, which Docker
+  // takes, is only a warning
+  const cpuProblem = cpuLimitProblem(r.cpus, hostCpus)
+  // Docker refuses less than 6 MB of either, and so does the spec: never staged, and said under the field before
+  // Stage, though not while a value is typed (LimitField's settledError): 512 and 2048 start with a digit under 6. A
+  // reservation above the limit only grows as it is typed: said at once
+  const limitBelow = memoryBelowMinimum(r.memoryMb)
+  const reservationBelow = memoryBelowMinimum(r.memoryReservationMb)
+  const limitMb = r.memoryMb !== null && Number.isFinite(r.memoryMb) ? r.memoryMb : null
+  const valid = readable && issues.length === 0 && !cpuProblem && !limitBelow && !reservationBelow
   // sameSpec sees NaN (invalid text) as null: invalid text in an empty "No limit" field is an edit too. Stored
   // settings that break a rule are not: they show the rule's error, but nothing to stage until edited
   const dirty = differs(service, { resources: r }) || !readable
-  const num = (
-    key: 'cpus' | 'memoryMb' | 'memoryReservationMb' | 'pidsLimit' | 'shmSizeMb',
-    label: string,
-    hint: string,
-    integer = true,
-  ) => {
-    const issue = issues.find((i) => i.field === key)
-    return (
-      <Field data-invalid={!!issue}>
-        <FieldLabel htmlFor={`res-${key}`}>{label}</FieldLabel>
-        <NumberInput
-          id={`res-${key}`}
-          integer={integer}
-          placeholder="No limit"
-          value={r[key]}
-          aria-invalid={!!issue}
-          onValueChange={(v) => setR({ ...r, [key]: v })}
-        />
-        <FieldDescription>{hint}</FieldDescription>
-        {issue && <FieldError>{issue.message}</FieldError>}
-      </Field>
-    )
-  }
+  const num = (key: 'pidsLimit' | 'shmSizeMb', label: string, hint: string) => (
+    <Field>
+      <FieldLabel htmlFor={`res-${key}`}>{label}</FieldLabel>
+      <NumberInput
+        id={`res-${key}`}
+        placeholder="No limit"
+        value={r[key]}
+        onValueChange={(v) => setR({ ...r, [key]: v })}
+      />
+      <FieldDescription>{hint}</FieldDescription>
+    </Field>
+  )
   return (
     <SectionCard
       title="Resources"
@@ -1078,13 +1103,64 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
       onSave={() => stage.mutate({ id: service.id, change: { section: 'resources', value: r } })}
       onReset={() => setR(initial)}
     >
-      <FieldGroup className="grid gap-4 sm:grid-cols-3">
-        {num('cpus', 'CPU cores', 'e.g. 0.5 or 2', false)}
-        {num('memoryMb', 'Memory limit (MB)', 'Killed (out of memory) above this')}
-        {num('memoryReservationMb', 'Memory reservation (MB)', 'Soft limit under memory pressure')}
+      <FieldGroup className="grid gap-4 sm:grid-cols-2">
+        {unknownHost && (
+          <p className="text-muted-foreground text-sm sm:col-span-2">
+            {host.isError ? "The server's size could not be read" : 'Docker is not reachable'}, so the sliders
+            go up to {formatCpus(FALLBACK_HOST.cpus)} and {formatMemory(FALLBACK_HOST.memoryMb)}, and nothing
+            is checked against the server's size. Type a larger value if it has more.
+          </p>
+        )}
+        <LimitField
+          id="res-cpus"
+          className="sm:col-span-2"
+          label="CPU limit"
+          inputLabel="CPU limit (CPUs)"
+          unit="CPUs"
+          scale={cpus}
+          format={formatCpus}
+          integer={false}
+          value={r.cpus}
+          onChange={(v) => setR({ ...r, cpus: v })}
+          startAt={startingValue(cpus, 1)}
+          hint="How many of the server's CPUs the container may keep busy, e.g. 0.5 or 2"
+          error={cpuProblem}
+        />
+        <LimitField
+          id="res-memoryMb"
+          className="sm:col-span-2"
+          label="Memory limit"
+          inputLabel="Memory limit (MB)"
+          unit="MB"
+          scale={memory}
+          format={formatMemory}
+          value={r.memoryMb}
+          onChange={(v) => setR({ ...r, memoryMb: v })}
+          startAt={startingValue(memory, 512)}
+          hint="Killed (out of memory) above this"
+          settledError={limitBelow}
+          warning={memoryAboveHost(r.memoryMb, hostMb, 'limit')}
+        />
+        <LimitField
+          id="res-memoryReservationMb"
+          className="sm:col-span-2"
+          label="Memory reservation"
+          inputLabel="Memory reservation (MB)"
+          unit="MB"
+          scale={memory}
+          format={formatMemory}
+          value={r.memoryReservationMb}
+          onChange={(v) => setR({ ...r, memoryReservationMb: v })}
+          // not above the limit, which a larger reservation breaks
+          startAt={startingValue(memory, Math.min(256, limitMb ?? 256))}
+          hint="Soft limit under memory pressure"
+          error={issues.find((i) => i.field === 'memoryReservationMb')?.message}
+          settledError={reservationBelow}
+          warning={memoryAboveHost(r.memoryReservationMb, hostMb, 'reservation')}
+        />
         {num('pidsLimit', 'Process limit', 'Stops fork bombs')}
         {num('shmSizeMb', '/dev/shm size (MB)', 'Default 64; Postgres and browsers may need more')}
-        <Field orientation="horizontal" className="sm:col-span-3">
+        <Field orientation="horizontal" className="sm:col-span-2">
           <FieldContent>
             <FieldLabel htmlFor="res-swap">Allow swap</FieldLabel>
             <FieldDescription>
@@ -1093,7 +1169,7 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
           </FieldContent>
           <Switch id="res-swap" checked={r.allowSwap} onCheckedChange={(v) => setR({ ...r, allowSwap: v })} />
         </Field>
-        <FieldSet className="gap-2 sm:col-span-3">
+        <FieldSet className="gap-2 sm:col-span-2">
           <FieldLegend variant="label" className="mb-0">
             Ulimits
           </FieldLegend>
@@ -1144,8 +1220,9 @@ function parseTmpfs(text: string): { value: Advanced['tmpfs']; invalid: string[]
 
 export function AdvancedSection({ service, initial }: { service: ServiceDetail; initial: Advanced }) {
   const [privileged, setPrivileged] = useState(initial.privileged)
-  const [capAdd, setCapAdd] = useState(initial.capAdd.join(', '))
-  const [capDrop, setCapDrop] = useState(initial.capDrop.join(', '))
+  // as stored: a picker adds and removes names, never rewrites one (CAP_NET_ADMIN stays CAP_NET_ADMIN)
+  const [capAdd, setCapAdd] = useState<string[]>(initial.capAdd)
+  const [capDrop, setCapDrop] = useState<string[]>(initial.capDrop)
   const [devices, setDevices] = useState(
     initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'),
   )
@@ -1157,16 +1234,11 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
   const [labels, setLabels] = useState(kvText(initial.labels))
   const stage = useStage([privileged, capAdd, capDrop, devices, hosts, tmpfs, sysctls, labels])
 
-  const caps = (s: string) =>
-    s
-      .split(/[\s,]+/)
-      .map((c) => c.trim().toUpperCase())
-      .filter(Boolean)
   const tmpfsLines = parseTmpfs(tmpfs)
   const next: Advanced = {
     privileged,
-    capAdd: caps(capAdd),
-    capDrop: caps(capDrop),
+    capAdd,
+    capDrop,
     devices: lines(devices).map((l) => {
       const [hostPath = '', containerPath, permissions] = l.split(':')
       return { hostPath, containerPath: containerPath || hostPath, permissions: permissions || 'rwm' }
@@ -1176,13 +1248,15 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
     sysctls: kv(sysctls),
     labels: kv(labels),
   }
+  const capWarnings = capabilityWarnings({ privileged, capAdd, capDrop })
   const valid = tmpfsLines.invalid.length === 0
-  // invalid lines are left out of next: they still count as an edit
-  const dirty = !deepEqual(next, initial) || !valid
+  // invalid lines are left out of next: they still count as an edit. A capability unticked and ticked again goes to
+  // the end of its list, which is none (differs).
+  const dirty = differs(service, { advanced: next }) || !valid
   const reset = () => {
     setPrivileged(initial.privileged)
-    setCapAdd(initial.capAdd.join(', '))
-    setCapDrop(initial.capDrop.join(', '))
+    setCapAdd(initial.capAdd)
+    setCapDrop(initial.capDrop)
     setDevices(initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'))
     setHosts(initial.extraHosts.join('\n'))
     setTmpfs(initial.tmpfs.map((t) => (t.sizeMb ? `${t.target}:${t.sizeMb}` : t.target)).join('\n'))
@@ -1235,26 +1309,34 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
           </FieldContent>
           <Switch id="adv-priv" checked={privileged} onCheckedChange={setPrivileged} />
         </Field>
-        <Field>
-          <FieldLabel htmlFor="adv-capadd">Add capabilities</FieldLabel>
-          <Input
-            id="adv-capadd"
-            className="font-mono"
-            placeholder="NET_ADMIN, SYS_TIME"
-            value={capAdd}
-            onChange={(e) => setCapAdd(e.target.value)}
-          />
-        </Field>
-        <Field>
-          <FieldLabel htmlFor="adv-capdrop">Drop capabilities</FieldLabel>
-          <Input
-            id="adv-capdrop"
-            className="font-mono"
-            placeholder="ALL"
-            value={capDrop}
-            onChange={(e) => setCapDrop(e.target.value)}
-          />
-        </Field>
+        <CapabilityPicker
+          list="add"
+          value={capAdd}
+          other={capDrop}
+          privileged={privileged}
+          onChange={setCapAdd}
+          warnings={capWarnings.filter((w) => w.list === 'add').map((w) => w.message)}
+        />
+        <CapabilityPicker
+          list="drop"
+          value={capDrop}
+          other={capAdd}
+          privileged={privileged}
+          onChange={setCapDrop}
+          warnings={capWarnings.filter((w) => w.list === 'drop').map((w) => w.message)}
+        />
+        {/* what Docker makes of the two lists together, said where both are in view */}
+        {capWarnings.some((w) => w.list === 'both') && (
+          <FieldDescription className="text-warning sm:col-span-2">
+            {capWarnings
+              .filter((w) => w.list === 'both')
+              .map((w) => (
+                <span key={w.message} className="block">
+                  {w.message}
+                </span>
+              ))}
+          </FieldDescription>
+        )}
         {area(
           'adv-dev',
           'Devices',
@@ -1300,7 +1382,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
  */
 export function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted: () => void }) {
   const [open, setOpen] = useState(false)
-  const { keep } = useServiceActions()
+  const { keep } = useServiceActions(service.id)
   return (
     <section className="rounded-xl border border-destructive/30">
       <header className="px-5 pt-4">

@@ -457,6 +457,7 @@ export function NewServiceDialog({
   open,
   onOpenChange,
   onCreated,
+  initialKind = 'image',
 }: {
   projectId: string
   projectSlug: string
@@ -464,9 +465,11 @@ export function NewServiceDialog({
   open: boolean
   onOpenChange: (o: boolean) => void
   onCreated: (slug: string) => void
+  /** The tab it opens on: a Docker image, or a GitHub repository (the project canvas's menu offers both). */
+  initialKind?: 'image' | 'github'
 }) {
   const [step, setStep] = useState<'source' | 'configure'>('source')
-  const [kind, setKind] = useState<'image' | 'github'>('image')
+  const [kind, setKind] = useState<'image' | 'github'>(initialKind)
   const [gh, setGh] = useState<GithubSource>(emptyGithubSource)
   const [image, setImage] = useState('')
   const [inspected, setInspected] = useState<Inspected | null>(null)
@@ -483,11 +486,21 @@ export function NewServiceDialog({
   /** "Pin a commit" is on in the GitHub fields but no commit is chosen yet. */
   const [ghPinPending, setGhPinPending] = useState(false)
   /**
-   * Which source field takes the focus when it appears: the image field when the dialog opens, the field of the
-   * source being changed when Change goes back to it (the focused button goes away), none when a tab is chosen, as
-   * the arrow keys between the tabs keep the focus there.
+   * Which source field takes the focus when it appears: the field of the tab the dialog opens on (`initialKind`), the
+   * field of the source being changed when Change goes back to it (the focused button goes away), none when a tab is
+   * chosen, as the arrow keys between the tabs keep the focus there.
    */
-  const [focusSource, setFocusSource] = useState<'image' | 'github' | null>('image')
+  const [focusSource, setFocusSource] = useState<'image' | 'github' | null>(initialKind)
+  // The tab it opens on, and the field that takes the focus, are set in the render that opens it: the content mounts
+  // then, and the field of the tab it shows takes the focus only as it mounts. The reset below runs after that render.
+  const [shown, setShown] = useState(open)
+  if (open !== shown) {
+    setShown(open)
+    if (open) {
+      setKind(initialKind)
+      setFocusSource(initialKind)
+    }
+  }
 
   const domains = useQuery({ ...trpc.domains.list.queryOptions(), enabled: open })
   // undefined while they load: an HTTP address added meanwhile has no domain yet, and none is called removed
@@ -580,13 +593,9 @@ export function NewServiceDialog({
   useEffect(() => {
     // closing stops a pull, and a pull from an earlier session must not land in this one (useImagePull)
     cancelPull()
-    // set on close: the content mounts again on the next open with the state left from this one (it is reset below
-    // only after that first render), and the image field takes the focus only as it mounts
-    setFocusSource('image')
     if (!open) return
     resetCreate()
     setStep('source')
-    setKind('image')
     setGh(emptyGithubSource())
     setImage('')
     setInspected(null)

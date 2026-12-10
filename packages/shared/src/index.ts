@@ -1,3 +1,4 @@
+export * from './capabilities.ts'
 export * from './diff.ts'
 export * from './dotenv.ts'
 export * from './ids.ts'

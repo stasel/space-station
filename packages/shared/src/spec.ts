@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { CAP_NAME_RE } from './capabilities.ts'
 import { envKeySchema, idSchema, slugSchema, subdomainSchema } from './ids.ts'
 import { ABS_PATH_MAX, cleanAbsPath } from './paths.ts'
 
@@ -229,10 +230,19 @@ export const ulimitsSchema = z
     })
   })
 
+/**
+ * The least memory Docker takes for a limit or a reservation, in MB: it refuses less, at create and at `docker update`
+ * alike ("Minimum memory limit allowed is 6MB", "Minimum memory reservation allowed is 6MB").
+ */
+export const MIN_MEMORY_MB = 6
+/** What the spec says of a memory limit or reservation under MIN_MEMORY_MB; the Resources section says it too. */
+export const MIN_MEMORY_MESSAGE = `Docker needs at least ${MIN_MEMORY_MB} MB`
+const memoryMbSchema = z.number().int().min(MIN_MEMORY_MB, MIN_MEMORY_MESSAGE).max(4_194_304)
+
 export const resourcesSchema = z.object({
   cpus: z.number().positive().max(1024).nullable().default(null),
-  memoryMb: z.number().int().min(6).max(4_194_304).nullable().default(null),
-  memoryReservationMb: z.number().int().min(1).max(4_194_304).nullable().default(null),
+  memoryMb: memoryMbSchema.nullable().default(null),
+  memoryReservationMb: memoryMbSchema.nullable().default(null),
   allowSwap: z.boolean().default(false),
   pidsLimit: z.number().int().min(1).max(4_194_304).nullable().default(null),
   shmSizeMb: z.number().int().min(1).max(1_048_576).nullable().default(null),
@@ -416,7 +426,18 @@ export const networkingSchema = z.object({
   shared: z.array(slugSchema).max(16).default([]),
 })
 
-const capName = z.string().regex(/^(?:CAP_)?[A-Z_]{2,40}$/, 'Capability names look like NET_ADMIN')
+/**
+ * Any well-formed capability name, not only those the catalog lists (capabilities.ts): a name for a newer kernel and
+ * Docker keeps working, and a stored one keeps loading as it was written. `CAP_ALL` is refused with a message of its
+ * own (CAP_NAME_RE refuses it too): Docker knows every capability only as `ALL`.
+ */
+const capName = z
+  .string()
+  .refine((n) => n !== 'CAP_ALL', {
+    message: 'Write ALL for every capability: Docker does not know CAP_ALL',
+    abort: true,
+  })
+  .regex(CAP_NAME_RE, 'Capability names look like NET_ADMIN')
 
 export const advancedSchema = z.object({
   privileged: z.boolean().default(false),

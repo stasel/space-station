@@ -8,6 +8,7 @@ import {
   deploymentRow,
   deployReviewed,
   expectOnline,
+  failQuery,
   openProject,
   openReview,
   openService,
@@ -22,9 +23,9 @@ import { readState } from './instance.ts'
 /**
  * Back up now on the System page, and parts of the UI that only had server-side tests: the exposed ports of a service's
  * image and the port scan in its settings, the HTTP health check port they suggest, staging its port mappings and
- * HTTP addresses apart (host network mode too), the drift badge and banner
- * with their fixes, the controls on a service's General tab, and the build log of a GitHub deployment. Its own project;
- * the services, the project and their containers are removed at the end (the e2e panel removes the rest).
+ * HTTP addresses apart (host network mode too), the resource limit sliders, the capability pickers, the drift badge
+ * and banner with their fixes, the controls on a service's General tab, and the build log of a GitHub deployment. Its
+ * own project; the services, the project and their containers are removed at the end (the e2e panel removes the rest).
  */
 test.describe.configure({ mode: 'serial' })
 
@@ -662,6 +663,305 @@ test('host network mode says which port mappings the server would refuse it for,
     })
     expect(staged.draft?.networking.mode).toBe('host')
   } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('resource limits slide from stop to stop, stage as a live change, and No limit clears them', async ({
+  page,
+}) => {
+  // a server of 4 CPUs and 8 GB, answered in the browser: the stops do not depend on the machine the tests run on
+  await stubQuery(page, 'system.host', { cpus: 4, memoryBytes: 8 * 1024 ** 3 })
+  const sheet = await openService(page, PROJECT, 'nginx')
+  const project = await query<{ services: { id: string; slug: string }[] }>(page, 'projects.get', {
+    slug: PROJECT.slug,
+  })
+  const id = project.services.find((s) => s.slug === 'nginx')?.id
+  if (!id) throw new Error(`nginx is not in ${PROJECT.slug}`)
+  try {
+    await sheet.getByRole('tab', { name: 'Advanced' }).click()
+    const resources = settingsSection(sheet, 'Resources')
+    const stageButton = resources.getByRole('button', { name: 'Stage changes' })
+    const memory = resources.getByRole('group', { name: 'Memory limit' })
+    const slider = memory.getByRole('slider', { name: 'Memory limit' })
+    const field = memory.getByRole('textbox', { name: 'Memory limit (MB)' })
+    const noLimit = memory.getByRole('checkbox', { name: 'No limit' })
+    // nginx has none: the slider waits for a value, dimmed at its far end: all of the server's memory
+    await expect(noLimit).toBeChecked()
+    await expect(field).toHaveValue('')
+    await expect(slider).toHaveAttribute('aria-valuetext', 'No limit')
+    await expect(slider).toHaveAttribute('data-disabled', '')
+    // said to assistive technology on the slider itself, not only on its root, which has no role
+    await expect(slider).toHaveAttribute('aria-disabled', 'true')
+    await expect(memory).toContainText('8 GB')
+    const end = (await slider.getAttribute('aria-valuemax')) ?? ''
+    await expect(slider).toHaveAttribute('aria-valuenow', end)
+    await expect(resources).not.toContainText('so the sliders go up to')
+
+    // No limit turned off starts at 512 MB, and the arrow keys go from stop to stop
+    await noLimit.click()
+    await expect(field).toHaveValue('512')
+    await expect(slider).toHaveAttribute('aria-valuetext', '512 MB')
+    await expect(slider).not.toHaveAttribute('aria-disabled')
+    await slider.focus()
+    await page.keyboard.press('ArrowRight')
+    await expect(slider).toHaveAttribute('aria-valuetext', '1 GB')
+    await expect(field).toHaveValue('1024')
+    await page.keyboard.press('ArrowRight')
+    await expect(slider).toHaveAttribute('aria-valuetext', '1.5 GB')
+    for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowLeft')
+    await expect(slider).toHaveAttribute('aria-valuetext', '256 MB')
+    await page.keyboard.press('ArrowRight')
+    await expect(slider).toHaveAttribute('aria-valuetext', '512 MB')
+    await expect(field).toHaveValue('512')
+    // End is the server's memory
+    await page.keyboard.press('End')
+    await expect(slider).toHaveAttribute('aria-valuetext', '8 GB')
+    await expect(field).toHaveValue('8192')
+
+    // the number field takes any value, which the slider shows at its nearest stop
+    await field.fill('700')
+    await expect(slider).toHaveAttribute('aria-valuetext', '700 MB')
+    const at512 = await slider.getAttribute('aria-valuenow')
+    await field.fill('512')
+    await expect(slider).toHaveAttribute('aria-valuenow', at512 ?? '')
+    // more memory than the server has: Docker takes it, so a warning that does not keep it from being staged
+    await field.fill('12288')
+    await expect(slider).toHaveAttribute('aria-valuenow', (await slider.getAttribute('aria-valuemax')) ?? '')
+    await expect(memory).toContainText(
+      'More than the 8 GB of memory this server has: the container can use all of it',
+    )
+    await expect(stageButton).toBeEnabled()
+    // more CPUs than it has: Docker refuses that, so the section cannot be staged
+    const cpu = resources.getByRole('group', { name: 'CPU limit' })
+    await cpu.getByRole('textbox', { name: 'CPU limit (CPUs)' }).fill('6')
+    await expect(cpu.getByRole('alert')).toHaveText('More than the 4 CPUs of this server: Docker refuses it')
+    await expect(cpu.getByRole('slider', { name: 'CPU limit' })).toHaveAttribute('aria-valuetext', '6 CPUs')
+    await expect(stageButton).toBeDisabled()
+    await cpu.getByRole('checkbox', { name: 'No limit' }).click()
+    await expect(cpu.getByRole('alert')).toHaveCount(0)
+    // less than 6 MB of memory, or of a reservation: Docker refuses that too, which the field says before Stage, once
+    // the value typed is left, and not while one is typed (512 starts with a 5: the line would come and go at its
+    // first key), also in a field left before; the section never stages it
+    await field.fill('4')
+    await expect(stageButton).toBeDisabled()
+    await expect(memory.getByRole('alert')).toHaveCount(0)
+    await expect(field).not.toHaveAttribute('aria-invalid', 'true')
+    await field.press('Tab')
+    await expect(memory.getByRole('alert')).toHaveText('Docker needs at least 6 MB')
+    await expect(field).toHaveAttribute('aria-invalid', 'true')
+    // back in the field, it is still said (a screen reader hears it there), until the next key
+    await field.focus()
+    await expect(memory.getByRole('alert')).toHaveText('Docker needs at least 6 MB')
+    await field.fill('5')
+    await expect(memory.getByRole('alert')).toHaveCount(0)
+    await field.fill('512')
+    await expect(memory.getByRole('alert')).toHaveCount(0)
+    const reservation = resources.getByRole('group', { name: 'Memory reservation' })
+    const reserved = reservation.getByRole('textbox', { name: 'Memory reservation (MB)' })
+    await reserved.fill('5')
+    await expect(stageButton).toBeDisabled()
+    await expect(reservation.getByRole('alert')).toHaveCount(0)
+    await reserved.press('Tab')
+    await expect(reservation.getByRole('alert')).toHaveText('Docker needs at least 6 MB')
+    await reservation.getByRole('checkbox', { name: 'No limit' }).click()
+    await expect(reservation.getByRole('alert')).toHaveCount(0)
+    await expect(memory.getByRole('alert')).toHaveCount(0)
+
+    await stageButton.click()
+    await expect(resources.getByText('Staged', { exact: true })).toBeVisible()
+    // the review lists it as a change of the running container that applies live
+    const review = await openReview(sheet.getByRole('button', { name: 'Review & deploy' }))
+    const row = review.getByRole('listitem').filter({ has: page.getByText('Memory limit', { exact: true }) })
+    await expect(row).toContainText('unlimited')
+    await expect(row).toContainText('512 MB')
+    await expect(row).toContainText('live')
+    await page.keyboard.press('Escape')
+    await expect(review).toBeHidden()
+
+    // No limit clears it: nginx is as deployed again, with nothing staged
+    await noLimit.click()
+    await expect(field).toHaveValue('')
+    await expect(slider).toHaveAttribute('aria-valuetext', 'No limit')
+    await expect(slider).toHaveAttribute('aria-valuenow', end)
+    await stageButton.click()
+    await expect(resources.getByText('Staged', { exact: true })).toHaveCount(0)
+    expect((await query<{ draft: unknown }>(page, 'services.get', { id })).draft).toBeNull()
+
+    // without Docker's answer the sliders go up to a usual server's size and say so; nothing is checked against it
+    await stubQuery(page, 'system.host', null)
+    await page.reload()
+    await expect(resources).toContainText(
+      'Docker is not reachable, so the sliders go up to 8 CPUs and 16 GB, and nothing is checked against the server',
+    )
+    await expect(memory).toContainText('16 GB')
+    await cpu.getByRole('textbox', { name: 'CPU limit (CPUs)' }).fill('6')
+    await expect(cpu.getByRole('alert')).toHaveCount(0)
+    await expect(stageButton).toBeEnabled()
+    await resources.getByRole('button', { name: 'Reset' }).click()
+    // and while Space station's own request for it fails, with no earlier answer to go by
+    await failQuery(page, 'system.host', 'Space station is restarting')
+    await page.reload()
+    await expect(resources).toContainText(
+      "The server's size could not be read, so the sliders go up to 8 CPUs",
+    )
+    await expect(memory).toContainText('16 GB')
+  } finally {
+    // the tests below deploy nginx as it was
+    await call(page, 'services.discard', { id })
+  }
+})
+
+test('capabilities are picked from a catalog that says what each allows, and stored names stay as written', async ({
+  page,
+}) => {
+  const sheet = await openService(page, PROJECT, 'nginx')
+  type Advanced = { capAdd: string[]; capDrop: string[] }
+  type Detail = { effective: { advanced: Advanced } | null; draft: { advanced: Advanced } | null }
+  const project = await query<{ services: { id: string; slug: string }[] }>(page, 'projects.get', {
+    slug: PROJECT.slug,
+  })
+  const id = project.services.find((s) => s.slug === 'nginx')?.id
+  if (!id) throw new Error(`nginx is not in ${PROJECT.slug}`)
+  try {
+    await sheet.getByRole('tab', { name: 'Advanced' }).click()
+    const advanced = settingsSection(sheet, 'Advanced')
+    const add = advanced.getByRole('group', { name: 'Add capabilities' })
+    const drop = advanced.getByRole('group', { name: 'Drop capabilities' })
+    await expect(add).toContainText("None beyond Docker's defaults")
+    await expect(drop).toContainText("None: Docker's defaults stay")
+    const list = page.getByRole('listbox')
+    const groups = list.getByRole('group')
+    const chips = (field: Locator) => field.getByRole('list').getByRole('listitem')
+
+    // Add lists what Docker does not grant first; a word of what one allows finds it, with its risk
+    await add.getByRole('button', { name: 'Add capability' }).click()
+    const search = page.getByRole('combobox', { name: 'Search capabilities to add' })
+    await expect(search).toBeFocused()
+    await expect(groups.first()).toHaveAccessibleName('Not granted by default')
+    await expect(
+      list.getByRole('group', { name: 'Granted by default: adding one changes nothing' }),
+    ).toBeVisible()
+    await search.fill('firewall')
+    const netAdmin = list.getByRole('option', { name: /^NET_ADMIN/ })
+    await expect(list.getByRole('option')).toHaveCount(1)
+    await expect(netAdmin).toContainText(
+      'Change network settings: interfaces, routes, firewall rules, VPN tunnels',
+    )
+    await expect(netAdmin).toContainText(
+      "In host network mode it can change the server's own network and firewall",
+    )
+    // a pick ticks it and leaves the list open for the next one
+    await netAdmin.click()
+    await expect(netAdmin).toHaveAttribute('data-checked', 'true')
+    await page.keyboard.press('Escape')
+    await expect(list).toBeHidden()
+    await expect(add.getByRole('button', { name: 'Add capability' })).toBeFocused()
+    await expect(chips(add)).toHaveText(['NET_ADMIN'])
+    // the chip says what it allows and why it is risky, on hover as on focus; the section says the risk too
+    await chips(add).getByRole('button', { name: 'NET_ADMIN', exact: true }).hover()
+    await expect(page.getByRole('tooltip')).toHaveText(
+      "Change network settings: interfaces, routes, firewall rules, VPN tunnels. In host network mode it can change the server's own network and firewall",
+    )
+    await expect(add).toContainText(
+      "Adds NET_ADMIN: in host network mode it can change the server's own network and firewall",
+    )
+
+    // Drop lists ALL first, then what Docker grants
+    await drop.getByRole('button', { name: 'Drop capability' }).click()
+    await expect(groups.first()).toHaveAccessibleName('Every capability')
+    await expect(groups.nth(1)).toHaveAccessibleName('Granted by default')
+    const all = list.getByRole('option').first()
+    await expect(all).toContainText(
+      'Drop every capability: the container gets only those under Add capabilities',
+    )
+    await all.click()
+    // one both added and dropped says what Docker makes of it
+    await page.getByRole('combobox', { name: 'Search capabilities to drop' }).fill('net_admin')
+    await list.getByRole('option', { name: /^NET_ADMIN/ }).click()
+    await page.keyboard.press('Escape')
+    await expect(chips(drop)).toHaveText(['ALL', 'NET_ADMIN'])
+    await expect(advanced).toContainText(
+      'NET_ADMIN is both added and dropped: Docker drops first and then adds, so the container has it',
+    )
+    // removed with the keyboard, the focus goes on to the chip before it, not to the top of the sheet
+    await chips(drop).getByRole('button', { name: 'Remove NET_ADMIN' }).focus()
+    await page.keyboard.press('Enter')
+    await expect(chips(drop)).toHaveText(['ALL'])
+    await expect(chips(drop).getByRole('button', { name: 'Remove ALL' })).toBeFocused()
+    await expect(advanced).not.toContainText('both added and dropped')
+    // the last chip removed hands the focus to the button; the empty list says what Drop ALL leaves the container
+    await chips(add).getByRole('button', { name: 'Remove NET_ADMIN' }).focus()
+    await page.keyboard.press('Enter')
+    await expect(add.getByRole('button', { name: 'Add capability' })).toBeFocused()
+    await expect(add).toContainText('None: with Drop ALL, the container has no capabilities')
+
+    // with ALL dropped, Docker's defaults are the ones to add back: Add lists them first
+    await add.getByRole('button', { name: 'Add capability' }).click()
+    await expect(groups.first()).toHaveAccessibleName("Docker's defaults, which Drop ALL takes away")
+    await page.getByRole('combobox', { name: 'Search capabilities to add' }).fill('net_admin')
+    await list.getByRole('option', { name: /^NET_ADMIN/ }).click()
+    await page.keyboard.press('Escape')
+    await expect(chips(add)).toHaveText(['NET_ADMIN'])
+
+    // staged and reviewed as the lists they are, with the risk among the review's warnings
+    await advanced.getByRole('button', { name: 'Stage changes' }).click()
+    await expect(advanced.getByText('Staged', { exact: true })).toBeVisible()
+    const review = await openReview(sheet.getByRole('button', { name: 'Review & deploy' }))
+    const row = (label: string) =>
+      review.getByRole('listitem').filter({ has: page.getByText(label, { exact: true }) })
+    await expect(row('Added capabilities')).toContainText('NET_ADMIN')
+    await expect(row('Dropped capabilities')).toContainText('ALL')
+    await expect(review).toContainText(
+      "Adds NET_ADMIN: in host network mode it can change the server's own network and firewall",
+    )
+    await page.keyboard.press('Escape')
+    await expect(review).toBeHidden()
+
+    // names stored as written (CAP_ and all) or unknown to the catalog are shown and kept as they are
+    const before = (await query<Detail>(page, 'services.get', { id })).effective?.advanced
+    if (!before) throw new Error('nginx has no settings')
+    await call(page, 'services.update', {
+      id,
+      change: {
+        section: 'advanced',
+        value: { ...before, capAdd: ['CAP_NET_ADMIN', 'FUTURE_CAP'], capDrop: [] },
+      },
+    })
+    await expect(chips(add)).toHaveText(['CAP_NET_ADMIN', 'FUTURE_CAP unknown to Space station'])
+    await expect(add).toContainText('FUTURE_CAP is not a capability Space station knows')
+    await chips(add)
+      .getByRole('button', { name: /^FUTURE_CAP/ })
+      .focus()
+    await expect(page.getByRole('tooltip')).toHaveText(
+      'Unknown to Space station: check the name, as Docker refuses a capability it does not know',
+    )
+    // CAP_NET_ADMIN is NET_ADMIN: ticked in the list; a typed name the catalog lacks can be added
+    await add.getByRole('button', { name: 'Add capability' }).click()
+    await expect(list.getByRole('option', { name: /^NET_ADMIN/ })).toHaveAttribute('data-checked', 'true')
+    // a search that finds nothing says how to add one, to a screen reader too: the list only reports its options
+    const noMatch =
+      'No capability matches. To add one Space station does not list, type its name: letters and _ only, like NET_ADMIN.'
+    const status = page.getByRole('status').filter({ hasText: 'No capability matches' })
+    await expect(status).toHaveCount(0)
+    await page.getByRole('combobox', { name: 'Search capabilities to add' }).fill('my-cap')
+    await expect(list.getByRole('option')).toHaveCount(0)
+    await expect(status).toHaveText(noMatch)
+    // shown in the list too, where a screen reader would hear it a second time
+    await expect(list.getByText(noMatch)).toHaveAttribute('aria-hidden', 'true')
+    await page.getByRole('combobox', { name: 'Search capabilities to add' }).fill('cap_my_cap')
+    await expect(status).toHaveCount(0)
+    const typed = list.getByRole('group', { name: 'Unknown to Space station' }).getByRole('option')
+    await expect(typed).toHaveText(/^MY_CAP/)
+    await typed.click()
+    await page.keyboard.press('Escape')
+    await advanced.getByRole('button', { name: 'Stage changes' }).click()
+    await expect(advanced.getByText('Not staged yet')).toHaveCount(0)
+    await expect
+      .poll(async () => (await query<Detail>(page, 'services.get', { id })).draft?.advanced.capAdd)
+      .toEqual(['CAP_NET_ADMIN', 'FUTURE_CAP', 'MY_CAP'])
+  } finally {
+    // the tests below deploy nginx as it was
     await call(page, 'services.discard', { id })
   }
 })

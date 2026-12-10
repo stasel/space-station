@@ -11,7 +11,7 @@ import { useId } from 'react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
-import { useServiceActions } from '@/features/service-actions'
+import { heldControl, useRunningControl, useServiceActions } from '@/features/service-actions'
 import {
   AdvancedSection,
   DangerZone,
@@ -26,10 +26,9 @@ import {
 } from '@/features/service-settings'
 import { VariablesEditor } from '@/features/variables'
 import { timeAgo } from '@/lib/format'
-import { serviceActionState } from '@/lib/service-actions'
+import { CONTROL_RUNNING, serviceActionState } from '@/lib/service-actions'
 import { type ServiceTab, warningTab } from '@/lib/service-tabs'
 import { trpc } from '@/lib/trpc'
-import { cn } from '@/lib/utils'
 
 /** Settings of a service staged for deletion cannot change: its tabs say so and hide their sections. */
 const locked = (s: ServiceDetail) => s.pendingDelete > 0
@@ -66,23 +65,13 @@ function TabAlerts({ service, tab }: { service: ServiceDetail; tab: ServiceTab }
 }
 
 /**
- * A control while its action runs: `aria-disabled` and no click, not `disabled`, which makes the browser drop the focus
- * of the button just pressed (a keyboard user's next Tab would start over at the top of the sheet). Stop and Start
- * share one button, so the focus stays on it when one turns into the other.
- */
-function busy(pending: boolean, onClick: () => void) {
-  return {
-    'aria-disabled': pending || undefined,
-    className: cn(pending && 'opacity-50'),
-    onClick: () => !pending && onClick(),
-  }
-}
-
-/**
  * Stop or start, restart, and pull (or build) and redeploy. Start, stop and restart act on the active deployment;
  * serviceActionState says which apply, the same rule as the cards' menus. A never-deployed service has none of them.
  * What Stop and the redeploy do beyond their names is written under the buttons, not in tooltips: those open on hover
- * only, never on a keyboard's focus or a touch.
+ * only, never on a keyboard's focus or a touch. While one of them runs, started here, from the drift banner or from the
+ * service card's menu (useRunningControl), its button shows it and all of them wait (`heldControl`), as the menu's do,
+ * with what runs written under them as their reason. Stop and Start share one button, so the focus stays on it when
+ * one turns into the other.
  */
 function ServiceControls({
   service: s,
@@ -91,8 +80,13 @@ function ServiceControls({
   service: ServiceDetail
   onDeployment: (id: string) => void
 }) {
-  const { redeploy, restart, start, stop } = useServiceActions({ onDeployment })
+  const { redeploy, restart, start, stop } = useServiceActions(s.id, { onDeployment })
+  const running = useRunningControl(s.id)
+  const held = running !== null
   const id = useId()
+  // a held button says why: what runs, written under the buttons
+  const describedBy = (...ids: (string | null)[]) =>
+    [...ids, held && `${id}-running`].filter(Boolean).join(' ') || undefined
   const state = serviceActionState(s)
   if (s.isNew) return null
   const active = s.activeDeployment
@@ -133,10 +127,10 @@ function ServiceControls({
               size="sm"
               variant="outline"
               disabled={!state.canControl}
-              {...busy(stop.isPending, () => stop.mutate({ id: s.id }))}
-              aria-describedby={`${id}-stop`}
+              {...heldControl(held, () => stop.mutate({ id: s.id }))}
+              aria-describedby={describedBy(`${id}-stop`)}
             >
-              {stop.isPending ? <Spinner /> : <Square />}
+              {running === 'stop' ? <Spinner /> : <Square />}
               Stop
             </Button>
           ) : (
@@ -144,10 +138,10 @@ function ServiceControls({
               size="sm"
               variant="outline"
               disabled={!state.canControl}
-              {...busy(start.isPending, () => start.mutate({ id: s.id }))}
-              aria-describedby={stopNote ? `${id}-stop` : undefined}
+              {...heldControl(held, () => start.mutate({ id: s.id }))}
+              aria-describedby={describedBy(stopNote && `${id}-stop`)}
             >
-              {start.isPending ? <Spinner /> : <Play />}
+              {running === 'start' ? <Spinner /> : <Play />}
               Start
             </Button>
           )}
@@ -155,24 +149,26 @@ function ServiceControls({
             size="sm"
             variant="outline"
             disabled={!state.canControl}
-            {...busy(restart.isPending, () => restart.mutate({ id: s.id }))}
+            {...heldControl(held, () => restart.mutate({ id: s.id }))}
+            aria-describedby={describedBy()}
           >
-            {restart.isPending ? <Spinner /> : <RotateCcw />}
+            {running === 'restart' ? <Spinner /> : <RotateCcw />}
             Restart
           </Button>
           <Button
             size="sm"
             variant="outline"
             disabled={!state.canRedeploy}
-            {...busy(redeploy.isPending, () => redeploy.mutate({ id: s.id }))}
-            aria-describedby={`${id}-redeploy`}
+            {...heldControl(held, () => redeploy.mutate({ id: s.id }))}
+            aria-describedby={describedBy(`${id}-redeploy`)}
           >
-            {redeploy.isPending ? <Spinner /> : <RefreshCw />}
+            {running === 'redeploy' ? <Spinner /> : <RefreshCw />}
             {state.redeployLabel}
           </Button>
         </div>
       </div>
       <ul className="space-y-0.5 px-5 pb-4 text-muted-foreground text-xs">
+        {running && <li id={`${id}-running`}>{CONTROL_RUNNING[running]}</li>}
         {stopNote && <li id={`${id}-stop`}>{stopNote}</li>}
         <li id={`${id}-redeploy`}>{redeployNote}</li>
       </ul>
@@ -239,6 +235,7 @@ export function EnvironmentTab({ service }: { service: ServiceDetail }) {
       <TabAlerts service={service} tab="environment" />
       <VariablesEditor
         target={{ kind: 'service', serviceId: service.id }}
+        service={{ projectId: service.projectId, slug: service.slug }}
         buildArgs={service.sourceType === 'github'}
         disabled={locked(service) ? 'This service is staged for deletion.' : undefined}
       />

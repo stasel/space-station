@@ -126,6 +126,13 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   the focus back to what opened it rather than to `<body>`.
 - A field that says what is wrong with it only once it was left takes `useLeftField()` (`hooks/use-left-field.ts`)
   for its "left" state, so the line it shows never moves the button whose click left it.
+- A context menu whose items open a sheet or a dialog spreads `useMenuActions(returnTo)`'s `contentProps` on its
+  Content and hands those items' actions to `later` (`hooks/use-menu-actions.ts`): they run once the menu has closed
+  and the focus is back on `returnTo()`, which the sheet or dialog then gives it back to. An item that must act in the
+  click itself (a link, a copy to the clipboard) acts in onSelect.
+- Inside a part that lets the pointer through (`pointer-events-none`), take it back with
+  `pointer-events-auto-unless-modal` (`styles.css`), not `pointer-events-auto`: that one would keep the element
+  clickable under an open menu, whose closing click would then also act on it.
 
 ## Recipes
 
@@ -139,7 +146,8 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   `engine/compose.ts`; the form in `apps/web/src/features/service-settings.tsx`, placed on a tab in
   `features/service-tabs.tsx` (a new section also needs its tab in `CHANGE_TAB`, `lib/service-tabs.ts`); and tests
   for each. A change counts as `restart` in the diff exactly when it changes `containerFingerprint`
-  (`apps/server/test/unit/spec-ports.test.ts` checks this for the port mappings and HTTP addresses).
+  (`apps/server/test/unit/spec-ports.test.ts` checks this for the port mappings, HTTP addresses and capabilities):
+  a list Docker takes as a set is compared as one in both (`sameSpec`, `advancedOf` in `diff.ts`).
 - **A setting that changes shape**: until the first release, change the schema in `spec.ts` directly and reset the
   dev instance (`npm run dev:reset -- --yes --data`, which the developer runs): no code reads what an earlier build
   stored.

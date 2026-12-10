@@ -20,7 +20,7 @@ import { cn } from '@/lib/utils'
 
 /**
  * Copies `text` and says whether that worked; resolves to true only when the clipboard has it. `from` is the
- * element the user clicked, to find the dialog it is in.
+ * element the user clicked, to find the dialog or menu it is in.
  */
 export async function copyText(text: string, what = 'Copied', from?: Element): Promise<boolean> {
   let ok: boolean
@@ -40,7 +40,8 @@ export async function copyText(text: string, what = 'Copied', from?: Element): P
  * The copy command, with the text set by its copy event: a modal dialog's focus trap takes the focus, and the
  * selection with it, back from a helper outside the dialog, and the command then copies nothing while reporting
  * success. It counts only if the event ran. The selected helper is for browsers that copy only with a selection;
- * it goes inside the open dialog, where the trap leaves it alone.
+ * it goes inside the open dialog, or the open menu (a service card's Copy private hostname), where the trap leaves it
+ * alone.
  */
 function copyWithCommand(text: string, from?: Element): boolean {
   let wrote = false
@@ -57,7 +58,8 @@ function copyWithCommand(text: string, from?: Element): boolean {
   ta.setAttribute('aria-hidden', 'true')
   Object.assign(ta.style, { position: 'fixed', top: '0', left: '0', opacity: '0' })
   // not every browser focuses a button on click
-  const host = (from ?? focused)?.closest('[role="dialog"], [role="alertdialog"]') ?? document.body
+  const host =
+    (from ?? focused)?.closest('[role="dialog"], [role="alertdialog"], [role="menu"]') ?? document.body
   host.appendChild(ta)
   ta.select()
   document.addEventListener('copy', onCopy, { once: true })

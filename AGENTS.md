@@ -70,6 +70,8 @@ before changing it.
 | the DNS key form and the key select       | `apps/web/src/features/dns-keys.tsx`, `lib/dns-keys.ts`                |
 | Space station's own address               | `apps/web/src/features/space-station-address.tsx`                      |
 | variables, secrets, encryption            | `core/env.ts`, `security/secretbox.ts`, `security/redact.ts`           |
+| environment autocomplete (names, `${{`)   | `apps/server/src/core/variable-names.ts`, `trpc/routers/variables.ts`  |
+| the variable name and value fields        | `features/variable-suggest.tsx`, `lib/variable-suggest.ts` (web)       |
 | GitHub builds                             | `apps/server/src/github/` (`api.ts`, `git.ts`, `build.ts`)             |
 | the New service dialog, its GitHub fields | `apps/web/src/features/new-service-dialog.tsx`, `github-source.tsx`    |
 | image pulls: the rule, `images.pull`      | `engine/images.ts` (`pullOrLocal`), `trpc/routers/infra.ts`            |
@@ -79,10 +81,14 @@ before changing it.
 | live updates to browsers                  | `apps/server/src/bus.ts` → `apps/web/src/lib/live.ts`                  |
 | web routes                                | `apps/web/src/router.tsx`, pages in `apps/web/src/pages/`              |
 | the command palette, focus after it       | `components/command-palette.tsx`, `hooks/use-return-focus.ts` (web)    |
+| context menus: service card, canvas       | `features/service-card-menu.tsx`, `project-canvas-menu.tsx` (web)      |
 | toasts of several lines                   | `apps/web/src/lib/toast-lines.ts`, `lib/toast-error.ts` (`toastError`) |
 | the project settings page                 | `apps/web/src/pages/project-settings.tsx`                              |
 | the service sheet and its tabs            | `apps/web/src/features/service-sheet.tsx`, `lib/service-tabs.ts`       |
 | the tabs' contents, settings sections     | `apps/web/src/features/service-tabs.tsx`, `service-settings.tsx`       |
+| resource limit sliders, the server's size | `features/limit-field.tsx`, `lib/limits.ts` (web), `docker/host.ts`    |
+| Linux capabilities: catalog, warnings     | `packages/shared/src/capabilities.ts`                                  |
+| the capability pickers (Advanced)         | `features/capability-picker.tsx`, `lib/capabilities.ts` (web)          |
 | port mappings, HTTP addresses             | `apps/web/src/features/port-forwarding.tsx`, `http-addresses.tsx`      |
 | the exposed ports, port editing rules     | `apps/web/src/features/exposed-ports.tsx`, `lib/port-drafts.ts`        |
 | the image's exposed ports, the port scan  | `apps/server/src/trpc/routers/ports.ts`, `lib/exposed-ports.ts` (web)  |
