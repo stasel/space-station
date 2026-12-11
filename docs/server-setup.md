@@ -121,7 +121,8 @@ says otherwise: its database, the master key, logs and the files of your service
 Docker would create a missing folder itself, readable by every user of the server; made beforehand as above, only root
 can read it.
 
-The image builds on the server, so it matches the server's CPU architecture. The first build takes a few minutes.
+The image builds on the server, so it matches the server's CPU architecture. The first build takes a few minutes. To
+run a ready-made image instead, see [The published image](#the-published-image).
 
 Get the one-time setup token from the log:
 
@@ -485,6 +486,24 @@ sudo docker compose -f deploy/docker-compose.yml up -d --build
 Your services and the proxy keep running while Space station restarts: they are separate containers. Before a database
 migration, Space station copies its database to `backups/pre-migrate-<time>.db` in the data folder (see
 [Backups](#backups)).
+
+### The published image
+
+Every push to `main` also builds the image, for x86-64 and arm64, and publishes it to GitHub's container registry as
+`ghcr.io/<owner>/space-station` (`.github/workflows/publish-image.yml`). Its tags: `1.<n>` for each build, where `<n>`
+is the workflow's run number and only goes up; `1` for the newest `1.<n>`; and `latest`.
+
+To run it instead of building on the server, replace the `build:` entry and the `image:` line in
+`deploy/docker-compose.yml` with `image: ghcr.io/<owner>/space-station:1`. Then, to install and for every upgrade:
+
+```bash
+sudo docker compose -f deploy/docker-compose.yml pull
+sudo docker compose -f deploy/docker-compose.yml up -d
+```
+
+A package on GitHub starts out private. Either make it public in its settings on GitHub, or sign the server in once
+with `sudo docker login ghcr.io`, as a GitHub user who can read the repository and with a personal access token that
+has `read:packages`.
 
 ## Backups
 

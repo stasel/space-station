@@ -206,6 +206,14 @@ Which tests to run:
 | the engine, Docker calls, Caddy, networking    | also the related `npm run test:docker` files        |
 | UI flows                                       | also the related e2e project, or `npm run test:e2e` |
 
+## The published image
+
+`.github/workflows/publish-image.yml` builds `deploy/Dockerfile` on every push to `main` and publishes it to
+`ghcr.io/<owner>/<repository>` as `1.<n>`, `1` and `latest`, where `<n>` is the workflow's run number: it only goes
+up, and a failed run uses up its number too. Re-running a run keeps its number, so it publishes the same version again
+and points `1` and `latest` back at it. To move to 2.x, set `MAJOR` in the workflow; the run number carries on. The web stage of the Dockerfile runs on the building machine's own CPU (`--platform=$BUILDPLATFORM`), so
+its `node_modules` suit that CPU, not the image's: copy only plain files, such as `dist`, out of it.
+
 ## Troubleshooting
 
 - **A deploy in the dev instance says "Deployment cancelled: Space station is shutting down".** Saving a server file

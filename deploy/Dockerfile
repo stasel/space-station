@@ -5,6 +5,8 @@
 # not needed. Build it on the server itself, so the CPU architecture matches:
 #
 #   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# or run the one .github/workflows/publish-image.yml publishes for x86-64 and arm64 on every push to main.
 
 ARG NODE_IMAGE=node:26-slim
 ARG DOCKER_CLI_IMAGE=docker:29-cli
@@ -14,7 +16,9 @@ FROM ${DOCKER_CLI_IMAGE} AS docker-cli
 FROM ${BUILDX_IMAGE} AS buildx
 
 # ── web app ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-FROM ${NODE_IMAGE} AS web
+# Runs on the building machine's own CPU even when the image is for another: its output is plain files, and a Vite
+# build under emulation takes many times longer.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/shared/package.json packages/shared/

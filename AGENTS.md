@@ -94,6 +94,7 @@ before changing it.
 | the image's exposed ports, the port scan  | `apps/server/src/trpc/routers/ports.ts`, `lib/exposed-ports.ts` (web)  |
 | the staged-changes review                 | `apps/web/src/features/staged-changes.tsx`                             |
 | Space station's image, bootstrap compose  | `deploy/Dockerfile`, `deploy/docker-compose.yml`                       |
+| publishing the image to GHCR, its version | `.github/workflows/publish-image.yml`                                  |
 
 ## Commands
 
