@@ -1,7 +1,7 @@
 /**
  * What the environment editor suggests (variables.suggestions): the names other services and projects give their
- * variables, for the name field, and what a `${{…}}` reference in a value can name: this project's shared variables,
- * its services and their variables, and the built-ins.
+ * variables, for the name field, and what a `${{…}}` reference in a value can name: the server-wide variables, this
+ * project's shared variables, its services and their variables, and the built-ins.
  *
  * Names only, and without ever opening a value. In the database a variable map is JSON whose keys are the names in
  * plain text and whose values are sealed (core/specs.ts), so the names are read straight from the stored JSON and the
@@ -31,6 +31,8 @@ export interface ReferenceService {
 export interface VariableSuggestions {
   /** Every name in use on the server, the most used first; at most MAX_NAMES. */
   names: NameUse[]
+  /** The server-wide variables (`${{global.NAME}}`), by name. */
+  global: string[]
   /** This project's shared variables (`${{shared.NAME}}`), staged ones included, by name. */
   shared: string[]
   /** This project's services, by slug, but for those staged for deletion. */
@@ -88,11 +90,14 @@ interface ServiceRow {
   pending_delete: number
 }
 
-/** The suggestions for the variables of a project (its services' and its shared ones); null when there is no project. */
-export function variableSuggestions(app: App, projectId: string): VariableSuggestions | null {
+/**
+ * The suggestions for the variables of a project (its services' and its shared ones), or, without one, for the
+ * server-wide variables, which can name only each other; null when there is no such project.
+ */
+export function variableSuggestions(app: App, projectId: string | undefined): VariableSuggestions | null {
   const projects = app.db.all<ProjectRow>('SELECT id, shared_vars, shared_vars_draft FROM projects')
-  const project = projects.find((p) => p.id === projectId)
-  if (!project) return null
+  const project = projectId === undefined ? undefined : projects.find((p) => p.id === projectId)
+  if (projectId !== undefined && !project) return null
 
   const uses = new Map<string, NameUse>()
   /** Counts one service or project once for each name it has, applied or staged. */
@@ -120,16 +125,20 @@ export function variableSuggestions(app: App, projectId: string): VariableSugges
     // a reference resolves against the staged settings on the next apply (core/env.ts), which deletes a service
     // staged for deletion: such a service has nothing to reference
     const current = staged ?? applied
-    if (s.project_id === projectId && !s.pending_delete && current)
+    if (project && s.project_id === project.id && !s.pending_delete && current)
       services.push({ slug: s.slug, name: s.name, variables: [...current].sort(byName) })
   }
 
   // the staged shared variables, as the next apply resolves them; the applied ones when there are none
-  const shared = mapNames(parse(project.shared_vars_draft)) ?? mapNames(parse(project.shared_vars)) ?? []
+  const shared = project
+    ? (mapNames(parse(project.shared_vars_draft)) ?? mapNames(parse(project.shared_vars)) ?? [])
+    : []
   return {
     names: [...uses.values()]
       .sort((a, b) => b.services + b.shared - (a.services + a.shared) || byName(a.name, b.name))
       .slice(0, MAX_NAMES),
+    // the keys of the stored map are the names: like everything here, read without opening a value
+    global: (mapNames(app.settings.get('globalVars')) ?? []).sort(byName),
     shared: shared.sort(byName),
     services,
     builtins: Object.keys(BUILTIN_VARIABLES),

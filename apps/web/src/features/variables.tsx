@@ -23,7 +23,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { CopyButton, Loading, randomSecret } from '@/components/common'
+import { ConfirmDialog, CopyButton, Loading, randomSecret } from '@/components/common'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -66,6 +66,8 @@ type RawSnapshot = RouterOutputs['variables']['raw']
 interface SuggestContext {
   projectId: string | undefined
   self: string | undefined
+  /** The server-wide variables: saved at once rather than staged, and they reference only each other. */
+  inGlobal: boolean
 }
 
 const STATE_STYLE: Record<NonNullable<Row['state']>, { label: string; className: string }> = {
@@ -115,6 +117,7 @@ export function VariablesEditor({
   const suggest = {
     projectId: target.kind === 'shared' ? target.projectId : service?.projectId,
     self: service?.slug,
+    inGlobal: target.kind === 'global',
   }
   return (
     <div className="space-y-4">
@@ -192,11 +195,20 @@ function VariableRow({
   const [shown, setShown] = useState<{ value: string; at: number } | null>(null)
   const reveal = useMutation(trpc.variables.reveal.mutationOptions({ onError: (e) => toastError(e) }))
   const qc = useQueryClient()
+  // a server-wide variable is removed at once, with no staged state to undo: asked first
+  const [confirming, setConfirming] = useState(false)
+  const global = target.kind === 'global'
   // pending until the list shows the new state, so the button cannot be clicked again on the old row
   const refetch = () => qc.invalidateQueries({ queryKey: trpc.variables.list.queryKey({ target }) })
   const remove = useMutation(
     trpc.variables.remove.mutationOptions({
-      onSuccess: refetch,
+      onSuccess: async () => {
+        await refetch()
+        if (global) {
+          setConfirming(false)
+          toast.success(`${row.key} removed`)
+        }
+      },
       onError: (e) => toastError(e),
     }),
   )
@@ -329,11 +341,26 @@ function VariableRow({
               title="Remove"
               aria-label={`Remove ${row.key}`}
               disabled={busy}
-              onClick={() => remove.mutate({ target, key: row.key })}
+              onClick={() => (global ? setConfirming(true) : remove.mutate({ target, key: row.key }))}
             >
               <Trash2 />
             </Button>
           </span>
+        )}
+        {global && (
+          <ConfirmDialog
+            open={confirming}
+            onOpenChange={setConfirming}
+            title={`Remove ${row.key}?`}
+            description={
+              row.secret
+                ? 'It is removed at once, for every project. Its value is secret, so it cannot be read back.'
+                : 'It is removed at once, for every project.'
+            }
+            confirmLabel="Remove"
+            pending={remove.isPending}
+            onConfirm={() => remove.mutate({ target, key: row.key })}
+          />
         )}
       </td>
     </tr>
@@ -400,7 +427,9 @@ function VariableDialog({
   const upsert = useMutation(
     trpc.variables.upsert.mutationOptions({
       onSuccess: () => {
-        toast.success(row ? 'Variable staged' : 'Variable added (staged)')
+        toast.success(
+          suggest.inGlobal ? 'Variable saved' : row ? 'Variable staged' : 'Variable added (staged)',
+        )
         onOpenChange(false)
       },
     }),
@@ -440,7 +469,9 @@ function VariableDialog({
           <DialogHeader>
             <DialogTitle>{row ? `Edit ${row.key}` : 'New variable'}</DialogTitle>
             <DialogDescription>
-              Changes are staged and reach the container on the next deploy.
+              {suggest.inGlobal
+                ? 'Saved at once. Services that reference it get the new value on their next deploy.'
+                : 'Changes are staged and reach the container on the next deploy.'}
             </DialogDescription>
           </DialogHeader>
           <FieldGroup className="py-5">
@@ -498,6 +529,7 @@ function VariableDialog({
                   sources={referenceSources(suggestions.data, {
                     own: existing,
                     self: suggest.self,
+                    inGlobal: suggest.inGlobal,
                     editing: [key, row?.key],
                   })}
                   onValueChange={(v) => {
@@ -552,7 +584,7 @@ function VariableDialog({
             </Button>
             <Button type="submit" disabled={!keyOk || duplicate || needsValue || upsert.isPending}>
               {upsert.isPending && <Spinner />}
-              {row ? 'Stage change' : 'Add variable'}
+              {suggest.inGlobal ? (row ? 'Save' : 'Add variable') : row ? 'Stage change' : 'Add variable'}
             </Button>
           </DialogFooter>
         </form>
@@ -585,7 +617,7 @@ function RawEditor({
   const save = useMutation(
     trpc.variables.saveRaw.mutationOptions({
       onSuccess: (r) => {
-        toast.success(`${plural(r.count, 'variable')} staged`)
+        toast.success(`${plural(r.count, 'variable')} ${suggest.inGlobal ? 'saved' : 'staged'}`)
         onDone()
       },
       // refused as stale: fetch the current snapshot, so the Reload notice shows even without live updates
@@ -638,6 +670,7 @@ function RawEditor({
         sources={referenceSources(suggestions.data, {
           own: [...new Set([...parsed.entries.map((e) => e.key), ...loaded.secrets])],
           self: suggest.self,
+          inGlobal: suggest.inGlobal,
         })}
         editingAt={(t, open) => [dotenvKeyAt(t, open)]}
         placeholder={'# paste a .env file\nAPI_URL=https://example.com\nGREETING="hello # not a comment"'}
@@ -677,7 +710,7 @@ function RawEditor({
         </Button>
         <Button size="sm" disabled={!canSave} onClick={submit}>
           {save.isPending && <Spinner />}
-          Stage variables
+          {suggest.inGlobal ? 'Save variables' : 'Stage variables'}
         </Button>
       </div>
     </div>
@@ -685,6 +718,25 @@ function RawEditor({
 }
 
 function ReferenceHelp({ target }: { target: VariableTarget }) {
+  if (target.kind === 'global')
+    return (
+      <details className="group rounded-lg border bg-card/40 px-4 py-3 text-sm">
+        <summary className="cursor-pointer select-none text-muted-foreground marker:text-muted-foreground/60">
+          Use them in a service
+        </summary>
+        <div className="mt-3 space-y-2 text-muted-foreground text-xs leading-relaxed">
+          <p>
+            Set a variable of a service, or a shared variable of a project, to{' '}
+            <code className="text-primary">{'${{global.TZ}}'}</code>. A value here can reference another one
+            here as <code className="text-primary">{'${{KEY}}'}</code>, but nothing of a project.
+          </p>
+          <p>
+            Saving does not restart anything: each service that references a changed variable shows as a
+            pending redeploy in its project, and gets the new value when that is applied.
+          </p>
+        </div>
+      </details>
+    )
   return (
     <details className="group rounded-lg border bg-card/40 px-4 py-3 text-sm">
       <summary className="cursor-pointer select-none text-muted-foreground marker:text-muted-foreground/60">
@@ -692,8 +744,9 @@ function ReferenceHelp({ target }: { target: VariableTarget }) {
       </summary>
       <div className="mt-3 space-y-2 text-muted-foreground text-xs leading-relaxed">
         <p>
-          <code className="text-primary">{'${{shared.KEY}}'}</code> a shared variable of this project ·{' '}
-          <code className="text-primary">{'${{db.KEY}}'}</code> a variable of the service{' '}
+          <code className="text-primary">{'${{global.KEY}}'}</code> a server-wide variable (Settings →
+          Variables) · <code className="text-primary">{'${{shared.KEY}}'}</code> a shared variable of this
+          project · <code className="text-primary">{'${{db.KEY}}'}</code> a variable of the service{' '}
           <span className="font-mono">db</span> · <code className="text-primary">{'${{KEY}}'}</code>{' '}
           {target.kind === 'shared' ? 'another shared variable' : 'another variable of this service'}.
         </p>

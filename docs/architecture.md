@@ -91,7 +91,7 @@ gets a transform where it is read.
 
 | Table               | What it holds                                                                                      |
 | ------------------- | -------------------------------------------------------------------------------------------------- |
-| `settings`          | key/value: `serverLanIp`, `panelRoute`, `themeColor`, `githubToken`, `githubLogin`, last backup    |
+| `settings`          | key/value: `serverLanIp`, `panelRoute`, `externalRoutes`, `globalVars`, theme, GitHub, backup      |
 | `users`             | the admin account (one)                                                                            |
 | `sessions`          | sign-ins, by token hash                                                                            |
 | `projects`          | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes      |
@@ -533,9 +533,29 @@ the network in the clear: `domains.setPanelRoute` refuses a plain HTTP domain, `
 domain that carries it to Plain HTTP, and `domains.delete` to remove that domain. Nothing else writes it (domains are
 never renamed, and a new one carries nothing).
 
+LAN hosts (`externalRoutes` setting, Domains → LAN hosts, `core/external-routes.ts`) are hostnames that the proxy
+forwards to a `host:port` outside Docker, such as a second Pi-hole or a UniFi controller in a VM; `upstreamTls` dials
+the device over TLS without checking its certificate, for devices that serve only HTTPS with a self-signed one. They
+are routed after Space station's own hostname and before the services' (`#routes`). A hostname belongs to one of
+them: `domains.createExternalRoute` and `updateExternalRoute` refuse a hostname a service or Space station's address
+uses (however the name is split between subdomain and domain), `setPanelRoute` refuses one a LAN host has, an apply
+refuses a service address on one (`crossServiceProblems`), and `domains.delete` keeps a domain while a LAN host is on
+it. They are kept in the settings rather than a table so adding them needed no schema change.
+
+`proxyRoutes` groups the routes by upstream (and scheme), and every `reverse_proxy` sets `X-Real-IP` to the client's
+address next to Caddy's own `X-Forwarded-For`: some apps (Vaultwarden) read only that one for logins and IP logging.
+
 ### Variables and secrets
 
-- References (`packages/shared/src/variables.ts`): `${{shared.KEY}}`, `${{service.KEY}}`, `${{KEY}}`. Built-ins:
+- Server-wide variables (`globalVars` setting, Settings → Variables, `core/global-vars.ts`): `${{global.KEY}}` in
+  any service's or project's variables. They are not staged (an apply is per project, and they span projects): a save
+  writes them at once (audited by name, `variables.global.save`, and `{ kind: 'variables' }` on the bus), and each
+  service whose resolved values change shows as a redeploy in its project's staged changes (`derivedRedeploys`
+  compares the deployed values). A server-wide value can reference only other server-wide ones; the resolver and
+  the save both refuse `${{shared.…}}` there. `variables.globalUses` lists which services and shared variables
+  reference each one. The service slugs `shared` and `global` are reserved, since a reference would read them as
+  those scopes. Their secrets are redacted from every deployment's output (`globalSecrets`).
+- References (`packages/shared/src/variables.ts`): `${{shared.KEY}}`, `${{global.KEY}}`, `${{service.KEY}}`, `${{KEY}}`. Built-ins:
   `SPACE_STATION_PROJECT`, `SPACE_STATION_SERVICE`, `SPACE_STATION_PRIVATE_DOMAIN`, `SPACE_STATION_PUBLIC_DOMAIN` (reference only),
   `SPACE_STATION_GIT_SHA`. `core/env.ts` resolves them at deploy time.
 - Values are encrypted with AES-256-GCM (`security/secretbox.ts`) under `master.key`. The API returns secret values
@@ -724,6 +744,9 @@ name proved to be this instance's (or there is none).
   line would otherwise come and go, and be announced, at their first key. A slider with nothing to slide (No limit, text that is no number)
   is `aria-disabled` on its thumb, which is the element with the slider role. The process limit, `/dev/shm` and the
   ulimits stay number fields.
+- Supplementary groups (Advanced tab, `AdvancedSection`, `advanced.groupAdd`): one group name or number per line,
+  checked as typed (`GROUP_RE`), compared as a set (`advancedOf`), and given to Docker as `HostConfig.GroupAdd` (and
+  `group_add` in the compose export). Drift does not check them, as it does not check extra hosts.
 - Capabilities (Advanced tab, `AdvancedSection`): Add capabilities and Drop capabilities are pickers
   (`features/capability-picker.tsx`): the chosen ones as chips (what each allows in a tooltip, on hover, focus or a
   tap; a cross to remove it, which hands the focus to the next chip's cross or the button) and a button that opens the
@@ -833,6 +856,15 @@ name proved to be this instance's (or there is none).
   certificate modes), and the form cannot save it twice meanwhile. The key field stays mounted, hidden, for a mode
   that needs no key, so the mode picker's arrow keys do not wipe what was typed. The key form (`useKeyForm`, `KeyFields`) and `KeyDialog`, for a key card's "Rename or rotate",
   are in `features/dns-keys.tsx`.
+- LAN hosts (`features/lan-hosts.tsx`) are a section of the Domains page, after Space station's address, once there
+  is a domain: hostname → target rows, and a dialog whose target field also takes a pasted URL (`parseExternalTarget`
+  in `packages/shared/src/external-routes.ts`: its scheme sets the HTTPS switch and the default port). The page's
+  Routes list shows them, with a LAN host pill, between Space station's own hostname and the services', in the
+  proxy's order, and each domain card counts them.
+- Server-wide variables (`features/global-variables.tsx`) are a section of the Settings page, id `variables`, which
+  the command palette opens: the same `VariablesEditor` with the `global` target, which saves rather than stages and
+  completes only server-wide names in a value, and a Used by list (`variables.globalUses`) linking to each service's
+  Environment tab or the project's shared variables. Every other variables editor completes `${{global.…}}`.
 - Space station's own address (`features/space-station-address.tsx`) is a section of the Domains page, under the
   domains, with the id `space-station-address`: Settings (a short section with the address now) and a pointer card on
   the Networks page (`AddressSummary`, `AddressPointer`), the Domains page's Routes and the command palette link to

@@ -35,6 +35,7 @@ interface ComposeService {
     secrets?: { source: string; target: string }[]
   }
   networks?: Record<string, { aliases?: string[] }>
+  group_add?: string[]
   mem_limit?: string
   memswap_limit?: string | number
   healthcheck?: {
@@ -577,6 +578,39 @@ describe('compose export: what runs', () => {
     expect(exported(p).yaml).toContain(
       'Settings changed since the running deployment (a failed deploy, say): clock (#1).',
     )
+  })
+
+  it('adds supplementary groups to the container and the export, in any order as the same setting', () => {
+    const p = addProject('groups')
+    const busybox = image('busybox:1.37')
+    const grouped = (groupAdd: string[]) =>
+      specOf(busybox, {}, { advanced: { ...defaultSpec(busybox).advanced, groupAdd } })
+    addService(p, 'serial', {
+      deployed: grouped(['dialout', '110']),
+      env: {},
+      current: grouped(['110', 'dialout']),
+    })
+    addService(p, 'plain', { deployed: specOf(busybox), env: {} })
+    const out = exported(p)
+    expect(out.s.serial?.group_add).toEqual(['dialout', '110'])
+    expect(out.s.plain).not.toHaveProperty('group_add')
+    // the same groups in another order run the same: not flagged as changed
+    expect(out.yaml).not.toContain('Settings changed since the running deployment')
+    const groupsOf = (groupAdd: string[]) =>
+      containerCreateOptions({
+        instanceId: 'inst',
+        projectSlug: 'groups',
+        serviceSlug: 'serial',
+        serviceId: 'svc_1234567890',
+        deploymentId: 'dep_1234567890',
+        seq: 1,
+        spec: grouped(groupAdd),
+        env: {},
+        image: 'sha256:abc',
+        serverLanIp: '',
+      }).HostConfig?.GroupAdd
+    expect(groupsOf(['dialout'])).toEqual(['dialout'])
+    expect(groupsOf([])).toBeUndefined()
   })
 
   it('names the Compose project apart from Space station and keeps the hostname Space station gives', () => {

@@ -127,7 +127,9 @@ export const servicesRouter = router({
       const slug = input.slug ?? slugify(input.name)
       if (!slugSchema.safeParse(slug).success) fail('Choose a slug: lowercase letters, digits and dashes')
       if (RESERVED_SERVICE_SLUGS.has(slug))
-        fail(`"${slug}" is reserved: \${{${slug}.KEY}} means a shared variable. Choose another slug.`)
+        fail(
+          `"${slug}" is reserved: \${{${slug}.KEY}} means a ${slug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.`,
+        )
       const existing = listServices(app, project.id)
       if (existing.some((s) => s.slug === slug)) fail(`This project already has a service called "${slug}"`)
       // container names are <project>-<service>-<n>: make sure no other project can produce the same names

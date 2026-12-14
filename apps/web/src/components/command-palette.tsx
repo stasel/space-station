@@ -41,6 +41,11 @@ import {
 } from '@/components/ui/command'
 import { Kbd, KbdGroup } from '@/components/ui/kbd'
 import { useSidebar } from '@/components/ui/sidebar'
+import {
+  atGlobalVariables,
+  GLOBAL_VARIABLES_SECTION_ID,
+  showGlobalVariables,
+} from '@/features/global-variables'
 import { NewProjectDialog } from '@/features/new-project-dialog'
 import { NewServiceDialog } from '@/features/new-service-dialog'
 import { atAddressSection, showAddressSection } from '@/features/space-station-address'
@@ -504,6 +509,22 @@ function PaletteBody({
               <>
                 <StationMark />
                 Space station address
+              </>
+            ),
+          },
+          // a section of the Settings page: the values every project shares (TZ, PUID…), found by what is in them
+          {
+            value: `page:/settings#${GLOBAL_VARIABLES_SECTION_ID}`,
+            keywords: ['Server-wide variables', 'global env environment TZ timezone PUID PGID'],
+            action: true,
+            onSelect: () =>
+              atGlobalVariables()
+                ? choose(() => undefined, showGlobalVariables)
+                : choose(() => navigate({ to: '/settings', hash: GLOBAL_VARIABLES_SECTION_ID })),
+            content: (
+              <>
+                <Braces />
+                Server-wide variables
               </>
             ),
           },

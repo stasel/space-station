@@ -12,8 +12,11 @@ export const slugSchema = z.string().regex(SLUG_RE, SLUG_HINT)
  */
 export const RESERVED_PROJECT_SLUGS: ReadonlySet<string> = new Set(['space-station', 'p', 's'])
 
-/** Service slugs that would read as something else in a variable reference: ${{shared.KEY}} is a shared variable. */
-export const RESERVED_SERVICE_SLUGS: ReadonlySet<string> = new Set(['shared'])
+/**
+ * Service slugs that would read as something else in a variable reference: ${{shared.KEY}} is a shared variable,
+ * ${{global.KEY}} a server-wide one.
+ */
+export const RESERVED_SERVICE_SLUGS: ReadonlySet<string> = new Set(['shared', 'global'])
 
 export const idSchema = z.string().regex(/^[A-Za-z0-9_-]{8,40}$/, 'Invalid id')
 

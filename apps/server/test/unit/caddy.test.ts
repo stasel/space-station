@@ -126,6 +126,32 @@ describe('Caddy config', () => {
     expect(own.certificateNames).toEqual(['*.app.example.com', 'app.example.com', '*.example.com'])
   })
 
+  it('tells every upstream the client address in X-Real-IP', () => {
+    const routes = apps.http.servers.https.routes as Json[]
+    for (const r of routes.slice(0, -1))
+      expect(r.handle[0].headers).toEqual({
+        request: { set: { 'X-Real-IP': ['{http.request.remote.host}'] } },
+      })
+  })
+
+  it('dials an HTTPS upstream over TLS without verifying it, apart from plain routes to the same address', () => {
+    const r = renderCaddyConfig({
+      ...base,
+      routes: [
+        { hostname: 'unifi.example.com', domainId: 'd1', upstream: '10.0.1.20:8443', upstreamTls: true },
+        { hostname: 'plain.example.com', domainId: 'd1', upstream: '10.0.1.20:8443' },
+      ],
+    })
+    const routes = (r.config.apps as Json).http.servers.https.routes as Json[]
+    const byHost = (h: string) => routes.find((x) => x.match?.[0].host.includes(h))?.handle[0]
+    expect(byHost('unifi.example.com')).toMatchObject({
+      upstreams: [{ dial: '10.0.1.20:8443' }],
+      transport: { protocol: 'http', tls: { insecure_skip_verify: true } },
+    })
+    expect(byHost('plain.example.com').transport).toBeUndefined()
+    expect(routes).toHaveLength(3)
+  })
+
   it('keeps the first route for a hostname and warns about the rest', () => {
     const r = renderCaddyConfig({
       ...base,

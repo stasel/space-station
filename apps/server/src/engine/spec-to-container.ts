@@ -204,6 +204,7 @@ export function containerCreateOptions(i: ContainerInput): Docker.ContainerCreat
       PathInContainer: d.containerPath,
       CgroupPermissions: d.permissions,
     })),
+    GroupAdd: spec.advanced.groupAdd.length ? spec.advanced.groupAdd : undefined,
     ExtraHosts: spec.advanced.extraHosts.length ? spec.advanced.extraHosts : undefined,
     Tmpfs: Object.keys(tmpfs).length ? tmpfs : undefined,
     Sysctls: Object.keys(spec.advanced.sysctls).length ? spec.advanced.sysctls : undefined,

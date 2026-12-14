@@ -1,6 +1,16 @@
 import { randomBytes } from 'node:crypto'
-import { DEFAULT_THEME_COLOR, type ThemeColor } from '@space-station/shared'
+import { DEFAULT_THEME_COLOR, type ThemeColor, type Variables } from '@space-station/shared'
 import type { Db } from './sqlite.ts'
+
+export interface StoredExternalRoute {
+  id: string
+  domainId: string
+  subdomain: string
+  /** host:port, as normalizeExternalTarget leaves it. */
+  target: string
+  upstreamTls: boolean
+  createdAt: number
+}
 
 export interface SettingsShape {
   /** Labels every Docker object of this install, so two panels (or a dev copy) never touch each other's objects. */
@@ -14,6 +24,18 @@ export interface SettingsShape {
    * refuses others, and domains.update keeps its domain on HTTPS.
    */
   panelRoute: { domainId: string; subdomain: string } | null
+  /**
+   * Hostnames the proxy forwards to an address outside Docker (Domains → LAN hosts, core/external-routes.ts). Kept
+   * here like panelRoute: a domain is not removed while one uses it (domains.delete checks).
+   */
+  externalRoutes: StoredExternalRoute[]
+  /**
+   * The server-wide variables (Settings → Variables, core/global-vars.ts), every value sealed like a project's shared
+   * variables. Not staged: a deploy resolves them as they are then.
+   */
+  globalVars: Variables
+  /** When each server-wide variable last changed (ms), by name: a rolled-back service redeploys after a change. */
+  globalVarsChangedAt: Record<string, number>
   /** Sealed fine-grained GitHub token. */
   githubToken: string | null
   githubLogin: string | null
@@ -29,6 +51,9 @@ const DEFAULTS: { [K in keyof SettingsShape]: () => SettingsShape[K] } = {
   serverLanIp: () => '',
   themeColor: () => DEFAULT_THEME_COLOR,
   panelRoute: () => null,
+  externalRoutes: () => [],
+  globalVars: () => ({}),
+  globalVarsChangedAt: () => ({}),
   githubToken: () => null,
   githubLogin: () => null,
   lastBackupAt: () => null,

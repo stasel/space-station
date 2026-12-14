@@ -12,6 +12,7 @@ import {
   deployIssues,
   formatShellWords,
   type GithubSource,
+  GROUP_RE,
   type Healthcheck,
   likeliestHttpPort,
   MAX_PORTS,
@@ -1226,15 +1227,18 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
   const [devices, setDevices] = useState(
     initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'),
   )
+  const [groups, setGroups] = useState(initial.groupAdd.join('\n'))
   const [hosts, setHosts] = useState(initial.extraHosts.join('\n'))
   const [tmpfs, setTmpfs] = useState(
     initial.tmpfs.map((t) => (t.sizeMb ? `${t.target}:${t.sizeMb}` : t.target)).join('\n'),
   )
   const [sysctls, setSysctls] = useState(kvText(initial.sysctls))
   const [labels, setLabels] = useState(kvText(initial.labels))
-  const stage = useStage([privileged, capAdd, capDrop, devices, hosts, tmpfs, sysctls, labels])
+  const stage = useStage([privileged, capAdd, capDrop, devices, groups, hosts, tmpfs, sysctls, labels])
 
   const tmpfsLines = parseTmpfs(tmpfs)
+  const groupLines = lines(groups)
+  const badGroups = groupLines.filter((g) => !GROUP_RE.test(g))
   const next: Advanced = {
     privileged,
     capAdd,
@@ -1243,13 +1247,14 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
       const [hostPath = '', containerPath, permissions] = l.split(':')
       return { hostPath, containerPath: containerPath || hostPath, permissions: permissions || 'rwm' }
     }),
+    groupAdd: groupLines.filter((g) => GROUP_RE.test(g)),
     extraHosts: lines(hosts),
     tmpfs: tmpfsLines.value,
     sysctls: kv(sysctls),
     labels: kv(labels),
   }
   const capWarnings = capabilityWarnings({ privileged, capAdd, capDrop })
-  const valid = tmpfsLines.invalid.length === 0
+  const valid = tmpfsLines.invalid.length === 0 && badGroups.length === 0
   // invalid lines are left out of next: they still count as an edit. A capability unticked and ticked again goes to
   // the end of its list, which is none (differs).
   const dirty = differs(service, { advanced: next }) || !valid
@@ -1258,6 +1263,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
     setCapAdd(initial.capAdd)
     setCapDrop(initial.capDrop)
     setDevices(initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'))
+    setGroups(initial.groupAdd.join('\n'))
     setHosts(initial.extraHosts.join('\n'))
     setTmpfs(initial.tmpfs.map((t) => (t.sizeMb ? `${t.target}:${t.sizeMb}` : t.target)).join('\n'))
     setSysctls(kvText(initial.sysctls))
@@ -1346,6 +1352,15 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
           'One per line: host path[:container path[:permissions]]',
         )}
         {area(
+          'adv-groups',
+          'Supplementary groups',
+          groups,
+          setGroups,
+          'dialout',
+          "One per line: a group name from the image, or a number. E.g. dialout for a USB serial device when the service runs as a non-root user, or the host's render group id for /dev/dri.",
+          badGroups.length ? `Use a group name or number, not:\n${badGroups.join('\n')}` : undefined,
+        )}
+        {area(
           'adv-hosts',
           'Extra hosts',
           hosts,
@@ -1360,7 +1375,9 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
           setTmpfs,
           '/tmp:64',
           'One per line: path[:size in MB]',
-          valid ? undefined : `Use path or path:size in whole MB, not:\n${tmpfsLines.invalid.join('\n')}`,
+          tmpfsLines.invalid.length
+            ? `Use path or path:size in whole MB, not:\n${tmpfsLines.invalid.join('\n')}`
+            : undefined,
         )}
         {area('adv-sysctl', 'Sysctls', sysctls, setSysctls, 'net.ipv4.ip_forward=1')}
         {area(

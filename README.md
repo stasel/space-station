@@ -32,7 +32,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 - **Restarts mid-deploy**: when Space station stops during a deploy, the next start fails that deployment and puts the
   previous container back. Space station is reachable at once while this runs in the background; the service shows as
   Recovering, and its deploys and actions wait until it is done.
-- **Variables**: per service and shared per project, with references (`${{shared.KEY}}`, `${{db.PASSWORD}}`). They
+- **Variables**: per service, shared per project and server-wide (Settings → Variables, for values such as `TZ`,
+  `PUID` and `PGID`), with references (`${{shared.KEY}}`, `${{db.PASSWORD}}`, `${{global.TZ}}`). They
   are encrypted at rest, and secrets never come back to the browser or show up in logs. The editor suggests the
   names your other services use, and completes a reference as you type `${{` (names only, never a value).
 - **Ports**: other containers on a service's networks reach all its ports. Port mappings forward a host port to a
@@ -42,7 +43,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 - **Domains**: Space station runs its own Caddy, with one wildcard certificate per domain through DNS-01 (DigitalOcean
   or Cloudflare). This works on a LAN-only server, and service names stay out of certificate logs. Space station
   itself can have a name there too, such as `station.example.com`, over HTTPS only
-  ([details](docs/server-setup.md#reaching-space-station-by-name)).
+  ([details](docs/server-setup.md#reaching-space-station-by-name)). LAN hosts give a device outside Docker a name
+  with the same certificate, such as `dns2.example.com` → `10.0.1.11:80`, also when the device serves only HTTPS with
+  a self-signed certificate. Every upstream gets the client's address in `X-Forwarded-For` and `X-Real-IP`.
 - **Networking and storage**: a private network and DNS names per project (`db.myproject.internal`) that lead only
   to each service's active container while it runs, shared networks, volumes and bind mounts. A project or shared
   network can have its own address block, checked against your LAN IP and every Docker network, and a shared one can
@@ -59,6 +62,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   ulimits with a soft and a hard limit (`nofile`, `nproc`, `memlock`, `core`, `stack`…; -1 is unlimited), e.g. more
   open files for a database: Docker 29 starts containers with 1024
   ([details](docs/server-setup.md#limits-and-ulimits)).
+- **Supplementary groups**: a container can join extra groups, by name or number, e.g. `dialout` for a USB serial
+  dongle or the render group's number for `/dev/dri`, when its image runs as a user that is not root.
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
 - **Accent colour**: pick one of eight gentle colours in Settings → Appearance; every browser and the sign-in page

@@ -75,6 +75,7 @@ describe('a service slugged "shared"', () => {
   it('cannot be created any more: "shared" is a reserved service slug', () => {
     expect(slugSchema.safeParse('shared').success).toBe(true)
     expect(RESERVED_SERVICE_SLUGS.has(slugify('Shared'))).toBe(true)
+    expect(RESERVED_SERVICE_SLUGS.has('global')).toBe(true)
     expect(RESERVED_SERVICE_SLUGS.has('shared-cache')).toBe(false)
   })
 })

@@ -1,4 +1,10 @@
-import { domainNameSchema, hostnameFor, idSchema, subdomainSchema } from '@space-station/shared'
+import {
+  domainNameSchema,
+  externalRouteInputSchema,
+  hostnameFor,
+  idSchema,
+  subdomainSchema,
+} from '@space-station/shared'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
 import {
@@ -12,7 +18,9 @@ import {
   routeUses,
   syncAllowedHosts,
 } from '#/core/domains.ts'
+import { externalHostnames, listExternalRoutes, storedExternalRoutes } from '#/core/external-routes.ts'
 import { audit } from '#/db/audit.ts'
+import type { StoredExternalRoute } from '#/db/settings.ts'
 import {
   DNS_PROVIDER_IDS,
   DNS_PROVIDERS,
@@ -84,6 +92,57 @@ async function checkKey(
     .map((d) => d.name)
   return (await coverage(cred.provider, token, names, who, signal)) ?? check
 }
+
+/**
+ * Why a LAN host cannot take this hostname, or null: Space station's own address, a service's HTTP address (live,
+ * applied or staged, as the Routes list shows them) or another LAN host already has it. The same name counts however
+ * it is split: lan.example.com as @ of lan.example.com or as lan of example.com.
+ */
+function externalRouteClash(app: App, hostname: string, exceptId: string | null): string | null {
+  if (panelHostname(app) === hostname) return `${hostname} is Space station's own address`
+  const use = routeUses(app).find((u) => u.hostname === hostname)
+  if (use) return `${hostname} is used by ${use.projectSlug}/${use.serviceSlug}`
+  const other = listExternalRoutes(app).find((r) => r.hostname === hostname && r.id !== exceptId)
+  if (other) return `${hostname} already goes to ${other.target}`
+  return null
+}
+
+/** Checks a LAN host and stores the list with it in place of `id` (null: added). Returns its hostname. */
+function saveExternalRoute(
+  app: App,
+  id: string | null,
+  input: { domainId: string; subdomain: string; target: string; upstreamTls: boolean },
+): { route: StoredExternalRoute; hostname: string } {
+  const d = getDomain(app, input.domainId) ?? fail('Domain not found', 'NOT_FOUND')
+  const hostname = hostnameFor(input.subdomain, d.name)
+  // the proxy itself, by its container's name or on the ports it publishes: the request would come back to this
+  // route, again and again (loopback addresses the schema refuses already)
+  const [host, port] = [input.target.slice(0, input.target.lastIndexOf(':')), input.target.split(':').pop()]
+  const lanIp = app.settings.get('serverLanIp')
+  const selves = new Set([app.cfg.caddyContainer, 'host.docker.internal', ...(lanIp ? [lanIp] : [])])
+  if (
+    host === app.cfg.caddyContainer ||
+    (selves.has(host) && [app.cfg.caddyHttpPort, app.cfg.caddyHttpsPort].map(String).includes(port ?? ''))
+  )
+    fail(`${input.target} is the proxy itself: point a LAN host at the device's own address and port.`)
+  const clash = externalRouteClash(app, hostname, id)
+  if (clash) fail(clash)
+  const all = storedExternalRoutes(app)
+  const old = id ? (all.find((r) => r.id === id) ?? fail('LAN host not found', 'NOT_FOUND')) : null
+  const route: StoredExternalRoute = {
+    id: old?.id ?? newId(),
+    domainId: d.id,
+    subdomain: input.subdomain,
+    target: input.target,
+    upstreamTls: input.upstreamTls,
+    createdAt: old?.createdAt ?? Date.now(),
+  }
+  app.settings.set('externalRoutes', old ? all.map((r) => (r.id === old.id ? route : r)) : [...all, route])
+  return { route, hostname }
+}
+
+const externalDetail = (hostname: string, r: StoredExternalRoute) =>
+  `${hostname} → ${r.upstreamTls ? 'https' : 'http'}://${r.target}`
 
 function recordTest(app: App, id: string, r: { ok: boolean; message: string }): void {
   app.db.run(
@@ -239,6 +298,7 @@ export const domainsRouter = router({
     )
     const uses = routeUses(app)
     const panelRoute = app.settings.get('panelRoute')
+    const external = listExternalRoutes(app)
     return listDomains(app).map((d) => {
       const cred = d.credential_id ? creds.get(d.credential_id) : undefined
       return {
@@ -258,8 +318,69 @@ export const domainsRouter = router({
         scheme: d.cert_mode === 'http' ? ('http' as const) : ('https' as const),
         routes: uses.filter((u) => u.domainId === d.id),
         panel: panelRoute?.domainId === d.id ? hostnameFor(panelRoute.subdomain, d.name) : null,
+        external: external
+          .filter((r) => r.domainId === d.id)
+          .map((r) => ({
+            id: r.id,
+            subdomain: r.subdomain,
+            hostname: r.hostname ?? hostnameFor(r.subdomain, d.name),
+            target: r.target,
+            upstreamTls: r.upstreamTls,
+          })),
       }
     })
+  }),
+
+  /** Adds a LAN host: a hostname on a domain that the proxy forwards to an address outside Docker. */
+  createExternalRoute: protectedProcedure.input(externalRouteInputSchema).mutation(({ ctx, input }) => {
+    const { app } = ctx
+    const { route, hostname } = saveExternalRoute(app, null, input)
+    audit(app.db, {
+      actor: ctx.user.username,
+      action: 'external_route.create',
+      target: hostname,
+      detail: externalDetail(hostname, route),
+      ip: ctx.ip,
+    })
+    app.bus.change({ kind: 'domains' })
+    reconfigure(app)
+    return { id: route.id, hostname }
+  }),
+
+  updateExternalRoute: protectedProcedure
+    .input(externalRouteInputSchema.extend({ id: idSchema }))
+    .mutation(({ ctx, input }) => {
+      const { app } = ctx
+      const { route, hostname } = saveExternalRoute(app, input.id, input)
+      audit(app.db, {
+        actor: ctx.user.username,
+        action: 'external_route.update',
+        target: hostname,
+        detail: externalDetail(hostname, route),
+        ip: ctx.ip,
+      })
+      app.bus.change({ kind: 'domains' })
+      reconfigure(app)
+      return { id: route.id, hostname }
+    }),
+
+  deleteExternalRoute: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
+    const { app } = ctx
+    const route =
+      listExternalRoutes(app).find((r) => r.id === input.id) ?? fail('LAN host not found', 'NOT_FOUND')
+    app.settings.set(
+      'externalRoutes',
+      storedExternalRoutes(app).filter((r) => r.id !== route.id),
+    )
+    audit(app.db, {
+      actor: ctx.user.username,
+      action: 'external_route.delete',
+      target: route.hostname ?? route.subdomain,
+      ip: ctx.ip,
+    })
+    app.bus.change({ kind: 'domains' })
+    reconfigure(app)
+    return { ok: true }
   }),
 
   create: protectedProcedure
@@ -345,6 +466,11 @@ export const domainsRouter = router({
     if (app.settings.get('panelRoute')?.domainId === d.id)
       fail(
         "Space station's own address uses this domain. Move it to another domain or remove it (Domains → Space station address) first.",
+      )
+    const lan = listExternalRoutes(app).filter((r) => r.domainId === d.id)
+    if (lan.length)
+      fail(
+        `LAN hosts use this domain (${lan.map((r) => r.hostname ?? r.subdomain).join(', ')}). Remove them (Domains → LAN hosts) first.`,
       )
     app.db.run('DELETE FROM domains WHERE id = :id', { id: d.id })
     audit(app.db, { actor: ctx.user.username, action: 'domain.delete', target: d.name, ip: ctx.ip })
@@ -444,6 +570,8 @@ export const domainsRouter = router({
         const host = hostnameFor(input.route.subdomain, d.name)
         const clash = routeUses(app).find((u) => u.hostname === host)
         if (clash) fail(`${host} is used by ${clash.projectSlug}/${clash.serviceSlug}`)
+        const lan = externalHostnames(app).get(host)
+        if (lan) fail(`${host} is a LAN host that goes to ${lan}`)
       }
       app.settings.set('panelRoute', input.route)
       syncAllowedHosts(app)

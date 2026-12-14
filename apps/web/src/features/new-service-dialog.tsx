@@ -828,8 +828,8 @@ export function NewServiceDialog({
                 </span>
               ) : slugReserved ? (
                 <span className="text-destructive">
-                  "{effectiveSlug}" is reserved: {'${{shared.KEY}}'} means a shared variable. Choose another
-                  slug.
+                  "{effectiveSlug}" is reserved: {`\${{${effectiveSlug}.KEY}}`} means a{' '}
+                  {effectiveSlug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.
                 </span>
               ) : (
                 <>

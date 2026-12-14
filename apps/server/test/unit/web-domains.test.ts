@@ -472,3 +472,145 @@ describe("Space station's address", () => {
     expect(certMode(carrier)).toBe('http')
   })
 })
+
+describe('LAN hosts', () => {
+  afterEach(() => {
+    app.settings.set('externalRoutes', [])
+    app.settings.set('panelRoute', null)
+  })
+
+  /** A project whose one service has an applied (not yet deployed) HTTP address on `subdomain`. */
+  function routedService(projectSlug: string, domainId: string, subdomain: string) {
+    const projectId = id('prj')
+    db.run('INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES (:id, :s, :s, 1, 1)', {
+      id: projectId,
+      s: projectSlug,
+    })
+    db.run(
+      `INSERT INTO services (id, project_id, slug, name, spec, created_at, updated_at)
+       VALUES (:id, :p, 'web', 'web', :spec, 1, 1)`,
+      {
+        id: id('svc'),
+        p: projectId,
+        spec: storeSpec(box, {
+          ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
+          routes: [{ domainId, subdomain, containerPort: 80 }],
+        }),
+      },
+    )
+  }
+
+  it('adds, edits and removes one, listed on its domain and audited, reloading the proxy each time', async () => {
+    const lan = addDomain('lan-hosts.com', 'internal')
+    const created = await api.domains.createExternalRoute({
+      domainId: lan,
+      subdomain: 'dns2',
+      target: '10.0.1.11:80',
+    })
+    expect(created.hostname).toBe('dns2.lan-hosts.com')
+    expect((await api.domains.list()).find((d) => d.id === lan)?.external).toEqual([
+      {
+        id: created.id,
+        subdomain: 'dns2',
+        hostname: 'dns2.lan-hosts.com',
+        target: '10.0.1.11:80',
+        upstreamTls: false,
+      },
+    ])
+    await api.domains.updateExternalRoute({
+      id: created.id,
+      domainId: lan,
+      subdomain: 'unifi',
+      target: '10.0.1.20:8443',
+      upstreamTls: true,
+    })
+    expect(app.settings.get('externalRoutes')).toMatchObject([
+      { id: created.id, subdomain: 'unifi', target: '10.0.1.20:8443', upstreamTls: true },
+    ])
+    await api.domains.deleteExternalRoute({ id: created.id })
+    expect(app.settings.get('externalRoutes')).toEqual([])
+    expect(caddy.apply).toHaveBeenCalledTimes(3)
+    const actions = db
+      .all<{ action: string; detail: string }>(
+        "SELECT action, detail FROM audit_log WHERE action LIKE 'external_route.%' ORDER BY id",
+      )
+      .map((a) => [a.action, a.detail])
+    expect(actions).toEqual([
+      ['external_route.create', 'dns2.lan-hosts.com → http://10.0.1.11:80'],
+      ['external_route.update', 'unifi.lan-hosts.com → https://10.0.1.20:8443'],
+      ['external_route.delete', ''],
+    ])
+  })
+
+  it('refuses a target that is not host:port, and saves nothing', async () => {
+    const lan = addDomain('bad-targets.com', 'internal')
+    for (const target of [
+      '10.0.1.11',
+      'http://10.0.1.11',
+      '999.1.1.1:80',
+      '10.0.1.11:0',
+      '[zz::1]:80',
+      'a b:80',
+    ])
+      await expect(
+        api.domains.createExternalRoute({ domainId: lan, subdomain: 'x', target }),
+      ).rejects.toThrow(/host:port/)
+    expect(app.settings.get('externalRoutes')).toEqual([])
+    expect(caddy.apply).not.toHaveBeenCalled()
+  })
+
+  it("keeps hostnames apart from services, Space station's address and each other, however the name is split", async () => {
+    const shared = addDomain('clash.com', 'internal')
+    const sub = addDomain('lan.clash.com', 'internal')
+    routedService('clashing', shared, 'shop')
+    await expect(
+      api.domains.createExternalRoute({ domainId: shared, subdomain: 'shop', target: '10.0.1.5:80' }),
+    ).rejects.toThrow('shop.clash.com is used by clashing/web')
+    await api.domains.setPanelRoute({ route: { domainId: shared, subdomain: 'station' } })
+    await expect(
+      api.domains.createExternalRoute({ domainId: shared, subdomain: 'station', target: '10.0.1.5:80' }),
+    ).rejects.toThrow("station.clash.com is Space station's own address")
+    await api.domains.createExternalRoute({ domainId: shared, subdomain: 'lan', target: '10.0.1.5:80' })
+    // lan.clash.com again, as the bare name of the other domain
+    await expect(
+      api.domains.createExternalRoute({ domainId: sub, subdomain: '@', target: '10.0.1.6:80' }),
+    ).rejects.toThrow('lan.clash.com already goes to 10.0.1.5:80')
+    // and the address refuses a LAN host's name
+    await expect(api.domains.setPanelRoute({ route: { domainId: sub, subdomain: '@' } })).rejects.toThrow(
+      'lan.clash.com is a LAN host that goes to 10.0.1.5:80',
+    )
+    expect(app.settings.get('externalRoutes')).toHaveLength(1)
+  })
+
+  it('refuses a target that is the proxy itself: its loopback, its container, or the server on its ports', async () => {
+    const lan = addDomain('self-targets.com', 'internal')
+    app.settings.set('serverLanIp', '10.0.1.10')
+    ;(app.cfg as { caddyContainer?: string }).caddyContainer = 'space-station-caddy'
+    try {
+      const create = (target: string) =>
+        api.domains.createExternalRoute({ domainId: lan, subdomain: 'x', target })
+      await expect(create('127.0.0.1:80')).rejects.toThrow("127.0.0.1 is the proxy's own container")
+      for (const target of ['space-station-caddy:8080', '10.0.1.10:443', 'host.docker.internal:80'])
+        await expect(create(target), target).rejects.toThrow(`${target} is the proxy itself`)
+      // the server on another port is an app on the host, which is what a LAN host is for
+      await expect(create('10.0.1.10:8123')).resolves.toMatchObject({ hostname: 'x.self-targets.com' })
+    } finally {
+      app.settings.set('serverLanIp', '')
+      delete (app.cfg as { caddyContainer?: string }).caddyContainer
+    }
+  })
+
+  it('keeps its domain until it is removed', async () => {
+    const lan = addDomain('kept-by-lan.com', 'internal')
+    const r = await api.domains.createExternalRoute({
+      domainId: lan,
+      subdomain: 'kuma',
+      target: 'kuma.lan:80',
+    })
+    await expect(api.domains.delete({ id: lan })).rejects.toThrow(
+      'LAN hosts use this domain (kuma.kept-by-lan.com). Remove them (Domains → LAN hosts) first.',
+    )
+    await api.domains.deleteExternalRoute({ id: r.id })
+    await expect(api.domains.delete({ id: lan })).resolves.toEqual({ ok: true })
+  })
+})

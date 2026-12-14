@@ -98,6 +98,8 @@ export function referenceAt(text: string, caret: number): ReferenceAt | null {
 
 /** What a reference can name, from variables.suggestions and the variables being edited. */
 export interface ReferenceSources {
+  /** The server-wide variables: `${{global.NAME}}`. */
+  global: readonly string[]
   /** The project's shared variables: `${{shared.NAME}}`. */
   shared: readonly string[]
   /** The project's services with their variables' names: `${{<slug>.NAME}}`. */
@@ -114,6 +116,8 @@ export interface ReferenceSources {
    * same), and its built-ins go with its own names: a shared value has no service of its own to take them from.
    */
   self?: string
+  /** The value is a server-wide variable's: `${{global.NAME}}` and `${{NAME}}` name the same ones. */
+  inGlobal?: boolean
   /**
    * The name of the variable the value is of (and its old name while it is renamed). A reference to it would be
    * circular, which the deploy refuses, so it is offered nowhere it names that variable: not as a plain name, not
@@ -133,6 +137,7 @@ export interface ReferenceOption {
 }
 
 const SHARED = 'shared'
+const GLOBAL = 'global'
 
 /** The names of a scope (`shared` or a service), as options that complete the reference. */
 function scopeNames(scope: string, typed: string, names: readonly string[], builtins: readonly string[]) {
@@ -152,7 +157,7 @@ function builtinDetail(name: string): string | undefined {
 }
 
 /**
- * What the list offers for the name typed so far. Before a dot: the scopes, `shared.` and each other service (they go
+ * What the list offers for the name typed so far. Before a dot: the scopes, `global.`, `shared.` and each other service (they go
  * on to their names), then the plain names of the same scope. After `shared.` or `<service>.`: that scope's names
  * (a service's built-ins too). A name whose head is no scope is a plain one with a dot in it.
  */
@@ -162,10 +167,13 @@ export function referenceOptions(query: string, src: ReferenceSources): Referenc
   const others = (names: readonly string[]) => names.filter((n) => !editing.has(n))
   // the edited variable is one of the shared ones only in a shared value
   const shared = src.self ? src.shared : others(src.shared)
+  // a server-wide value is never one of the others' variables
+  const global = src.inGlobal ? others(src.global) : src.global
   const dot = query.indexOf('.')
   if (dot >= 0) {
     const head = query.slice(0, dot)
     const rest = query.slice(dot + 1)
+    if (head === GLOBAL) return scopeNames(GLOBAL, rest, global, []).slice(0, MAX_SUGGESTIONS)
     if (head === SHARED) return scopeNames(SHARED, rest, shared, []).slice(0, MAX_SUGGESTIONS)
     const service = src.services.find((s) => s.slug === head)
     if (service) {
@@ -174,6 +182,17 @@ export function referenceOptions(query: string, src: ReferenceSources): Referenc
     }
   }
   const scopes: ReferenceOption[] = [
+    // in a server-wide value, its plain names say the same
+    ...(global.length && !src.inGlobal
+      ? [
+          {
+            value: `${GLOBAL}.`,
+            label: `${GLOBAL}.`,
+            detail: plural(global.length, 'server-wide variable'),
+            kind: 'scope' as const,
+          },
+        ]
+      : []),
     ...(shared.length
       ? [
           {

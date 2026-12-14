@@ -49,6 +49,13 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.networks.list.queryKey(),
     trpc.variables.suggestions.queryKey(),
   ],
+  // the server-wide variables: their editor, and the redeploys and resolved values of every project that uses them
+  variables: () => [
+    trpc.projects.pathKey(),
+    trpc.services.pathKey(),
+    trpc.changes.pathKey(),
+    trpc.variables.pathKey(),
+  ],
   // a staged deletion, a discard or a deploy of the project changes what an open service sheet shows too
   project: () => [
     trpc.projects.pathKey(),
@@ -81,7 +88,9 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   ],
   // the service cards' links take their scheme from the domain. Not domains.caddyLog (read on open and Refresh) or
   // domains.providerZones (the DNS provider's API, cached for a minute)
+  // and the staged changes' review: an apply refuses a service address on a LAN host's hostname
   domains: () => [
+    trpc.changes.pathKey(),
     trpc.domains.list.queryKey(),
     trpc.domains.caddy.queryKey(),
     trpc.domains.credentials.queryKey(),

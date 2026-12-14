@@ -8,6 +8,7 @@ import {
   type ServiceSpec,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
+import { globalSecrets, globalValues, loadGlobalVars } from './global-vars.ts'
 import { privateDomain } from './naming.ts'
 import type { Project, Service } from './records.ts'
 import { secretValues } from './specs.ts'
@@ -44,7 +45,7 @@ interface ResolveOptions {
 }
 
 /**
- * Every service's variables and built-ins, and the shared variables. A GitHub service's SPACE_STATION_GIT_SHA is the
+ * Every service's variables and built-ins, the shared variables and the server-wide ones. A GitHub service's SPACE_STATION_GIT_SHA is the
  * commit its active deployment runs (the one an apply keeps), unless `gitSha` says otherwise for `serviceSlug`.
  */
 function resolveInput(
@@ -80,7 +81,7 @@ function resolveInput(
   const sharedVars = opts.staged ? (project.sharedDraft ?? project.shared) : project.shared
   const shared: Record<string, string> = Object.create(null)
   for (const [k, v] of Object.entries(sharedVars)) shared[k] = v.value
-  return { shared, services: scopes }
+  return { shared, global: globalValues(loadGlobalVars(app)), services: scopes }
 }
 
 /**
@@ -144,7 +145,7 @@ export function resolvedSecrets(
   const out: string[] = []
   const collect = (slug: string, keys: string[], scopes = input.services) => {
     if (!keys.length || !scopes.has(slug)) return
-    const { env } = resolveServiceEnv(slug, { shared: input.shared, services: scopes })
+    const { env } = resolveServiceEnv(slug, { shared: input.shared, global: input.global, services: scopes })
     for (const k of keys) {
       const v = env[k]
       if (v) out.push(v)
@@ -183,6 +184,7 @@ export function deploymentSecrets(
   return [
     ...secretsFor(project, services),
     ...resolvedSecrets(app, project, services),
+    ...globalSecrets(app),
     ...secretValues(spec.variables),
     ...own,
   ]

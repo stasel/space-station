@@ -31,20 +31,29 @@ import {
 
 export type VariableSuggestions = RouterOutputs['variables']['suggestions']
 
-/** variables.suggestions of a project, while `enabled`: the dialog is open, the raw editor shown. */
+/**
+ * variables.suggestions of a project, or without one those of the server-wide variables, while `enabled`: the dialog
+ * is open, the raw editor shown.
+ */
 export function useVariableSuggestions(projectId: string | undefined, enabled: boolean) {
-  return useQuery({
-    ...trpc.variables.suggestions.queryOptions({ projectId: projectId ?? '' }),
-    enabled: enabled && !!projectId,
-  })
+  return useQuery({ ...trpc.variables.suggestions.queryOptions({ projectId }), enabled })
 }
 
 /** What a reference in a value of these variables can name; null until the suggestions are there. */
 export function referenceSources(
   data: VariableSuggestions | undefined,
-  where: Pick<ReferenceSources, 'own' | 'self' | 'editing'>,
+  where: Pick<ReferenceSources, 'own' | 'self' | 'editing' | 'inGlobal'>,
 ): ReferenceSources | null {
-  return data ? { shared: data.shared, services: data.services, builtins: data.builtins, ...where } : null
+  if (!data) return null
+  // a server-wide value names only server-wide variables: no project's, and no built-ins, which are a service's
+  if (where.inGlobal) return { global: data.global, shared: [], services: [], builtins: [], ...where }
+  return {
+    global: data.global,
+    shared: data.shared,
+    services: data.services,
+    builtins: data.builtins,
+    ...where,
+  }
 }
 
 /** A variable's name: typed freely, with the names in use elsewhere on the server suggested. */

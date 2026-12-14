@@ -14,6 +14,7 @@ import {
 } from '@space-station/shared'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
+import { globalUses, loadGlobalVars, markGlobalsChanged, saveGlobalVars } from '#/core/global-vars.ts'
 import { saveDraft, saveSharedDraft } from '#/core/records.ts'
 import { variableSuggestions } from '#/core/variable-names.ts'
 import { audit } from '#/db/audit.ts'
@@ -23,15 +24,23 @@ import { requireProject, requireService } from '../views.ts'
 const targetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('service'), serviceId: idSchema }),
   z.object({ kind: z.literal('shared'), projectId: idSchema }),
+  /** The server-wide variables (core/global-vars.ts). */
+  z.object({ kind: z.literal('global') }),
 ])
 type Target = z.infer<typeof targetSchema>
 
+/** Who is saving, for the audit log of the server-wide variables, which a save changes at once. */
+interface Caller {
+  app: App
+  user: { username: string }
+  ip: string
+}
+
 interface VarSet {
   label: string
-  projectId: string
   /** What the user sees: staged values if any. */
   current: Variables
-  /** What is deployed. null for a service that was never applied. */
+  /** What is deployed. null for a service that was never applied, and for the server-wide ones, which are not staged. */
   applied: Variables | null
   save: (next: Variables) => void
 }
@@ -61,7 +70,63 @@ function checkVariables(vars: Variables): void {
   if (!r.success) fail(r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n'))
 }
 
-function load(app: App, t: Target): VarSet {
+/**
+ * A server-wide value may reference only other server-wide variables: one project's shared variables are not there
+ * in another (packages/shared/src/variables.ts refuses it at deploy time too; a service's name can't be told from a
+ * dotted variable name here).
+ */
+function checkGlobalReferences(vars: Variables): void {
+  const problems = Object.entries(vars).flatMap(([key, v]) =>
+    findReferences(v.value)
+      .filter((ref) => ref.startsWith('shared.'))
+      .map((ref) => `${key}: \${{${ref}}} is a project's shared variable; use another server-wide one`),
+  )
+  if (problems.length) fail(problems.join('\n'))
+}
+
+function load(caller: Caller, t: Target): VarSet {
+  const { app } = caller
+  if (t.kind === 'global')
+    return {
+      label: 'server-wide',
+      current: loadGlobalVars(app),
+      applied: null,
+      save: (next) => {
+        checkVariables(next)
+        checkGlobalReferences(next)
+        const before = loadGlobalVars(app)
+        // Removing one takes effect at once, unlike a staged shared variable that an apply refuses to drop while it
+        // is referenced: refuse it here instead, or a running container would hold a value nothing knows any more
+        // (and a secret one would no longer be hidden from logs and compose exports).
+        const dropped = Object.keys(before).filter((k) => !own(next, k))
+        if (dropped.length) {
+          const uses = globalUses(app)
+          const used = dropped.flatMap((k) => {
+            const by = uses.get(k)
+            return by?.length
+              ? [
+                  `${k} is used by ${by.map((u) => `${u.projectSlug}/${u.serviceSlug ?? 'shared'}`).join(', ')}`,
+                ]
+              : []
+          })
+          if (used.length) fail(`${used.join('\n')}\nRemove those references first.`)
+        }
+        saveGlobalVars(app, next)
+        // the names that changed, never a value
+        const changed = [...new Set([...Object.keys(before), ...Object.keys(next)])]
+          .filter((k) => !deepEqual(own(before, k), own(next, k)))
+          .sort()
+        markGlobalsChanged(app, changed)
+        if (changed.length)
+          audit(app.db, {
+            actor: caller.user.username,
+            action: 'variables.global.save',
+            target: changed.join(', ').slice(0, 500),
+            ip: caller.ip,
+          })
+        app.bus.change({ kind: 'variables' })
+      },
+    }
   if (t.kind === 'service') {
     const svc = requireService(app, t.serviceId)
     const base = svc.draft ?? svc.spec
@@ -69,7 +134,6 @@ function load(app: App, t: Target): VarSet {
     if (svc.pendingDelete) fail('This service is staged for deletion')
     return {
       label: svc.slug,
-      projectId: svc.projectId,
       current: base.variables,
       applied: svc.spec?.variables ?? null,
       save: (next) => {
@@ -83,7 +147,6 @@ function load(app: App, t: Target): VarSet {
   const project = requireProject(app, t.projectId)
   return {
     label: `${project.slug} (shared)`,
-    projectId: project.id,
     current: project.sharedDraft ?? project.shared,
     applied: project.shared,
     save: (next) => {
@@ -117,7 +180,7 @@ function rawView(set: VarSet): { text: string; secrets: string[]; base: string }
 
 export const variablesRouter = router({
   list: protectedProcedure.input(z.object({ target: targetSchema })).query(({ ctx, input }) => {
-    const set = load(ctx.app, input.target)
+    const set = load(ctx, input.target)
     const keys = [...new Set([...Object.keys(set.current), ...Object.keys(set.applied ?? {})])].sort((a, b) =>
       a.localeCompare(b),
     )
@@ -159,7 +222,7 @@ export const variablesRouter = router({
       }),
     )
     .mutation(({ ctx, input }) => {
-      const set = load(ctx.app, input.target)
+      const set = load(ctx, input.target)
       const next: Variables = { ...set.current }
       const fromKey = input.previousKey ?? input.key
       const existing = own(next, fromKey)
@@ -183,7 +246,7 @@ export const variablesRouter = router({
   remove: protectedProcedure
     .input(z.object({ target: targetSchema, key: z.string() }))
     .mutation(({ ctx, input }) => {
-      const set = load(ctx.app, input.target)
+      const set = load(ctx, input.target)
       if (!own(set.current, input.key)) return { ok: true }
       const next = { ...set.current }
       delete next[input.key]
@@ -198,7 +261,7 @@ export const variablesRouter = router({
   restore: protectedProcedure
     .input(z.object({ target: targetSchema, key: z.string() }))
     .mutation(({ ctx, input }) => {
-      const set = load(ctx.app, input.target)
+      const set = load(ctx, input.target)
       const old = own(set.applied, input.key)
       if (old && !own(set.current, input.key)) set.save({ ...set.current, [input.key]: old })
       return { ok: true }
@@ -209,16 +272,24 @@ export const variablesRouter = router({
    * project's), this project's shared variables and services with their variables' names, and the built-ins. Names
    * only: it never opens a value (core/variable-names.ts).
    */
-  suggestions: protectedProcedure.input(z.object({ projectId: idSchema })).query(({ ctx, input }) => {
-    const found = variableSuggestions(ctx.app, input.projectId)
-    if (!found) notFound('Project')
-    return found
-  }),
+  suggestions: protectedProcedure
+    .input(z.object({ projectId: idSchema.optional() }))
+    .query(({ ctx, input }) => {
+      const found = variableSuggestions(ctx.app, input.projectId)
+      if (!found) notFound('Project')
+      return found
+    }),
+
+  /**
+   * Where each server-wide variable is used: the services and projects whose variables (applied or staged) reference
+   * it as `${{global.NAME}}`, by name.
+   */
+  globalUses: protectedProcedure.query(({ ctx }) => Object.fromEntries(globalUses(ctx.app))),
 
   /** The non-secret variables as a .env text (secrets are never sent to the browser). */
   raw: protectedProcedure
     .input(z.object({ target: targetSchema }))
-    .query(({ ctx, input }) => rawView(load(ctx.app, input.target))),
+    .query(({ ctx, input }) => rawView(load(ctx, input.target))),
 
   /**
    * Replaces the non-secret variables with the parsed text. Secrets the text leaves out stay as they are;
@@ -228,7 +299,7 @@ export const variablesRouter = router({
   saveRaw: protectedProcedure
     .input(z.object({ target: targetSchema, text: z.string().max(1_000_000), base: z.string().max(100) }))
     .mutation(({ ctx, input }) => {
-      const set = load(ctx.app, input.target)
+      const set = load(ctx, input.target)
       if (rawView(set).base !== input.base)
         fail(
           'The variables changed since the raw editor loaded them. Reload it and make your edits again.',
@@ -249,7 +320,7 @@ export const variablesRouter = router({
   reveal: protectedProcedure
     .input(z.object({ target: targetSchema, key: z.string() }))
     .mutation(({ ctx, input }) => {
-      const set = load(ctx.app, input.target)
+      const set = load(ctx, input.target)
       const v = own(set.current, input.key) ?? own(set.applied, input.key)
       if (!v) fail('No such variable')
       audit(ctx.app.db, {

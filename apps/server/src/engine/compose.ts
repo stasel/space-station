@@ -10,6 +10,7 @@ import {
 import { Document, isMap, isScalar, parse, visit } from 'yaml'
 import type { App } from '#/app.ts'
 import { domainNames, resolvedSecrets, resolveEnv, secretsFor } from '#/core/env.ts'
+import { globalSecrets } from '#/core/global-vars.ts'
 import { privateDomain, sharedNetwork, volumeName } from '#/core/naming.ts'
 import {
   type DeploymentRow,
@@ -245,6 +246,7 @@ function serviceBody(
   if (a.capAdd.length) s.cap_add = a.capAdd
   if (a.capDrop.length) s.cap_drop = a.capDrop
   if (a.devices.length) s.devices = a.devices.map((x) => `${x.hostPath}:${x.containerPath}:${x.permissions}`)
+  if (a.groupAdd.length) s.group_add = a.groupAdd
   if (a.extraHosts.length) s.extra_hosts = a.extraHosts
   if (a.tmpfs.length) s.tmpfs = a.tmpfs.map((t) => (t.sizeMb ? `${t.target}:size=${mb(t.sizeMb)}` : t.target))
   if (Object.keys(a.sysctls).length) s.sysctls = a.sysctls
@@ -288,6 +290,7 @@ export function exportCompose(
             ...secretsFor(project, services, { staged }),
             ...resolvedSecrets(app, project, services, domains, { staged }),
           ]),
+          ...globalSecrets(app),
           ...running.flatMap((r) => [
             ...secretValues(r.spec.variables),
             ...Object.entries(r.env).flatMap(([k, v]) => (isSecret(r.svc, r.spec, k) ? [v] : [])),

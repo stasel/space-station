@@ -83,6 +83,7 @@ const ADVANCED_LABELS: Record<string, string> = {
   capAdd: 'Added capabilities',
   capDrop: 'Dropped capabilities',
   devices: 'Devices',
+  groupAdd: 'Supplementary groups',
   extraHosts: 'Extra hosts',
   tmpfs: 'tmpfs mounts',
   sysctls: 'Sysctls',
@@ -198,15 +199,16 @@ function byKey<T>(key: (x: T) => string): (a: T, b: T) => number {
 const hasRoute = (spec: ServiceSpec, r: HttpRoute) => spec.routes.some((x) => routeKey(x) === routeKey(r))
 
 /**
- * The advanced settings as they act. Docker takes the added and dropped capabilities as sets, so their order is left
- * out: a name unticked and ticked again in a picker, which puts it at the end, is no change. The names stay as they
- * are written (CAP_NET_ADMIN is not NET_ADMIN here), as the stored lists do. The container's fingerprint
+ * The advanced settings as they act. Docker takes the added and dropped capabilities and the supplementary groups as
+ * sets, so their order is left out: a name unticked and ticked again in a picker, which puts it at the end, is no
+ * change. The names stay as they are written (CAP_NET_ADMIN is not NET_ADMIN here), as the stored lists do. The container's fingerprint
  * (`containerFingerprint` on the server) hashes this too, so the review's "no change" and the deploy's never part.
  */
 export const advancedOf = (spec: ServiceSpec): ServiceSpec['advanced'] => ({
   ...spec.advanced,
   capAdd: [...spec.advanced.capAdd].sort(),
   capDrop: [...spec.advanced.capDrop].sort(),
+  groupAdd: [...spec.advanced.groupAdd].sort(),
 })
 
 /**

@@ -3,6 +3,7 @@ import { hostnameFor } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
 import { type CredentialRow, type DomainRow, listDomains } from '#/core/domains.ts'
+import { listExternalRoutes } from '#/core/external-routes.ts'
 import { CADDY_CONFIG_VOLUME, CADDY_DATA_VOLUME, EDGE_NETWORK, INTERNAL_NETWORK } from '#/core/naming.ts'
 import { deploymentSpec, getDeployment, listAllServices } from '#/core/records.ts'
 import { dnsProvider } from '#/dns/providers.ts'
@@ -513,7 +514,10 @@ export class CaddyManager {
     }
   }
 
-  /** Every hostname Caddy routes: the panel's own first (it wins a clash), then those of the running deployments. */
+  /**
+   * Every hostname Caddy routes: the panel's own first (it wins a clash), then the LAN hosts, then those of the
+   * running deployments. Clashes are refused where routes are made; this order only decides one that slipped through.
+   */
   #routes(domains: DomainRow[], panelUpstream: string): RenderRoute[] {
     const app = this.#app
     const names = new Map(domains.map((d) => [d.id, d.name]))
@@ -526,6 +530,14 @@ export class CaddyManager {
         domainId: panelRoute.domainId,
         upstream: panelUpstream,
       })
+    for (const r of listExternalRoutes(app, names))
+      if (r.hostname)
+        routes.push({
+          hostname: r.hostname,
+          domainId: r.domainId,
+          upstream: r.target,
+          upstreamTls: r.upstreamTls,
+        })
     // what is running: the active deployment's snapshot, not a newer spec whose deploy failed
     for (const svc of listAllServices(app)) {
       const dep = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null

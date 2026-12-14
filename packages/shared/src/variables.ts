@@ -1,6 +1,7 @@
 /**
  * Variable references, resolved at deploy time:
  *   ${{shared.KEY}}      a project shared variable
+ *   ${{global.KEY}}      a server-wide variable (Settings → Variables), the same in every project
  *   ${{service.KEY}}     another service's variable (or its SPACE_STATION_* built-ins)
  *   ${{KEY}}             a variable of the same service (or of the shared set, inside shared values)
  */
@@ -39,6 +40,8 @@ export interface ResolveScope {
 
 export interface ResolveInput {
   shared: Record<string, string>
+  /** The server-wide variables. They can reference only each other. */
+  global?: Record<string, string>
   /** Every service of the project by slug. */
   services: ReadonlyMap<string, ResolveScope>
 }
@@ -51,8 +54,12 @@ export interface ResolveError {
 export interface ResolvedEnv {
   env: Record<string, string>
   errors: ResolveError[]
-  /** Shared keys and service.KEY pairs this service depends on (to restage dependents). */
-  dependsOn: { shared: Set<string>; services: Set<string> }
+  /**
+   * What this service depends on: the shared keys and the services its own values name (to restage dependents), and
+   * every server-wide name its values reach, through shared values and other server-wide ones too (engine/apply.ts
+   * derivedRedeploys asks whether one changed since a rollback).
+   */
+  dependsOn: { shared: Set<string>; global: Set<string>; services: Set<string> }
 }
 
 /** A record's own string value: names like constructor or toString must not find Object.prototype members. */
@@ -65,20 +72,25 @@ function ownString(record: Record<string, string>, key: string): string | undefi
 /** The shared variables' scope. '@' never appears in a slug, so a service called "shared" keeps its own scope. */
 const SHARED_SCOPE = '@shared'
 
-/** An owner.key id as the user writes it: shared.KEY for shared variables. */
+/** The server-wide variables' scope, kept apart from a service called "global" the same way. */
+const GLOBAL_SCOPE = '@global'
+
+/** An owner.key id as the user writes it: shared.KEY or global.KEY for those scopes. */
 function displayId(id: string): string {
-  return id.startsWith(`${SHARED_SCOPE}.`) ? id.slice(1) : id
+  return id.startsWith(`${SHARED_SCOPE}.`) || id.startsWith(`${GLOBAL_SCOPE}.`) ? id.slice(1) : id
 }
 
 export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): ResolvedEnv {
   const errors: ResolveError[] = []
   const memo = new Map<string, string>()
-  const dependsOn = { shared: new Set<string>(), services: new Set<string>() }
+  const dependsOn = { shared: new Set<string>(), global: new Set<string>(), services: new Set<string>() }
+  const global = input.global ?? {}
   const self = input.services.get(serviceSlug)
   if (!self) throw new Error(`Unknown service ${serviceSlug}`)
 
   const lookup = (owner: string, key: string): string | undefined => {
     if (owner === SHARED_SCOPE) return ownString(input.shared, key)
+    if (owner === GLOBAL_SCOPE) return ownString(global, key)
     const s = input.services.get(owner)
     if (!s) return undefined
     return ownString(s.vars, key) ?? ownString(s.builtins, key)
@@ -93,6 +105,7 @@ export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): Res
     unknownService?: string,
   ): string => {
     const id = `${owner}.${key}`
+    if (owner === GLOBAL_SCOPE) dependsOn.global.add(key)
     const cached = memo.get(id)
     if (cached !== undefined) return cached
     if (stack.includes(id)) {
@@ -114,9 +127,11 @@ export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): Res
       const where =
         owner === SHARED_SCOPE
           ? 'shared variables'
-          : owner === serviceSlug
-            ? 'this service'
-            : `service ${owner}`
+          : owner === GLOBAL_SCOPE
+            ? 'server-wide variables'
+            : owner === serviceSlug
+              ? 'this service'
+              : `service ${owner}`
       errors.push({
         key: forKey,
         message: `\${{${owner === serviceSlug ? key : displayId(id)}}} is not defined in ${where}`,
@@ -127,6 +142,19 @@ export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): Res
       const dot = expr.indexOf('.')
       const head = dot === -1 ? '' : expr.slice(0, dot)
       const rest = dot === -1 ? expr : expr.slice(dot + 1)
+      if (head === 'global') return resolve(GLOBAL_SCOPE, rest, [...stack, id], forKey)
+      // Server-wide values are the same in every project, so inside them a reference never looks at the project: a
+      // dotted name is a server-wide one (names may have dots), whatever services the project has, and one that is
+      // not there names something of a project, which they can't.
+      if (owner === GLOBAL_SCOPE) {
+        if (head !== 'shared' && (!head || ownString(global, expr) !== undefined))
+          return resolve(GLOBAL_SCOPE, expr, [...stack, id], forKey)
+        errors.push({
+          key: forKey,
+          message: `\${{${expr}}} in ${displayId(id)}: a server-wide variable can only reference other server-wide variables`,
+        })
+        return ''
+      }
       if (head === 'shared') {
         if (owner === serviceSlug) dependsOn.shared.add(rest)
         return resolve(SHARED_SCOPE, rest, [...stack, id], forKey)

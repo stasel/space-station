@@ -439,6 +439,9 @@ const capName = z
   })
   .regex(CAP_NAME_RE, 'Capability names look like NET_ADMIN')
 
+/** A supplementary group as Docker takes it: a name in the image's /etc/group, or a number. */
+export const GROUP_RE = /^[A-Za-z0-9._-]{1,32}$/
+
 export const advancedSchema = z.object({
   privileged: z.boolean().default(false),
   capAdd: z.array(capName).max(64).default([]),
@@ -456,6 +459,11 @@ export const advancedSchema = z.object({
     )
     .max(32)
     .default([]),
+  /**
+   * Supplementary groups for the container's process, by name (looked up in the image's /etc/group) or by number:
+   * e.g. dialout to open a USB serial device as a non-root user, or the host's render group id for /dev/dri.
+   */
+  groupAdd: z.array(z.string().regex(GROUP_RE, 'Use a group name or number')).max(32).default([]),
   /** "name:ip" lines, e.g. host.docker.internal:host-gateway */
   extraHosts: z
     .array(z.string().regex(/^[A-Za-z0-9._-]+:[A-Za-z0-9.:_-]+$/, 'Use name:ip'))

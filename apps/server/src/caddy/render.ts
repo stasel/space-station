@@ -28,6 +28,11 @@ export interface RenderRoute {
   domainId: string
   /** host:port Caddy connects to, e.g. shop-web-4:3000. */
   upstream: string
+  /**
+   * The upstream speaks HTTPS (a LAN device with a self-signed certificate, such as a UniFi controller). Caddy dials
+   * it over TLS without checking the certificate: on the LAN there is nothing to check it against.
+   */
+  upstreamTls?: boolean
 }
 
 export interface RenderInput {
@@ -81,18 +86,30 @@ const notFoundRoute = () => ({
   handle: [{ handler: 'error', status_code: 404, error: 'No service at this address' }],
 })
 
+/**
+ * One reverse_proxy route per upstream (and scheme), matching every hostname that leads there. Each sets X-Real-IP,
+ * as nginx setups commonly do: apps such as Vaultwarden read the client's address from it by default, and Caddy
+ * itself sends only X-Forwarded-For.
+ */
 function proxyRoutes(routes: RenderRoute[]): Record<string, unknown>[] {
-  const byUpstream = new Map<string, Set<string>>()
-  for (const r of routes)
-    byUpstream.set(r.upstream, (byUpstream.get(r.upstream) ?? new Set()).add(r.hostname))
+  const byUpstream = new Map<string, { upstream: string; tls: boolean; hosts: Set<string> }>()
+  for (const r of routes) {
+    const tls = r.upstreamTls === true
+    const key = `${tls ? 'https' : 'http'}://${r.upstream}`
+    const entry = byUpstream.get(key) ?? { upstream: r.upstream, tls, hosts: new Set<string>() }
+    entry.hosts.add(r.hostname)
+    byUpstream.set(key, entry)
+  }
   return [...byUpstream]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([upstream, hosts]) => ({
+    .map(([, { upstream, tls, hosts }]) => ({
       match: [{ host: [...hosts].sort() }],
       handle: [
         {
           handler: 'reverse_proxy',
           upstreams: [{ dial: upstream }],
+          headers: { request: { set: { 'X-Real-IP': ['{http.request.remote.host}'] } } },
+          ...(tls ? { transport: { protocol: 'http', tls: { insecure_skip_verify: true } } } : {}),
           // a config reload (every deploy) would otherwise cut every open WebSocket at once
           stream_close_delay: '5m',
         },

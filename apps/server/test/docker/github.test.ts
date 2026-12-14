@@ -30,6 +30,9 @@ async function served(): Promise<string> {
 async function deploy(ids: string[]) {
   const results = await Promise.all(ids.map((id) => waitForDeployment(h, id, 600_000)))
   for (const r of results) expect(r.status, r.error ?? '').toBe('active')
+  // a deployment is active from the switch-over on, while the engine still writes its last steps (the private names,
+  // "Deployed in"): the tests read the whole log
+  await Promise.all(ids.map((id) => h.panel.app.engine.whenDone(id)))
   return results
 }
 

@@ -228,6 +228,28 @@ describe('hostname uniqueness', () => {
     expect(await errorsOf(shop, web)).toEqual(["panel.example.com is Space station's own hostname"])
   })
 
+  it('flags a hostname that a LAN host forwards', async () => {
+    app.settings.set('externalRoutes', [
+      {
+        id: 'lan_0000000001',
+        domainId: DOMAIN,
+        subdomain: 'dns2',
+        target: '10.0.1.11:80',
+        upstreamTls: false,
+        createdAt: 1,
+      },
+    ])
+    try {
+      const shop = addProject('shop')
+      const web = addStaged(shop, 'web', spec({ routes: routes(80, 'dns2') }))
+      expect(await errorsOf(shop, web)).toEqual([
+        'dns2.example.com is a LAN host that goes to 10.0.1.11:80 (Domains → LAN hosts)',
+      ])
+    } finally {
+      app.settings.set('externalRoutes', [])
+    }
+  })
+
   it('lets a service keep its own hostname and move it to another port', async () => {
     const shop = addProject('shop')
     const a = addDeployed(shop, 'a', spec({ routes: routes(80, 'app') }))

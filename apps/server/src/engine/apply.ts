@@ -16,6 +16,8 @@ import {
 import type { App } from '#/app.ts'
 import { liveDeployment } from '#/core/domains.ts'
 import { domainNames, resolveEnv } from '#/core/env.ts'
+import { externalHostnames } from '#/core/external-routes.ts'
+import { globalsChangedSince } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
   deploymentEnv,
@@ -142,8 +144,9 @@ function predictStrategy(
  *   re-run by every unrelated apply. Its commit is the one SPACE_STATION_GIT_SHA resolves to (references to it
  *   included), so a GitHub build of a newer commit, or one whose commit is not known yet, is no difference either.
  * - A rollback deploys an older snapshot's resolved values on purpose: until the service is deployed again, it is
- *   redeployed only when the staged edits change what it resolves to, and then every value that differs from what
- *   the rollback deployed is listed (the redeploy replaces the restored values too).
+ *   redeployed only when the staged edits change what it resolves to, or a server-wide variable it reaches changed
+ *   after it ran, and then every value that differs from what the rollback deployed is listed (the redeploy replaces
+ *   the restored values too).
  */
 export function derivedRedeploys(
   app: App,
@@ -163,14 +166,18 @@ export function derivedRedeploys(
     // the commit that env was resolved with (its git_sha can still be unset): none while it was not known yet
     const gitSha = s.spec.source.type === 'github' ? (deployed.SPACE_STATION_GIT_SHA ?? '') : undefined
     const resolve = (staged: boolean) =>
-      resolveEnv(app, project, services, s.slug, { staged, domains, gitSha }).env
+      resolveEnv(app, project, services, s.slug, { staged, domains, gitSha })
     let keys: string[]
     try {
       const staged = resolve(true)
+      // server-wide variables are not staged, so the staged and applied resolutions share them: a rollback is
+      // redeployed after one it reaches changed since it ran, as a staged edit there would
       keys =
-        latest.trigger === 'rollback' && changedEnvKeys(resolve(false), staged).length === 0
+        latest.trigger === 'rollback' &&
+        changedEnvKeys(resolve(false).env, staged.env).length === 0 &&
+        !globalsChangedSince(app, staged.dependsOn.global, latest.created_at)
           ? []
-          : changedEnvKeys(deployed, staged)
+          : changedEnvKeys(deployed, staged.env)
     } catch {
       // stagedSummary reports what does not resolve
       continue
@@ -290,6 +297,7 @@ export async function crossServiceProblems(
   const panelRoute = app.settings.get('panelRoute')
   const panelDomain = panelRoute ? domains.get(panelRoute.domainId) : undefined
   const panelHost = panelRoute && panelDomain ? hostnameFor(panelRoute.subdomain, panelDomain) : null
+  const lanHosts = externalHostnames(app, domains)
   for (const { service: s, spec } of planned) {
     const said = new Set<string>()
     const problem = (msg: string) => {
@@ -302,6 +310,8 @@ export async function crossServiceProblems(
         continue
       }
       if (host === panelHost) problem(`${host} is Space station's own hostname`)
+      const lan = lanHosts.get(host)
+      if (lan) problem(`${host} is a LAN host that goes to ${lan} (Domains → LAN hosts)`)
       const owner = owners.get(host)
       if (!owner) owners.set(host, { id: s.id, port, label: `${project.slug}/${s.slug}` })
       else if (owner.id !== s.id) problem(`${host} is already used by ${owner.label}`)

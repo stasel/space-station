@@ -18,6 +18,7 @@ const BUILTINS = Object.keys(BUILTIN_VARIABLES)
 
 /** The project of the service `web`: two shared variables, a database, a shop and web itself. */
 const SOURCES: ReferenceSources = {
+  global: [],
   shared: ['API_URL', 'REGION'],
   services: [
     { slug: 'db', name: 'Postgres', variables: ['POSTGRES_PASSWORD', 'POSTGRES_USER'] },
@@ -190,6 +191,30 @@ describe('referenceOptions', () => {
     const many = Array.from({ length: MAX_SUGGESTIONS + 10 }, (_, i) => `NAME_${i}`)
     expect(values('', { ...SOURCES, own: many })).toHaveLength(MAX_SUGGESTIONS)
     expect(values('shared.', { ...SOURCES, shared: many })).toHaveLength(MAX_SUGGESTIONS)
+  })
+
+  it('offers `global.` first once there are server-wide variables, and goes on with their names', () => {
+    const src = { ...SOURCES, global: ['PGID', 'PUID', 'TZ'] }
+    expect(values('', src).slice(0, 2)).toEqual(['global.', 'shared.'])
+    expect(referenceOptions('', src)[0]).toMatchObject({ detail: '3 server-wide variables', kind: 'scope' })
+    expect(values('global.', src)).toEqual(['global.PGID', 'global.PUID', 'global.TZ'])
+    expect(values('global.t', src)).toEqual(['global.TZ'])
+    expect(pick('TZ=${{glo|', 'global.', src)).toBe('TZ=${{global.|')
+    expect(pick('${{global.T|', 'global.TZ', src)).toBe('${{global.TZ}}|')
+  })
+
+  it('in a server-wide value, offers only the other server-wide names', () => {
+    const src: ReferenceSources = {
+      global: ['DATA', 'TZ', 'UID'],
+      shared: [],
+      services: [],
+      builtins: [],
+      own: ['DATA', 'TZ', 'UID'],
+      inGlobal: true,
+      editing: ['DATA'],
+    }
+    expect(values('', src)).toEqual(['TZ', 'UID'])
+    expect(values('global.', src)).toEqual(['global.TZ', 'global.UID'])
   })
 })
 

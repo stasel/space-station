@@ -12,6 +12,8 @@ export type Change =
   | { kind: 'networks' }
   | { kind: 'volumes' }
   | { kind: 'settings' }
+  /** The server-wide variables were saved: every project's pending redeploys can change with them. */
+  | { kind: 'variables' }
   | { kind: 'system' }
 
 /** Which log of a deployment a line belongs to: its deploy steps, or the output of its image build. */

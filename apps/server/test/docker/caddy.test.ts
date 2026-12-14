@@ -2,6 +2,8 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { DNS_IMAGE, STOCK_IMAGE } from '#/caddy/image.ts'
+import { EDGE_NETWORK } from '#/core/naming.ts'
+import { baseLabels } from '#/docker/labels.ts'
 import { bootPanel, findFreePorts, type Harness, waitForDeployment } from './harness.ts'
 
 let h: Harness
@@ -206,6 +208,72 @@ describe('managed Caddy', () => {
     expect(d.strategy).toBe('start-first')
     expect(failures).toEqual([])
     expect(ok).toBeGreaterThan(10)
+  })
+
+  it('forwards LAN hosts to a device outside its services, plain and HTTPS-only, with the client in X-Real-IP', async () => {
+    // a device that is no service: a plain Caddy answering on :8080, and over HTTPS only with a certificate of its own
+    // CA on :8443, each saying the X-Real-IP it got
+    const answer = (word: string) => [
+      { handle: [{ handler: 'static_response', body: `${word} {http.request.header.X-Real-IP}` }] },
+    ]
+    const config = {
+      admin: { disabled: true },
+      apps: {
+        http: {
+          servers: {
+            plain: { listen: [':8080'], routes: answer('plain'), automatic_https: { disable: true } },
+            secure: {
+              listen: [':8443'],
+              routes: answer('secure'),
+              automatic_https: { disable: true },
+              tls_connection_policies: [{ default_sni: 'device.lan', fallback_sni: 'device.lan' }],
+            },
+          },
+        },
+        tls: {
+          certificates: { automate: ['device.lan'] },
+          automation: { policies: [{ subjects: ['device.lan'], issuers: [{ module: 'internal' }] }] },
+        },
+        pki: { certificate_authorities: { local: { install_trust: false } } },
+      },
+    }
+    const { docker } = h.panel.app.docker.get()
+    const device = await docker.createContainer({
+      name: `${project}-lan-device`,
+      Image: STOCK_IMAGE,
+      Env: [`CONFIG=${JSON.stringify(config)}`],
+      Cmd: ['sh', '-c', 'echo "$CONFIG" > /tmp/config.json && exec caddy run --config /tmp/config.json'],
+      // the instance's labels: the harness removes it with the rest
+      Labels: baseLabels(h.panel.app.instanceId, 'probe'),
+      HostConfig: { NetworkMode: EDGE_NETWORK },
+    })
+    await device.start()
+    const ip = (await device.inspect()).NetworkSettings.Networks[EDGE_NETWORK]?.IPAddress
+    if (!ip) throw new Error('the device has no address on the edge network')
+
+    const plain = await h.api.domains.createExternalRoute.mutate({
+      domainId,
+      subdomain: 'lan',
+      target: `${ip}:8080`,
+    })
+    const secure = await h.api.domains.createExternalRoute.mutate({
+      domainId,
+      subdomain: 'unifi',
+      target: `${ip}:8443`,
+      upstreamTls: true,
+    })
+    const reply = (host: string) =>
+      until(`${host} to answer`, async () => {
+        const r = await viaCaddy(host)
+        return r.status === 200 ? r : null
+      })
+    expect((await reply(`lan.${domain}`)).body).toMatch(/^plain [0-9a-f.:]+$/)
+    expect((await reply(`unifi.${domain}`)).body).toMatch(/^secure [0-9a-f.:]+$/)
+
+    await h.api.domains.deleteExternalRoute.mutate({ id: plain.id })
+    await h.api.domains.deleteExternalRoute.mutate({ id: secure.id })
+    await until('the LAN host to go away', async () => (await viaCaddy(`lan.${domain}`)).status === 404)
+    await device.remove({ force: true })
   })
 
   it('removes the route live when the HTTP address is removed', async () => {

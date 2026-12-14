@@ -4,10 +4,14 @@ import {
   chooseStrategy,
   defaultSpec,
   diffSpecs,
+  externalRouteInputSchema,
+  externalTargetProblem,
   formatShellWords,
   githubSourceSchema,
+  normalizeExternalTarget,
   normalizeImageRef,
   parseDotenv,
+  parseExternalTarget,
   parseGithubRepo,
   parseShellWords,
   resolveServiceEnv,
@@ -134,6 +138,58 @@ describe('variable references', () => {
     expect(r.env.URL).toBe('postgres://app:pw@db.p.internal/x')
     expect(r.env.SPACE_STATION_SERVICE).toBe('api')
     expect([...r.dependsOn.services]).toEqual(['db'])
+  })
+  it('resolves server-wide references from services and shared values, and globals through each other', () => {
+    const services = new Map([
+      ['db', scope({ TZ: '${{global.TZ}}' }, 'db')],
+      ['app', scope({ TZ: '${{shared.ZONE}}', OWNER: '${{global.OWNER}}', DB_TZ: '${{db.TZ}}' }, 'app')],
+    ])
+    const global = { TZ: 'Europe/Amsterdam', UID: '1000', OWNER: '${{UID}}:${{global.UID}}' }
+    const r = resolveServiceEnv('app', { shared: { ZONE: '${{global.TZ}}' }, global, services })
+    expect(r.errors).toEqual([])
+    expect(r.env).toMatchObject({ TZ: 'Europe/Amsterdam', OWNER: '1000:1000', DB_TZ: 'Europe/Amsterdam' })
+    // every server-wide name the service's values reach, through its shared values and the other globals too
+    expect([...r.dependsOn.global].sort()).toEqual(['OWNER', 'TZ', 'UID'])
+    expect([...r.dependsOn.services]).toEqual(['db'])
+  })
+  it('keeps server-wide values to server-wide references, and reports missing and circular ones', () => {
+    const services = new Map([
+      ['db', scope({ USER: 'app' }, 'db')],
+      [
+        'a',
+        scope(
+          {
+            A: '${{global.FROM_SHARED}}',
+            B: '${{global.FROM_DB}}',
+            C: '${{global.NOPE}}',
+            D: '${{global.X}}',
+          },
+          'a',
+        ),
+      ],
+    ])
+    const global = { FROM_SHARED: '${{shared.K}}', FROM_DB: '${{db.USER}}', X: '${{Y}}', Y: '${{global.X}}' }
+    const r = resolveServiceEnv('a', { shared: { K: 'v' }, global, services })
+    const by = Object.fromEntries(r.errors.map((e) => [e.key, e.message]))
+    expect(by.A).toBe(
+      '${{shared.K}} in global.FROM_SHARED: a server-wide variable can only reference other server-wide variables',
+    )
+    expect(by.B).toMatch(/^\$\{\{db\.USER\}\} in global\.FROM_DB: a server-wide variable can only/)
+    expect(by.C).toBe('${{global.NOPE}} is not defined in server-wide variables')
+    expect(by.D).toBe('Circular reference: a.D → global.X → global.Y → global.X')
+    expect(r.env.A).toBe('')
+  })
+  it('resolves a dotted server-wide name the same in every project, whatever its services are called', () => {
+    const global = { 'cluster.name': 'c1', URL: 'es://${{cluster.name}}' }
+    for (const others of [[], ['cluster']]) {
+      const services = new Map([
+        ['api', scope({ A: '${{global.URL}}' }, 'api')],
+        ...others.map((slug) => [slug, scope({ name: 'not this one' }, slug)] as const),
+      ])
+      const r = resolveServiceEnv('api', { shared: {}, global, services })
+      expect(r.errors).toEqual([])
+      expect(r.env.A).toBe('es://c1')
+    }
   })
   it('reports missing and circular references', () => {
     const services = new Map([['a', scope({ X: '${{Y}}', Y: '${{X}}', Z: '${{shared.NOPE}}' }, 'a')]])
@@ -309,5 +365,62 @@ describe('GitHub repository input', () => {
     expect(parseGithubRepo('owner/name/extra')).toBeNull()
     expect(parseGithubRepo('own er/name')).toBeNull()
     expect(parseGithubRepo('owner_x/name')).toBeNull()
+  })
+})
+
+describe('LAN host targets', () => {
+  it("refuses what is the proxy's own container from inside it: loopback and unspecified addresses", () => {
+    for (const own of [
+      '127.0.0.1:8123',
+      '127.1.2.3:80',
+      '0.0.0.0:80',
+      'localhost:80',
+      'ha.localhost:80',
+      '[::1]:80',
+      '[::]:80',
+      '[::ffff:127.0.0.1]:80',
+      '[::ffff:7f00:1]:80',
+    ])
+      expect(externalTargetProblem(own), own).toMatch(/is the proxy's own container, not your LAN/)
+    for (const lan of [
+      '10.0.1.11:80',
+      '192.168.1.5:443',
+      'kuma.lan:80',
+      '[fe80::1]:80',
+      'host.docker.internal:8123',
+    ])
+      expect(externalTargetProblem(lan), lan).toBeNull()
+    const parsed = externalRouteInputSchema.safeParse({
+      domainId: 'dom_1234567890',
+      subdomain: 'ha',
+      target: 'localhost:8123',
+    })
+    expect(parsed.success).toBe(false)
+    expect(parsed.error?.issues[0]?.message).toMatch(/^localhost is the proxy's own container/)
+  })
+
+  it('takes host:port with an IPv4 address, a bracketed IPv6 address or a LAN hostname, lowercased', () => {
+    expect(normalizeExternalTarget('10.0.1.11:80')).toBe('10.0.1.11:80')
+    expect(normalizeExternalTarget(' [FE80::1]:443 ')).toBe('[fe80::1]:443')
+    expect(normalizeExternalTarget('Kuma.LAN:8080')).toBe('kuma.lan:8080')
+    for (const bad of [
+      '10.0.1.11',
+      '10.0.1.11:',
+      '10.0.1.11:65536',
+      '999.0.0.1:80',
+      'fe80::1:80',
+      'x_y:80',
+      '-a:80',
+    ])
+      expect(normalizeExternalTarget(bad), bad).toBeNull()
+  })
+
+  it('reads a pasted URL: the scheme gives the port when there is none, and whether the device speaks HTTPS', () => {
+    expect(parseExternalTarget('http://10.0.1.7')).toEqual({ target: '10.0.1.7:80', tls: false })
+    expect(parseExternalTarget('https://10.0.1.20:8443/')).toEqual({ target: '10.0.1.20:8443', tls: true })
+    expect(parseExternalTarget('https://[::1]')).toEqual({ target: '[::1]:443', tls: true })
+    expect(parseExternalTarget('10.0.1.9:80')).toEqual({ target: '10.0.1.9:80', tls: null })
+    expect(parseExternalTarget('http://10.0.1.7/admin')).toBeNull()
+    expect(parseExternalTarget('ftp://10.0.1.7:21')).toBeNull()
   })
 })

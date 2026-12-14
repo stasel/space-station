@@ -28,6 +28,7 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Spinner } from '@/components/ui/spinner'
+import { GlobalVariablesSection } from '@/features/global-variables'
 import { AddressSummary } from '@/features/space-station-address'
 import { dateTime, plural, timeAgo } from '@/lib/format'
 import { GithubIcon } from '@/lib/icons'
@@ -51,6 +52,7 @@ export function SettingsPage() {
           <>
             <ServerSection lanIp={settings.data.serverLanIp} />
             <AddressSection />
+            <GlobalVariablesSection />
             <AppearanceSection />
             <GithubSection />
             <PasswordSection />

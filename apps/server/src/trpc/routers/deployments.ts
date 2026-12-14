@@ -13,6 +13,7 @@ import { z } from 'zod'
 import type { App } from '#/app.ts'
 import { channel, type LogLine } from '#/bus.ts'
 import { deploymentSecrets, domainNames, resolveEnv, secretsFor } from '#/core/env.ts'
+import { globalSecrets } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
   deploymentEnv,
@@ -363,6 +364,7 @@ export const deploymentsRouter = router({
       const secrets = [
         ...secretsFor(project, services),
         ...secretsFor(project, services, { staged: true }),
+        ...globalSecrets(app),
         ...secretValues(targetSpec.variables),
       ].filter((v) => v.length >= 4)
       const changes = hideSecrets(

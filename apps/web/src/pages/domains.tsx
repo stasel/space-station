@@ -50,6 +50,7 @@ import { FieldError, FieldGroup } from '@/components/ui/field'
 import { Spinner } from '@/components/ui/spinner'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
 import { type Credential, DnsKeyField, KeyDialog, ModePicker } from '@/features/dns-keys'
+import { LanHostsSection, lanHostsOf, lanTargetUrl } from '@/features/lan-hosts'
 import { ProxyStatusCard } from '@/features/proxy-status'
 import { AddressSectionLink, SpaceStationAddressSection } from '@/features/space-station-address'
 import { useOnOpen } from '@/hooks/use-on-open'
@@ -68,7 +69,8 @@ type ProxyState = RouterOutputs['domains']['caddy']['state']
  * button joins once there is a domain, and the DNS API keys section once there is a key. A list that does not load
  * says why, with a Retry, rather than look empty. Space station's own address has its section here, under the
  * domains (/domains#space-station-address); it shows with no domain too, saying what it needs, since this is where
- * people find it. Routes lists every hostname the proxy serves, Space station's own first.
+ * people find it. LAN hosts follow (features/lan-hosts.tsx), once there is a domain. Routes lists every hostname the
+ * proxy serves, in the proxy's order: Space station's own first, then the LAN hosts, then the services'.
  */
 export function DomainsPage() {
   const domains = useQuery(trpc.domains.list.queryOptions())
@@ -81,6 +83,7 @@ export function DomainsPage() {
   const [addKey, setAddKey] = useState(false)
   const routes = (domains.data ?? []).flatMap((d) => d.routes.map((r) => ({ ...r, scheme: d.scheme })))
   const panel = domains.data?.find((d) => d.panel)
+  const lanHosts = lanHostsOf(domains.data ?? [])
   const hasDomains = !!domains.data?.length
   return (
     <>
@@ -152,7 +155,9 @@ export function DomainsPage() {
               />
             )}
 
-            {(routes.length > 0 || panel?.panel) && (
+            {hasDomains && domains.data && <LanHostsSection domains={domains.data} proxy={caddy.data} />}
+
+            {(routes.length > 0 || panel?.panel || lanHosts.length > 0) && (
               <Section
                 title="Routes"
                 description="Every hostname the proxy serves, and where it sends the traffic."
@@ -178,6 +183,22 @@ export function DomainsPage() {
                         </AddressSectionLink>
                       </li>
                     )}
+                    {lanHosts.map((r) => (
+                      <li key={r.id} className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-sm">
+                        <a
+                          href={publicUrl(r.scheme, r.hostname, caddy.data)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-mono hover:underline"
+                        >
+                          {r.hostname}
+                          <ExternalLink className="size-3 text-muted-foreground" />
+                        </a>
+                        <ArrowRight className="size-3.5 text-muted-foreground" />
+                        <span className="font-mono text-muted-foreground">{lanTargetUrl(r)}</span>
+                        <TonePill tone="muted">LAN host</TonePill>
+                      </li>
+                    ))}
                     {routes.map((r) => (
                       <li
                         key={`${r.hostname}-${r.serviceId}-${r.containerPort}`}
@@ -291,6 +312,7 @@ function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) 
             {mode?.label}
             {d.credentialLabel && ` · key ${d.credentialLabel}`} · {d.routes.length} route
             {d.routes.length === 1 ? '' : 's'}
+            {d.external.length > 0 && ` · ${d.external.length} LAN host${d.external.length === 1 ? '' : 's'}`}
             {d.panel && ` · Space station at ${d.panel}`}
           </div>
         </div>
