@@ -1,0 +1,34 @@
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+// A migration that is in the repository never changes again: migrate() applies each file once per database, so an
+// edit would reach new installs only, and a running install would keep the old schema with no error until a query
+// fails. Each schema change is a new file with the next number, added here with its hash.
+//
+//   shasum -a 256 apps/server/src/db/migrations/NNN_name.sql
+
+const FROZEN: Record<string, string> = {
+  '001_init.sql': '385fa61e3bf3fedb9b94280f64bf76652cd0b13fc80c8f7a78c3201c83020026',
+}
+
+const dir = fileURLToPath(new URL('../../src/db/migrations/', import.meta.url))
+const files = readdirSync(dir)
+  .filter((f) => f.endsWith('.sql'))
+  .sort()
+
+describe('database migrations', () => {
+  it.each(Object.entries(FROZEN))('%s is as it was when added', (name, hash) => {
+    const found = createHash('sha256')
+      .update(readFileSync(`${dir}${name}`))
+      .digest('hex')
+    expect(found, `${name} was edited: undo that and put the change in a new migration file`).toBe(hash)
+  })
+
+  it('lists every migration file, numbered without gaps', () => {
+    expect(files, 'add the new migration and its hash to FROZEN').toEqual(Object.keys(FROZEN).sort())
+    expect(files.map((f) => f.slice(0, 3))).toEqual(files.map((_, i) => String(i + 1).padStart(3, '0')))
+    for (const f of files) expect(f).toMatch(/^\d{3}_[a-z0-9_]+\.sql$/)
+  })
+})

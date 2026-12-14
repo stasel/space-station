@@ -493,13 +493,17 @@ Every push to `main` also builds the image, for x86-64 and arm64, and publishes 
 `ghcr.io/<owner>/space-station` (`.github/workflows/publish-image.yml`). Its tags: `1.<n>` for each build, where `<n>`
 is the workflow's run number and only goes up; `1` for the newest `1.<n>`; and `latest`.
 
-To run it instead of building on the server, replace the `build:` entry and the `image:` line in
-`deploy/docker-compose.yml` with `image: ghcr.io/<owner>/space-station:1`. Then, to install and for every upgrade:
+To run it instead of building on the server, use `deploy/docker-compose.image.yml`. It needs no clone of the
+repository: copy it and `deploy/.env.example` (as `.env`, set up as in [4. Install](#4-install-space-station)) into one
+folder of the server, and from that folder, to install and for every upgrade:
 
 ```bash
-sudo docker compose -f deploy/docker-compose.yml pull
-sudo docker compose -f deploy/docker-compose.yml up -d
+sudo docker compose -f docker-compose.image.yml pull
+sudo docker compose -f docker-compose.image.yml up -d
 ```
+
+It runs `ghcr.io/stasel/space-station:1`, the newest 1.x; set `SPACE_STATION_IMAGE` in `.env` to a fixed `1.<n>` to
+upgrade only when you change it. Don't run both compose files: they create the same container.
 
 A package on GitHub starts out private. Either make it public in its settings on GitHub, or sign the server in once
 with `sudo docker login ghcr.io`, as a GitHub user who can read the repository and with a personal access token that

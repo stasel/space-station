@@ -148,15 +148,12 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   for each. A change counts as `restart` in the diff exactly when it changes `containerFingerprint`
   (`apps/server/test/unit/spec-ports.test.ts` checks this for the port mappings, HTTP addresses and capabilities):
   a list Docker takes as a set is compared as one in both (`sameSpec`, `advancedOf` in `diff.ts`).
-- **A setting that changes shape**: until the first release, change the schema in `spec.ts` directly and reset the
-  dev instance (`npm run dev:reset -- --yes --data`, which the developer runs): no code reads what an earlier build
-  stored.
-  From the first release on, transform each old shape where the spec is parsed (`serviceSpecObject`), so applied
-  specs, drafts and deployment snapshots keep loading. Either way, put new limits on the inputs
-  (`specSectionSchema`, `services.create`), never on what loads.
-- **A schema change**: until the first release, change `apps/server/src/db/migrations/001_init.sql` itself and reset
-  the dev instance (`npm run dev:reset -- --yes --data`, which the developer runs). From the first release on, a new
-  `db/migrations/NNN_name.sql` with the next number per change; never edit a migration that has shipped.
+- **A setting that changes shape**: transform each old shape where the spec is parsed (`serviceSpecObject`), so
+  applied specs, drafts and deployment snapshots that an earlier build stored keep loading. Put new limits on the
+  inputs (`specSectionSchema`, `services.create`), never on what loads.
+- **A schema change**: a new `apps/server/src/db/migrations/NNN_name.sql` with the next number per change, and its
+  hash in `apps/server/test/unit/migrations-frozen.test.ts`. Never edit a migration that is in the repository,
+  `001_init.sql` included: a database applies each file once, so an install would keep its old schema.
 - **A new e2e spec**: `e2e/<name>.spec.ts` plus a project for it in `playwright.config.ts` with its dependencies
   (usually `auth`) and `storageState: AUTH_FILE`. The config refuses to load while a spec has no project.
 

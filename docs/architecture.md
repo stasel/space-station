@@ -81,13 +81,12 @@ turns callbacks into a subscription's stream; the deployment logs and `images.pu
 
 ### Data model
 
-The schema is `apps/server/src/db/migrations/001_init.sql`. `db/migrate.ts` applies the `NNN_name.sql` files not
-applied yet in order, each in a transaction, after copying a database that already holds data
-(`backups/pre-migrate-*.db`), and records them in `schema_migrations`. Until the first release there is one file:
-change `001_init.sql` itself and reset the dev instance (`npm run dev:reset -- --yes --data`, which the developer
-runs), and no code reads data an earlier build wrote (specs, drafts, snapshots, settings, Docker objects). From the
-first release on, each change gets a new file, never an edit to one that has shipped, and a stored shape that changes
-gets a transform where it is read.
+The schema is the files in `apps/server/src/db/migrations/`, `001_init.sql` first. `db/migrate.ts` applies the
+`NNN_name.sql` files not applied yet in order, each in a transaction, after copying a database that already holds
+data (`backups/pre-migrate-*.db`), and records them in `schema_migrations`. A file is applied once per database, so
+an install keeps its data across upgrades only when each change gets a new file, never an edit to one that is in the
+repository (`apps/server/test/unit/migrations-frozen.test.ts` holds each file's hash and fails on an edit). A stored
+shape that changes (specs, drafts, snapshots, settings) gets a transform where it is read.
 
 | Table               | What it holds                                                                                      |
 | ------------------- | -------------------------------------------------------------------------------------------------- |

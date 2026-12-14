@@ -1,0 +1,43 @@
+# Runs Space station from the image CI publishes (.github/workflows/publish-image.yml), with nothing to build: the
+# same container as docker-compose.yml, which builds the image on the server instead. It needs only this file and an
+# .env next to it, not the repository. In a folder of the server:
+#
+#   cp .env.example .env                    # then set SPACE_STATION_BIND_IP to the server's LAN address
+#   docker compose -f docker-compose.image.yml up -d
+#   docker logs space-station               # prints the one-time setup token for the admin account
+#
+# Upgrades: `docker compose -f docker-compose.image.yml pull`, then the same `up -d`. The tag `1` follows the newest
+# 1.x build; set SPACE_STATION_IMAGE to a fixed one (…:1.<n>) to choose when to upgrade. A private package needs a
+# `docker login ghcr.io` first, with a personal access token that has read:packages.
+#
+# Its data (database, master key, logs, and every service volume's files in volumes/<name>) is a folder of the server,
+# SPACE_STATION_HOST_DATA_DIR (default /srv/space-station), mounted at /data. Space station creates the volumes as
+# Docker volumes bound to folders in it, so it must know that folder's path on the server: the same variable, below.
+
+name: space-station
+
+services:
+  space-station:
+    image: ${SPACE_STATION_IMAGE:-ghcr.io/stasel/space-station:1}
+    pull_policy: missing
+    container_name: space-station
+    restart: unless-stopped
+    environment:
+      # lets Space station find its own container, to connect it to the proxy's network for its own hostname
+      SPACE_STATION_SELF_CONTAINER: space-station
+      SPACE_STATION_ALLOWED_HOSTS: ${SPACE_STATION_ALLOWED_HOSTS:-}
+      SPACE_STATION_CADDY_HTTP_PORT: ${SPACE_STATION_CADDY_HTTP_PORT:-80}
+      SPACE_STATION_CADDY_HTTPS_PORT: ${SPACE_STATION_CADDY_HTTPS_PORT:-443}
+      SPACE_STATION_LOG_LEVEL: ${SPACE_STATION_LOG_LEVEL:-info}
+      # the folder mounted at /data, as the server (and Docker) sees it: service volumes are folders in it
+      SPACE_STATION_HOST_DATA_DIR: ${SPACE_STATION_HOST_DATA_DIR:-/srv/space-station}
+    ports:
+      # LAN only: Docker-published ports bypass ufw/firewalld, so never bind this to 0.0.0.0 on a public host
+      - "${SPACE_STATION_BIND_IP:?set SPACE_STATION_BIND_IP in .env to the server's LAN IP (or 127.0.0.1)}:3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # a folder of the server, created by Docker on first start when missing
+      - ${SPACE_STATION_HOST_DATA_DIR:-/srv/space-station}:/data
+    logging:
+      driver: local
+    stop_grace_period: 30s
