@@ -243,11 +243,16 @@ describe('networking and data', () => {
     const d = await waitForDeployment(h, deploymentId)
     expect(d.status, d.error ?? '').toBe('active')
     expect(d.strategy).toBe('start-first')
-    // stopped after the cutover: once it has drained (3 s), within its stop timeout (2 s), however slow Docker is
+    // stopped after the cutover, once it has drained (3 s), within its stop timeout (2 s); then removed, as only the
+    // active container stays (retention runs as the deployment ends, however slow Docker is)
+    const gone = () =>
+      old.inspect().then(
+        () => false,
+        (err: { statusCode?: number }) => err.statusCode === 404,
+      )
     const until = Date.now() + 20_000
-    while ((await old.inspect()).State.Running && Date.now() < until)
-      await new Promise((r) => setTimeout(r, 250))
-    expect((await old.inspect()).State.Running).toBe(false)
+    while (!(await gone()) && Date.now() < until) await new Promise((r) => setTimeout(r, 250))
+    expect(await gone()).toBe(true)
   })
 
   it('keeps volume data across redeploys', async () => {

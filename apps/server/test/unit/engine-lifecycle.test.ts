@@ -511,7 +511,8 @@ describe('an apply that changes a shared variable a stopped service uses', () =>
     // still stopped: its new container is made, never started, and would not start after a reboot either
     expect(desired(s)).toBe('stopped')
     expect(s.docker.byName('shop-worker-2')).toMatchObject({ running: false, restart: 'no' })
-    expect(s.docker.byName('shop-worker-1').running).toBe(false)
+    // the container it replaced is gone (retention)
+    expect(s.docker.calls).toContain('remove shop-worker-1 force v')
     expect(s.docker.calls.filter((c) => c.startsWith('start shop-worker'))).toEqual([])
     expect(stepsOf(s, worker)).toEqual(['source', 'infrastructure', 'stop-previous', 'create', 'activate'])
     expect(logOf(s, worker)).toContain(
@@ -527,7 +528,6 @@ describe('an apply that changes a shared variable a stopped service uses', () =>
     await s.engine.start(SERVICE, 'test')
     expect(desired(s)).toBe('running')
     expect(s.docker.byName('shop-worker-2')).toMatchObject({ running: true, restart: 'unless-stopped' })
-    expect(s.docker.byName('shop-worker-1').running).toBe(false)
   })
 
   it('keeps it stopped also when a Stop gets ahead of the redeploy in the service’s queue', async () => {
@@ -542,7 +542,7 @@ describe('an apply that changes a shared variable a stopped service uses', () =>
     expect(row(s, id).status).toBe('active')
     expect(desired(s)).toBe('stopped')
     expect(s.docker.byName('shop-worker-2')).toMatchObject({ running: false, restart: 'no' })
-    expect(s.docker.byName('shop-worker-1').running).toBe(false)
+    expect(s.docker.calls).toContain('remove shop-worker-1 force v')
   })
 
   it('keeps it stopped when the redeploy is a live update of the container', async () => {
@@ -593,7 +593,7 @@ describe('a deploy of a running service', () => {
     const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
     await s.engine.whenDone(id)
     expect(row(s, id)).toMatchObject({ status: 'active', strategy: want })
-    // until the deploy is done (retention then stops the old container again, a no-op)
+    // until the deploy is done (retention then stops the old container again, a no-op, and removes it)
     const calls = s.docker.calls.filter((c) => /^(stop|start|create) shop-sdr/.test(c)).slice(0, 3)
     expect(calls).toEqual(
       want === 'recreate'
@@ -836,18 +836,74 @@ describe('deleting a service', () => {
 })
 
 describe('retention after a deploy', () => {
-  it('removes old containers with their anonymous volumes, saving their last output', async () => {
+  const removes = (s: Setup) => s.docker.calls.filter((c) => c.startsWith('remove'))
+
+  it('removes the containers of the earlier deployments with their anonymous volumes, saving their last output', async () => {
     const s = setup()
-    const history = Array.from({ length: 7 }, () => ({ spec: spec() }))
+    const history = Array.from({ length: 3 }, () => ({ spec: spec() }))
     const ids = service(s, { slug: 'api', history })
     const id = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
     await s.engine.whenDone(id)
     expect(row(s, id).status).toBe('active')
-    // the active one before this deploy and four more are kept; #1 and #2 go
+    // only the new container stays: the one it replaced goes, and so do those an earlier version had kept
+    expect(removes(s)).toEqual([
+      'remove shop-api-3 force v',
+      'remove shop-api-2 force v',
+      'remove shop-api-1 force v',
+    ])
+    expect([...s.docker.containers.values()].map((c) => c.name)).toEqual(['shop-api-4'])
+    for (const [i, dep] of ids.entries()) {
+      expect(row(s, dep)).toMatchObject({ container_id: null, status: 'removed' })
+      expect(readFileSync(runtimeLogFile(s.app, dep), 'utf8')).toContain(`last words of shop-api-${i + 1}`)
+    }
+  })
+
+  it('keeps the container of a failed deployment until the next deployment of the service ends', async () => {
+    const s = setup()
+    const [d1 = '', d2 = ''] = service(s, {
+      slug: 'api',
+      history: [
+        { spec: spec(), running: true },
+        { spec: spec(), status: 'failed', running: false },
+      ],
+    })
+    // #2 failed, so #1 is still the active one
+    s.app.db.run(`UPDATE deployments SET status = 'active' WHERE id = :id`, { id: d1 })
+    s.app.db.run('UPDATE services SET active_deployment_id = :d WHERE id = :id', { d: d1, id: SERVICE })
+
+    // a start leaves it there, for its logs
+    await s.engine.recoverInterrupted()
+    expect(s.docker.calls.filter((c) => /^(stop|update|remove) /.test(c))).toEqual([])
+
+    const id = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(id)
+    expect(row(s, id).status).toBe('active')
+    expect(removes(s)).toEqual(['remove shop-api-2 force v', 'remove shop-api-1 force v'])
+    expect(row(s, d2)).toMatchObject({ container_id: null, status: 'failed' })
+    expect(row(s, d1)).toMatchObject({ container_id: null, status: 'removed' })
+  })
+})
+
+describe('retention at startup', () => {
+  it('removes the containers an earlier version kept, once', async () => {
+    const s = setup()
+    const history = Array.from({ length: 3 }, () => ({ spec: spec() }))
+    const [d1 = '', d2 = '', d3 = ''] = service(s, { slug: 'api', history })
+    await s.engine.recoverInterrupted()
     expect(s.docker.calls.filter((c) => c.startsWith('remove'))).toEqual([
       'remove shop-api-2 force v',
       'remove shop-api-1 force v',
     ])
-    expect(readFileSync(runtimeLogFile(s.app, ids[0] ?? ''), 'utf8')).toContain('last words of shop-api-1')
+    expect(row(s, d1)).toMatchObject({ container_id: null, status: 'removed' })
+    expect(row(s, d2)).toMatchObject({ container_id: null, status: 'removed' })
+    expect(readFileSync(runtimeLogFile(s.app, d1), 'utf8')).toContain('last words of shop-api-1')
+    // the active one is left as it is
+    expect(row(s, d3).status).toBe('active')
+    expect(s.docker.byName('shop-api-3').running).toBe(true)
+
+    // nothing left to tidy: the next start asks Docker for nothing about them
+    s.docker.calls.length = 0
+    await s.engine.recoverInterrupted()
+    expect(s.docker.calls.filter((c) => /^(stop|update|remove) /.test(c))).toEqual([])
   })
 })

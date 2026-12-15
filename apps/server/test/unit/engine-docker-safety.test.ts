@@ -945,7 +945,7 @@ describe('deleting a service', () => {
 // ── retention ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 describe('retention after a deploy', () => {
-  it('stops kept containers that still run, and removes only its own built tags', async () => {
+  it('stops an earlier container that still runs before it removes it, and removes only its own built tags', async () => {
     const { app, docker, engine, mine } = setup()
     const repo = builtImageRepo('shop', 'tools')
     addService(app, 'svc_tools', 'tools', imageSpec('redis:7'), { active: 'dep_8', nextSeq: 9 })
@@ -991,15 +991,17 @@ describe('retention after a deploy', () => {
     await engine.whenDone(id)
     expect(deployment(app, id).status).toBe('failed')
 
-    expect(docker.calls).toContain('container.stop c4 t=42')
-    expect(docker.containers.find((c) => c.Id === 'c4')).toMatchObject({ State: 'exited', restart: 'no' })
+    // with its own stop timeout, so it ends as cleanly as a container a deploy replaces
+    expect(docker.calls.indexOf('container.stop c4 t=42')).toBeGreaterThan(-1)
+    expect(docker.calls.indexOf('container.stop c4 t=42')).toBeLessThan(
+      docker.calls.indexOf('container.remove c4 force v'),
+    )
     expect(docker.calls.filter((c) => c.includes(' c8'))).toEqual([])
-    expect(docker.containers.map((c) => c.Id).sort()).toEqual(['c3', 'c4', 'c5', 'c6', 'c7', 'c8'])
+    expect(docker.containers.map((c) => c.Id)).toEqual(['c8'])
     // with their anonymous volumes (image VOLUMEs no mount covers): unlabelled, nothing else would remove them
-    expect(docker.calls.filter((c) => c.startsWith('container.remove')).sort()).toEqual([
-      'container.remove c1 force v',
-      'container.remove c2 force v',
-    ])
+    expect(docker.calls.filter((c) => c.startsWith('container.remove')).sort()).toEqual(
+      [1, 2, 3, 4, 5, 6, 7].map((seq) => `container.remove c${seq} force v`),
+    )
     expect(docker.calls.filter((c) => c.startsWith('image.remove'))).toEqual([
       `image.remove ${repo}:2-abc1234`,
     ])

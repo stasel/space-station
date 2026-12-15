@@ -290,9 +290,15 @@ describe('names networks', () => {
       ),
       all,
     ).toEqual([])
-    // the old container is stopped and on no names network
-    expect((await old.inspect()).State.Running).toBe(false)
-    expect(Object.keys(await endpoints(old)).filter((n) => n.endsWith('_names'))).toEqual([])
+    // the old container stopped and left the names networks (the log lines above); retention then removes it
+    const gone = () =>
+      old.inspect().then(
+        () => false,
+        (err: { statusCode?: number }) => err.statusCode === 404,
+      )
+    const until = Date.now() + 20_000
+    while (!(await gone()) && Date.now() < until) await new Promise((r) => setTimeout(r, 250))
+    expect(await gone()).toBe(true)
   })
 
   it('stay with the running version while a broken one fails its deploy', async () => {

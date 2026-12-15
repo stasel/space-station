@@ -94,8 +94,6 @@ import {
   restartPolicyFor,
 } from './spec-to-container.ts'
 
-/** Containers of the last N inactive deployments stay (stopped) for logs and fast rollback. */
-const KEEP_CONTAINERS = 5
 /** After a start-first cutover, how long the old container keeps serving in-flight requests. */
 const DRAIN_MS = 3000
 /** When the proxy did not take a deployment's routes, how long before the one more try. */
@@ -1141,8 +1139,13 @@ export class Engine {
   }
 
   /**
-   * Keeps the containers of the last few inactive deployments, stopped; older ones are removed after saving their
-   * last log lines.
+   * After a deployment ends: removes the containers of the service's inactive deployments, so only the active one
+   * stays. Nothing starts an earlier container again (a rollback creates a new one from the deployment's image), and
+   * a pile of stopped containers per service reads as leftovers in `docker ps -a`. Each is stopped first, with its
+   * stop timeout should it still run, and its last log lines are saved.
+   *
+   * The one that stays is the container of the service's latest deployment when that failed or was cancelled:
+   * stopped, for its full log and a look with Docker's own tools, until the service's next deployment ends.
    */
   async #retain(serviceId: string): Promise<void> {
     const app = this.#app
@@ -1156,20 +1159,56 @@ export class Engine {
        AND status NOT IN ('queued', 'building', 'deploying') ORDER BY seq DESC`,
       { s: serviceId, a: svc.activeDeploymentId ?? '' },
     )
+    // the latest one that ended: deployments still queued behind it do their own retention
+    const latest = app.db.get<{ id: string }>(
+      `SELECT id FROM deployments WHERE service_id = :s AND status NOT IN ('queued', 'building', 'deploying')
+       ORDER BY seq DESC LIMIT 1`,
+      { s: serviceId },
+    )
     const { docker } = app.docker.get()
     const seen = new Set<string>(activeContainer ? [activeContainer] : [])
-    let kept = 0
     for (const d of rows) {
       if (!d.container_id || seen.has(d.container_id)) continue
       seen.add(d.container_id)
-      if (kept < KEEP_CONTAINERS) {
-        kept++
-        await this.#stopInactive(docker, d.container_id, d)
-        continue
+      await this.#stopInactive(docker, d.container_id, d)
+      if (d.id === latest?.id && (d.status === 'failed' || d.status === 'cancelled')) continue
+      try {
+        await this.#removeInactive(docker, serviceId, d, d.container_id)
+        // its status changed (superseded to removed) after the deployment's own last change event
+        this.#changed(svc, d.id)
+      } catch (err) {
+        app.log.warn({ err, container: d.container_id }, 'cannot remove an old container')
       }
-      await this.#removeInactive(docker, serviceId, d, d.container_id).catch((err) =>
-        app.log.warn({ err, container: d.container_id }, 'cannot remove an old container'),
-      )
+    }
+  }
+
+  /**
+   * On startup: retention for every service that still has containers of inactive deployments, so an install that
+   * kept several per service (as Space station did before) is tidied without a deploy of each service. Only services
+   * with a container #retain would remove are looked at, so a start with nothing to tidy makes no Docker call. A
+   * service with something in flight is left to its own deployment's end; each of the others on its lock, so a
+   * deploy asked for meanwhile waits.
+   */
+  async #retainAll(): Promise<void> {
+    const app = this.#app
+    const services = app.db.all<{ service_id: string }>(
+      `SELECT DISTINCT d.service_id FROM deployments d
+       JOIN services s ON s.id = d.service_id
+       LEFT JOIN deployments a ON a.id = s.active_deployment_id
+       WHERE d.container_id IS NOT NULL AND d.id != COALESCE(a.id, '') AND d.container_id IS NOT a.container_id
+         AND d.status NOT IN ('queued', 'building', 'deploying')
+         AND NOT (d.status IN ('failed', 'cancelled') AND d.seq = (
+           SELECT MAX(x.seq) FROM deployments x
+           WHERE x.service_id = d.service_id AND x.status NOT IN ('queued', 'building', 'deploying')))`,
+    )
+    for (const { service_id: serviceId } of services) {
+      if (this.#closing) return
+      if (this.busy(serviceId)) continue
+      await this.#locks
+        .run(serviceId, async () => {
+          if (!this.busy(serviceId)) await this.#retain(serviceId)
+        })
+        .catch((err) => app.log.warn({ err, service: serviceId }, 'retention failed'))
     }
   }
 
@@ -1207,11 +1246,11 @@ export class Engine {
 
   /**
    * Lets a volume of this install go: removes the stopped containers of earlier deployments that still mount it
-   * (retention keeps the last few of each service; Docker does not delete a volume any container references), as
-   * retention would. Refused with a DeployError, before anything is removed, while another container uses it: the
-   * current container of a service, stopped or not, and every container that is not one of those earlier ones (see
-   * containersUsing), or while a service whose containers would go is busy. The panel's probe helpers are the
-   * caller's. Returns how many containers were removed.
+   * (retention keeps a failed deployment's until the service's next one ends; Docker does not delete a volume any
+   * container references), as retention would. Refused with a DeployError, before anything is removed, while another
+   * container uses it: the current container of a service, stopped or not, and every container that is not one of
+   * those earlier ones (see containersUsing), or while a service whose containers would go is busy. The panel's probe
+   * helpers are the caller's. Returns how many containers were removed.
    */
   async releaseVolume(volume: string): Promise<number> {
     const app = this.#app
@@ -1707,8 +1746,9 @@ export class Engine {
 
   /**
    * On startup (and when Docker comes back): deployments that were in progress when the panel stopped are failed and
-   * the previous container restored, then containers of inactive deployments that still run are stopped and the active
-   * ones put on their names networks.
+   * the previous container restored, then containers of inactive deployments that still run are stopped, the active
+   * ones put on their names networks, and the containers of inactive deployments removed as after a deploy
+   * (#retainAll).
    *
    * The interrupted deployments are claimed before this returns: the recovery of each of their services is queued on
    * the service's lock at once, so a deploy or action asked for later waits for it, and the service shows as
@@ -1762,6 +1802,9 @@ export class Engine {
         )
         await this.#syncActiveNames().catch((err) =>
           app.log.warn({ err }, 'cannot put the active containers on their names networks'),
+        )
+        await this.#retainAll().catch((err) =>
+          app.log.warn({ err }, 'cannot remove the containers of inactive deployments'),
         )
       } finally {
         this.#recoveries--

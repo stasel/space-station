@@ -84,7 +84,7 @@ export interface LeftoverContainer {
 
 /**
  * What the panel can clean up, among this install's own objects only (space-station.instance, re-checked with isOurs):
- * - images it built that no deployment uses, could roll back to with its kept container, or is deploying;
+ * - images it built that no deployment uses (the active one, or one that still has its container) or is deploying;
  * - stopped helper containers (probes, volume download helpers) left behind.
  * Never volumes (the Volumes page deletes those, with their checks), never pulled images (they carry no panel
  * labels), and never Docker's own prune endpoints, which remove whatever is unused, the user's objects too.

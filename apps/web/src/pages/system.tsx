@@ -308,7 +308,7 @@ function CleanupSection() {
   return (
     <Section
       title="Clean up"
-      description="Only this Space station's own objects: images it built that no deployment uses or can roll back to, and helper containers left behind. Volumes are deleted on the Volumes page. Pulled images carry no Space station labels, so they are yours to prune; docker image prune -a keeps every image a container uses, the stopped ones kept for rollback too."
+      description="Only this Space station's own objects: images it built that no deployment uses, and helper containers left behind. Volumes are deleted on the Volumes page. Pulled images carry no Space station labels, so they are yours to prune; docker image prune -a keeps every image a container uses, and a rollback to an earlier image pulls it again."
       actions={
         <Button
           size="sm"

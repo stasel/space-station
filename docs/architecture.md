@@ -211,9 +211,12 @@ steps, each recorded in `deployment_steps` and logged (`engine/logger.ts`):
 5. **activate**: in one transaction the new deployment becomes `active` and the previous one `superseded`. The new
    container joins the names networks and the Caddy routes move to it. From here, a failing step no longer undoes
    the deploy.
-6. Start-first: after 3 seconds (`DRAIN_MS`) the old container stops. Then retention: the containers of the last 5
-   inactive deployments stay, stopped with restart policy `no`; older ones are removed with their anonymous volumes,
-   after their last runtime log lines are saved.
+6. Start-first: after 3 seconds (`DRAIN_MS`) the old container stops. Then retention: the containers of the
+   service's inactive deployments are removed with their anonymous volumes, after their last runtime log lines are
+   saved, and an image Space station built for one goes with it. Only the active container stays, and the previous
+   deployment turns from `superseded` to `removed`. The exception is the service's latest deployment when it failed
+   or was cancelled: its container stays, stopped with restart policy `no`, until the service's next deployment
+   ends. The same rule runs for every idle service at startup.
 
 When a step before activate fails, the new container is stopped and kept for its logs, and the previous container is
 started again: the auto-rollback. Cancel works until the point of no return. Deployment statuses (`packages/shared/
@@ -904,7 +907,9 @@ name proved to be this instance's (or there is none).
   Export to compose (`engine/compose.ts`) is the way out.
 - **SQLite with plain SQL.** `node:sqlite` needs no native module; no ORM. Backups use `VACUUM INTO`.
 - **No server build.** Node 26 strips the TypeScript types at run time, so the server source is what runs.
-- **One container per service, a new one per deploy.** Old containers stay stopped for logs and fast rollbacks.
+- **One container per service, a new one per deploy.** The container a deploy replaces is removed once the new one
+  is active, so `docker ps -a` shows what runs and no pile of stopped ones. Its last log lines are saved, and a
+  rollback creates a new container from the earlier deployment's image, pulled or built again when it is gone.
 - **Immutable service slugs.** Container, network and DNS names come from them; the display name can change.
 
 ## Known limitations and open items

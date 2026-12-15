@@ -64,7 +64,7 @@ describe('cleanup of leftovers', () => {
     const rollbackId = await builtImage(rollback, 'svc-web')
     await builtImage(pinned, 'svc-web')
 
-    // the second one is the image of a deployment whose stopped container is kept for rollback
+    // the second one is the image of a deployment that still has its container (one that failed, kept for its logs)
     app.db.run(`INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES ('p1', :s, :s, 1, 1)`, {
       s: slug,
     })

@@ -173,7 +173,12 @@ describe('GitHub builds', () => {
     const rb = await h.api.services.rollback.mutate({ deploymentId: first.id })
     const [rolled] = await deploy([rb.deploymentId])
     expect(rolled?.gitSha).toBe(first.gitSha)
-    expect(rolled?.imageId).toBe(first.imageId)
+    // the image built for #1 went with its container (retention), so the rollback builds its commit again
+    expect(
+      readDeploymentLog(h.panel.app, rb.deploymentId, 'deploy')
+        .map((l) => l.m)
+        .join('\n'),
+    ).toContain('The image of deployment #1 is gone; rebuilding its commit')
   })
 
   it('fails clearly for a branch that does not exist', async () => {
