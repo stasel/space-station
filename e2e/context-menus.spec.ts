@@ -1,17 +1,18 @@
 import { expect, type Locator, type Page, type Route, test } from '@playwright/test'
-import { CONTAINER_TIMEOUT, DEPLOY_TIMEOUT, PROJECT } from './fixtures.ts'
+import { CONTAINER_TIMEOUT, DATA_VOLUME, DEPLOY_TIMEOUT, PROJECT } from './fixtures.ts'
 import { call, openProject, query, serviceCard, serviceSheet, stubQuery } from './helpers.ts'
 
 // The context menus of the project page (features/service-card-menu.tsx, features/project-canvas-menu.tsx): a service
 // card's, by a right click and by the keyboard (Shift+F10, the context-menu key; not on the card's link, which keeps
 // the browser's menu), which opens the sheet's tabs, runs its controls (the card shows one while it runs, and the
 // others wait, the sheet's and its drift banner's too), copies the private hostname (with the async clipboard and
-// without it, as over http:// on a LAN address), opens the service's addresses, and asks before discarding or
-// deleting, as the sheet does; an item that cannot run says why, in full. A click that closes a menu does nothing
-// else. The canvas's, on empty space: a new service from either source, the project's settings. Where the focus goes
-// after each, a removed card's included. Pull and redeploy is not run: it pulls busybox from its registry again, and
-// its rule is the sheet's (unit tests, service-card.test.ts). Continues with the project of deploy.spec.ts and its
-// busybox, which it leaves running with nothing staged, also when a test fails (delete.spec.ts expects that).
+// without it, as over http:// on a LAN address), opens the service's addresses, stages a copy (Duplicate…, which a
+// staged copy's General tab offers too), and asks before discarding or deleting, as the sheet does; an item that
+// cannot run says why, in full. A click that closes a menu does nothing else. The canvas's, on empty space: a new
+// service from either source, the project's settings. Where the focus goes after each, a removed card's included.
+// Pull and redeploy is not run: it pulls busybox from its registry again, and its rule is the sheet's (unit tests,
+// service-card.test.ts). Continues with the project of deploy.spec.ts and its busybox, which it leaves running with
+// nothing staged, also when a test fails (delete.spec.ts expects that).
 
 test.describe.configure({ mode: 'serial' })
 // Copy private hostname writes the clipboard, which the test reads back
@@ -144,6 +145,7 @@ test("a card's menu opens the sheet's tabs, and the focus goes back to the card"
     'Restart',
     'Pull and redeploy',
     'Copy private hostname',
+    'Duplicate…',
     'Delete…',
   ])
   await item(menu, 'Logs').click()
@@ -489,6 +491,83 @@ test('Discard staged changes… asks first, then throws the staged change away',
     await expect(card).toBeFocused()
   } finally {
     await call(page, 'services.discard', { id })
+  }
+})
+
+test('Duplicate… stages a copy and opens it; a staged copy duplicates from its General tab', async ({
+  page,
+}) => {
+  await openProject(page, PROJECT)
+  const { id } = await busybox(page)
+  try {
+    const menu = await openCardMenu(page, 'busybox')
+    await item(menu, 'Duplicate…').click()
+    let dialog = page.getByRole('dialog', { name: 'Duplicate busybox' })
+    await expect(dialog).toBeVisible()
+    // the name and the slug are suggested, the name has the focus
+    await expect(dialog.getByLabel('Name')).toHaveValue('busybox copy')
+    await expect(dialog.getByLabel('Name')).toBeFocused()
+    await expect(dialog.getByLabel('Slug')).toHaveValue('busybox-copy')
+    // busybox mounts a volume: the copy gets a new empty one, named after it, without being asked
+    await expect(dialog).toContainText(`It gets new empty volumes: busybox-copy-${DATA_VOLUME.name}.`)
+    await expect(dialog.getByRole('radio')).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Stage duplicate' }).click()
+    await expect(toast(page, 'Duplicate staged')).toBeVisible()
+    await expect(dialog).toBeHidden()
+
+    // the copy is a new service, next to busybox, and its sheet opens on General
+    await expect(page).toHaveURL(/[?&]service=busybox-copy\b/)
+    let sheet = serviceSheet(page, 'busybox copy')
+    await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
+    await expect(sheet).toContainText('Not deployed')
+    type Detail = { effective: { source: unknown; mounts: { volume?: string }[]; deploy: unknown } }
+    const project = await query<ProjectView>(page, 'projects.get', { slug: PROJECT.slug })
+    const slugs = project.services.map((s) => s.slug)
+    expect(slugs.indexOf('busybox-copy')).toBe(slugs.indexOf('busybox') + 1)
+    const copyId = project.services.find((s) => s.slug === 'busybox-copy')?.id
+    const original = await query<Detail>(page, 'services.get', { id })
+    const copy = await query<Detail>(page, 'services.get', { id: copyId })
+    expect(copy.effective.source).toEqual(original.effective.source)
+    expect(copy.effective.deploy).toEqual(original.effective.deploy)
+    expect(copy.effective.mounts.map((m) => m.volume)).toEqual([`busybox-copy-${DATA_VOLUME.name}`])
+
+    // a copy never deployed duplicates too, from the General tab's Duplicate section above the Danger zone: the next
+    // number, and new volumes of its own again
+    const section = sheet
+      .locator('section')
+      .filter({ has: page.getByRole('heading', { name: 'Duplicate service' }) })
+    const danger = sheet
+      .locator('section')
+      .filter({ has: page.getByRole('heading', { name: 'Danger zone' }) })
+    const [above, below] = [await section.boundingBox(), await danger.boundingBox()]
+    expect(above && below && above.y < below.y).toBe(true)
+    await section.getByRole('button', { name: 'Duplicate…' }).click()
+    dialog = page.getByRole('dialog', { name: 'Duplicate busybox copy' })
+    await expect(dialog.getByLabel('Name')).toHaveValue('busybox copy 2')
+    await expect(dialog.getByLabel('Slug')).toHaveValue('busybox-copy-2')
+    await expect(dialog).toContainText(`It gets new empty volumes: busybox-copy-2-${DATA_VOLUME.name}.`)
+    // a slug the project has is refused before it is sent
+    await dialog.getByLabel('Slug').fill('busybox')
+    await expect(dialog).toContainText('This project already has a service called busybox.')
+    await expect(dialog.getByRole('button', { name: 'Stage duplicate' })).toBeDisabled()
+    await dialog.getByLabel('Slug').fill('busybox-copy-2')
+    await dialog.getByRole('button', { name: 'Stage duplicate' }).click()
+    await expect(dialog).toBeHidden()
+    sheet = serviceSheet(page, 'busybox copy 2')
+    await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
+    // the cards are behind the sheet (hidden from the accessibility tree while it is open)
+    await closeSheet(sheet)
+    await expect(serviceCard(page, 'busybox copy')).toContainText('New · staged')
+    await expect(serviceCard(page, 'busybox copy 2')).toContainText('New · staged')
+    const second = (await query<ProjectView>(page, 'projects.get', { slug: PROJECT.slug })).services.find(
+      (s) => s.slug === 'busybox-copy-2',
+    )
+    const secondDetail = await query<Detail>(page, 'services.get', { id: second?.id })
+    expect(secondDetail.effective.mounts.map((m) => m.volume)).toEqual([`busybox-copy-2-${DATA_VOLUME.name}`])
+  } finally {
+    const left = await query<ProjectView>(page, 'projects.get', { slug: PROJECT.slug })
+    for (const s of left.services)
+      if (s.slug.startsWith('busybox-copy')) await call(page, 'services.discard', { id: s.id })
   }
 })
 

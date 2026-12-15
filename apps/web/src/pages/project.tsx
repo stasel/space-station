@@ -66,6 +66,12 @@ export function ProjectPage() {
   // where it is scrolled to: the router scrolls every new location to the top.
   const setSearch = (update: (prev: typeof search) => typeof search) =>
     navigate({ search: update, resetScroll: false })
+  // a service just staged (a new one, a duplicate) opens: the effect below closes the sheet of a service the list
+  // doesn't have yet, so the list is refetched first
+  const openStaged = async (slug: string, tab?: 'environment') => {
+    await qc.invalidateQueries({ queryKey: trpc.projects.get.queryKey({ slug: projectSlug }) })
+    await setSearch((prev) => ({ ...prev, service: slug, tab, deployment: undefined }))
+  }
 
   // A service that disappeared (discarded, deleted) closes its sheet, in place of the history entry that names it,
   // so that Back doesn't land there again. Not while the list is loading: a cached one may not have the service yet
@@ -206,6 +212,7 @@ export function ProjectPage() {
                         deployment: undefined,
                       }))
                     }
+                    onDuplicated={(slug) => void openStaged(slug)}
                   />
                 ))}
               </div>
@@ -231,16 +238,7 @@ export function ProjectPage() {
             open={adding}
             onOpenChange={setAdding}
             initialKind={addKind}
-            onCreated={async (slug) => {
-              // the effect above closes the sheet of a service the list doesn't have yet: refetch the list first
-              await qc.invalidateQueries({ queryKey: trpc.projects.get.queryKey({ slug: p.slug }) })
-              await setSearch((prev) => ({
-                ...prev,
-                service: slug,
-                tab: 'environment',
-                deployment: undefined,
-              }))
-            }}
+            onCreated={(slug) => openStaged(slug, 'environment')}
           />
           {selected && (
             <ServiceSheet
@@ -264,6 +262,7 @@ export function ProjectPage() {
                 setSearch((prev) => ({ ...prev, tab: sheetTab(prev), deployment }))
               }
               onReview={() => setSearch((prev) => ({ ...prev, review: true }))}
+              onDuplicated={(slug) => void openStaged(slug)}
             />
           )}
           <ReviewDialog

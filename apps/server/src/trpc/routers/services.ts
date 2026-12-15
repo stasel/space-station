@@ -25,6 +25,7 @@ import {
   getService,
   listAllServices,
   listServices,
+  type Project,
   type Service,
   saveDraft,
 } from '#/core/records.ts'
@@ -59,6 +60,28 @@ const initialVariable = z.object({
 /** A service staged for deletion is frozen: no setting changes and no new deployments until that is settled. */
 function notStagedForDeletion(svc: Service): void {
   if (svc.pendingDelete) fail('This service is staged for deletion')
+}
+
+/**
+ * Refuses a slug a new service of the project cannot have: not a slug, reserved for a variable scope, taken in the
+ * project, or giving the same container names (`<project>-<service>-<n>`) as a service of another project.
+ */
+function checkNewSlug(app: App, project: Project, slug: string): void {
+  if (!slugSchema.safeParse(slug).success) fail('Choose a slug: lowercase letters, digits and dashes')
+  if (RESERVED_SERVICE_SLUGS.has(slug))
+    fail(
+      `"${slug}" is reserved: \${{${slug}.KEY}} means a ${slug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.`,
+    )
+  if (listServices(app, project.id).some((s) => s.slug === slug))
+    fail(`This project already has a service called "${slug}"`)
+  const prefix = `${project.slug}-${slug}`
+  for (const s of listAllServices(app)) {
+    const p = getProject(app, s.projectId)
+    if (p && p.id !== project.id && `${p.slug}-${s.slug}` === prefix)
+      fail(
+        `"${slug}" would clash with service ${s.slug} of project ${p.slug} (both named ${prefix}-…). Pick another slug.`,
+      )
+  }
 }
 
 /** An audit entry for a staging step on a service, named `<project>/<service>` as `service.stage_create`'s is. */
@@ -125,22 +148,7 @@ export const servicesRouter = router({
       const { app } = ctx
       const project = requireProject(app, input.projectId)
       const slug = input.slug ?? slugify(input.name)
-      if (!slugSchema.safeParse(slug).success) fail('Choose a slug: lowercase letters, digits and dashes')
-      if (RESERVED_SERVICE_SLUGS.has(slug))
-        fail(
-          `"${slug}" is reserved: \${{${slug}.KEY}} means a ${slug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.`,
-        )
-      const existing = listServices(app, project.id)
-      if (existing.some((s) => s.slug === slug)) fail(`This project already has a service called "${slug}"`)
-      // container names are <project>-<service>-<n>: make sure no other project can produce the same names
-      const prefix = `${project.slug}-${slug}`
-      for (const s of listAllServices(app)) {
-        const p = getProject(app, s.projectId)
-        if (p && p.id !== project.id && `${p.slug}-${s.slug}` === prefix)
-          fail(
-            `"${slug}" would clash with service ${s.slug} of project ${p.slug} (both named ${prefix}-…). Pick another slug.`,
-          )
-      }
+      checkNewSlug(app, project, slug)
       const spec = validateSpec(app, {
         ...defaultSpec(input.source),
         ports: input.ports,
@@ -167,6 +175,81 @@ export const servicesRouter = router({
         actor: ctx.user.username,
         action: 'service.stage_create',
         target: `${project.slug}/${slug}`,
+        ip: ctx.ip,
+      })
+      app.bus.change({ kind: 'project', projectId: project.id })
+      return { id, slug }
+    }),
+
+  /**
+   * Stages a new service with another one's settings: what its sheet shows (its staged settings, else its applied
+   * ones), variables and their secret values included, so a service never deployed can be copied too. Made here, as
+   * the browser never gets secret values. Port mappings and HTTP addresses are copied as they are: the review's
+   * checks say which ones the original still holds. `volumes` renames the volumes the copy mounts (old name → new
+   * name): the Duplicate dialog gives each one a new empty volume, named by the client as the New service dialog
+   * names them; a volume left out is shared with the original, files and all. Its card goes right after the
+   * original's. Audited (`service.stage_duplicate`, by the copy's
+   * name, from which service).
+   */
+  duplicate: protectedProcedure
+    .input(
+      z.object({
+        id: idSchema,
+        name: z.string().trim().min(1).max(64),
+        slug: slugSchema.optional(),
+        volumes: z.record(slugSchema, slugSchema).default({}),
+      }),
+    )
+    .mutation(({ ctx, input }) => {
+      const { app } = ctx
+      const src = requireService(app, input.id)
+      const project = requireProject(app, src.projectId)
+      const base = src.draft ?? src.spec
+      if (!base)
+        fail(
+          src.draftError
+            ? `The staged settings of ${src.slug} cannot be read: ${src.draftError}`
+            : 'The service has no settings yet',
+        )
+      const slug = input.slug ?? slugify(input.name)
+      checkNewSlug(app, project, slug)
+      const mounted = new Set(base.mounts.flatMap((m) => (m.type === 'volume' ? [m.volume] : [])))
+      for (const v of Object.keys(input.volumes))
+        if (!mounted.has(v)) fail(`${src.slug} does not mount a volume called ${v}`)
+      const spec = validateSpec(app, {
+        ...base,
+        mounts: base.mounts.map((m) =>
+          m.type === 'volume' && Object.hasOwn(input.volumes, m.volume)
+            ? { ...m, volume: input.volumes[m.volume] as string }
+            : m,
+        ),
+      })
+      const id = newId()
+      const t = Date.now()
+      app.db.tx(() => {
+        app.db.run(
+          `INSERT INTO services (id, project_id, slug, name, icon, created_at, updated_at)
+           VALUES (:id, :p, :slug, :name, :icon, :t, :t)`,
+          { id, p: project.id, slug, name: input.name, icon: src.icon, t },
+        )
+        saveDraft(app, id, spec)
+        // right after the original: the project's services are numbered again in their order (positions may tie:
+        // the page orders those by creation), the copy put after it
+        const order = app.db
+          .all<{ id: string }>(
+            'SELECT id FROM services WHERE project_id = :p AND id != :id ORDER BY position, created_at',
+            { p: project.id, id },
+          )
+          .map((r) => r.id)
+        order.splice(order.indexOf(src.id) + 1, 0, id)
+        for (const [i, sid] of order.entries())
+          app.db.run('UPDATE services SET position = :pos WHERE id = :id', { pos: i + 1, id: sid })
+      })
+      audit(app.db, {
+        actor: ctx.user.username,
+        action: 'service.stage_duplicate',
+        target: `${project.slug}/${slug}`,
+        detail: `from ${src.slug}`,
         ip: ctx.ip,
       })
       app.bus.change({ kind: 'project', projectId: project.id })

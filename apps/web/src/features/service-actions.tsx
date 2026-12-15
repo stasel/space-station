@@ -1,17 +1,33 @@
 /**
- * A service's actions, shared by the service sheet (the controls and the Danger zone of its General tab, the drift
- * banner's fixes) and the service cards' context menus (features/service-card-menu.tsx): the mutations with their
- * toasts, and the dialogs that ask first. serviceActionState and serviceMenu (lib/service-actions.ts) say which of
- * them apply.
+ * A service's actions, shared by the service sheet (the controls, the General section's Duplicate… and the Danger
+ * zone of its General tab, the drift banner's fixes) and the service cards' context menus
+ * (features/service-card-menu.tsx): the mutations with their toasts, and the dialogs that ask first. serviceActionState
+ * and serviceMenu (lib/service-actions.ts) say which of them apply.
  */
+import { RESERVED_SERVICE_SLUGS, SLUG_HINT, SLUG_RE, slugify } from '@space-station/shared'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/common'
+import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
+import { Spinner } from '@/components/ui/spinner'
+import { useOnOpen } from '@/hooks/use-on-open'
+import { useReturnFocus } from '@/hooks/use-return-focus'
+import { copyName, copySlug, copyVolumes } from '@/lib/duplicate-service'
 import type { ServiceControl } from '@/lib/service-actions'
 import { toastError } from '@/lib/toast-error'
-import { trpc } from '@/lib/trpc'
+import { errorMessage, trpc } from '@/lib/trpc'
 
 /**
  * The mutation key of a service's control: one per service and control, whichever surface sends it (a card's menu,
@@ -210,5 +226,185 @@ export function DiscardStagedDialog({
       pending={discard.isPending}
       onConfirm={() => discard.mutate({ id: service.id })}
     />
+  )
+}
+
+/**
+ * Stages a copy of a service (`services.duplicate`): the settings its sheet shows (the staged ones, else the applied
+ * ones), its variables with their secret values, its port mappings and HTTP addresses (the review says which ones
+ * the original still holds) and its mounts. It asks for the copy's name and slug, suggested from the original's
+ * (lib/duplicate-service.ts); the slug follows the name once the name is edited, until it is edited itself. The
+ * copy never shares the original's volumes, whose files a second service would read and write too: it gets new empty
+ * ones, named after its slug and never a volume the server has, which the dialog lists. Host folders are mounted as
+ * they are. Edits in the sheet that are not staged yet are not copied (`unstagedEdits`): it says so. The page then
+ * opens the copy (`onDuplicated`).
+ */
+export function DuplicateServiceDialog({
+  service,
+  open,
+  onOpenChange,
+  onDuplicated,
+  unstagedEdits = false,
+}: {
+  service: { id: string; name: string; slug: string; projectSlug: string }
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  /** The copy is staged: its slug. */
+  onDuplicated?: (slug: string) => void
+  /** The sheet holds edits of this service that are not staged yet. */
+  unstagedEdits?: boolean
+}) {
+  const id = useId()
+  const returnFocus = useReturnFocus()
+  const detail = useQuery({ ...trpc.services.get.queryOptions({ id: service.id }), enabled: open })
+  const project = useQuery({
+    ...trpc.projects.get.queryOptions({ slug: service.projectSlug }),
+    enabled: open,
+  })
+  const mounted = [
+    ...new Set(
+      (detail.data?.effective?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : [])),
+    ),
+  ]
+  const volumes = useQuery({ ...trpc.volumes.list.queryOptions(), enabled: open && mounted.length > 0 })
+  // null: the suggestion, which follows the project's services as they load
+  const [name, setName] = useState<string | null>(null)
+  const [slug, setSlug] = useState<string | null>(null)
+  const duplicate = useMutation(
+    trpc.services.duplicate.mutationOptions({
+      onSuccess: (r) => {
+        onOpenChange(false)
+        toast.success('Duplicate staged', {
+          description: 'Review and deploy it from the bar at the bottom of the project.',
+        })
+        onDuplicated?.(r.slug)
+      },
+    }),
+  )
+  const { reset } = duplicate
+  useOnOpen(
+    open,
+    useCallback(() => {
+      setName(null)
+      setSlug(null)
+      reset()
+    }, [reset]),
+  )
+  const others = project.data?.services ?? []
+  const slugs = new Set(others.map((s) => s.slug))
+  const shownName = name ?? copyName(service.name, new Set(others.map((s) => s.name)))
+  const shownSlug = slug ?? (name !== null ? slugify(name) : copySlug(service.slug, slugs))
+  const slugTaken = slugs.has(shownSlug)
+  const slugReserved = RESERVED_SERVICE_SLUGS.has(shownSlug)
+  const slugOk = SLUG_RE.test(shownSlug) && !slugTaken && !slugReserved
+  const renames = copyVolumes(
+    mounted,
+    service.slug,
+    shownSlug,
+    new Set((volumes.data ?? []).map((v) => v.volume)),
+  )
+  const newVolumes = mounted.map((v) => renames[v] ?? v)
+  // the new names are checked against the server's volumes before they are staged (unless those cannot be loaded)
+  const ready = !!detail.data && !!project.data && !(mounted.length > 0 && volumes.isPending)
+  const canSubmit = ready && shownName.trim() !== '' && slugOk && !duplicate.isPending
+  const submit = () => {
+    if (!canSubmit) return
+    duplicate.mutate({
+      id: service.id,
+      name: shownName.trim(),
+      slug: shownSlug,
+      volumes: renames,
+    })
+  }
+  const copies = [
+    'its source',
+    'variables (secret values too)',
+    'port mappings and HTTP addresses',
+    'mounts',
+    'networks',
+    'deploy, resource and advanced settings',
+  ]
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent {...returnFocus}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            submit()
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Duplicate {service.name}</DialogTitle>
+            <DialogDescription>
+              Stages a new service with the same settings: {copies.join(', ')}.
+              {detail.data?.staged && !detail.data.isNew && ' Its staged changes are part of the copy.'}
+              {unstagedEdits && ' Edits not staged yet are not copied.'} Nothing runs until you deploy.
+            </DialogDescription>
+          </DialogHeader>
+          <FieldGroup className="py-5">
+            <Field>
+              <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
+              <Input
+                id={`${id}-name`}
+                autoFocus
+                maxLength={64}
+                value={shownName}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </Field>
+            <Field data-invalid={!!shownSlug && !slugOk}>
+              <FieldLabel htmlFor={`${id}-slug`}>Slug</FieldLabel>
+              <Input
+                id={`${id}-slug`}
+                className="font-mono"
+                aria-invalid={!!shownSlug && !slugOk}
+                aria-describedby={`${id}-slug-hint`}
+                value={shownSlug}
+                onChange={(e) => setSlug(e.target.value)}
+              />
+              <FieldDescription id={`${id}-slug-hint`}>
+                {slugTaken ? (
+                  <span className="text-destructive">
+                    This project already has a service called {shownSlug}.
+                  </span>
+                ) : slugReserved ? (
+                  <span className="text-destructive">
+                    "{shownSlug}" is reserved: {`\${{${shownSlug}.KEY}}`} means a{' '}
+                    {shownSlug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.
+                  </span>
+                ) : (
+                  <>
+                    Other services reach it as <span className="font-mono">{shownSlug || '…'}</span> or{' '}
+                    <span className="font-mono">
+                      {shownSlug || '…'}.{service.projectSlug}.internal
+                    </span>
+                    . It cannot change later. {SLUG_HINT}.
+                  </>
+                )}
+              </FieldDescription>
+            </Field>
+            {mounted.length > 0 && (
+              <p className="text-muted-foreground text-sm">
+                It gets new empty volumes:{' '}
+                <span className="break-all font-mono text-foreground">{newVolumes.join(', ')}</span>. The
+                original's files are not copied.
+              </p>
+            )}
+            {duplicate.error && (
+              <FieldError className="whitespace-pre-line">{errorMessage(duplicate.error)}</FieldError>
+            )}
+          </FieldGroup>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!canSubmit}>
+              {(duplicate.isPending || (open && !ready)) && <Spinner />}
+              Stage duplicate
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }

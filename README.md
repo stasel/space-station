@@ -11,6 +11,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   Space station pulls without signing in to the registry, so pulls from Docker Hub fall under its limit for anonymous
   pulls, which is low. When the registry can't be reached, the copy the server already has is used, with a warning,
   and deploys do the same.
+- **Duplicate a service** from its card's menu or its General tab: the copy is staged with every setting, secret
+  variables included, even when the original was never deployed. It gets new empty volumes of its own.
 - **Staged changes**: every edit is a draft until you deploy it, shown as a diff with secrets masked. Each change is
   tagged as live (no restart), start-first or recreate.
 - **Deploys** come with a health gate and automatic rollback. Proxied services switch over with zero downtime. You can
@@ -74,8 +76,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 - **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
   service, open the project's settings, review the staged changes or sign out.
 - **Context menus**: right-click a service card (or press Shift+F10 on it) to open its logs or deployments, stop,
-  start, restart or redeploy it, open its address, copy its private hostname, or discard or delete it; right-click
-  the project's empty space to add a service from an image or a GitHub repository, or open the project's settings.
+  start, restart or redeploy it, open its address, copy its private hostname, or duplicate, discard or delete it;
+  right-click the project's empty space to add a service from an image or a GitHub repository, or open the project's
+  settings.
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
   (Project settings → Export).
 

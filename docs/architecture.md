@@ -144,10 +144,19 @@ a draft and no spec. Nothing touches Docker until an apply.
   variables (audited, `changes.discard_shared`, by the project's slug and without the variables). `rollbackTo()`
   queues a deployment of an old deployment's snapshot.
 - One service's staging steps are `trpc/routers/services.ts` procedures, each audited with its target
-  `<project>/<service>`: `create` (`service.stage_create`), `discard` (its draft and staged deletion,
-  `service.discard`), `stageDelete` (`service.stage_delete`, typed to confirm), `unstageDelete`
-  (`service.unstage_delete`); a service never deployed is removed at once by `discard` or `stageDelete`
-  (`service.remove`). A settings edit (`update`) is not: the apply's entry (`changes.apply`) lists what it deploys.
+  `<project>/<service>`: `create` (`service.stage_create`), `duplicate` (`service.stage_duplicate`, by the copy's
+  name, from which service), `discard` (its draft and staged deletion, `service.discard`), `stageDelete`
+  (`service.stage_delete`, typed to confirm), `unstageDelete` (`service.unstage_delete`); a service never deployed is
+  removed at once by `discard` or `stageDelete` (`service.remove`). A settings edit (`update`) is not: the apply's
+  entry (`changes.apply`) lists what it deploys.
+- `duplicate` stages a new service from another's settings as its sheet shows them (`draft ?? spec`), so a service
+  never deployed can be copied, and so can one staged for deletion. It is made on the server, as the browser never
+  gets secret values. Port mappings and HTTP addresses are copied as they are: the review's checks
+  (`crossServiceProblems`) refuse the deploy while the original holds them. `volumes` renames the volumes the copy
+  mounts: the Duplicate dialog gives each one a new empty volume (named in `apps/web/src/lib/duplicate-service.ts`);
+  a volume left out is shared with the original, which the review warns about. The project's services are numbered again
+  with the copy right after the original. Variable references are copied as written: `${{KEY}}` is then the copy's
+  own variable, `${{<original>.KEY}}` still the original's.
 - The web shows this in `apps/web/src/features/staged-changes.tsx` (the review sheet) and
   `components/staged-pill.tsx`; `trpc/routers/changes.ts` serves it.
 
@@ -700,12 +709,13 @@ name proved to be this instance's (or there is none).
   keeps its scroll position too); the sections and the raw variables editor report those edits
   (`features/unstaged-edits.ts`), their tabs show a dot, and closing the sheet asks first.
   Tabs also mark staged changes (`stagedTabs`, from the service's `changes`) and risky settings (`warningTab`, from
-  `specWarnings`).
+  `specWarnings`). General's Duplicate section, above the Danger zone (`DuplicateServiceDialog`), stages a copy and
+  opens it; edits not staged yet are left out, as the dialog says.
 - Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A
   service card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10
   on the focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or
   Start, Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private
-  hostname, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
+  hostname, Duplicate…, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
   `lib/service-actions.ts` lists them, by the rule of the sheet's General tab (`serviceActionState`), and the actions
   and dialogs are the sheet's (`features/service-actions.tsx`: `useServiceActions`, `DeleteServiceDialog`,
   `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu
@@ -730,7 +740,8 @@ name proved to be this instance's (or there is none).
   key's event as the key comes up, at the menu's first item by then). Items run once the menu has closed
   (`useMenuActions` in `hooks/use-menu-actions.ts`): the focus goes back to the card (to the project's heading from
   the canvas) first, so the sheet or dialog an item opens gives it back there in turn. A card that goes while it has
-  the focus (a new service deleted) hands it to the project's heading.
+  the focus (a new service deleted) hands it to the project's heading. Duplicate…'s dialog is the General tab's
+  (`DuplicateServiceDialog`), which opens the copy once it is staged.
 - Resource limits (Advanced tab, `ResourcesSection`): the CPU limit, memory limit and memory reservation are each a
   `LimitField` (`features/limit-field.tsx`): a slider (`components/ui/slider.tsx`, shadcn/ui's shape on the
   `radix-ui` package's Slider), a number field kept in step with it, and "No limit" (null, the slider dimmed at its

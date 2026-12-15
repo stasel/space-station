@@ -93,6 +93,7 @@ before changing it.
 | the exposed ports, port editing rules     | `apps/web/src/features/exposed-ports.tsx`, `lib/port-drafts.ts`          |
 | the image's exposed ports, the port scan  | `apps/server/src/trpc/routers/ports.ts`, `lib/exposed-ports.ts` (web)    |
 | the staged-changes review                 | `apps/web/src/features/staged-changes.tsx`                               |
+| duplicating a service                     | `trpc/routers/services.ts` (`duplicate`), `lib/duplicate-service.ts`     |
 | Space station's image, bootstrap compose  | `deploy/Dockerfile`, `deploy/docker-compose.yml`                         |
 | publishing the image to GHCR, its version | `.github/workflows/publish-image.yml`, `deploy/docker-compose.image.yml` |
 

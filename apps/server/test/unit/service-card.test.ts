@@ -180,7 +180,7 @@ describe("serviceMenu (web app): a service card's context menu", () => {
       ['Open', 'Logs', 'Deployments'],
       ['Stop', 'Restart', 'Pull and redeploy'],
       ['Copy private hostname'],
-      ['Delete…'],
+      ['Duplicate…', 'Delete…'],
     ])
   })
 
@@ -273,15 +273,20 @@ describe("serviceMenu (web app): a service card's context menu", () => {
       ['Open', `Logs (${why})`, 'Deployments'],
       [`Start (${why})`, `Restart (${why})`, `Pull and redeploy (${why})`],
       ['Copy private hostname'],
-      // Discard would remove it too, without the typed confirmation of Delete…
-      ['Delete…'],
+      // Discard would remove it too, without the typed confirmation of Delete…; a staged service can be duplicated
+      ['Duplicate…', 'Delete…'],
     ])
   })
 
   it('offers Discard for staged settings, and Keep service in place of Delete for a staged deletion', () => {
-    expect(shown(serviceMenu({ ...base, staged: true }))[3]).toEqual(['Discard staged changes…', 'Delete…'])
+    expect(shown(serviceMenu({ ...base, staged: true }))[3]).toEqual([
+      'Duplicate…',
+      'Discard staged changes…',
+      'Delete…',
+    ])
     const deleting = serviceMenu({ ...base, pendingDelete: 2 })
-    expect(shown(deleting)[3]).toEqual(['Keep service'])
+    // a service staged for deletion can still be copied: duplicate, then let the old one go
+    expect(shown(deleting)[3]).toEqual(['Duplicate…', 'Keep service'])
     expect(item(deleting, 'redeploy')?.unavailable).toBe('Deletion staged: keep the service first')
     // Stop and Restart still act on the container that runs until the deletion is deployed, as in the sheet
     expect(item(deleting, 'stop')?.unavailable).toBeNull()

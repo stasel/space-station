@@ -47,6 +47,7 @@ export type ServiceMenuAction =
   | ServiceControl
   | 'open-url'
   | 'copy-hostname'
+  | 'duplicate'
   | 'discard'
   | 'keep'
   | 'delete'
@@ -94,8 +95,9 @@ export const CONTROL_RUNNING: Record<ServiceControl, string> = {
  * none of, and a redeploy waits for a deploy under way and refuses a staged deletion, as the server does; it says what
  * it does beyond its name, as the sheet's note under its button does (`note`). `pending` is a control still running
  * on the service, started from the menu or the sheet: the controls wait for it. Logs need a container, as the sheet's
- * tab does. Discard is for a deployed service's staged settings (a new one is removed by Delete…, typed to confirm),
- * and a staged deletion offers Keep service in Delete's place, as the Danger zone does.
+ * tab does. Duplicate… stages a copy of any service, a new one or one staged for deletion too, as the General tab's
+ * button does. Discard is for a deployed service's staged settings (a new one is removed by Delete…, typed to
+ * confirm), and a staged deletion offers Keep service in Delete's place, as the Danger zone does.
  */
 export function serviceMenu(s: ServiceMenuInput, pending: ServiceControl | null = null): ServiceMenuItem[][] {
   const state = serviceActionState(s)
@@ -133,6 +135,7 @@ export function serviceMenu(s: ServiceMenuInput, pending: ServiceControl | null 
     { action: 'copy-hostname', label: 'Copy private hostname', unavailable: null },
   ]
   const staging: ServiceMenuItem[] = [
+    { action: 'duplicate', label: 'Duplicate…', unavailable: null },
     ...(s.staged && !s.isNew
       ? [{ action: 'discard' as const, label: 'Discard staged changes…', unavailable: null }]
       : []),

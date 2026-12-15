@@ -32,17 +32,25 @@ export function slugify(input: string, max = 32): string {
 }
 
 /**
- * `base`, or, when a volume of that name is taken, the first free `base-2`, `base-3`, …, shortened to stay a slug of
- * at most 32 characters. Volumes are the server's, so a default name (the New service dialog's) must not land on a
- * volume another service, of any project, already keeps its data in: two databases would share one folder.
+ * `base`, or, when it is taken, the first free `base-2`, `base-3`, …, shortened to stay a slug of at most 32
+ * characters.
  */
-export function uniqueVolumeName(base: string, taken: ReadonlySet<string>): string {
+export function uniqueSlug(base: string, taken: ReadonlySet<string>): string {
   if (!taken.has(base)) return base
   for (let n = 2; ; n++) {
     const suffix = `-${n}`
     const name = `${base.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
     if (!taken.has(name)) return name
   }
+}
+
+/**
+ * A default volume name that no volume has (uniqueSlug). Volumes are the server's, so a default name (the New
+ * service dialog's, a duplicate's new volumes) must not land on a volume another service, of any project, already
+ * keeps its data in: two databases would share one folder.
+ */
+export function uniqueVolumeName(base: string, taken: ReadonlySet<string>): string {
+  return uniqueSlug(base, taken)
 }
 
 /** Portable variable names. Names outside this pattern still work in Docker but get a warning in the UI. */

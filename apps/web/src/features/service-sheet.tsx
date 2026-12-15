@@ -83,6 +83,7 @@ export function ServiceSheet({
   onTab,
   onDeployment,
   onReview,
+  onDuplicated,
 }: {
   serviceId: string
   tab: ServiceTab
@@ -91,6 +92,8 @@ export function ServiceSheet({
   onTab: (tab: ServiceTab) => void
   onDeployment: (id: string | undefined) => void
   onReview: () => void
+  /** The General tab staged a copy of the service: its slug. */
+  onDuplicated: (slug: string) => void
 }) {
   const svc = useQuery(trpc.services.get.queryOptions({ id: serviceId }))
   const s = svc.data
@@ -308,6 +311,8 @@ export function ServiceSheet({
                   <GeneralTab
                     service={s}
                     onDeployment={showDeployment}
+                    unstagedEdits={unstaged.size > 0}
+                    onDuplicated={onDuplicated}
                     onDeleted={() => {
                       if (!s.isNew) return
                       // the service is gone: its unstaged edits have nothing left to ask about

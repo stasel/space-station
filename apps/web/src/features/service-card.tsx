@@ -31,11 +31,14 @@ export function ServiceCard({
   s,
   selected,
   onOpen,
+  onDuplicated,
 }: {
   s: ServiceCardData
   selected: boolean
   /** Opens the service's sheet, on General or on this tab. */
   onOpen: (tab?: ServiceTab) => void
+  /** Its menu staged a copy of the service: the copy's slug. */
+  onDuplicated: (slug: string) => void
 }) {
   const ref = useRef<HTMLButtonElement>(null)
   const actions = useServiceActions(s.id)
@@ -60,7 +63,14 @@ export function ServiceCard({
   // no edit of its own: the next deploy of the project redeploys it for its resolved variables
   const redeployOnly = s.redeployStaged && !s.staged && !s.isNew && !s.pendingDelete
   return (
-    <ServiceCardMenu service={s} actions={actions} pending={pending} card={() => ref.current} onOpen={onOpen}>
+    <ServiceCardMenu
+      service={s}
+      actions={actions}
+      pending={pending}
+      card={() => ref.current}
+      onOpen={onOpen}
+      onDuplicated={onDuplicated}
+    >
       <button
         ref={ref}
         type="button"

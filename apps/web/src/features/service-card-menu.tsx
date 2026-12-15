@@ -2,7 +2,7 @@
  * A service card's context menu: a right click on the card, a long press on a touch screen, or the context-menu key
  * or Shift+F10 on the focused card (openMenuFromKeyboard). It is another way to what the service sheet and the
  * command palette offer: the sheet's tabs, the General tab's controls, the service's address and private hostname,
- * and discarding or deleting it. serviceMenu (lib/service-actions.ts) says which items it has and which can run now,
+ * and duplicating, discarding or deleting it. serviceMenu (lib/service-actions.ts) says which items it has and which can run now,
  * by the same rule as the sheet's controls; the actions and dialogs are the sheet's own (features/service-actions.tsx),
  * so the confirmations, toasts and audit entries are the same. An item that cannot run stays in its place and says
  * why: it can take the focus, so a screen reader reads the reason, but does nothing.
@@ -13,6 +13,7 @@
 import {
   Check,
   Copy,
+  CopyPlus,
   ExternalLink,
   History,
   type LucideIcon,
@@ -38,7 +39,12 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
-import { DeleteServiceDialog, DiscardStagedDialog, type useServiceActions } from '@/features/service-actions'
+import {
+  DeleteServiceDialog,
+  DiscardStagedDialog,
+  DuplicateServiceDialog,
+  type useServiceActions,
+} from '@/features/service-actions'
 import type { ServiceCardData } from '@/features/service-card'
 import { useMenuActions } from '@/hooks/use-menu-actions'
 import {
@@ -60,6 +66,7 @@ const ICONS: Record<ServiceMenuAction, LucideIcon> = {
   redeploy: RefreshCw,
   'open-url': ExternalLink,
   'copy-hostname': Copy,
+  duplicate: CopyPlus,
   discard: Undo2,
   keep: Check,
   delete: Trash2,
@@ -74,6 +81,7 @@ export function ServiceCardMenu({
   pending,
   card,
   onOpen,
+  onDuplicated,
   children,
 }: {
   service: ServiceCardData
@@ -85,11 +93,14 @@ export function ServiceCardMenu({
   card: () => HTMLElement | null
   /** Opens the service's sheet, on General or on this tab. */
   onOpen: (tab?: ServiceTab) => void
+  /** A copy of the service is staged: its slug. */
+  onDuplicated: (slug: string) => void
   /** The card: the menu's trigger. */
   children: ReactElement
 }) {
   const [deleting, setDeleting] = useState(false)
   const [discarding, setDiscarding] = useState(false)
+  const [duplicating, setDuplicating] = useState(false)
   const { later, contentProps } = useMenuActions(card)
   const id = { id: s.id }
   const run = (action: ServiceMenuAction, e: Event) => {
@@ -110,6 +121,8 @@ export function ServiceCardMenu({
       case 'copy-hostname':
         // in the click itself: browsers let a page write to the clipboard only then
         return void copyText(s.privateDomain, undefined, e.target instanceof Element ? e.target : undefined)
+      case 'duplicate':
+        return later(() => setDuplicating(true))
       case 'discard':
         return later(() => setDiscarding(true))
       case 'keep':
@@ -153,6 +166,12 @@ export function ServiceCardMenu({
         focusFallback={pageHeading}
       />
       <DiscardStagedDialog service={s} open={discarding} onOpenChange={setDiscarding} />
+      <DuplicateServiceDialog
+        service={s}
+        open={duplicating}
+        onOpenChange={setDuplicating}
+        onDuplicated={onDuplicated}
+      />
     </>
   )
 }

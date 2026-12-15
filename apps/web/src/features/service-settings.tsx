@@ -31,7 +31,7 @@ import {
 } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Check, ExternalLink, Pencil, Trash2 } from 'lucide-react'
+import { Check, CopyPlus, ExternalLink, Pencil, Trash2 } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Code, CopyButton } from '@/components/common'
@@ -63,7 +63,7 @@ import { type DomainOption, HttpAddresses, type HttpAddressesHandle } from '@/fe
 import { LimitField } from '@/features/limit-field'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
-import { DeleteServiceDialog, useServiceActions } from '@/features/service-actions'
+import { DeleteServiceDialog, DuplicateServiceDialog, useServiceActions } from '@/features/service-actions'
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { useReportUnstaged } from '@/features/unstaged-edits'
 import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
@@ -1390,6 +1390,48 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
         )}
       </FieldGroup>
     </SectionCard>
+  )
+}
+
+/**
+ * Duplicate…, above the Danger zone: a service of any kind, a new one or one staged for deletion too, can be copied,
+ * as from its card's menu. The copy gets new empty volumes; edits not staged yet are left out, as the dialog says.
+ */
+export function DuplicateSection({
+  service,
+  unstagedEdits,
+  onDuplicated,
+}: {
+  service: ServiceDetail
+  /** The sheet holds edits not staged yet. */
+  unstagedEdits: boolean
+  /** A copy is staged: its slug. */
+  onDuplicated: (slug: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <section className="rounded-xl border bg-card/40">
+      <div className="flex items-center gap-4 px-5 py-4">
+        <div className="min-w-0 flex-1">
+          <h3 className="font-medium text-sm">Duplicate service</h3>
+          <p className="text-muted-foreground text-xs">
+            Stages a new service with the same settings and variables, and new empty volumes. Nothing runs
+            until you deploy.
+          </p>
+        </div>
+        <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+          <CopyPlus />
+          Duplicate…
+        </Button>
+      </div>
+      <DuplicateServiceDialog
+        service={service}
+        open={open}
+        onOpenChange={setOpen}
+        onDuplicated={onDuplicated}
+        unstagedEdits={unstagedEdits}
+      />
+    </section>
   )
 }
 
