@@ -719,10 +719,11 @@ name proved to be this instance's (or there is none).
   `lib/service-actions.ts` lists them, by the rule of the sheet's General tab (`serviceActionState`), and the actions
   and dialogs are the sheet's (`features/service-actions.tsx`: `useServiceActions`, `DeleteServiceDialog`,
   `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu
-  has closed by the time they are done). An item that cannot run stays, `aria-disabled` with its reason under it, in
-  full, as its description, and keeps the focus on the arrow keys (Radix's `disabled` would skip it, and a screen
-  reader would never get to the reason). The redeploy says there what it does beyond its name, as the sheet's note
-  does (it starts a stopped service; staged changes wait). A control running on a service, started from its card's
+  has closed by the time they are done). Each item is one line. An item that cannot run stays, dimmed and
+  `aria-disabled`, with its reason as its description (sr-only) and its title (on hover), and keeps the focus on the
+  arrow keys (Radix's `disabled` would skip it, and a screen reader would never get to the reason). The redeploy says
+  what it does beyond its name the same way, as the sheet's Controls info does (it starts a stopped service; staged changes
+  wait). A control running on a service, started from its card's
   menu, the sheet's General tab or the sheet's drift banner (Stop to fix, Redeploy to fix), shows on the card (and as
   a spinner on the sheet's button) while it runs, and holds the controls of all three, each saying what runs as its
   reason (`CONTROL_RUNNING`; the sheet's are `aria-disabled` with no click, `heldControl`, so the pressed one keeps
@@ -849,8 +850,9 @@ name proved to be this instance's (or there is none).
   when the pointer pressed it (`useFooterClicks`): the second click of a double-click would land on what the first
   made of the button, and the release of a Cancel pull held down while the pull answered on what the answer made of
   it (Continue again, or Stage service in its place); both do nothing, and a cancel that comes after the answer
-  leaves the answer as it is. Space station pulls without registry credentials, so the image field's hint names
-  Docker Hub's limit for anonymous pulls (other registries set their own, or none). Closing the dialog or
+  leaves the answer as it is. Space station pulls without registry credentials, so the image field's info button
+  (after the Tag field; the same text is the field's description) names Docker Hub's limit for anonymous pulls
+  (other registries set their own, or none). Closing the dialog or
   choosing the GitHub tab stops the pull too, and an answer that comes after changes nothing (`useImagePull`). A
   fallback warning shows on the next step; a failed pull shows its reason on the first.
   The GitHub tab is `features/github-source.tsx` (see GitHub builds). Its build fields each take a row, and Build

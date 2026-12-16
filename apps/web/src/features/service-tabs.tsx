@@ -8,6 +8,7 @@ import { stableStringify } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
 import { Play, RefreshCw, RotateCcw, Square, Trash2, TriangleAlert } from 'lucide-react'
 import { useId } from 'react'
+import { InfoTip } from '@/components/common'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
@@ -68,11 +69,12 @@ function TabAlerts({ service, tab }: { service: ServiceDetail; tab: ServiceTab }
 /**
  * Stop or start, restart, and pull (or build) and redeploy. Start, stop and restart act on the active deployment;
  * serviceActionState says which apply, the same rule as the cards' menus. A never-deployed service has none of them.
- * What Stop and the redeploy do beyond their names is written under the buttons, not in tooltips: those open on hover
- * only, never on a keyboard's focus or a touch. While one of them runs, started here, from the drift banner or from the
- * service card's menu (useRunningControl), its button shows it and all of them wait (`heldControl`), as the menu's do,
- * with what runs written under them as their reason. Stop and Start share one button, so the focus stays on it when
- * one turns into the other.
+ * What Stop and the redeploy do beyond their names is behind one info button beside the heading (a tap opens it too),
+ * and is each button's accessible description, from sr-only spans in the section. A tooltip on the buttons
+ * themselves would not do: a tap on a button acts, and a disabled one shows no tooltip. While one of them runs,
+ * started here, from the drift banner or from the service card's menu (useRunningControl), its button shows a spinner
+ * and all of them wait (`heldControl`), as the menu's do, with what runs as the last part of their description. Stop
+ * and Start share one button, so the focus stays on it when one turns into the other.
  */
 function ServiceControls({
   service: s,
@@ -85,7 +87,7 @@ function ServiceControls({
   const running = useRunningControl(s.id)
   const held = running !== null
   const id = useId()
-  // a held button says why: what runs, written under the buttons
+  // a held button says why: what runs, the last part of its description
   const describedBy = (...ids: (string | null)[]) =>
     [...ids, held && `${id}-running`].filter(Boolean).join(' ') || undefined
   const state = serviceActionState(s)
@@ -111,11 +113,14 @@ function ServiceControls({
   }.${s.staged ? ' The staged changes wait for Review & deploy.' : ''}`
   return (
     <section className="rounded-xl border bg-card/40" aria-labelledby={`${id}-title`}>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-3 px-5 pt-4 pb-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3 px-5 py-4">
         <div className="min-w-0 flex-1">
-          <h3 id={`${id}-title`} className="font-medium">
-            Controls
-          </h3>
+          <div className="flex items-center gap-1">
+            <h3 id={`${id}-title`} className="font-medium">
+              Controls
+            </h3>
+            <InfoTip label="About Controls" text={[stopNote, redeployNote].filter(Boolean).join(' ')} />
+          </div>
           <p className="text-muted-foreground text-sm">
             {active
               ? `Deployment #${active.seq}${s.deployedAt ? `, deployed ${timeAgo(s.deployedAt)}` : ''}`
@@ -168,11 +173,20 @@ function ServiceControls({
           </Button>
         </div>
       </div>
-      <ul className="space-y-0.5 px-5 pb-4 text-muted-foreground text-xs">
-        {running && <li id={`${id}-running`}>{CONTROL_RUNNING[running]}</li>}
-        {stopNote && <li id={`${id}-stop`}>{stopNote}</li>}
-        <li id={`${id}-redeploy`}>{redeployNote}</li>
-      </ul>
+      {/* the buttons' descriptions: the notes are behind the info button, and what runs shows as a spinner */}
+      {running && (
+        <span id={`${id}-running`} className="sr-only">
+          {CONTROL_RUNNING[running]}
+        </span>
+      )}
+      {stopNote && (
+        <span id={`${id}-stop`} className="sr-only">
+          {stopNote}
+        </span>
+      )}
+      <span id={`${id}-redeploy`} className="sr-only">
+        {redeployNote}
+      </span>
     </section>
   )
 }

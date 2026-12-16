@@ -54,8 +54,9 @@ export function useRunningControl(serviceId: string): ServiceControl | null {
 /**
  * A sheet's control button while a control runs on its service (useRunningControl): `aria-disabled` and no click, not
  * `disabled`, which makes the browser drop the focus of the button just pressed (a keyboard user's next Tab would
- * start over at the top of the sheet). The button names what runs in its description (CONTROL_RUNNING, written beside
- * it), as the card's menu does.
+ * start over at the top of the sheet). The button names what runs in its description (CONTROL_RUNNING: written beside
+ * it on the drift banner, an sr-only span on the General tab, where the pressed button's spinner shows it), as the
+ * card's menu does.
  */
 export function heldControl(held: boolean, onClick: () => void) {
   return {

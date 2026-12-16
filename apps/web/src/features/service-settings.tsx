@@ -244,7 +244,6 @@ export function GeneralSection({ service }: { service: ServiceDetail }) {
   return (
     <SectionCard
       title="General"
-      description="Name and icon change right away; the slug is fixed because container and DNS names use it."
       dirty={dirty}
       valid={name.trim().length > 0}
       pending={rename.isPending}
@@ -272,8 +271,12 @@ export function GeneralSection({ service }: { service: ServiceDetail }) {
           <dd>{dateTime(service.createdAt)}</dd>
         </div>
         <div className="sm:col-span-2">
-          <dt className="text-muted-foreground text-xs">
-            Private DNS (other services in this project, and shared networks)
+          <dt className="flex items-center gap-1 text-muted-foreground text-xs">
+            Private DNS
+            <InfoTip
+              label="About Private DNS"
+              text="Other services in this project, and on its shared networks, reach this one by these names."
+            />
           </dt>
           <dd className="flex flex-wrap items-center gap-1.5 font-mono text-[13px]">
             <Code>{service.slug}</Code>
@@ -346,11 +349,6 @@ export function SourceSection({ service, initial }: { service: ServiceDetail; in
   return (
     <SectionCard
       title="Source"
-      description={
-        source.type === 'image'
-          ? 'Pull and redeploy pulls the image again, so a moving tag like latest picks up new versions.'
-          : 'Build and redeploy builds the newest commit of the branch, unless a commit is pinned.'
-      }
       staged={isStaged(service, 'source')}
       dirty={dirty}
       valid={valid}
@@ -382,12 +380,9 @@ export function SourceSection({ service, initial }: { service: ServiceDetail; in
             id="src-image"
             className="font-mono"
             value={source.image}
-            placeholder="ghcr.io/owner/app:1.2"
+            placeholder="postgres:17 or ghcr.io/owner/app:1.2"
             onChange={(e) => setSource({ type: 'image', image: e.target.value.trim() })}
           />
-          <FieldDescription>
-            Docker Hub names (postgres:17) or full registry paths. Pin a version tag to control upgrades.
-          </FieldDescription>
         </Field>
       ) : editing ? (
         <GithubSourceFields
@@ -1420,10 +1415,7 @@ export function DuplicateSection({
       <div className="flex items-center gap-4 px-5 py-4">
         <div className="min-w-0 flex-1">
           <h3 className="font-medium text-sm">Duplicate service</h3>
-          <p className="text-muted-foreground text-xs">
-            Stages a new service with the same settings and variables, and new empty volumes. Nothing runs
-            until you deploy.
-          </p>
+          <p className="text-muted-foreground text-xs">Same settings and variables, new empty volumes.</p>
         </div>
         <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
           <CopyPlus />
@@ -1457,9 +1449,7 @@ export function DangerZone({ service, onDeleted }: { service: ServiceDetail; onD
         <div className="min-w-0 flex-1">
           <div className="font-medium text-sm">Delete service</div>
           <div className="text-muted-foreground text-xs">
-            {service.pendingDelete
-              ? 'Deletion is staged.'
-              : 'Staged like any change. Removes its containers and HTTP addresses; volumes are kept unless you choose otherwise.'}
+            {service.pendingDelete ? 'Deletion is staged.' : 'Volumes are kept unless you choose otherwise.'}
           </div>
         </div>
         {service.pendingDelete ? (

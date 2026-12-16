@@ -1043,10 +1043,13 @@ test("General's controls stop, start and restart the container, and pull and red
   const controls = settingsSection(sheet, 'Controls')
   await expect(controls).toContainText(/Deployment #\d+, deployed /)
 
-  // what Stop and the redeploy do beyond their names is written out, for keyboards and touch screens too
+  // what Stop and the redeploy do beyond their names: behind the info button (a tap opens it too), and the buttons'
+  // descriptions (sr-only text in the section)
   await expect(controls).toContainText(
     'Stop keeps the service stopped, across reboots too, until you start it again.',
   )
+  await expect(controls.getByRole('button', { name: 'About Controls' })).toBeVisible()
+  await expect(controls.getByText('Stop keeps the service stopped', { exact: false })).toHaveClass(/sr-only/)
   // pressed from the keyboard: the focus stays on the button while it works, and once it has become Start
   await controls.getByRole('button', { name: 'Stop', exact: true }).press('Enter')
   await expect(title).toContainText('Stopped', { timeout: CONTAINER_TIMEOUT })

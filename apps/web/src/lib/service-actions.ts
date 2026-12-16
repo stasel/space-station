@@ -61,8 +61,9 @@ export interface ServiceMenuItem {
    */
   unavailable: string | null
   /**
-   * What it does beyond its label, under it while it can run: a redeploy starts a stopped service, and deploys the
-   * applied settings, not the staged ones, as the note under the sheet's button says.
+   * What it does beyond its label, while it can run: a redeploy starts a stopped service, and deploys the applied
+   * settings, not the staged ones, as the sheet's Controls note says. The menu gives it as the item's description and
+   * hover text, as it gives `unavailable`.
    */
   note?: string
 }
@@ -93,7 +94,7 @@ export const CONTROL_RUNNING: Record<ServiceControl, string> = {
  * and taking back or deleting. The controls are available exactly when the sheet's General tab offers them
  * (serviceActionState): Stop or Start, Restart and the redeploy act on the active deployment, which a new service has
  * none of, and a redeploy waits for a deploy under way and refuses a staged deletion, as the server does; it says what
- * it does beyond its name, as the sheet's note under its button does (`note`). `pending` is a control still running
+ * it does beyond its name, as the sheet's Controls info does (`note`). `pending` is a control still running
  * on the service, started from the menu or the sheet: the controls wait for it. Logs need a container, as the sheet's
  * tab does. Duplicate… stages a copy of any service, a new one or one staged for deletion too, as the General tab's
  * button does. Discard is for a deployed service's staged settings (a new one is removed by Delete…, typed to

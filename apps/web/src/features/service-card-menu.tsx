@@ -4,8 +4,9 @@
  * command palette offer: the sheet's tabs, the General tab's controls, the service's address and private hostname,
  * and duplicating, discarding or deleting it. serviceMenu (lib/service-actions.ts) says which items it has and which can run now,
  * by the same rule as the sheet's controls; the actions and dialogs are the sheet's own (features/service-actions.tsx),
- * so the confirmations, toasts and audit entries are the same. An item that cannot run stays in its place and says
- * why: it can take the focus, so a screen reader reads the reason, but does nothing.
+ * so the confirmations, toasts and audit entries are the same. An item that cannot run stays in its place, dimmed:
+ * it can take the focus, so a screen reader reads the reason (its description), and a mouse shows it on hover (its
+ * title), but it does nothing. Each item is one line: reasons written out made the menu busy.
  *
  * The focus goes back to the card when the menu closes, and what an item opens (the sheet, a dialog) only opens then,
  * so it gives the focus back to the card in turn (useMenuActions).
@@ -54,7 +55,6 @@ import {
   serviceMenu,
 } from '@/lib/service-actions'
 import type { ServiceTab } from '@/lib/service-tabs'
-import { cn } from '@/lib/utils'
 
 const ICONS: Record<ServiceMenuAction, LucideIcon> = {
   open: Settings2,
@@ -138,7 +138,7 @@ export function ServiceCardMenu({
     <>
       <ContextMenu>
         <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-        <ContextMenuContent className="w-64" aria-label={`${s.name} actions`} {...contentProps}>
+        <ContextMenuContent className="w-56" aria-label={`${s.name} actions`} {...contentProps}>
           {serviceMenu(s, pending).map((group, i) => (
             <Fragment key={group[0]?.action ?? i}>
               {i > 0 && <ContextMenuSeparator />}
@@ -177,10 +177,12 @@ export function ServiceCardMenu({
 }
 
 /**
- * An item, with the reason it cannot run under its label, or else what it does beyond its label (`note`). Such an item
- * is `aria-disabled` but not Radix's `disabled`, which would skip it on the arrow keys, and a screen reader would never
- * get to the reason; choosing it does nothing and keeps the menu open. The label names it, the line under it describes
- * it. Only its icon and label are dimmed: the reason is there to be read.
+ * An item on one line. The reason it cannot run, or else what it does beyond its label (`note`), is its description
+ * (an sr-only span, for screen readers) and its title (for a mouse, on hover); nothing of it is printed. An item that
+ * cannot run is `aria-disabled` but not Radix's `disabled`, which would skip it on the arrow keys, and a screen reader
+ * would never get to the reason; it is dimmed as a whole, and choosing it does nothing and keeps the menu open. Its
+ * pointer events stay on (plain pointer-events-auto, not -unless-modal: the item is inside the menu's own modal
+ * layer), or the title would never show.
  */
 function Entry({
   item,
@@ -203,47 +205,38 @@ function Entry({
       aria-describedby={detail ? `${id}-detail` : undefined}
       aria-disabled={off || undefined}
       data-disabled={off ? '' : undefined}
-      className="items-start data-disabled:opacity-100"
+      title={detail ?? undefined}
+      className="data-disabled:pointer-events-auto"
       onSelect={(e) => (off ? e.preventDefault() : onSelect(e))}
     >
-      <Icon className={cn('mt-0.5', off && 'opacity-50')} />
-      <Lines
-        label={item.label}
-        labelId={`${id}-label`}
-        dimmed={off}
-        detail={detail}
-        detailId={`${id}-detail`}
-      />
+      <Icon />
+      <span id={`${id}-label`}>{item.label}</span>
+      {detail && (
+        <span id={`${id}-detail`} className="sr-only">
+          {detail}
+        </span>
+      )}
     </ContextMenuItem>
   )
 }
 
-/**
- * The label and, under it, a smaller line: why it cannot run, or what it does beyond its label, in full over as many
- * lines as it takes; or where a link goes (`truncate`), which its link has in full.
- */
+/** A link's label and, under it, where it goes (truncated; the link has it in full). */
 function Lines({
   label,
   labelId,
-  dimmed = false,
   detail,
   detailId,
-  truncate = false,
 }: {
   label: ReactNode
   labelId: string
-  dimmed?: boolean
   detail: string | null
   detailId: string
-  truncate?: boolean
 }) {
   return (
     <span className="flex min-w-0 flex-col">
-      <span id={labelId} className={cn(dimmed && 'opacity-50')}>
-        {label}
-      </span>
+      <span id={labelId}>{label}</span>
       {detail && (
-        <span id={detailId} className={cn('text-muted-foreground text-xs', truncate && 'truncate')}>
+        <span id={detailId} className="truncate text-muted-foreground text-xs">
           {detail}
         </span>
       )}
@@ -269,13 +262,7 @@ function OpenUrl({ urls }: { urls: readonly string[] }) {
       >
         <a href={only} target="_blank" rel="noreferrer">
           <ExternalLink className="mt-0.5" />
-          <Lines
-            label="Open URL"
-            labelId={`${id}-label`}
-            detail={host(only)}
-            detailId={`${id}-url`}
-            truncate
-          />
+          <Lines label="Open URL" labelId={`${id}-label`} detail={host(only)} detailId={`${id}-url`} />
         </a>
       </ContextMenuItem>
     )

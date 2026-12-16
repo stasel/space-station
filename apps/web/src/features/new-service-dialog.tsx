@@ -32,6 +32,7 @@ import {
 import { toast } from 'sonner'
 import { AutocompleteInput } from '@/components/autocomplete-input'
 import { Combobox, type ComboItem } from '@/components/combobox'
+import { InfoTip } from '@/components/common'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -42,7 +43,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Field, FieldDescription, FieldError, FieldLabel } from '@/components/ui/field'
+import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -231,14 +232,23 @@ function ImageField({
             disabled={repository === '' || pulling}
           />
         </Field>
+        {/* after the Tag field, not beside the image's label: the next Tab from the tabs goes to the image field
+            first. Level with the inputs (under the labels' line and the field's gap). */}
+        <div className="mt-[1.7rem] flex h-8 shrink-0 items-center">
+          <InfoTip
+            label="About Docker images"
+            text="Space station pulls without signing in, so Docker Hub's low limit for anonymous pulls applies. Without a tag, `latest` is used; pin a version tag to choose when to upgrade."
+          />
+        </div>
       </div>
-      <FieldDescription id="ns-image-hint">
+      {/* the image field's description, for screen readers; the info button shows it on demand */}
+      <span id="ns-image-hint" className="sr-only">
         {/* Space station sends no registry credentials (neither do deploys), so every pull is an anonymous one.
             Only Docker Hub's limit is named: other registries set their own, or none, for public images */}
         Continue pulls the image. Space station pulls without signing in, so pulls from Docker Hub fall under
         its limit for anonymous pulls, which is low. Without a tag, :latest is used. Pinning a version tag
         makes upgrades a deliberate change.
-      </FieldDescription>
+      </span>
     </div>
   )
 }

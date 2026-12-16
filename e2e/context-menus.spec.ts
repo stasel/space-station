@@ -412,11 +412,13 @@ test('a service never deployed: nothing to control, and Delete… removes it at 
     for (const name of ['Logs', 'Start', 'Restart', 'Pull and redeploy']) {
       await expect(item(menu, name)).toHaveAttribute('aria-disabled', 'true')
       await expect(item(menu, name)).toHaveAccessibleDescription(why)
+      // not printed: a mouse gets it on hover, a screen reader as the description
+      await expect(item(menu, name)).toHaveAttribute('title', why)
     }
-    // the reason is there to be read: in full, over two lines if need be, and not dimmed with its item
-    const reason = menu.getByText(why).first()
-    expect(await reason.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
-    await expect(item(menu, 'Logs')).toHaveCSS('opacity', '1')
+    await expect(menu.getByText(why)).toHaveCount(4)
+    for (const reason of await menu.getByText(why).all()) await expect(reason).toHaveClass(/sr-only/)
+    // dimmed as a whole, one line
+    await expect(item(menu, 'Logs')).toHaveCSS('opacity', '0.5')
     // Delete… removes it, typed to confirm; Discard would too, without asking
     await expect(item(menu, 'Discard staged changes…')).toHaveCount(0)
 

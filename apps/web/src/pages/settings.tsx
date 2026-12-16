@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, Loading } from '@/components/common'
+import { ConfirmDialog, LabelInfo, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -98,7 +98,7 @@ function ServerSection({ lanIp }: { lanIp: string }) {
   const changes = ip.trim() !== lanIp ? { serverLanIp: ip.trim() } : {}
   const dirty = changes.serverLanIp !== undefined
   return (
-    <Section title="Server" description="Used for host ports and DNS checks.">
+    <Section title="Server">
       <Card>
         <CardContent>
           <form
@@ -112,13 +112,20 @@ function ServerSection({ lanIp }: { lanIp: string }) {
           >
             <FieldGroup>
               <Field data-invalid={!!ipError}>
-                <FieldLabel htmlFor="lan-ip">Server LAN IP</FieldLabel>
+                {/* what moves when it changes, and why, shows when it applies (StaleHostPortsNotice) */}
+                <LabelInfo
+                  htmlFor="lan-ip"
+                  label="Server LAN IP"
+                  info="The address the proxy and host ports bind to. Point your LAN DNS at it. Empty means every interface, past the firewall (ufw). On Docker Desktop, Detect finds the VM's address, not your Mac's."
+                  descriptionId="lan-ip-about"
+                />
                 <div className="flex gap-2">
                   <Input
                     id="lan-ip"
                     className="max-w-xs font-mono"
                     placeholder="192.168.1.10"
                     aria-invalid={!!ipError || undefined}
+                    aria-describedby="lan-ip-about"
                     value={ip}
                     onChange={(e) => editIp(e.target.value)}
                   />
@@ -132,13 +139,6 @@ function ServerSection({ lanIp }: { lanIp: string }) {
                     Detect
                   </Button>
                 </div>
-                <FieldDescription>
-                  The proxy's ports 80 and 443 bind to this address, and your LAN DNS should point your
-                  domains here. Ports a service exposes on the host bind to it too, unless the service names
-                  another address; Docker sets that when it creates the container, so running services move to
-                  a new address when they are next deployed. Empty means every interface, past ufw. On Docker
-                  Desktop, Detect finds the VM's address, not your Mac's.
-                </FieldDescription>
                 {ipError && <FieldError>{ipError}</FieldError>}
               </Field>
               {update.error && (
