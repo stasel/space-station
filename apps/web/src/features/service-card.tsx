@@ -113,7 +113,7 @@ export function ServiceCard({
           </Tooltip>
         )}
         <div className="flex items-center gap-3">
-          <ServiceIcon icon={s.icon} seed={s.slug} />
+          <ServiceIcon icon={s.icon} seed={s.slug} color={s.iconColor} />
           <div className="min-w-0 flex-1">
             <div className={cn('truncate font-medium', s.pendingDelete && 'line-through')}>{s.name}</div>
             <div className="truncate font-mono text-muted-foreground text-xs">{s.source}</div>

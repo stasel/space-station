@@ -145,4 +145,22 @@ describe('creating a service', () => {
       TZ: { value: 'Europe/Amsterdam', secret: false, buildArg: false },
     })
   })
+
+  it('stores the icon colour chosen, Auto by default, and refuses one it does not know', async () => {
+    const projectId = project()
+    const source = { type: 'image' as const, image: 'redis:7' }
+    const red = await api.services.create({
+      projectId,
+      name: 'Cache',
+      icon: 'database',
+      iconColor: 'red',
+      source,
+    })
+    expect([getService(app, red.id)?.icon, getService(app, red.id)?.iconColor]).toEqual(['database', 'red'])
+    const auto = await api.services.create({ projectId, name: 'Queue', source })
+    expect(getService(app, auto.id)?.iconColor).toBe('')
+    await expect(
+      api.services.create({ projectId, name: 'Odd', iconColor: 'mauve' as never, source }),
+    ).rejects.toThrow()
+  })
 })

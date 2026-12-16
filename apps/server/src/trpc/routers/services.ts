@@ -2,6 +2,7 @@ import {
   defaultSpec,
   envKeySchema,
   httpRouteSchema,
+  iconColorSchema,
   idSchema,
   MAX_PORTS,
   MAX_ROUTES,
@@ -142,6 +143,7 @@ export const servicesRouter = router({
         name: z.string().trim().min(1).max(64),
         slug: slugSchema.optional(),
         icon: z.string().max(64).default(''),
+        iconColor: iconColorSchema.default(''),
         source: sourceSchema,
         ports: z.array(portMappingSchema).max(MAX_PORTS).default([]),
         routes: z.array(httpRouteSchema).max(MAX_ROUTES).default([]),
@@ -171,9 +173,18 @@ export const servicesRouter = router({
           { p: project.id },
         )?.n ?? 1
       app.db.run(
-        `INSERT INTO services (id, project_id, slug, name, icon, position, created_at, updated_at)
-         VALUES (:id, :p, :slug, :name, :icon, :pos, :t, :t)`,
-        { id, p: project.id, slug, name: input.name, icon: input.icon, pos: position, t },
+        `INSERT INTO services (id, project_id, slug, name, icon, icon_color, position, created_at, updated_at)
+         VALUES (:id, :p, :slug, :name, :icon, :color, :pos, :t, :t)`,
+        {
+          id,
+          p: project.id,
+          slug,
+          name: input.name,
+          icon: input.icon,
+          color: input.iconColor,
+          pos: position,
+          t,
+        },
       )
       saveDraft(app, id, spec)
       audit(app.db, {
@@ -193,7 +204,7 @@ export const servicesRouter = router({
    * checks say which ones the original still holds. `volumes` renames the volumes the copy mounts (old name → new
    * name): the Duplicate dialog gives each one a new empty volume, named by the client as the New service dialog
    * names them; a volume left out is shared with the original, files and all. Its card goes right after the
-   * original's. Audited (`service.stage_duplicate`, by the copy's
+   * original's; its icon and icon colour are the original's. Audited (`service.stage_duplicate`, by the copy's
    * name, from which service).
    */
   duplicate: protectedProcedure
@@ -233,9 +244,9 @@ export const servicesRouter = router({
       const t = Date.now()
       app.db.tx(() => {
         app.db.run(
-          `INSERT INTO services (id, project_id, slug, name, icon, created_at, updated_at)
-           VALUES (:id, :p, :slug, :name, :icon, :t, :t)`,
-          { id, p: project.id, slug, name: input.name, icon: src.icon, t },
+          `INSERT INTO services (id, project_id, slug, name, icon, icon_color, created_at, updated_at)
+           VALUES (:id, :p, :slug, :name, :icon, :color, :t, :t)`,
+          { id, p: project.id, slug, name: input.name, icon: src.icon, color: src.iconColor, t },
         )
         saveDraft(app, id, spec)
         // right after the original: the project's services are numbered again in their order (positions may tie:
@@ -276,20 +287,52 @@ export const servicesRouter = router({
       return { ok: true }
     }),
 
-  /** Name and icon are cosmetic and change immediately. */
+  /**
+   * Name, icon and icon colour are cosmetic and change immediately, without staging. Audited (`service.rename`, saying
+   * what changed), as they change what every page shows; a save that changes nothing writes and audits nothing.
+   */
   rename: protectedProcedure
     .input(
-      z.object({ id: idSchema, name: z.string().trim().min(1).max(64), icon: z.string().max(64).optional() }),
+      z.object({
+        id: idSchema,
+        name: z.string().trim().min(1).max(64),
+        icon: z.string().max(64).optional(),
+        iconColor: iconColorSchema.optional(),
+      }),
     )
     .mutation(({ ctx, input }) => {
-      const svc = requireService(ctx.app, input.id)
-      ctx.app.db.run('UPDATE services SET name = :n, icon = :i, updated_at = :t WHERE id = :id', {
-        n: input.name,
-        i: input.icon ?? svc.icon,
-        t: Date.now(),
-        id: svc.id,
+      const { app } = ctx
+      const svc = requireService(app, input.id)
+      const icon = input.icon ?? svc.icon
+      const iconColor = input.iconColor ?? svc.iconColor
+      const changes = [
+        ...(input.name !== svc.name
+          ? [`name ${JSON.stringify(svc.name)} → ${JSON.stringify(input.name)}`]
+          : []),
+        ...(icon !== svc.icon ? [`icon ${svc.icon || 'none'} → ${icon || 'none'}`] : []),
+        ...(iconColor !== svc.iconColor
+          ? [`colour ${svc.iconColor || 'auto'} → ${iconColor || 'auto'}`]
+          : []),
+      ]
+      if (changes.length === 0) return { ok: true }
+      app.db.run(
+        'UPDATE services SET name = :n, icon = :i, icon_color = :c, updated_at = :t WHERE id = :id',
+        {
+          n: input.name,
+          i: icon,
+          c: iconColor,
+          t: Date.now(),
+          id: svc.id,
+        },
+      )
+      audit(app.db, {
+        actor: ctx.user.username,
+        action: 'service.rename',
+        target: `${requireProject(app, svc.projectId).slug}/${svc.slug}`,
+        detail: changes.join('; '),
+        ip: ctx.ip,
       })
-      ctx.app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId: svc.id })
+      app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId: svc.id })
       return { ok: true }
     }),
 

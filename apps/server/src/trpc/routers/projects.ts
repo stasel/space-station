@@ -51,7 +51,10 @@ export const projectsRouter = router({
           services.filter((s) => s.draft || s.pendingDelete).length +
           (project.sharedDraft ? 1 : 0) +
           derivedRedeploys(app, project, services, domains).size,
-        icons: services.slice(0, 6).map((s) => ({ id: s.id, name: s.name, icon: s.icon })),
+        // the slug seeds an Auto colour, as on the service cards, so an icon looks the same on both pages
+        icons: services
+          .slice(0, 6)
+          .map((s) => ({ id: s.id, slug: s.slug, name: s.name, icon: s.icon, iconColor: s.iconColor })),
         createdAt: project.createdAt,
       }
     })
@@ -72,6 +75,7 @@ export const projectsRouter = router({
         slug: s.slug,
         name: s.name,
         icon: s.icon,
+        iconColor: s.iconColor,
         status: app.engine.status(s).status,
         projectId: p.id,
         projectSlug: p.slug,

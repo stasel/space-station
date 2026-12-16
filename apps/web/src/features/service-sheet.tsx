@@ -236,7 +236,7 @@ export function ServiceSheet({
           >
             <SheetHeader className="gap-3 border-b px-6 pt-5 pb-0">
               <div className="flex items-start gap-3 pr-8">
-                <ServiceIcon icon={s.icon} seed={s.slug} size="lg" />
+                <ServiceIcon icon={s.icon} seed={s.slug} color={s.iconColor} size="lg" />
                 <div className="min-w-0 flex-1">
                   <SheetTitle className="flex items-center gap-2 text-lg">
                     <span className="truncate">{s.name}</span>

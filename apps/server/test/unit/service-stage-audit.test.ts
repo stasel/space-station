@@ -16,7 +16,8 @@ import { appRouter } from '#/trpc/router.ts'
 // A service's staging steps are audited, as the user's actions they are (a service card's menu and the service sheet
 // both run them): discarding its staged changes, staging its deletion and taking that back, and removing a service
 // that was never deployed. A refused step writes nothing. So is the review's Discard of the staged shared variables,
-// next to the services' own. A throwaway database; no Docker.
+// next to the services' own. Saving a service's name, icon and icon colour (services.rename) is audited too, by
+// what changed, and a save that changes nothing writes nothing. A throwaway database; no Docker.
 
 const quiet = {
   info() {},
@@ -132,6 +133,38 @@ describe("a service's staging steps", () => {
       'Type worker to confirm',
     )
     expect(listAudit(db, 1)[0]?.id).toBe(before)
+  })
+})
+
+describe("a service's name, icon and icon colour", () => {
+  it('saves them at once and audits what changed', async () => {
+    const id = service('svc_audit0006', 'db', true)
+    await api.services.rename({ id, name: 'Main DB', icon: 'database', iconColor: 'indigo' })
+    expect(getService(app, id)).toMatchObject({ name: 'Main DB', icon: 'database', iconColor: 'indigo' })
+    expect(last()).toEqual(
+      entry('service.rename', 'shop/db', 'name "db" → "Main DB"; icon none → database; colour auto → indigo'),
+    )
+    // only the colour, back to Auto; the icon left out stays as it is
+    await api.services.rename({ id, name: 'Main DB', iconColor: '' })
+    expect(getService(app, id)).toMatchObject({ icon: 'database', iconColor: '' })
+    expect(last()).toEqual(entry('service.rename', 'shop/db', 'colour indigo → auto'))
+  })
+
+  it('writes and audits nothing when nothing changed', async () => {
+    const id = service('svc_audit0007', 'mq', true)
+    await api.services.rename({ id, name: 'MQ', icon: 'queue', iconColor: 'pink' })
+    const before = listAudit(db, 1)[0]?.id
+    const updated = getService(app, id)?.updatedAt
+    await api.services.rename({ id, name: 'MQ', icon: 'queue', iconColor: 'pink' })
+    await api.services.rename({ id, name: 'MQ' })
+    expect(listAudit(db, 1)[0]?.id).toBe(before)
+    expect(getService(app, id)?.updatedAt).toBe(updated)
+  })
+
+  it('refuses a colour it does not know', async () => {
+    const id = service('svc_audit0008', 'cache', true)
+    await expect(api.services.rename({ id, name: 'cache', iconColor: 'mauve' as never })).rejects.toThrow()
+    expect(getService(app, id)?.iconColor).toBe('')
   })
 })
 

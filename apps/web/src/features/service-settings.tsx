@@ -51,7 +51,6 @@ import {
 } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
@@ -60,6 +59,7 @@ import { CapabilityPicker } from '@/features/capability-picker'
 import { ExposedPorts, useScannedPorts } from '@/features/exposed-ports'
 import { GithubSourceFields, githubSourceValid } from '@/features/github-source'
 import { type DomainOption, HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
+import { IconPicker } from '@/features/icon-picker'
 import { LimitField } from '@/features/limit-field'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
@@ -68,7 +68,6 @@ import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { useReportUnstaged } from '@/features/unstaged-edits'
 import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
 import { dateTime } from '@/lib/format'
-import { SERVICE_ICONS, ServiceIcon } from '@/lib/icons'
 import {
   cpuLimitProblem,
   cpuScale,
@@ -232,13 +231,15 @@ function SectionCard({
 export function GeneralSection({ service }: { service: ServiceDetail }) {
   const [name, setName] = useState(service.name)
   const [icon, setIcon] = useState(service.icon)
+  const [iconColor, setIconColor] = useState(service.iconColor)
   const rename = useMutation(
     trpc.services.rename.mutationOptions({
       onSuccess: () => toast.success('Saved'),
       onError: (e) => toastError(e),
     }),
   )
-  const dirty = name.trim() !== service.name || icon !== service.icon
+  // name, icon and colour save together, as one rename (cosmetic: not staged)
+  const dirty = name.trim() !== service.name || icon !== service.icon || iconColor !== service.iconColor
   return (
     <SectionCard
       title="General"
@@ -246,14 +247,21 @@ export function GeneralSection({ service }: { service: ServiceDetail }) {
       valid={name.trim().length > 0}
       pending={rename.isPending}
       saveLabel="Save"
-      onSave={() => rename.mutate({ id: service.id, name: name.trim(), icon })}
+      onSave={() => rename.mutate({ id: service.id, name: name.trim(), icon, iconColor })}
       onReset={() => {
         setName(service.name)
         setIcon(service.icon)
+        setIconColor(service.iconColor)
       }}
     >
       <div className="flex flex-wrap items-end gap-3">
-        <IconPicker value={icon} seed={service.slug} onChange={setIcon} />
+        <IconPicker
+          icon={icon}
+          color={iconColor}
+          seed={service.slug}
+          onIconChange={setIcon}
+          onColorChange={setIconColor}
+        />
         <Field className="w-64">
           <FieldLabel htmlFor="svc-name">Name</FieldLabel>
           <Input id="svc-name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
@@ -284,48 +292,6 @@ export function GeneralSection({ service }: { service: ServiceDetail }) {
         </div>
       </dl>
     </SectionCard>
-  )
-}
-
-export function IconPicker({
-  value,
-  seed,
-  onChange,
-}: {
-  value: string
-  seed: string
-  onChange: (icon: string) => void
-}) {
-  const [open, setOpen] = useState(false)
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <button type="button" className="rounded-lg outline-offset-2 hover:opacity-85" title="Change icon">
-          <ServiceIcon icon={value} seed={seed} size="lg" />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent className="w-72 p-2" align="start">
-        <div className="grid grid-cols-6 gap-1">
-          {Object.keys(SERVICE_ICONS).map((k) => (
-            <button
-              key={k}
-              type="button"
-              title={k}
-              className={cn(
-                'flex items-center justify-center rounded-md p-1 hover:bg-muted',
-                k === value && 'bg-muted ring-1 ring-primary',
-              )}
-              onClick={() => {
-                onChange(k)
-                setOpen(false)
-              }}
-            >
-              <ServiceIcon icon={k} seed={seed} size="sm" />
-            </button>
-          ))}
-        </div>
-      </PopoverContent>
-    </Popover>
   )
 }
 

@@ -108,6 +108,7 @@ describe('projects.allServices', () => {
       slug: 's7',
       name: 'S7',
       icon: 'postgres',
+      iconColor: '',
       status: 'new',
       projectId: alpha,
       projectSlug: 'alpha',
@@ -117,6 +118,14 @@ describe('projects.allServices', () => {
     // what projects.list carries of the same project: the palette had only this for projects not open
     const listed = (await api.projects.list()).find((p) => p.slug === 'alpha')
     expect(listed?.icons).toHaveLength(6)
+    // with the slug, which seeds an Auto colour as on the service cards, and the colour chosen
+    expect(listed?.icons[0]).toEqual({
+      id: expect.stringMatching(/^svc_ws_/),
+      slug: 's1',
+      name: 'S1',
+      icon: 'postgres',
+      iconColor: '',
+    })
   })
 
   it('needs a session', async () => {

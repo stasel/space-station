@@ -82,7 +82,8 @@ export function ProjectsPage() {
                       <ServiceIcon
                         key={s.id}
                         icon={s.icon}
-                        seed={s.name}
+                        seed={s.slug}
+                        color={s.iconColor}
                         size="sm"
                         className="ring-2 ring-card"
                       />

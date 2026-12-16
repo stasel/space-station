@@ -97,7 +97,7 @@ function addProject(slug: string): string {
 function addService(
   projectId: string,
   slug: string,
-  opts: { spec?: ServiceSpec; draft?: ServiceSpec; icon?: string; position?: number },
+  opts: { spec?: ServiceSpec; draft?: ServiceSpec; icon?: string; iconColor?: string; position?: number },
 ): string {
   const id = nextId('svc')
   const position =
@@ -109,14 +109,15 @@ function addService(
       },
     )?.n as number)
   app.db.run(
-    `INSERT INTO services (id, project_id, slug, name, icon, spec, position, created_at, updated_at)
-     VALUES (:id, :p, :slug, :name, :icon, :spec, :pos, :t, :t)`,
+    `INSERT INTO services (id, project_id, slug, name, icon, icon_color, spec, position, created_at, updated_at)
+     VALUES (:id, :p, :slug, :name, :icon, :color, :spec, :pos, :t, :t)`,
     {
       id,
       p: projectId,
       slug,
       name: slug.toUpperCase(),
       icon: opts.icon ?? '',
+      color: opts.iconColor ?? '',
       spec: opts.spec ? storeSpec(app.box, opts.spec) : null,
       pos: position,
       t: ++clock,
@@ -162,7 +163,7 @@ describe('services.duplicate', () => {
   it('stages a copy of a deployed service with every setting, secret values included, next to it', async () => {
     const p = addProject('shop')
     addService(p, 'web', { spec: defaultSpec({ type: 'image', image: 'nginx:alpine' }) })
-    const db = addService(p, 'db', { spec: full(), icon: 'database' })
+    const db = addService(p, 'db', { spec: full(), icon: 'database', iconColor: 'teal' })
     addService(p, 'worker', { spec: defaultSpec({ type: 'image', image: 'busybox' }) })
 
     const r = await api.services.duplicate({ id: db, name: 'DB copy', slug: 'db-copy' })
@@ -177,7 +178,12 @@ describe('services.duplicate', () => {
       buildArg: false,
     })
     expect(copy.draft?.variables.URL?.value).toBe('postgres://${{POSTGRES_DB}}')
-    expect([copy.name, copy.icon, copy.pendingDelete]).toEqual(['DB copy', 'database', 0])
+    expect([copy.name, copy.icon, copy.iconColor, copy.pendingDelete]).toEqual([
+      'DB copy',
+      'database',
+      'teal',
+      0,
+    ])
     expect(slugsOf(p)).toEqual(['web', 'db', 'db-copy', 'worker'])
     // the original is left as it was
     const original = must(getService(app, db))

@@ -1,36 +1,6 @@
-import {
-  Activity,
-  BookOpen,
-  Bot,
-  Box,
-  ChartLine,
-  Cloud,
-  Code,
-  Cpu,
-  Database,
-  Film,
-  Gamepad2,
-  Globe,
-  HardDrive,
-  House,
-  Image,
-  Key,
-  Layers,
-  type LucideIcon,
-  Mail,
-  MessageSquare,
-  Music,
-  Network,
-  Radio,
-  Rss,
-  Search,
-  Server,
-  Shield,
-  Terminal,
-  Webhook,
-  Workflow,
-  Zap,
-} from 'lucide-react'
+import { ICON_COLORS, type IconColor, parseIconColor } from '@space-station/shared'
+import { Box } from 'lucide-react'
+import { resolveIcon } from '@/lib/icon-catalog'
 import { cn } from '@/lib/utils'
 
 /**
@@ -54,104 +24,70 @@ export function GithubIcon({ className }: { className?: string }) {
   )
 }
 
-export const SERVICE_ICONS: Record<string, LucideIcon> = {
-  box: Box,
-  database: Database,
-  globe: Globe,
-  server: Server,
-  chart: ChartLine,
-  storage: HardDrive,
-  shield: Shield,
-  workflow: Workflow,
-  code: Code,
-  mail: Mail,
-  bot: Bot,
-  network: Network,
-  queue: Radio,
-  film: Film,
-  music: Music,
-  image: Image,
-  house: House,
-  chat: MessageSquare,
-  cloud: Cloud,
-  terminal: Terminal,
-  key: Key,
-  zap: Zap,
-  cpu: Cpu,
-  search: Search,
-  rss: Rss,
-  book: BookOpen,
-  game: Gamepad2,
-  webhook: Webhook,
-  layers: Layers,
-  activity: Activity,
+/**
+ * Picks an icon id from an image reference or a repository name; the guesses live with the icons, in the catalogue.
+ */
+export { guessIcon } from '@/lib/icon-catalog'
+
+/**
+ * The class of each icon colour (styles.css's --icon-<id>): the icon in the colour on a 12% tint of it. Written out
+ * whole, as Tailwind only generates class names it finds in the source.
+ */
+export const ICON_COLOR_CLASSES: Record<IconColor, string> = {
+  red: 'text-icon-red bg-icon-red/12',
+  orange: 'text-icon-orange bg-icon-orange/12',
+  amber: 'text-icon-amber bg-icon-amber/12',
+  yellow: 'text-icon-yellow bg-icon-yellow/12',
+  lime: 'text-icon-lime bg-icon-lime/12',
+  green: 'text-icon-green bg-icon-green/12',
+  teal: 'text-icon-teal bg-icon-teal/12',
+  cyan: 'text-icon-cyan bg-icon-cyan/12',
+  blue: 'text-icon-blue bg-icon-blue/12',
+  indigo: 'text-icon-indigo bg-icon-indigo/12',
+  purple: 'text-icon-purple bg-icon-purple/12',
+  pink: 'text-icon-pink bg-icon-pink/12',
 }
 
-const GUESSES: [RegExp, string][] = [
-  [
-    /postgres|mysql|mariadb|mongo|redis|valkey|clickhouse|couch|cassandra|timescale|cockroach|surreal|dragonfly|keydb/,
-    'database',
-  ],
-  [/grafana|prometheus|loki|uptime|netdata|influx|victoria|glances|beszel/, 'chart'],
-  [/nginx|caddy|traefik|httpd|apache|haproxy|wordpress|ghost/, 'globe'],
-  [/minio|seaweed|nextcloud|syncthing|filebrowser|garage|samba|owncloud/, 'storage'],
-  [
-    /vaultwarden|bitwarden|authelia|authentik|keycloak|zitadel|crowdsec|wireguard|tailscale|headscale/,
-    'shield',
-  ],
-  [/n8n|node-red|huginn|windmill|temporal|airflow|kestra/, 'workflow'],
-  [/gitea|forgejo|gitlab|drone|woodpecker|code-server|jenkins/, 'code'],
-  [/mail|postfix|stalwart|dovecot|roundcube/, 'mail'],
-  [/ollama|open-webui|llama|vllm|localai|comfy/, 'bot'],
-  [/pihole|adguard|unbound|bind9|coredns|technitium/, 'network'],
-  [/rabbit|nats|kafka|mosquitto|emqx|redpanda/, 'queue'],
-  [/plex|jellyfin|emby|sonarr|radarr|prowlarr|bazarr|tdarr/, 'film'],
-  [/navidrome|lidarr|airsonic|funkwhale/, 'music'],
-  [/immich|photoprism|piwigo|lychee/, 'image'],
-  [/home-?assistant|zigbee|esphome|openhab/, 'house'],
-  [/matrix|synapse|mattermost|rocket\.chat|zulip|element/, 'chat'],
-  [/meilisearch|typesense|elastic|opensearch|searx/, 'search'],
-  [/freshrss|miniflux|rss/, 'rss'],
-  [/minecraft|valheim|terraria|factorio/, 'game'],
-]
-
-/** Picks an icon from the image or repository name. */
-export function guessIcon(source: string): string {
-  const s = source.toLowerCase()
-  return GUESSES.find(([re]) => re.test(s))?.[1] ?? 'box'
-}
-
-const HUES = [
-  'text-chart-1 bg-chart-1/12',
-  'text-chart-2 bg-chart-2/12',
-  'text-chart-3 bg-chart-3/12',
-  'text-chart-4 bg-chart-4/12',
-  'text-chart-5 bg-chart-5/12',
-]
-
-function hue(seed: string): string {
+/**
+ * The colour Auto gives a seed (the service's slug): a hash onto the icon colours, so a service keeps its colour from
+ * page to page. Never the chart colours: --chart-1 follows the accent colour, so an icon on it would change colour
+ * with the accent. The icon colours stay put whatever the accent, and one of them may be close to it.
+ */
+export function autoIconColor(seed: string): IconColor {
   let h = 0
   for (const ch of seed) h = (h * 31 + ch.charCodeAt(0)) >>> 0
-  return HUES[h % HUES.length] as string
+  return ICON_COLORS[h % ICON_COLORS.length] as IconColor
 }
 
+/** The colour an icon shows: the one chosen, or Auto's for the seed when none is (or one this build does not know). */
+export function iconColorClass(color: string | undefined, seed: string): string {
+  return ICON_COLOR_CLASSES[parseIconColor(color) || autoIconColor(seed)]
+}
+
+/**
+ * A service's icon on its tile: a line icon or a logo from the catalogue (lib/icon-catalog.ts), or Box for an id it
+ * does not know (one a later build dropped, or any text a spec holds). color is the service's icon colour ('' or one this build does not know: Auto, picked
+ * from seed, the service's slug, or else the icon id).
+ */
 export function ServiceIcon({
   icon,
   seed,
+  color,
   className,
   size = 'md',
 }: {
   icon: string
   seed?: string
+  color?: string
   className?: string
   size?: 'sm' | 'md' | 'lg'
 }) {
-  const Icon = SERVICE_ICONS[icon] ?? Box
+  const Icon = resolveIcon(icon) ?? Box
   return (
     <span
       className={cn(
         'flex shrink-0 items-center justify-center rounded-lg',
-        hue(seed ?? icon),
+        iconColorClass(color, seed ?? icon),
         size === 'sm' && 'size-6 rounded-md [&>svg]:size-3.5',
         size === 'md' && 'size-8 [&>svg]:size-4',
         size === 'lg' && 'size-10 [&>svg]:size-5',

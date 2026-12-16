@@ -149,6 +149,8 @@ a draft and no spec. Nothing touches Docker until an apply.
   (`service.stage_delete`, typed to confirm), `unstageDelete` (`service.unstage_delete`); a service never deployed is
   removed at once by `discard` or `stageDelete` (`service.remove`). A settings edit (`update`) is not: the apply's
   entry (`changes.apply`) lists what it deploys.
+- `rename` saves a service's name, icon and icon colour at once, without staging (they are cosmetic), audited as
+  `service.rename` with what changed; a save that changes nothing writes and audits nothing.
 - `duplicate` stages a new service from another's settings as its sheet shows them (`draft ?? spec`), so a service
   never deployed can be copied, and so can one staged for deletion. It is made on the server, as the browser never
   gets secret values. Port mappings and HTTP addresses are copied as they are: the review's checks
@@ -715,7 +717,7 @@ name proved to be this instance's (or there is none).
   deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. A banner is its state as a title and its
   button; why, and what the button does, is behind the title's info button (`BannerTitle`), and an sr-only line of the
   banner, so a screen reader still hears it. General has the controls (stop or start, restart, pull or build and
-  redeploy), the name and icon, the source and the Danger zone; Networking the exposed ports, port mappings, HTTP
+  redeploy), the name, icon and icon colour, the source and the Danger zone; Networking the exposed ports, port mappings, HTTP
   addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources and low-level
   settings (`features/service-tabs.tsx` puts the sections of `features/service-settings.tsx` on them). A GitHub source
   shows as a summary until "Change source", so opening General asks GitHub nothing. The settings tabs mount on their
@@ -938,6 +940,25 @@ name proved to be this instance's (or there is none).
   `[data-theme]` block per preset; the neutrals are grey with no hue, so the page stays near-black. The favicon
   follows the colour: `GET /api/favicon.svg?theme=<id>` draws it from the preset's hex values (`faviconSvg`), the
   served `index.html` links it, and `lib/theme.ts` repoints the link when the colour changes.
+- A service's icon (`ServiceIcon` in `lib/icons.tsx`) is drawn on a tile in its icon colour: one of twelve
+  (`packages/shared/src/icon-color.ts`, stored in `services.icon_color`), or Auto (''), which hashes the slug onto the
+  same twelve, so a service has one colour on every page (the Projects page gets the slug in `projects.list`'s
+  `icons`). The colours are `--icon-<id>` in `styles.css`, a fixed set apart from the chart colours, as `--chart-1`
+  follows the accent colour and an icon should not change with it; `lib/icons.tsx` writes out each colour's classes whole, for Tailwind. A colour a
+  later build drops reads as Auto (`parseIconColor`).
+- The icons are a catalogue (`lib/icon-catalog.ts`): line icons from lucide-react and single-colour logos of
+  self-hosted apps from simple-icons (`logo-<slug>`, drawn in `currentColor`, so they take the icon colour), each with
+  a label, a group and search words, and the guesses `guessIcon` makes from an image or a repository name, logos
+  first. `ServiceIcon` resolves an id there (an own-property lookup), else draws Box. The ids services stored before
+  the catalogue keep their icons. No logo of a hosting, deployment or app-platform product (the kind of tool Space
+  station is) is included; Docker's is, as the runtime.
+- The icon picker (`features/icon-picker.tsx`, in the General section and the New service dialog) is a modal popover
+  on the icon itself: the colour dots (Auto and the twelve, a radio group), a search box and the catalogue by group in
+  a grid that scrolls. The grid is one tab stop and the arrow keys move in it (`gridMove` in `lib/icon-picker.ts`,
+  where each group starts a row). A colour keeps the popover open; an icon closes it. It is modal because a
+  non-modal popover inside a dialog cannot be scrolled with the wheel. General saves the name, icon and colour
+  together (`services.rename`); the New service dialog sends the colour with `services.create` and keeps the icon
+  the user picked when the source changes, otherwise it guesses again.
 - `pages/`: one file per page. `features/`: the larger parts (service sheet, its tabs and settings sections, staged
   changes, variables, deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts.
   `components/ui/` is shadcn/ui, kept as generated and excluded from Biome; a component added there without the

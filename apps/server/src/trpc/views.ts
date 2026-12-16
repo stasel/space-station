@@ -128,6 +128,7 @@ export function serviceCard(
     slug: svc.slug,
     name: svc.name,
     icon: svc.icon,
+    iconColor: svc.iconColor,
     status,
     desiredState: svc.desiredState,
     sourceType: (effective?.source.type ?? 'image') as 'image' | 'github',

@@ -468,7 +468,7 @@ function PaletteBody({
           onSelect: () => openService(s),
           content: (
             <>
-              <ServiceIcon icon={s.icon} seed={s.slug} size="sm" />
+              <ServiceIcon icon={s.icon} seed={s.slug} color={s.iconColor} size="sm" />
               <span className="truncate">{s.name}</span>{' '}
               <span className="truncate text-muted-foreground text-xs">{s.projectName}</span>{' '}
               <CommandShortcut className="tracking-normal">

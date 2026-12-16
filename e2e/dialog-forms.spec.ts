@@ -6,7 +6,7 @@ import { call, failQuery, openProject, query, serviceSheet, stubImagePull, stubQ
  * The forms of the New project and New service dialogs: the dialog's size and tabs, the image combobox (suggestions,
  * keyboard, Escape), the tag picker, the pull behind Continue (progress, Cancel pull, the local copy, a refusal), the
  * GitHub repository suggestions and build fields, the port mappings and HTTP addresses (accessible names, focus,
- * what blocks staging, the Add a domain dialog they open) and the variable rows.
+ * what blocks staging, the Add a domain dialog they open), the variable rows and the icon picker.
  * Nothing here needs the network: Docker Hub's search and tag lists, GitHub's answers and the image pulls are given
  * in the browser, and a registry image's tags are refused by the panel before it asks anyone. Domains are listed and
  * added in the browser too, so the proxy never starts.
@@ -1709,6 +1709,75 @@ test('Root directory, Dockerfile and Build target each take a row and say what t
   await expect(tip).toBeHidden()
   await info.press('Enter')
   await expect(tip).toHaveText(TARGET_TIP)
+})
+
+test('the icon picker finds an icon, takes a colour and an icon, and scrolls to one far down', async ({
+  page,
+}) => {
+  await stubImagePull(page, 'grafana/grafana:11')
+  const dialog = await configureImage(page, 'grafana/grafana:11', 'grafana')
+  const trigger = dialog.getByRole('button', { name: 'Change icon' })
+  await trigger.click()
+  const picker = page.getByRole('dialog', { name: 'Icon' })
+  const search = picker.getByRole('textbox', { name: 'Search icons' })
+  await expect(search).toBeFocused()
+  // the image's guess is the icon picked so far
+  await expect(picker.getByRole('button', { name: 'Grafana', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+
+  // a colour keeps the popover open
+  const colours = picker.getByRole('radiogroup', { name: 'Icon colour' })
+  await expect(colours.getByRole('radio', { name: 'Auto' })).toBeChecked()
+  await colours.getByRole('radio', { name: 'Indigo' }).click()
+  await expect(colours.getByRole('radio', { name: 'Indigo' })).toBeChecked()
+  await expect(picker).toBeVisible()
+
+  // a search that finds nothing says so; one that does is entered with Down, and an icon picked closes it
+  await search.fill('no icon is called this')
+  await expect(picker.getByRole('status')).toHaveText('No icon matches “no icon is called this”')
+  await search.fill('camera')
+  await search.press('ArrowDown')
+  await expect(picker.getByRole('button', { name: 'Camera (CCTV)', exact: true })).toBeFocused()
+  // one tab stop: the arrow keys move in the grid
+  await page.keyboard.press('ArrowRight')
+  const camera = picker.getByRole('button', { name: 'Camera', exact: true })
+  await expect(camera).toBeFocused()
+  await expect(camera).toHaveAttribute('tabindex', '0')
+  await expect(picker.getByRole('button', { name: 'Camera (CCTV)', exact: true })).toHaveAttribute(
+    'tabindex',
+    '-1',
+  )
+  await page.keyboard.press('Enter')
+  await expect(picker).toBeHidden()
+  await expect(trigger).toBeFocused()
+
+  // the grid scrolls inside the dialog with the wheel, down to the last logo
+  await trigger.click()
+  const last = picker.getByRole('button', { name: 'Mealie', exact: true })
+  await expect(last).not.toBeInViewport()
+  await picker.getByRole('button', { name: 'Camera', exact: true }).hover()
+  await expect(async () => {
+    await page.mouse.wheel(0, 600)
+    await expect(last).toBeInViewport({ timeout: 200 })
+  }).toPass()
+  await last.click()
+  await expect(picker).toBeHidden()
+
+  await dialog.getByRole('button', { name: 'Stage service' }).click()
+  await expect(dialog).toBeHidden()
+  const project = await query<{ services: { id: string; slug: string; icon: string; iconColor: string }[] }>(
+    page,
+    'projects.get',
+    { slug: PROJECT.slug },
+  )
+  const staged = project.services.find((s) => s.slug === 'grafana')
+  try {
+    expect(staged).toMatchObject({ icon: 'logo-mealie', iconColor: 'indigo' })
+  } finally {
+    if (staged) await call(page, 'services.discard', { id: staged.id })
+  }
 })
 
 test.describe('on a touch screen', () => {

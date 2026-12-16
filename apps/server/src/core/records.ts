@@ -1,4 +1,11 @@
-import type { DeploymentStatus, DeployStrategy, ServiceSpec, Variables } from '@space-station/shared'
+import {
+  type DeploymentStatus,
+  type DeployStrategy,
+  type IconColor,
+  parseIconColor,
+  type ServiceSpec,
+  type Variables,
+} from '@space-station/shared'
 import { ZodError } from 'zod'
 import type { App } from '#/app.ts'
 import { loadSpec, loadVars, storeSpec, storeVars } from './specs.ts'
@@ -68,6 +75,7 @@ export interface ServiceRow {
   slug: string
   name: string
   icon: string
+  icon_color: string
   desired_state: 'running' | 'stopped'
   spec: string | null
   draft: string | null
@@ -85,6 +93,8 @@ export interface Service {
   slug: string
   name: string
   icon: string
+  /** One of ICON_COLORS, or '' for Auto (picked from the slug, in the browser). */
+  iconColor: IconColor | ''
   desiredState: 'running' | 'stopped'
   /** Last applied spec; null until the service is first applied. */
   spec: ServiceSpec | null
@@ -137,6 +147,8 @@ export function toService(app: App, r: ServiceRow): Service {
     slug: r.slug,
     name: r.name,
     icon: r.icon,
+    // a colour a later build dropped reads as Auto, so the service still loads
+    iconColor: parseIconColor(r.icon_color),
     desiredState: r.desired_state,
     spec,
     draft,

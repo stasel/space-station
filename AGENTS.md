@@ -74,6 +74,8 @@ before changing it.
 | the variable name and value fields        | `features/variable-suggest.tsx`, `lib/variable-suggest.ts` (web)         |
 | GitHub builds                             | `apps/server/src/github/` (`api.ts`, `git.ts`, `build.ts`)               |
 | the New service dialog, its GitHub fields | `apps/web/src/features/new-service-dialog.tsx`, `github-source.tsx`      |
+| service icons: catalogue, logos, guesses  | `apps/web/src/lib/icon-catalog.ts`, `lib/icons.tsx` (`ServiceIcon`)      |
+| the icon picker (icon and its colour)     | `apps/web/src/features/icon-picker.tsx`, `lib/icon-picker.ts`            |
 | image pulls: the rule, `images.pull`      | `engine/images.ts` (`pullOrLocal`), `trpc/routers/infra.ts`              |
 | GitHub repository suggestions (ranking)   | `apps/web/src/lib/repo-suggest.ts`                                       |
 | GitHub API calls, `github.*` procedures   | `apps/server/src/github/api.ts`, `trpc/routers/github.ts`                |

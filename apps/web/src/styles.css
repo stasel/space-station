@@ -23,6 +23,18 @@
   --color-chart-3: var(--chart-3);
   --color-chart-2: var(--chart-2);
   --color-chart-1: var(--chart-1);
+  --color-icon-red: var(--icon-red);
+  --color-icon-orange: var(--icon-orange);
+  --color-icon-amber: var(--icon-amber);
+  --color-icon-yellow: var(--icon-yellow);
+  --color-icon-lime: var(--icon-lime);
+  --color-icon-green: var(--icon-green);
+  --color-icon-teal: var(--icon-teal);
+  --color-icon-cyan: var(--icon-cyan);
+  --color-icon-blue: var(--icon-blue);
+  --color-icon-indigo: var(--icon-indigo);
+  --color-icon-purple: var(--icon-purple);
+  --color-icon-pink: var(--icon-pink);
   --color-ring: var(--ring);
   --color-input: var(--input);
   --color-border: var(--border);
@@ -90,6 +102,24 @@
   --warning: oklch(0.8 0.15 80);
   /* the log viewer's background, a shade under the page */
   --log: oklch(0.14 0 0);
+  /*
+   * The service icon colours (packages/shared/src/icon-color.ts names them): an icon draws in one on a 12% tint of it,
+   * so each reads on the page and on cards. Their own fixed set, not the chart colours: --chart-1 follows the accent
+   * colour, and an icon should not change colour with it (one of these may be close to the accent; that is fine).
+   * test/unit/icon-color.test.ts checks contrast and that they stay apart.
+   */
+  --icon-red: oklch(0.74 0.15 22);
+  --icon-orange: oklch(0.77 0.15 52);
+  --icon-amber: oklch(0.8 0.15 75);
+  --icon-yellow: oklch(0.84 0.15 104);
+  --icon-lime: oklch(0.8 0.17 128);
+  --icon-green: oklch(0.76 0.15 152);
+  --icon-teal: oklch(0.76 0.13 182);
+  --icon-cyan: oklch(0.78 0.13 212);
+  --icon-blue: oklch(0.73 0.14 250);
+  --icon-indigo: oklch(0.72 0.14 280);
+  --icon-purple: oklch(0.72 0.16 308);
+  --icon-pink: oklch(0.74 0.16 345);
   color-scheme: dark;
 }
 

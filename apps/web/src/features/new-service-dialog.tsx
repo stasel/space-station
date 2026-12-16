@@ -1,6 +1,7 @@
 import {
   type GithubSource,
   groupExposedPorts,
+  type IconColor,
   imageRefSchema,
   likeliestHttpPort,
   MAX_PORTS,
@@ -59,9 +60,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ExposedPorts } from '@/features/exposed-ports'
 import { emptyGithubSource, GithubSourceFields, githubSourceValid } from '@/features/github-source'
 import { HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
+import { IconPicker } from '@/features/icon-picker'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
-import { IconPicker } from '@/features/service-settings'
 import { DraftVariablesEditor } from '@/features/variables'
 import { useDebounced } from '@/hooks/use-debounced'
 import { useReturnFocus } from '@/hooks/use-return-focus'
@@ -512,6 +513,9 @@ export function NewServiceDialog({
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
   const [icon, setIcon] = useState('box')
+  const [iconColor, setIconColor] = useState<IconColor | ''>('')
+  /** An icon the user picked: the next source chosen (after Change) no longer replaces it with a guess. */
+  const [iconPicked, setIconPicked] = useState(false)
   const [mappings, setMappings] = useState<DraftMapping[]>([])
   const [routes, setRoutes] = useState<DraftRoute[]>([])
   const [mountRows, setMountRows] = useState<MountRow[]>([])
@@ -555,7 +559,7 @@ export function NewServiceDialog({
     setInspected(null)
     setFallback(null)
     setName(repoName)
-    setIcon(guessIcon(gh.repo))
+    if (!iconPicked) setIcon(guessIcon(gh.repo))
     setMappings([])
     setRoutes([])
     setMountRows([])
@@ -567,7 +571,7 @@ export function NewServiceDialog({
     setInspected(info)
     setFallback(why)
     setName(nameFromImage(info.ref))
-    setIcon(guessIcon(info.ref))
+    if (!iconPicked) setIcon(guessIcon(info.ref))
     // the image's ports are listed for reference; the user chooses which to map or give an HTTP address
     setMappings([])
     setRoutes([])
@@ -656,6 +660,8 @@ export function NewServiceDialog({
     setSlug('')
     setSlugTouched(false)
     setIcon('box')
+    setIconColor('')
+    setIconPicked(false)
     setMappings([])
     setRoutes([])
     setMountRows([])
@@ -683,6 +689,7 @@ export function NewServiceDialog({
         name: staged,
         slug: effectiveSlug,
         icon,
+        iconColor,
         source: kind === 'github' ? gh : { type: 'image', image: image.trim() },
         ports: stagedMappings(mappings, false),
         routes: stagedRoutes(routes),
@@ -846,7 +853,16 @@ export function NewServiceDialog({
             )}
 
             <div className="flex flex-wrap items-end gap-3">
-              <IconPicker value={icon} seed={effectiveSlug || 'new'} onChange={setIcon} />
+              <IconPicker
+                icon={icon}
+                color={iconColor}
+                seed={effectiveSlug || 'new'}
+                onIconChange={(id) => {
+                  setIcon(id)
+                  setIconPicked(true)
+                }}
+                onColorChange={setIconColor}
+              />
               <Field className="w-56">
                 <FieldLabel htmlFor="ns-name">Name</FieldLabel>
                 <Input id="ns-name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />

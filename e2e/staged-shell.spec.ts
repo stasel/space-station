@@ -4,9 +4,9 @@ import { call, openProject, openReview, query, serviceCard, serviceSheet } from 
 
 // The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, how
 // the page keeps its place around its sheets and dialogs (history, scroll position, focus, a project switch), the
-// service sheet's tabs, and the environment editor's suggestions (names from another project, `${{…}}` references,
-// never a secret's value). Two projects of its own, with staged services that are never deployed: nothing of it
-// reaches Docker.
+// service sheet's tabs, the icon colour General saves, and the environment editor's suggestions (names from another
+// project, `${{…}}` references, never a secret's value). Two projects of its own, with staged services that are
+// never deployed: nothing of it reaches Docker.
 
 test.describe.configure({ mode: 'serial' })
 
@@ -439,6 +439,49 @@ test('a card opens its sheet on General, and a link opens the tab it names, or G
     await expect(db.getByRole('tab', { name: tab, selected: true })).toBeVisible()
   }
   await expect(db.getByRole('row').filter({ hasText: 'POSTGRES_USER' })).toBeVisible()
+})
+
+test("General saves the icon's colour with the name, Reset puts it back, and the card keeps it after a reload", async ({
+  page,
+}) => {
+  await openProject(page, ONE)
+  await serviceCard(page, 'db').click()
+  const sheet = serviceSheet(page, 'db')
+  const trigger = sheet.getByRole('button', { name: 'Change icon' })
+  const picker = page.getByRole('dialog', { name: 'Icon' })
+  const teal = picker.getByRole('radio', { name: 'Teal' })
+  const pickTeal = async () => {
+    await trigger.click()
+    await teal.click()
+    await expect(teal).toBeChecked()
+    // a colour leaves the popover open; Escape closes it, and only it
+    await page.keyboard.press('Escape')
+    await expect(picker).toBeHidden()
+    await expect(sheet).toBeVisible()
+  }
+
+  await pickTeal()
+  const save = sheet.getByRole('button', { name: 'Save', exact: true })
+  await expect(save).toBeVisible()
+  await sheet.getByRole('button', { name: 'Reset' }).click()
+  await expect(save).toHaveCount(0)
+  await trigger.click()
+  await expect(picker.getByRole('radio', { name: 'Auto' })).toBeChecked()
+  await page.keyboard.press('Escape')
+
+  await pickTeal()
+  await save.click()
+  await expect(save).toHaveCount(0)
+  // the card, once the sheet (which hides the page from the accessibility tree) is closed
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  const card = serviceCard(page, 'db')
+  await expect(card.locator('.text-icon-teal')).toHaveCount(1)
+  await page.reload()
+  await expect(card.locator('.text-icon-teal')).toHaveCount(1)
+  await card.click()
+  await trigger.click()
+  await expect(teal).toBeChecked()
 })
 
 test('an edit not staged yet marks its tab, survives a look at another tab, and is asked about before it is thrown away', async ({
