@@ -73,6 +73,7 @@ const TRIGGER: Record<string, string> = {
   rollback: 'Rollback',
   restart: 'Restart',
   commit: 'Deploy commit',
+  update: 'Update',
 }
 
 const STEP_LABEL: Record<string, string> = {

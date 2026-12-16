@@ -53,6 +53,11 @@ export interface App {
    * development, test or smoke start does not, whatever the Automatic switch says, and the System page says so.
    */
   readonly autoCleanupScheduled: boolean
+  /**
+   * Whether this start checks for image updates on its own and runs automatic updates (engine/updates.ts): test, e2e
+   * and smoke starts do not (StartOptions.updateSchedule), so they never ask a registry unless a test does.
+   */
+  readonly updateScheduled: boolean
   /** Set right after the App object is built (the engine needs the App). */
   engine: Engine
   metrics: MetricsSampler

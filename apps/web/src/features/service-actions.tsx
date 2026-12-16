@@ -95,6 +95,17 @@ export function useServiceActions(
     ...trpc.services.stop.mutationOptions({ onSuccess: () => toast.success('Stopped'), onError }),
     mutationKey: controlKey(serviceId, 'stop'),
   })
+  /** Installs what the update check found: a redeploy under its own name (engine/updates.ts). */
+  const update = useMutation({
+    ...trpc.updates.install.mutationOptions({
+      onSuccess: (r) => {
+        toast.success('Updating')
+        opts.onDeployment?.(r.deploymentId)
+      },
+      onError,
+    }),
+    mutationKey: controlKey(serviceId, 'update'),
+  })
   /** Takes back a staged deletion. */
   const keep = useMutation(
     trpc.services.unstageDelete.mutationOptions({
@@ -102,7 +113,7 @@ export function useServiceActions(
       onError,
     }),
   )
-  return { redeploy, restart, start, stop, keep }
+  return { redeploy, restart, start, stop, update, keep }
 }
 
 /**

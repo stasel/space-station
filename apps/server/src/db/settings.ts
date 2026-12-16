@@ -52,6 +52,22 @@ export interface SettingsShape {
    * "Clean up now" works either way.
    */
   autoCleanup: boolean
+  /**
+   * How often the update checks run (engine/updates.ts), in hours; 0 = never on their own (Check now still works).
+   * One of UPDATE_CHECK_HOURS.
+   */
+  updateCheckHours: number
+  /** The hour (0-23, in updateTimeZone) at which services that update automatically are updated. */
+  autoUpdateHour: number
+  /**
+   * The time zone autoUpdateHour is in (an IANA name), as the browser that saved it was; null = the server's own,
+   * which in a container is usually UTC.
+   */
+  updateTimeZone: string | null
+  /** The last pass of the update checks: when it ended, and how many services it checked, found updatable or failed. */
+  lastUpdateCheck: { at: number; checked: number; available: number; failed: number } | null
+  /** The last automatic update pass: when it ran, on which day (YYYY-MM-DD in its time zone), and what it started. */
+  lastAutoUpdate: { at: number; day: string; started: number } | null
   /** A constant sealed with the master key: a key file that doesn't belong to this database is refused at start. */
   keyCheck: string | null
 }
@@ -70,6 +86,11 @@ const DEFAULTS: { [K in keyof SettingsShape]: () => SettingsShape[K] } = {
   lastBackupError: () => null,
   lastCleanup: () => null,
   autoCleanup: () => true,
+  updateCheckHours: () => 6,
+  autoUpdateHour: () => 4,
+  updateTimeZone: () => null,
+  lastUpdateCheck: () => null,
+  lastAutoUpdate: () => null,
   keyCheck: () => null,
 }
 

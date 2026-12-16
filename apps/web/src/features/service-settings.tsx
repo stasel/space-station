@@ -168,6 +168,7 @@ function SectionCard({
   children,
   saveLabel = 'Stage changes',
   actions,
+  extra,
 }: {
   /** For links to the section from another one. */
   id?: string
@@ -189,6 +190,8 @@ function SectionCard({
   saveLabel?: string
   /** Buttons at the right of the title. */
   actions?: ReactNode
+  /** A part of its own under the settings, which their edits leave alone (the Source section's updates). */
+  extra?: ReactNode
 }) {
   // the sheet marks the tab of a section with edits not staged yet, and asks before it throws them away
   useReportUnstaged(title, !!dirty)
@@ -205,6 +208,7 @@ function SectionCard({
         {description && <p className="mt-0.5 text-muted-foreground text-sm">{description}</p>}
       </header>
       <div className="px-5 py-4">{children}</div>
+      {extra && <div className="border-t px-5 py-4">{extra}</div>}
       {/* only while there is something to stage: an unchanged section must not offer to send itself again */}
       {dirty && onSave && (
         <footer className="flex flex-wrap items-center justify-end gap-2 rounded-b-xl border-t bg-muted/20 px-5 py-2.5">
@@ -298,9 +302,18 @@ export function GeneralSection({ service }: { service: ServiceDetail }) {
 /**
  * The image, or the GitHub repository, branch and build settings. A GitHub source shows as a summary until "Change
  * source": its editor looks up the repository, branches and commits on GitHub, which opening the General tab must
- * not do. An image is a plain field with nothing to look up, so it is edited in place.
+ * not do. An image is a plain field with nothing to look up, so it is edited in place. `updates` goes under them
+ * (features/service-updates.tsx): what the deployed source has that is newer.
  */
-export function SourceSection({ service, initial }: { service: ServiceDetail; initial: Source }) {
+export function SourceSection({
+  service,
+  initial,
+  updates,
+}: {
+  service: ServiceDetail
+  initial: Source
+  updates?: ReactNode
+}) {
   const [source, setSource] = useState<Source>(initial)
   // staging remounts the section (its key is the source): it opens as a summary of the staged source again
   const [editing, setEditing] = useState(initial.type === 'image')
@@ -313,6 +326,7 @@ export function SourceSection({ service, initial }: { service: ServiceDetail; in
   return (
     <SectionCard
       title="Source"
+      extra={updates}
       staged={isStaged(service, 'source')}
       dirty={dirty}
       valid={valid}

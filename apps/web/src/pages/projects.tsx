@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { FolderPlus, Plus } from 'lucide-react'
+import { ArrowUp, FolderPlus, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle } from '@/components/page'
@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { NewProjectDialog } from '@/features/new-project-dialog'
+import { plural } from '@/lib/format'
 import { ServiceIcon } from '@/lib/icons'
 import { trpc } from '@/lib/trpc'
 
@@ -96,6 +97,12 @@ export function ProjectsPage() {
                       {p.online}/{p.services} online
                     </span>
                     {p.failing > 0 && <span className="text-destructive">{p.failing} failing</span>}
+                    {p.updates > 0 && (
+                      <span className="inline-flex items-center gap-1 text-primary">
+                        <ArrowUp className="size-3" strokeWidth={2.5} />
+                        {plural(p.updates, 'update')}
+                      </span>
+                    )}
                   </div>
                 </Card>
               </Link>

@@ -13,6 +13,7 @@ import { projectsRouter } from './routers/projects.ts'
 import { servicesRouter } from './routers/services.ts'
 import { settingsRouter } from './routers/settings.ts'
 import { systemRouter } from './routers/system.ts'
+import { updatesRouter } from './routers/updates.ts'
 import { variablesRouter } from './routers/variables.ts'
 
 export const appRouter = router({
@@ -31,6 +32,7 @@ export const appRouter = router({
   services: servicesRouter,
   settings: settingsRouter,
   system: systemRouter,
+  updates: updatesRouter,
   variables: variablesRouter,
   volumes: volumesRouter,
 })

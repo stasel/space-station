@@ -269,9 +269,7 @@ test('Stop, Start and Restart from the menu act on the container, as the sheet d
     // the sheet's controls see the menu's stop: none sends another while it runs, and each says why, as the menu's do
     await card.click()
     const sheet = serviceSheet(page, 'busybox')
-    const controls = sheet
-      .locator('section')
-      .filter({ has: page.getByRole('heading', { name: 'Controls', exact: true }) })
+    const controls = sheet.getByRole('group', { name: 'Controls' })
     await expect(controls).toContainText('Stopping…')
     for (const button of [
       controls.getByRole('button', { name: /Stop$/ }),

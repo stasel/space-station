@@ -39,8 +39,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DeploymentsTab, RuntimeLog } from '@/features/deployments'
 import { MetricsTab } from '@/features/metrics'
 import { heldControl, useRunningControl, useServiceActions } from '@/features/service-actions'
+import { ServiceControls } from '@/features/service-controls'
 import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } from '@/features/service-tabs'
 import { UnstagedEditsContext } from '@/features/unstaged-edits'
+import { UpdateArrows } from '@/features/update-arrows'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { ServiceIcon } from '@/lib/icons'
 import { CONTROL_RUNNING } from '@/lib/service-actions'
@@ -238,10 +240,14 @@ export function ServiceSheet({
               <div className="flex items-start gap-3 pr-8">
                 <ServiceIcon icon={s.icon} seed={s.slug} color={s.iconColor} size="lg" />
                 <div className="min-w-0 flex-1">
-                  <SheetTitle className="flex items-center gap-2 text-lg">
-                    <span className="truncate">{s.name}</span>
-                    <ServiceStatusBadge status={s.status} className="font-normal" />
-                  </SheetTitle>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <SheetTitle className="flex min-w-0 items-center gap-2 text-lg">
+                      <span className="truncate">{s.name}</span>
+                      <ServiceStatusBadge status={s.status} className="font-normal" />
+                    </SheetTitle>
+                    {/* beside the heading, not in it: their texts would join its name, and the sheet's */}
+                    <UpdateArrows update={s.update} />
+                  </div>
                   <SheetDescription asChild>
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                       <span className="truncate font-mono">{s.source}</span>
@@ -268,6 +274,7 @@ export function ServiceSheet({
                     </div>
                   )}
                 </div>
+                <ServiceControls service={s} onDeployment={showDeployment} />
               </div>
               <ServiceBanner service={s} onReview={onReview} onDeployment={showDeployment} />
               <DriftBanner service={s} onDeployment={showDeployment} />

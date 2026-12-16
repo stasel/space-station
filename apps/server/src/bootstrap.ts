@@ -22,6 +22,7 @@ import { startCleanupSchedule } from '#/engine/cleanup.ts'
 import { Engine } from '#/engine/engine.ts'
 import { sleep } from '#/engine/locks.ts'
 import { resumeNetworkRecreates } from '#/engine/network-recreate.ts'
+import { checkAfterDeploy, startUpdateSchedule, stopUpdateWork } from '#/engine/updates.ts'
 import { createFastify, registerHttp } from '#/http/server.ts'
 import { MetricsSampler } from '#/metrics/sampler.ts'
 import { openSecretBox } from '#/security/secretbox.ts'
@@ -52,6 +53,11 @@ export interface StartOptions {
    * starts pass false, whatever the environment says: their Docker is the developer's.
    */
   autoCleanup?: boolean
+  /**
+   * Check for image updates on a schedule and run automatic updates (default true; engine/updates.ts). Test, e2e and
+   * smoke starts pass false: they never ask a registry on their own, and never update a service unasked.
+   */
+  updateSchedule?: boolean
 }
 
 export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<Panel> {
@@ -94,6 +100,7 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
     version: pkg.version ?? '0.0.0',
     daemonCleanup: opts.daemonCleanup !== false,
     autoCleanupScheduled: opts.autoCleanup !== false && cfg.autoCleanup,
+    updateScheduled: opts.updateSchedule !== false,
   } as App
   syncAllowedHosts(app)
   const states = new ContainerStates(app)
@@ -101,6 +108,7 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
   app.metrics = new MetricsSampler(app)
   app.caddy = new CaddyManager(app)
   app.engine.routesChanged = () => app.caddy.apply()
+  app.engine.activeChanged = (serviceId) => checkAfterDeploy(app, serviceId)
   states.onServiceChange = (serviceId) => {
     const svc = getService(app, serviceId)
     if (svc) app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId })
@@ -210,6 +218,8 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
   // development start (the developer's own instance, whose Docker holds their other work) and test or smoke starts
   // schedule nothing; the System page's Automatic switch is read at each run.
   const cleanupSchedule = app.autoCleanupScheduled ? startCleanupSchedule(app) : null
+  // The update checks and the automatic updates at their hour (Settings → Updates); not for test or smoke starts.
+  const updateSchedule = app.updateScheduled ? startUpdateSchedule(app) : null
 
   app.metrics.start()
   app.caddy.start()
@@ -230,6 +240,9 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
       clearInterval(housekeeping)
       // waits for a cleanup in flight: it would go on with a closed database
       await cleanupSchedule?.stop()
+      // a check in flight would go on with a closed database: its requests are aborted, then it is awaited. Checks a
+      // button or a deploy started run without the schedule too
+      await (updateSchedule?.stop() ?? stopUpdateWork(app))
       app.metrics.stop()
       // a recovery still running would go on with a closed database; what it has not done yet, the next start does
       const wait = new AbortController()

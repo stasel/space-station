@@ -13,6 +13,7 @@
  */
 import {
   Check,
+  CircleArrowUp,
   Copy,
   CopyPlus,
   ExternalLink,
@@ -64,6 +65,7 @@ const ICONS: Record<ServiceMenuAction, LucideIcon> = {
   start: Play,
   restart: RotateCcw,
   redeploy: RefreshCw,
+  update: CircleArrowUp,
   'open-url': ExternalLink,
   'copy-hostname': Copy,
   duplicate: CopyPlus,
@@ -118,6 +120,8 @@ export function ServiceCardMenu({
         return actions.restart.mutate(id)
       case 'redeploy':
         return actions.redeploy.mutate(id)
+      case 'update':
+        return actions.update.mutate(id)
       case 'copy-hostname':
         // in the click itself: browsers let a page write to the clipboard only then
         return void copyText(s.privateDomain, undefined, e.target instanceof Element ? e.target : undefined)

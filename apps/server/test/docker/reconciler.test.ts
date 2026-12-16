@@ -306,7 +306,12 @@ describe('a Space station restart in the middle of a deploy', () => {
       firstOpen = false
 
       const t0 = Date.now()
-      second = await startPanel(cfg, { retryDocker: false, daemonCleanup: false, autoCleanup: false })
+      second = await startPanel(cfg, {
+        retryDocker: false,
+        daemonCleanup: false,
+        autoCleanup: false,
+        updateSchedule: false,
+      })
       const panel = second
       // well before the interrupted container's stop timeout is over
       expect(Date.now() - t0).toBeLessThan((stopTimeout - 4) * 1000)

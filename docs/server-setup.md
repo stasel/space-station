@@ -484,6 +484,38 @@ are changes by hand (`docker update`, `docker network connect` or `disconnect`, 
 new server LAN IP in Settings: published ports stay on the old address until a redeploy. The list names variables,
 never their values. A service with a deploy, an action or a recovery in progress is checked once that is done.
 
+## Image updates
+
+Every 6 hours, and when you press **Check now** (Settings → Updates, or under a service's Source), Space station asks
+each service's registry what its tag names now, and compares that with the image the service runs. Docker Hub, GHCR,
+lscr.io, Quay and other registries that follow the standard registry API work alike. It needs outbound HTTPS to them,
+nothing else to configure.
+
+- **An update within the tag**: the tag names a newer image than the one that runs. Publishers move a tag such as
+  `postgres:17` or `nginx:1.27-alpine` to each new release of it, so this is how a patch release arrives. The service
+  card and the service's sheet show an arrow in the accent colour, and the Source section names the version when a
+  more specific tag names it (`17.7` for `17`). **Update** pulls the tag and deploys it like **Pull and redeploy**,
+  health-checked and rolled back when it fails; the deployment history says "Update".
+- **A newer version beyond the tag**: `18` for `17`, `1.29-alpine` for `1.27-alpine`. Only tags of the same kind
+  count: as many numbers, the same `v` prefix and the same variant, so release candidates and betas never do. The card
+  shows a violet arrow (amber when the accent colour is violet or periwinkle) and Source lists them; to move,
+  change the tag there and deploy. A major version can change the data format, which a rollback does not undo, so this
+  is always your call.
+- **A service built from GitHub** has an update when its branch has a newer commit than the one it runs. Update builds
+  it.
+- An image pinned to a digest (`nginx@sha256:…`) and a pinned commit never change and are not checked. A tag that
+  names no version (`latest`, `stable`) has updates within it, never beyond it.
+
+**Update automatically**, a switch under each service's Source on its General tab, installs its updates within the tag
+once a day at the hour set in Settings → Updates (04:00 by default, in the time zone of the browser that set it). The
+services go one at a time, each health-checked. Each new version is tried once: one that fails its health check, or
+that you rolled back, is not tried again; the next new version is. A stopped service is not updated. Services with
+volumes or host ports restart, with a few seconds of downtime; that is why the hour is yours to pick.
+
+The checks never pull: they read the tag's digest with a request Docker Hub does not count against its anonymous pull
+limit, and the tag list. They send no credentials, so a private image says it can't be checked. An image built or
+tagged on the server itself, with no registry behind it, says the same.
+
 ## Restarts during a deploy
 
 When Space station stops while a deploy runs (a crash, an upgrade), its next start fails that deployment as "Interrupted

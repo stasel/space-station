@@ -316,6 +316,13 @@ export class Engine {
   readonly drift: DriftChecker
   /** Re-renders and reloads Caddy (set by the Caddy manager; never throws). */
   routesChanged: () => Promise<RoutesResult> = async () => ({ live: true })
+  /**
+   * The service's active deployment may be another one now (bootstrap.ts sets it): called once a deployment is
+   * active, before a start-first deploy stops the previous container (which can take its whole stop timeout), and
+   * again when it has ended, however it went (a rollback). The update check compares with the active deployment
+   * (engine/updates.ts).
+   */
+  activeChanged: (serviceId: string) => void = () => {}
 
   constructor(app: App, states: ContainerStates) {
     this.#app = app
@@ -543,6 +550,7 @@ export class Engine {
       this.#waiting.delete(id)
       this.#done.delete(id)
       this.#syncPendingNames(serviceId)
+      this.activeChanged(serviceId)
     })
     return id
   }
@@ -850,6 +858,7 @@ export class Engine {
           )
       })
 
+      if (activated) this.activeChanged(svc.id)
       if (strategy === 'start-first' && prevInfo) {
         try {
           await sleep(DRAIN_MS)

@@ -81,6 +81,7 @@ describe('download helpers left behind by a restart', () => {
       retryDocker: false,
       daemonCleanup: false,
       autoCleanup: false,
+      updateSchedule: false,
     })
     try {
       await expect(helper.inspect()).rejects.toMatchObject({ statusCode: 404 })

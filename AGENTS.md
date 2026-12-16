@@ -66,6 +66,11 @@ before changing it.
 | absolute path rules (mounts, lookups)     | `packages/shared/src/paths.ts`                                           |
 | the folder helper, own container lookup   | `apps/server/src/docker/folder-helper.ts`, `docker/self.ts`              |
 | Docker labels and the ownership check     | `apps/server/src/docker/labels.ts` (`isOurs`)                            |
+| image updates: checks, auto, schedule     | `engine/updates.ts`, `engine/versions.ts`, `trpc/routers/updates.ts`     |
+| the registry API (digests, tag lists)     | `apps/server/src/docker/registry.ts`                                     |
+| the update arrows, Updates part, texts    | `features/update-arrows.tsx`, `service-updates.tsx`, `lib/updates.ts`    |
+| Settings → Updates                        | `apps/web/src/features/update-settings.tsx`                              |
+| the sheet's header controls (stop, …)     | `apps/web/src/features/service-controls.tsx`                             |
 | the clean-up, tracking pulled images      | `engine/cleanup.ts`, `image-tracking.ts`, `features/cleanup.tsx` (web)   |
 | container state, logs, port detection     | `docker/state.ts`, `docker/logs.ts`, `docker/probe.ts`                   |
 | the proxy (Caddy)                         | `apps/server/src/caddy/manager.ts`, `render.ts`, `image.ts`              |

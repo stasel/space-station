@@ -18,6 +18,7 @@ import {
   type Service,
 } from '#/core/records.ts'
 import { viewSpec } from '#/core/specs.ts'
+import { serviceUpdate } from '#/engine/updates.ts'
 import { notFound } from './init.ts'
 
 export function requireProject(app: App, id: string): Project {
@@ -160,6 +161,8 @@ export function serviceCard(
     container,
     /** How the running container differs from its deployment (the reconciler's drift check); null when it does not. */
     drift,
+    /** What the update checks found (engine/updates.ts); null for a service never applied. */
+    update: serviceUpdate(app, svc, active),
     privateDomain: privateDomain(project.slug, svc.slug),
     /** Its card's place on the project canvas; null until moved or arranged (the page places it then). */
     canvas: svc.canvas,

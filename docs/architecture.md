@@ -58,7 +58,9 @@ Imports: the server and the web import `@space-station/shared` (its TypeScript s
 6. Every 60 seconds: `states.refresh()`, then the drift check. Daily: a database copy (when the last is more than 20
    hours old) and removal of expired sessions and year-old audit entries. The automatic cleanup
    (`startCleanupSchedule`, see [Cleanup](#cleanup)): 10 minutes after the start unless the last run was less than 20
-   hours ago, then daily; a development start schedules it only with `SPACE_STATION_AUTO_CLEANUP=1`.
+   hours ago, then daily; a development start schedules it only with `SPACE_STATION_AUTO_CLEANUP=1`. The update
+   schedule (`startUpdateSchedule`, see [Image updates](#image-updates)) looks once a minute whether a check or the
+   automatic updates are due; test, e2e and smoke starts pass `updateSchedule: false`.
 7. Starts the metrics sampler and the Caddy manager, registers the HTTP routes and listens.
 
 On SIGTERM it cancels running deployments (5 s at most), then closes. `main.ts --smoke` (`npm run smoke`) boots a
@@ -69,13 +71,13 @@ throwaway instance and checks `/api/health`. While no user exists, the setup tok
 `app.ts` holds what every module needs, passed as the first argument (`app: App`): `cfg`, `log`, `db`, `box`
 (SecretBox), `bus`, `settings`, `docker` (`DockerHolder`: `.get()` returns the client or throws
 `DockerUnavailableError`), `setupToken`, `instanceId`, `trustedProxies`, `allowedHosts`, `engine`, `metrics`,
-`caddy`.
+`caddy`, and what this start schedules (`autoCleanupScheduled`, `updateScheduled`).
 
 ### Live updates: the bus
 
 `bus.ts` carries server-side changes to browsers. A `Change` names what changed: `projects`, `project`, `service`,
-`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings`, `variables`, `cleanup` or `system`. It also
-carries deployment log lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and `deploymentDone`.
+`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings`, `variables`, `cleanup`, `updates` or `system`. It
+also carries deployment log lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and `deploymentDone`.
 
 `trpc/routers/events.ts` turns these into tRPC subscriptions over the WebSocket. In the browser,
 `apps/web/src/lib/live.ts` maps each change kind to the queries to refetch. When code changes data that a page
@@ -103,6 +105,7 @@ shape that changes (specs, drafts, snapshots, settings) gets a transform where i
 | `networks`          | shared networks, with their address settings (`settings`)                                          |
 | `network_recreates` | a network recreate in progress: old and new networks, the containers to put back (see Recovery)    |
 | `tracked_images`    | images Space station pulled (or deployed before it tracked pulls), since when unused               |
+| `service_updates`   | per service: what the last update check found, for which deployment, and the auto-update switch    |
 | `dns_credentials`   | DNS provider tokens (encrypted)                                                                    |
 | `domains`           | public domains: certificate mode and status, DNS check                                             |
 | `audit_log`         | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes     |
@@ -734,6 +737,51 @@ button answers CONFLICT meanwhile. The button is audited (action `system.cleanup
 bytes freed) is stored in `settings`. The bus kind `cleanup` refreshes the cleanup queries, `system.diskUsage` and the
 audit log.
 
+### Image updates
+
+`engine/updates.ts` checks whether what a service's applied settings name has moved on since its active deployment.
+The registry client (`docker/registry.ts`) speaks the OCI distribution API anonymously: a `401` with a Bearer
+challenge gets a token from the challenge's realm (HTTPS only, the scope `repository:<repo>:pull`), kept per
+repository for the pass; a Basic challenge or a refused token means a private image, not checked. A tag's digest comes
+from a `HEAD` of its manifest (an index first in `Accept`), which Docker Hub does not count as a pull; the daemon's
+`/distribution/{name}/json` would, so it is never used. Only a registry other than Docker Hub that sends no
+`Docker-Content-Digest` gets a `GET`, hashed. Tag lists follow `Link` headers on the same host, 20 pages of 1000 at
+most.
+
+- **Within the tag**: the tag's digest is not among the digests of the image the active deployment runs (its recorded
+  `repo_digest`, the `RepoDigests` Docker has for its `image_id`, and the id itself, which is the index digest on the
+  containerd store). The version is named by asking the digests of up to three more specific tags (`specificTags`,
+  `engine/versions.ts`), only when the digest moved. A deployment of other settings that failed leaves the old one
+  active: its check claims no update.
+- **Beyond the tag**: `newerBeyond` compares the tag with the tag list: same count of numbers, `v` prefix and suffix
+  shape (`-alpine3.20` and `-alpine3.21` alike, `-rc1` another), the newest of each major version, four at most.
+- **GitHub**: `git ls-remote` (no API quota) for the branch head, `getCommit` for its message once.
+- Pinned digests and commits are not checked.
+
+A check stores its facts in `service_updates` with the deployment it compared with; `serviceUpdate()` (in
+`serviceCard`, so cards, sheets and `projects.list`'s count share it) shows them only while that deployment is active
+and the source unchanged (until then it says "Not checked yet"). The engine's `activeChanged` hook (on activation,
+before a start-first deploy stops the old container, and at the deployment's end) re-checks a service checked before
+once another deployment is active, so the arrow goes as soon as an update is in. A failed check keeps the facts before
+it and stores its message. One pass (`checkAll`) runs at a time, each repository asked once (`CheckPass`).
+
+`startUpdate` enqueues a deployment with trigger `update`, which the engine pulls or builds as it does a redeploy, and
+records the digest or commit as `auto_attempted`. `runAutoUpdates` checks every service, then updates those whose
+switch is on, running, not busy and not staged for deletion, whose update is not the one last attempted, one at a
+time, each awaited. The schedule looks every minute (`dueWork`): the automatic pass during `autoUpdateHour` in
+`updateTimeZone` once a day (`lastAutoUpdate`, recorded before it starts), else a check once `updateCheckHours` have
+passed (2 minutes after a start at the earliest). Closing the panel aborts the requests and awaits what runs
+(`stopUpdateWork`). The router `updates` has `settings`, `setSettings`, `checkAll`, `check`, `install` and `setAuto`
+(audited as `settings.updates` and `service.auto_update`; an update itself as `deploy.update`, by `auto-update` for
+the automatic ones). The bus kind `updates` refreshes the projects, services and updates queries.
+
+In the browser, `lib/updates.ts` holds the texts and which arrows show, `features/update-arrows.tsx` the arrows (the
+accent colour for an update within the tag, `--newer` for a version beyond it, a light violet `styles.css` keeps
+apart from every accent and from the staged colour) on the service card and in the sheet's header, `features/service-updates.tsx` the updates under the
+Source section on the General tab (a label with its arrow for each, one below the other, Update, Check now, the switch),
+`features/update-settings.tsx` Settings → Updates, and `serviceMenu` (`lib/service-actions.ts`) the card menu's Update
+item, which follows the redeploy's rule.
+
 ### Docker safety
 
 Labels (`docker/labels.ts`): `space-station.managed`, `space-station.instance`, `space-station.role` (service, probe, caddy, network,
@@ -776,11 +824,14 @@ name proved to be this instance's (or there is none).
   dialog's Cancel) away from under the pointer before the release, and the click would miss it. Only a press that can
   click counts, and a context menu, a drag, a key or the window losing the focus ends one too (`lib/press-watch.ts`),
   so a field left with the keyboard is always marked at once.
-- The service sheet (`features/service-sheet.tsx`): the header (name, status, source, private hostname, URLs, the
-  deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. A banner is its state as a title and its
+- The service sheet (`features/service-sheet.tsx`): the header (name, status, update arrows, source, private
+  hostname, URLs, the controls, the deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. The
+  controls (`features/service-controls.tsx`: stop or start, restart, pull or build and redeploy) are icon buttons, each
+  named in its tooltip, with what Stop and the redeploy do beyond their names as the tooltip's second line and the
+  button's description; they stay while any tab is open. A banner is its state as a title and its
   button; why, and what the button does, is behind the title's info button (`BannerTitle`), and an sr-only line of the
-  banner, so a screen reader still hears it. General has the controls (stop or start, restart, pull or build and
-  redeploy), the name, icon and icon colour, the source and the Danger zone; Networking the exposed ports, port
+  banner, so a screen reader still hears it. General has the name, icon and icon colour, the source with its updates,
+  and the Danger zone; Networking the exposed ports, port
   mappings, HTTP addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources
   and low-level settings (`features/service-tabs.tsx` puts the sections of `features/service-settings.tsx` on them). A
   GitHub source shows as a summary until "Change source", so opening General asks GitHub nothing. The settings tabs
@@ -794,14 +845,14 @@ name proved to be this instance's (or there is none).
   focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or Start,
   Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private hostname,
   Duplicate…, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
-  `lib/service-actions.ts` lists them, by the rule of the sheet's General tab (`serviceActionState`), and the actions
+  `lib/service-actions.ts` lists them, by the rule of the sheet's controls (`serviceActionState`), and the actions
   and dialogs are the sheet's (`features/service-actions.tsx`: `useServiceActions`, `DeleteServiceDialog`,
   `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu has
   closed by the time they are done). Each item is one line. An item that cannot run stays, dimmed and `aria-disabled`,
   with its reason as its description (sr-only) and its title (on hover), and keeps the focus on the arrow keys (Radix's
   `disabled` would skip it, and a screen reader would never get to the reason). The redeploy says what it does beyond
-  its name the same way, as the sheet's Controls info does (it starts a stopped service; staged changes wait). A control
-  running on a service, started from its card's menu, the sheet's General tab or the sheet's drift banner (Stop to fix,
+  its name the same way, as the sheet's controls do (it starts a stopped service; staged changes wait). A control
+  running on a service, started from its card's menu, the sheet's controls or the sheet's drift banner (Stop to fix,
   Redeploy to fix), shows on the card (and as a spinner on the sheet's button) while it runs, and holds the controls of
   all three, each saying what runs as its reason (`CONTROL_RUNNING`; the sheet's are `aria-disabled` with no click,
   `heldControl`, so the pressed one keeps the focus): each has its own mutations (`useServiceActions`), keyed per
@@ -1098,6 +1149,11 @@ name proved to be this instance's (or there is none).
   addresses and its members' addresses, a service's own addresses on its Networking tab, and a subnet form with
   Automatic or Custom, a prefix select and "Suggest a block"; and the cleanup, automatic and daily for what Space
   station pulled, built or created, with "Clean up now" on the System page.
+- Image updates: a tag's digest that moved while the image for this server's platform stayed the same (a rebuild for
+  another platform) still shows as an update once; telling them apart would need the index, a `GET` that Docker Hub
+  counts as a pull. Registries are asked without credentials, so private images and images only on the server are not
+  checked. Automatic updates run in one hour of the day: when the server is off then, they wait for the next day, and
+  an hour summer time skips (02:00 in much of Europe, one night a year) has none.
 - Volume sizes are walked in Space station's own process: where it runs as a user rather than root (Linux
   development), folders a container made for another user cannot be read, and their sizes show "at least".
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.

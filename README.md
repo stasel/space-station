@@ -27,6 +27,13 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   bridge networking (not host), publishes no host ports, has no volumes or bind mounts, and neither it nor the
   container it replaces has devices or is privileged; otherwise it recreates: the old container stops before the new
   one starts, a brief downtime.
+- **Image updates**: Space station checks every 6 hours (Settings → Updates) whether a service's tag names a newer
+  image than the one it runs, e.g. `postgres:17` once 17.7 is out, and whether its branch has a newer commit. A small
+  arrow in the accent colour on the service card and its sheet shows it, and **Update** under its Source (or in its
+  card's menu) deploys it, health-checked and rolled back like any deploy. A newer version beyond the tag, such as
+  `18` for `17`, shows as a violet arrow: you move to it by changing the tag. Services can update
+  automatically, each with its own switch, once a day at an hour you choose; each new version is tried once. The
+  checks never pull, and private images are not checked ([details](docs/server-setup.md#image-updates)).
 - **Drift detection**: every minute Space station compares each running container with its deployment (running or
   stopped, image, variables, limits, ports, mounts, networks and DNS names) and shows what changed behind its back,
   e.g. a `docker update` or `docker network disconnect` by hand, with a redeploy to fix it. It never changes anything
@@ -84,9 +91,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 - **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
   service, open the project's settings, review the staged changes or sign out.
 - **Context menus**: right-click a service card (or press Shift+F10 on it) to open its logs or deployments, stop,
-  start, restart or redeploy it, open its address, copy its private hostname, or duplicate, discard or delete it;
-  right-click the project's empty space to add a service from an image or a GitHub repository, or open the project's
-  settings.
+  start, restart, redeploy or update it, open its address, copy its private hostname, or duplicate, discard or delete
+  it; right-click the project's empty space to add a service from an image or a GitHub repository, or open the
+  project's settings.
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
   (Project settings → Export).
 
@@ -161,5 +168,6 @@ docs              server setup, architecture, development
   own file next to the database (`/data/master.key`), and neither the database nor its daily copies contain it: back
   it up separately, and keep it out of copies of the database. When the key file of an existing database is missing
   or doesn't belong to it, Space station refuses to start rather than create a new key.
+- The update checks ask the registries of the images in use, and GitHub, anonymously: no credentials are sent.
 - Space station runs `docker` and `git` without a shell, with an explicit environment. Tokens reach `git` through
   environment config, never through the command line.

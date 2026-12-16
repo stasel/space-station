@@ -255,7 +255,8 @@ export function saveSpec(app: App, serviceId: string, spec: ServiceSpec): void {
 
 // ── Deployments ───────────────────────────────────────────────────────────────
 
-export type DeployTrigger = 'apply' | 'redeploy' | 'rollback' | 'restart' | 'commit'
+/** `update`: the Update button or an automatic update (engine/updates.ts), which pulls or builds as a redeploy does. */
+export type DeployTrigger = 'apply' | 'redeploy' | 'rollback' | 'restart' | 'commit' | 'update'
 
 export interface DeploymentRow {
   id: string

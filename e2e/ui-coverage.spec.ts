@@ -1164,7 +1164,7 @@ test('Check again clears the drift once the container matches its deployment aga
   await expect(card).not.toContainText('Drifted')
 })
 
-test("General's controls stop, start and restart the container, and pull and redeploy it", async ({
+test("the header's controls stop, start and restart the container, and pull and redeploy it", async ({
   page,
 }) => {
   const sheet = await openService(page, PROJECT, 'nginx')
@@ -1180,18 +1180,22 @@ test("General's controls stop, start and restart the container, and pull and red
       { timeout: DEPLOY_TIMEOUT },
     )
     .toBe('active')
-  const controls = settingsSection(sheet, 'Controls')
-  await expect(controls).toContainText(/Deployment #\d+, deployed /)
+  // above the tabs, so they stay while another tab is open
+  await sheet.getByRole('tab', { name: 'Logs' }).click()
+  const controls = sheet.getByRole('group', { name: 'Controls' })
 
-  // what Stop and the redeploy do beyond their names: behind the info button (a tap opens it too), and the buttons'
-  // descriptions (sr-only text in the section)
-  await expect(controls).toContainText(
+  // icon buttons: their names are in their tooltips, and what Stop and the redeploy do beyond their names is the
+  // tooltip's second line and the buttons' descriptions (sr-only text in the group)
+  const stop = controls.getByRole('button', { name: 'Stop', exact: true })
+  await expect(stop).toHaveAccessibleDescription(
     'Stop keeps the service stopped, across reboots too, until you start it again.',
   )
-  await expect(controls.getByRole('button', { name: 'About Controls' })).toBeVisible()
   await expect(controls.getByText('Stop keeps the service stopped', { exact: false })).toHaveClass(/sr-only/)
+  await stop.hover()
+  await expect(page.getByRole('tooltip')).toContainText('Stop keeps the service stopped')
+  await page.mouse.move(0, 0)
   // pressed from the keyboard: the focus stays on the button while it works, and once it has become Start
-  await controls.getByRole('button', { name: 'Stop', exact: true }).press('Enter')
+  await stop.press('Enter')
   await expect(title).toContainText('Stopped', { timeout: CONTAINER_TIMEOUT })
   await expect(controls.getByRole('button', { name: 'Start', exact: true })).toBeFocused()
   await expect(controls).toContainText(
@@ -1212,12 +1216,12 @@ test("General's controls stop, start and restart the container, and pull and red
   await expect(controls.getByRole('button', { name: 'Pull and redeploy' })).toHaveAccessibleDescription(
     'Pull and redeploy pulls the image again and deploys it.',
   )
-  // pressed from the keyboard: the button hides with General, and the focus moves on to the Deployments tab
-  await controls.getByRole('button', { name: 'Pull and redeploy' }).press('Enter')
+  // pressed from the keyboard: the sheet moves on to the Deployments tab, and the focus stays on the button
+  const redeploy = controls.getByRole('button', { name: 'Pull and redeploy' })
+  await redeploy.press('Enter')
   await expect(toast(page, 'Redeploying')).toBeVisible()
-  const deployments = sheet.getByRole('tab', { name: 'Deployments', selected: true })
-  await expect(deployments).toBeVisible()
-  await expect(deployments).toBeFocused()
+  await expect(sheet.getByRole('tab', { name: 'Deployments', selected: true })).toBeVisible()
+  await expect(redeploy).toBeFocused()
   await sheet.getByRole('button', { name: 'All deployments' }).click()
   await expect(deploymentRow(sheet, latest + 1)).toContainText('Redeploy')
   await expect(deploymentRow(sheet, latest + 1)).toContainText('Active', { timeout: DEPLOY_TIMEOUT })

@@ -118,12 +118,16 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // follow a change
   settings: () => [
     trpc.settings.pathKey(),
+    trpc.updates.settings.queryKey(),
     trpc.github.pathKey(),
     trpc.changes.pathKey(),
     trpc.auth.state.queryKey(),
   ],
   // a cleanup ran (the button, or the automatic pass): what is left to clean, the disk usage, and the audit log that
   // records it. Not the rest of the System page
+  // an update check stored what it found: the cards' arrows (and the projects' counts), the sheets' Updates sections and
+  // Settings → Updates
+  updates: () => [trpc.projects.pathKey(), trpc.services.pathKey(), trpc.updates.pathKey()],
   cleanup: () => [trpc.system.cleanupPreview.queryKey(), trpc.system.diskUsage.queryKey(), ['audit-log']],
   // Docker connected: the System page, and system.host, the server's size the resource sliders end at
   system: () => [trpc.system.pathKey()],

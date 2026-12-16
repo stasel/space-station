@@ -12,6 +12,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useRunningControl, useServiceActions } from '@/features/service-actions'
 import { ServiceCardMenu } from '@/features/service-card-menu'
+import { UpdateArrows } from '@/features/update-arrows'
 import { openMenuFromKeyboard } from '@/hooks/use-menu-actions'
 import { timeAgo } from '@/lib/format'
 import { ServiceIcon } from '@/lib/icons'
@@ -122,6 +123,7 @@ export function ServiceCard({
 
         <div className="flex min-h-5 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <ServiceStatusBadge status={s.status} />
+          <UpdateArrows update={s.update} />
           {s.drift && (
             <Tooltip>
               <TooltipTrigger asChild>

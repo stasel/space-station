@@ -22,6 +22,7 @@ if (process.argv.includes('--smoke')) {
       retryDocker: false,
       daemonCleanup: false,
       autoCleanup: false,
+      updateSchedule: false,
     },
   )
   let ok = false

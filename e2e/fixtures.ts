@@ -42,6 +42,17 @@ export const DATA_FILE = { name: 'e2e.txt', content: `written by the e2e busybox
 
 /** Written by server.ts while it runs; read by the global teardown, and by the next run after a hard kill. */
 export const STATE_FILE = join(tmpdir(), `space-station-e2e-server-${PORT}.json`)
+/**
+ * What the e2e panel's Docker Hub answers (server.ts), written by the spec that needs it. `digests` gives a tag's digest
+ * by `repository:tag` (`library/busybox:1.37`): a digest, or `local:<tag>` for the one Docker here has for that tag of
+ * the repository. A tag not listed is `local:<itself>`, and a tag Docker here doesn't have is missing. `tags` is the tag
+ * list by repository, empty when not given.
+ */
+export const REGISTRY_FILE = join(tmpdir(), `space-station-e2e-registry-${PORT}.json`)
+export interface FakeRegistry {
+  digests: Record<string, string>
+  tags: Record<string, string[]>
+}
 /** Data dirs are made with this prefix in the temp dir; cleanup deletes nothing else. */
 export const DATA_DIR_PREFIX = 'space-station-e2e-data-'
 /** The admin session, saved by auth.spec.ts for the specs that start signed in. */

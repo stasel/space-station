@@ -31,6 +31,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { GlobalVariablesSection } from '@/features/global-variables'
 import { AddressSummary } from '@/features/space-station-address'
+import { UpdateSettingsSection } from '@/features/update-settings'
 import { dateTime, plural, timeAgo } from '@/lib/format'
 import { GithubIcon } from '@/lib/icons'
 import { applyTheme } from '@/lib/theme'
@@ -55,6 +56,7 @@ export function SettingsPage() {
             <ServerSection lanIp={settings.data.serverLanIp} />
             <AddressSection />
             <GlobalVariablesSection />
+            <UpdateSettingsSection />
             <GithubSection />
             <PasswordSection />
             <SessionsSection />

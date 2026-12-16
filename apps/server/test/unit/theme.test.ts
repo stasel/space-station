@@ -257,6 +257,23 @@ describe('contrast of the presets (styles.css)', () => {
     }
   })
 
+  it("keeps the arrow of a version beyond a service's tag apart from an update's (the accent colour)", () => {
+    for (const color of THEME_COLORS) {
+      const vars = preset(color)
+      const [, , primaryHue] = oklch(vars['--primary'])
+      const newer = oklch(vars['--newer'])
+      const apart = Math.abs(((primaryHue - newer[2] + 540) % 360) - 180)
+      expect(apart, color).toBeGreaterThanOrEqual(40)
+      // drawn as text on the page and on cards, like the accent colour's
+      expect(contrast(newer, oklch(neutral('--background'))), color).toBeGreaterThanOrEqual(5)
+      expect(contrast(newer, oklch(neutral('--card'))), color).toBeGreaterThanOrEqual(5)
+      // a card can show both: a newer arrow of the staged colour's hue is clearly lighter than its staged marks
+      const staged = oklch(vars['--staged'])
+      if (Math.abs(((staged[2] - newer[2] + 540) % 360) - 180) < 40)
+        expect(newer[0] - staged[0], color).toBeGreaterThanOrEqual(0.1)
+    }
+  })
+
   it('keeps the page neutral: no neutral takes a hue from the accent colour', () => {
     expect(css).not.toContain('--tint')
     for (const name of ['--background', '--card', '--popover', '--muted', '--accent', '--sidebar', '--log'])

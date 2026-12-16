@@ -16,6 +16,8 @@ export type Change =
   | { kind: 'variables' }
   /** A cleanup ran (the button or the automatic pass): what is left to clean, the disk usage and the audit log. */
   | { kind: 'cleanup' }
+  /** An update check stored what it found (engine/updates.ts): the cards' arrows and the services' update sections. */
+  | { kind: 'updates' }
   | { kind: 'system' }
 
 /** Which log of a deployment a line belongs to: its deploy steps, or the output of its image build. */

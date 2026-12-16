@@ -42,6 +42,7 @@ export async function bootPanel(env: Record<string, string> = {}): Promise<Harne
     retryDocker: false,
     daemonCleanup: false,
     autoCleanup: false,
+    updateSchedule: false,
   })
   let cookie = ''
   const api = createTRPCClient<AppRouter>({

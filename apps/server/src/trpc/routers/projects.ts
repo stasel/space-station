@@ -24,6 +24,7 @@ import {
   storedNetworkSettings,
 } from '#/engine/networks.ts'
 import { deleteProject, ProjectDeleteError, projectDeletePreview } from '#/engine/projects.ts'
+import { serviceUpdate } from '#/engine/updates.ts'
 import { newId } from '#/ids.ts'
 import { fail, notFound, protectedProcedure, router } from '../init.ts'
 import { requireProject, serviceCard } from '../views.ts'
@@ -36,7 +37,8 @@ export const projectsRouter = router({
     return rows.map((r) => {
       const project = toProject(app, r)
       const services = listServices(app, project.id)
-      const statuses = services.map((s) => app.engine.status(s).status)
+      const states = services.map((s) => app.engine.status(s))
+      const statuses = states.map((s) => s.status)
       return {
         id: project.id,
         slug: project.slug,
@@ -47,6 +49,9 @@ export const projectsRouter = router({
         failing: statuses.filter((s) =>
           ['crashed', 'crashing', 'oom', 'failed', 'unhealthy', 'missing'].includes(s),
         ).length,
+        /** Services with an update within their tag (engine/updates.ts): the project card's arrow. */
+        updates: services.filter((s, i) => serviceUpdate(app, s, states[i]?.active ?? null)?.available)
+          .length,
         // a service redeployed for its resolved variables alone (a referenced service was rolled back) is staged too
         staged:
           services.filter((s) => s.draft || s.pendingDelete).length +

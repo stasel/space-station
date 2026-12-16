@@ -37,8 +37,8 @@ export function serviceActionState(s: ServiceActionInput): ServiceActionState {
   }
 }
 
-/** The controls of the sheet's General tab, which the card menu has too. */
-export type ServiceControl = 'stop' | 'start' | 'restart' | 'redeploy'
+/** The controls of the sheet's General tab (Update in its Updates section), which the card menu has too. */
+export type ServiceControl = 'stop' | 'start' | 'restart' | 'redeploy' | 'update'
 
 export type ServiceMenuAction =
   | 'open'
@@ -73,6 +73,8 @@ export interface ServiceMenuInput extends ServiceActionInput {
   staged: boolean
   /** Its HTTP addresses' links: Open URL is there only when it has one. */
   urls: readonly string[]
+  /** What the update checks found: Update… is there only when one is available. */
+  update?: { available: boolean; kind: 'image' | 'github'; version: string | null } | null
 }
 
 const NOT_DEPLOYED = 'Not deployed yet: deploy the staged changes first'
@@ -87,6 +89,7 @@ export const CONTROL_RUNNING: Record<ServiceControl, string> = {
   start: 'Starting…',
   restart: 'Restarting…',
   redeploy: 'Starting the redeploy…',
+  update: 'Starting the update…',
 }
 
 /**
@@ -131,6 +134,13 @@ export function serviceMenu(s: ServiceMenuInput, pending: ServiceControl | null 
     control('restart', 'Restart', noDeployment),
     redeploy,
   ]
+  // an update is a redeploy that installs what the check found: the same rule, and the same notes
+  if (s.update?.available) {
+    const what = s.update.kind === 'github' ? 'the newest commit' : (s.update.version ?? 'the newer image')
+    const update = control('update', `Update to ${what}`, redeployWhy)
+    if (update.unavailable === null && redeploy.note) update.note = redeploy.note
+    controls.push(update)
+  }
   const addresses: ServiceMenuItem[] = [
     ...(s.urls.length > 0 ? [{ action: 'open-url' as const, label: 'Open URL', unavailable: null }] : []),
     { action: 'copy-hostname', label: 'Copy private hostname', unavailable: null },

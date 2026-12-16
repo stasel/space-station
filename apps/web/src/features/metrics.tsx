@@ -30,6 +30,7 @@ const TRIGGER: Record<Deployment['trigger'], string> = {
   rollback: 'Rollback',
   restart: 'Restart',
   commit: 'Deploy commit',
+  update: 'Update',
 }
 
 const cpuConfig = { cpu: { label: 'CPU', color: 'var(--chart-1)' } } satisfies ChartConfig
