@@ -64,6 +64,15 @@ const initialVariable = z.object({
   buildArg: z.boolean().default(false),
 })
 
+/** A place on the project canvas: any finite number, kept within reach of the view. */
+const canvasCoordinate = z
+  .number()
+  .finite()
+  .transform((n) => Math.min(100_000, Math.max(-100_000, n)))
+
+/** How far a duplicate's card sits from the original's, down and right, so both stay in sight. */
+const DUPLICATE_OFFSET = 40
+
 /** A service staged for deletion is frozen: no setting changes and no new deployments until that is settled. */
 function notStagedForDeletion(svc: Service): void {
   if (svc.pendingDelete) fail('This service is staged for deletion')
@@ -254,10 +263,21 @@ export const servicesRouter = router({
       const id = newId()
       const t = Date.now()
       app.db.tx(() => {
+        // on the canvas, a little below and right of the original, when it has a place there
         app.db.run(
-          `INSERT INTO services (id, project_id, slug, name, icon, icon_color, created_at, updated_at)
-           VALUES (:id, :p, :slug, :name, :icon, :color, :t, :t)`,
-          { id, p: project.id, slug, name: input.name, icon: src.icon, color: src.iconColor, t },
+          `INSERT INTO services (id, project_id, slug, name, icon, icon_color, canvas_x, canvas_y, created_at, updated_at)
+           VALUES (:id, :p, :slug, :name, :icon, :color, :x, :y, :t, :t)`,
+          {
+            id,
+            p: project.id,
+            slug,
+            name: input.name,
+            icon: src.icon,
+            color: src.iconColor,
+            x: src.canvas ? src.canvas.x + DUPLICATE_OFFSET : null,
+            y: src.canvas ? src.canvas.y + DUPLICATE_OFFSET : null,
+            t,
+          },
         )
         saveDraft(app, id, spec)
         // right after the original: the project's services are numbered again in their order (positions may tie:
@@ -281,6 +301,37 @@ export const servicesRouter = router({
       })
       app.bus.change({ kind: 'project', projectId: project.id })
       return { id, slug }
+    }),
+
+  /**
+   * Moves cards on the project canvas: one dragged, or every card at once (Arrange). Saved at once, not staged: where
+   * a card sits changes nothing that runs. Not audited for the same reason, like the zoom and pan the browser keeps.
+   */
+  layout: protectedProcedure
+    .input(
+      z.object({
+        projectId: idSchema,
+        positions: z
+          .array(z.object({ id: idSchema, x: canvasCoordinate, y: canvasCoordinate }))
+          .min(1)
+          .max(500),
+      }),
+    )
+    .mutation(({ ctx, input }) => {
+      const { app } = ctx
+      const project = requireProject(app, input.projectId)
+      const ids = new Set(
+        app.db
+          .all<{ id: string }>('SELECT id FROM services WHERE project_id = :p', { p: project.id })
+          .map((r) => r.id),
+      )
+      for (const p of input.positions) if (!ids.has(p.id)) notFound('Service')
+      app.db.tx(() => {
+        for (const p of input.positions)
+          app.db.run('UPDATE services SET canvas_x = :x, canvas_y = :y WHERE id = :id', p)
+      })
+      app.bus.change({ kind: 'project', projectId: project.id })
+      return { ok: true }
     }),
 
   /** Stages a change to one settings section. */

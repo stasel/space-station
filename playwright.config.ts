@@ -70,6 +70,7 @@ const config = defineConfig({
       use: { storageState: AUTH_FILE },
     },
     { name: 'github', testMatch: 'github.spec.ts', dependencies: ['auth'], use: { storageState: AUTH_FILE } },
+    { name: 'canvas', testMatch: 'canvas.spec.ts', dependencies: ['auth'], use: { storageState: AUTH_FILE } },
     {
       name: 'staged-shell',
       testMatch: 'staged-shell.spec.ts',

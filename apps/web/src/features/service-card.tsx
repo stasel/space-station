@@ -78,7 +78,7 @@ export function ServiceCard({
         onKeyDown={openMenuFromKeyboard}
         className={cn(
           // the canvas lets the pointer through to its menu around the cards (pages/project.tsx)
-          'pointer-events-auto-unless-modal group relative flex w-full flex-col gap-3 rounded-xl border bg-card p-4 text-left shadow-sm transition-all',
+          'pointer-events-auto-unless-modal group relative flex w-64 flex-col gap-3 rounded-xl border bg-card p-4 text-left shadow-sm transition-all',
           'hover:border-primary/40 hover:shadow-md hover:shadow-primary/5 focus-visible:outline-2 focus-visible:outline-ring',
           // its menu is open
           'data-[state=open]:border-primary/40 data-[state=open]:shadow-md',

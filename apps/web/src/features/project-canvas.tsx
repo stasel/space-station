@@ -1,0 +1,411 @@
+/**
+ * The project page's canvas: the service cards, placed where someone dragged them, with an arrow from each service to
+ * every service its variables reference (`${{db.URL}}`, directly or through a shared variable; dashed while only the
+ * staged settings reference it). Built on React Flow.
+ *
+ * - Dragging empty space or scrolling pans; pinching, Ctrl+scroll or the zoom buttons zoom. This browser keeps the
+ *   zoom and pan per project (lib/canvas.ts); the first time, the canvas fits its cards.
+ * - Dropping a card saves its place on the server at once (`services.layout`): it changes nothing that runs, so it is
+ *   not staged. A card that was never moved is placed by the page (placeNodes) and saved only once moved. Arrange
+ *   lays every card out in columns by reference, so the arrows point right, and saves them all.
+ * - A card is still a button: a click (not a drag) opens its sheet, the keyboard reaches it in the project's order,
+ *   and its context menu is its own (features/service-card-menu.tsx). React Flow takes no focus and selects nothing.
+ * - The canvas menu (features/project-canvas-menu.tsx) opens on the canvas's empty space only: a right click there
+ *   (React Flow's onPaneContextMenu), or a long press on a touch screen, where no contextmenu event comes on every
+ *   system. Nothing on the canvas stops an event from bubbling, which would hide it from what listens on the document
+ *   (an open menu closing on a click elsewhere).
+ */
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  Background,
+  BackgroundVariant,
+  BaseEdge,
+  type Edge,
+  type EdgeProps,
+  getBezierPath,
+  Handle,
+  type Node,
+  type NodeChangeset,
+  type NodeProps,
+  type OnNodeDrag,
+  Panel,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  useInternalNode,
+  useReactFlow,
+  useViewportStore,
+} from '@xyflow/react'
+import { Maximize, Minus, Network, Plus } from 'lucide-react'
+import {
+  createContext,
+  type ReactNode,
+  type PointerEvent as ReactPointerEvent,
+  use,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { Button } from '@/components/ui/button'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { ServiceCard, type ServiceCardData } from '@/features/service-card'
+import {
+  arrange,
+  CARD_HEIGHT,
+  CARD_WIDTH,
+  floatingEdgePoints,
+  inView,
+  loadViewport,
+  placeNodes,
+  type Rect,
+  type Side,
+  saveViewport,
+} from '@/lib/canvas'
+import type { ServiceTab } from '@/lib/service-tabs'
+import { toastError } from '@/lib/toast-error'
+import { type RouterOutputs, trpc } from '@/lib/trpc'
+
+type ProjectData = RouterOutputs['projects']['get']
+
+type ServiceNode = Node<{ service: ServiceCardData; selected: boolean }, 'service'>
+type ReferenceEdge = Edge<{ staged: boolean; label: string }, 'reference'>
+
+interface CanvasActions {
+  open: (slug: string, tab?: ServiceTab) => void
+  duplicated: (slug: string) => void
+  /** Whether a drag just ended on this card: the click the browser sends after it must not open the sheet. */
+  justDragged: (id: string) => boolean
+}
+
+/** The page's callbacks, for the cards: kept out of the nodes' data, so a new callback doesn't rebuild every node. */
+const Actions = createContext<CanvasActions | null>(null)
+
+function ServiceNodeView({ data }: NodeProps<ServiceNode>) {
+  const actions = use(Actions)
+  const { service: s } = data
+  return (
+    <div>
+      {/* React Flow draws an edge between handles only: one of each kind, out of sight, as the arrows find their own
+          ends (ReferenceEdgeView) */}
+      <Handle type="target" position={Position.Top} isConnectable={false} className="invisible" />
+      <Handle type="source" position={Position.Bottom} isConnectable={false} className="invisible" />
+      <ServiceCard
+        s={s}
+        selected={data.selected}
+        onOpen={(tab) => {
+          if (!actions?.justDragged(s.id)) actions?.open(s.slug, tab)
+        }}
+        onDuplicated={(slug) => actions?.duplicated(slug)}
+      />
+    </div>
+  )
+}
+
+const HANDLE_POSITION: Record<Side, Position> = {
+  left: Position.Left,
+  right: Position.Right,
+  top: Position.Top,
+  bottom: Position.Bottom,
+}
+
+/** The arrowhead's direction where it meets the referenced card: into the card, across the side it meets. */
+const ARROW_ANGLE: Record<Side, number> = { left: 0, right: 180, top: 90, bottom: -90 }
+
+function rectOf(node: ReturnType<typeof useInternalNode>): Rect | null {
+  if (!node) return null
+  return {
+    ...node.internals.positionAbsolute,
+    width: node.measured.width ?? CARD_WIDTH,
+    height: node.measured.height ?? CARD_HEIGHT,
+  }
+}
+
+/** A reference: from the card whose variables reference to the referenced one, meeting each card at its border. */
+function ReferenceEdgeView({ id, source, target, data }: EdgeProps<ReferenceEdge>) {
+  const from = rectOf(useInternalNode(source))
+  const to = rectOf(useInternalNode(target))
+  if (!from || !to) return null
+  const ends = floatingEdgePoints(from, to, 2)
+  const [path] = getBezierPath({
+    sourceX: ends.source.x,
+    sourceY: ends.source.y,
+    sourcePosition: HANDLE_POSITION[ends.source.side],
+    targetX: ends.target.x,
+    targetY: ends.target.y,
+    targetPosition: HANDLE_POSITION[ends.target.side],
+  })
+  const staged = !!data?.staged
+  return (
+    <g className={staged ? 'text-staged' : 'text-muted-foreground/60'}>
+      <title>{data?.label}</title>
+      <BaseEdge
+        id={id}
+        path={path}
+        style={{ stroke: 'currentColor', strokeWidth: 1.5, strokeDasharray: staged ? '6 4' : undefined }}
+      />
+      <path
+        d="M0,0 L-9,-5 L-9,5 Z"
+        fill="currentColor"
+        transform={`translate(${ends.target.x},${ends.target.y}) rotate(${ARROW_ANGLE[ends.target.side]})`}
+      />
+    </g>
+  )
+}
+
+const nodeTypes = { service: ServiceNodeView }
+const edgeTypes = { reference: ReferenceEdgeView }
+
+export function ProjectCanvas(props: {
+  project: ProjectData
+  selectedSlug: string | undefined
+  onOpen: (slug: string, tab?: ServiceTab) => void
+  onDuplicated: (slug: string) => void
+  /** Opens the canvas menu at this point of the screen. */
+  onCanvasMenu: (x: number, y: number) => void
+}) {
+  return (
+    <ReactFlowProvider>
+      <Canvas {...props} />
+    </ReactFlowProvider>
+  )
+}
+
+function Canvas({
+  project,
+  selectedSlug,
+  onOpen,
+  onDuplicated,
+  onCanvasMenu,
+}: {
+  project: ProjectData
+  selectedSlug: string | undefined
+  onOpen: (slug: string, tab?: ServiceTab) => void
+  onDuplicated: (slug: string) => void
+  onCanvasMenu: (x: number, y: number) => void
+}) {
+  const qc = useQueryClient()
+  const flow = useReactFlow<ServiceNode, ReferenceEdge>()
+  const services = project.services
+  const [savedViewport] = useState(() => loadViewport(localStorage, project.id))
+
+  /** Cards being dragged keep their place on the screen when the project is refetched underneath them. */
+  const dragging = useRef(new Set<string>())
+  const dragged = useRef<{ id: string; at: number } | null>(null)
+
+  const build = useCallback(
+    (prev: readonly ServiceNode[]): ServiceNode[] => {
+      const places = placeNodes(services)
+      const old = new Map(prev.map((n) => [n.id, n]))
+      return services.map((s) => {
+        const before = old.get(s.id)
+        const position =
+          before && dragging.current.has(s.id) ? before.position : (places.get(s.id) ?? { x: 0, y: 0 })
+        return {
+          ...before,
+          id: s.id,
+          type: 'service',
+          position,
+          data: { service: s, selected: s.slug === selectedSlug },
+          width: CARD_WIDTH,
+        }
+      })
+    },
+    [services, selectedSlug],
+  )
+  const [nodes, setNodes] = useState<ServiceNode[]>(() => build([]))
+  useEffect(() => setNodes(build), [build])
+
+  const edges = useMemo<ReferenceEdge[]>(() => {
+    const name = new Map(services.map((s) => [s.id, s.name]))
+    return project.references.map((r) => ({
+      id: `${r.from}->${r.to}`,
+      source: r.from,
+      target: r.to,
+      type: 'reference',
+      data: {
+        staged: r.staged,
+        label: `${name.get(r.from)} references ${name.get(r.to)}${r.staged ? ' (staged)' : ''}`,
+      },
+    }))
+  }, [services, project.references])
+
+  const onNodesChange = useCallback(
+    (changes: NodeChangeset<ServiceNode>) => setNodes((ns) => changes.applyTo(ns)),
+    [],
+  )
+
+  const queryKey = trpc.projects.get.queryKey({ slug: project.slug })
+  const layout = useMutation(
+    trpc.services.layout.mutationOptions({
+      onError: (e) => {
+        toastError(e)
+        void qc.invalidateQueries({ queryKey })
+      },
+    }),
+  )
+  /** Saves places: on this page at once (the cards stay where they were dropped), then on the server. */
+  const save = (positions: { id: string; x: number; y: number }[]) => {
+    const at = new Map(positions.map((p) => [p.id, { x: p.x, y: p.y }]))
+    qc.setQueryData(
+      queryKey,
+      (old) =>
+        old && { ...old, services: old.services.map((s) => ({ ...s, canvas: at.get(s.id) ?? s.canvas })) },
+    )
+    layout.mutate({ projectId: project.id, positions })
+  }
+
+  const onNodeDragStart: OnNodeDrag<ServiceNode> = (_e, _node, moving) => {
+    for (const n of moving) dragging.current.add(n.id)
+  }
+  const onNodeDragStop: OnNodeDrag<ServiceNode> = (_e, node, moving) => {
+    for (const n of moving) dragging.current.delete(n.id)
+    dragged.current = { id: node.id, at: Date.now() }
+    save(moving.map((n) => ({ id: n.id, x: Math.round(n.position.x), y: Math.round(n.position.y) })))
+  }
+
+  const actions = useMemo<CanvasActions>(
+    () => ({
+      open: onOpen,
+      duplicated: onDuplicated,
+      // the click comes right after the pointer is released
+      justDragged: (id) => dragged.current?.id === id && Date.now() - dragged.current.at < 300,
+    }),
+    [onOpen, onDuplicated],
+  )
+
+  // A service opened from elsewhere (the palette, a link) that is out of sight is brought into it.
+  const width = useViewportStore((s) => s.width)
+  const height = useViewportStore((s) => s.height)
+  useEffect(() => {
+    if (!selectedSlug || !width || !height) return
+    const s = services.find((x) => x.slug === selectedSlug)
+    const node = s && flow.getInternalNode(s.id)
+    if (!node) return
+    const rect = {
+      ...node.internals.positionAbsolute,
+      width: node.measured.width ?? CARD_WIDTH,
+      height: node.measured.height ?? CARD_HEIGHT,
+    }
+    const viewport = flow.getViewport()
+    if (inView(rect, viewport, { width, height })) return
+    void flow.setCenter(rect.x + rect.width / 2, rect.y + rect.height / 2, {
+      zoom: viewport.zoom,
+      duration: 300,
+    })
+  }, [selectedSlug, services, flow, width, height])
+
+  // A long press on empty space, on a touch screen: held still for as long as Radix's context menus wait for one.
+  // Moving (a pan) or lifting the finger first cancels it.
+  const press = useRef<{ timer: number; x: number; y: number } | null>(null)
+  const endPress = useCallback(() => {
+    if (press.current) window.clearTimeout(press.current.timer)
+    press.current = null
+  }, [])
+  useEffect(() => endPress, [endPress])
+  const longPress = {
+    onPointerDown: (e: ReactPointerEvent) => {
+      endPress()
+      if (e.pointerType === 'mouse' || !(e.target as Element).classList.contains('react-flow__pane')) return
+      const { clientX: x, clientY: y } = e
+      press.current = { x, y, timer: window.setTimeout(() => onCanvasMenu(x, y), 700) }
+    },
+    onPointerMove: (e: ReactPointerEvent) => {
+      const p = press.current
+      if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) endPress()
+    },
+    onPointerUp: endPress,
+    onPointerCancel: endPress,
+  }
+
+  const arrangeAll = () => {
+    const places = arrange(services, project.references)
+    save(services.map((s) => ({ id: s.id, ...(places.get(s.id) ?? { x: 0, y: 0 }) })))
+    // once the cards have moved
+    requestAnimationFrame(() => void flow.fitView({ padding: 0.2, maxZoom: 1, duration: 300 }))
+  }
+
+  return (
+    <Actions value={actions}>
+      <div data-testid="project-canvas" className="absolute inset-0" {...longPress}>
+        <ReactFlow<ServiceNode, ReferenceEdge>
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          onNodesChange={onNodesChange}
+          onNodeDragStart={onNodeDragStart}
+          onNodeDragStop={onNodeDragStop}
+          defaultViewport={savedViewport ?? undefined}
+          fitView={!savedViewport}
+          fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+          onMoveStart={endPress}
+          onMoveEnd={(_e, viewport) => saveViewport(localStorage, project.id, viewport)}
+          onPaneContextMenu={(e) => {
+            e.preventDefault()
+            onCanvasMenu(e.clientX, e.clientY)
+          }}
+          minZoom={0.25}
+          maxZoom={2}
+          nodeDragThreshold={4}
+          panOnScroll
+          zoomOnPinch
+          zoomOnDoubleClick={false}
+          nodesConnectable={false}
+          nodesFocusable={false}
+          edgesFocusable={false}
+          elementsSelectable={false}
+          selectionOnDrag={false}
+          proOptions={{ hideAttribution: true }}
+        >
+          <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="oklch(1 0 0 / 12%)" />
+          <Panel position="bottom-left" className="m-4 max-sm:mb-24">
+            {/* on a narrow screen, above the staged changes bar, which is as wide as the screen there */}
+            <div className="flex flex-col gap-1 rounded-lg border bg-popover/95 p-1 shadow-sm backdrop-blur">
+              <CanvasButton label="Zoom in" onClick={() => void flow.zoomIn({ duration: 150 })}>
+                <Plus />
+              </CanvasButton>
+              <CanvasButton label="Zoom out" onClick={() => void flow.zoomOut({ duration: 150 })}>
+                <Minus />
+              </CanvasButton>
+              <CanvasButton
+                label="Fit every service in view"
+                onClick={() => void flow.fitView({ padding: 0.2, maxZoom: 1, duration: 300 })}
+              >
+                <Maximize />
+              </CanvasButton>
+              <CanvasButton
+                label="Arrange: services that reference others to the left of them"
+                onClick={arrangeAll}
+              >
+                <Network />
+              </CanvasButton>
+            </div>
+          </Panel>
+        </ReactFlow>
+      </div>
+    </Actions>
+  )
+}
+
+function CanvasButton({
+  label,
+  onClick,
+  children,
+}: {
+  label: string
+  onClick: () => void
+  children: ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button size="icon-sm" variant="ghost" aria-label={label} onClick={onClick}>
+          {children}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="right">{label}</TooltipContent>
+    </Tooltip>
+  )
+}

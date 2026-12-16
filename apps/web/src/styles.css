@@ -3,6 +3,7 @@
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/jetbrains-mono";
+@import "@xyflow/react/dist/base.css" layer(base);
 
 @custom-variant dark (&:is(.dark *));
 
@@ -253,7 +254,7 @@
   }
 }
 
-/* Dotted canvas background used behind the service grid. */
+/* Dotted background of the project page without services (the canvas draws its own dots, which pan and zoom). */
 .canvas-dots {
   background-image: radial-gradient(oklch(1 0 0 / 7%) 1px, transparent 1px);
   background-size: 18px 18px;

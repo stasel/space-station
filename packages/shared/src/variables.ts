@@ -178,3 +178,43 @@ export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): Res
   for (const key of Object.keys(self.vars)) env[key] = resolve(serviceSlug, key, [], key)
   return { env, errors, dependsOn }
 }
+
+/**
+ * The other services a service's variables name directly, as the project canvas draws them: its own values, and the
+ * shared values those reach (shared variables are no card of their own, so a reference through one is the
+ * service's). Unlike `dependsOn.services`, it does not follow into another service's values: api → db → cache draws
+ * two arrows, not three. The scoping follows resolveServiceEnv: a dotted name whose head is no service, or is the
+ * service itself, is a plain key of the same scope.
+ */
+export function referencedServices(
+  self: string,
+  vars: Record<string, string>,
+  shared: Record<string, string>,
+  services: ReadonlySet<string>,
+): Set<string> {
+  const out = new Set<string>()
+  const seenShared = new Set<string>()
+  const scan = (value: string, inShared: boolean) => {
+    for (const expr of findReferences(value)) {
+      const dot = expr.indexOf('.')
+      const head = dot === -1 ? '' : expr.slice(0, dot)
+      const rest = dot === -1 ? expr : expr.slice(dot + 1)
+      if (head === 'global') continue
+      if (head === 'shared') visitShared(rest)
+      else if (head && head !== self && services.has(head)) out.add(head)
+      // a plain key: inside a shared value it is another shared one
+      else if (inShared) visitShared(expr)
+    }
+  }
+  const visitShared = (key: string) => {
+    if (seenShared.has(key)) return
+    seenShared.add(key)
+    const value = ownString(shared, key)
+    if (value !== undefined) scan(value, true)
+  }
+  for (const key of Object.keys(vars)) {
+    const value = ownString(vars, key)
+    if (value !== undefined) scan(value, false)
+  }
+  return out
+}

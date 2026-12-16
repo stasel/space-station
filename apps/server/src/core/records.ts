@@ -83,6 +83,8 @@ export interface ServiceRow {
   active_deployment_id: string | null
   next_seq: number
   position: number
+  canvas_x: number | null
+  canvas_y: number | null
   created_at: number
   updated_at: number
 }
@@ -110,6 +112,8 @@ export interface Service {
   activeDeploymentId: string | null
   nextSeq: number
   position: number
+  /** Its card's place on the project canvas; null until it is moved or the canvas is arranged. */
+  canvas: { x: number; y: number } | null
   createdAt: number
   updatedAt: number
 }
@@ -157,6 +161,7 @@ export function toService(app: App, r: ServiceRow): Service {
     activeDeploymentId: r.active_deployment_id,
     nextSeq: r.next_seq,
     position: r.position,
+    canvas: r.canvas_x === null || r.canvas_y === null ? null : { x: r.canvas_x, y: r.canvas_y },
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   }

@@ -807,10 +807,11 @@ name proved to be this instance's (or there is none).
   `heldControl`, so the pressed one keeps the focus): each has its own mutations (`useServiceActions`), keyed per
   service and control, and each reads the one running from the mutation cache (`useRunningControl`), so a second one is
   not sent from another. The canvas's menu (`features/project-canvas-menu.tsx`) offers a new service from a Docker image
-  or a GitHub repository (`NewServiceDialog`'s `initialKind`) and the project's settings. Its trigger is a layer under
-  the page's content, which is `pointer-events-none` where it shows nothing: it is nobody's ancestor, so the cards'
-  menus, links, text and what the page opens in portals keep their own menus, and a long press on a card never starts
-  the canvas's. What the content shows takes the pointer back with `pointer-events-auto-unless-modal` (`styles.css`),
+  or a GitHub repository (`NewServiceDialog`'s `initialKind`) and the project's settings. With services, its trigger is
+  the canvas (below), whose cards, arrows and buttons stop the right click and the pointerdown (the long press) from
+  reaching it, so the cards' menus, links and what a card opens in portals keep their own menus. Without services, its
+  trigger is a layer under the page's content, which is `pointer-events-none` where it shows nothing. What the content
+  shows takes the pointer back with `pointer-events-auto-unless-modal` (`styles.css`),
   which leaves it off while a modal layer has turned it off on `<body>`, as for the rest of the page: a click that
   closes a menu does nothing else. A link on a card stops the right click and a touch's pointerdown (the long press),
   and has its touch callout back, which keeps the browser's own menu for it (a new tab, copy the link), and so do
@@ -821,6 +822,18 @@ name proved to be this instance's (or there is none).
   sheet or dialog an item opens gives it back there in turn. A card that goes while it has the focus (a new service
   deleted) hands it to the project's heading. Duplicate…'s dialog is the General tab's (`DuplicateServiceDialog`), which
   opens the copy once it is staged.
+- The project canvas (`features/project-canvas.tsx`, React Flow; geometry in `lib/canvas.ts`): the service cards
+  (256px wide), where someone dragged them, with an arrow from each service to every service its variables reference,
+  directly or through shared variables (`projects.get`'s `references`, `core/references.ts`, by `referencedServices`
+  in `packages/shared/src/variables.ts`; it does not follow into another service's values). An arrow only the staged
+  settings have is dashed in the staged colour; one they drop is left out. A card's place is `services.canvas_x/_y`
+  (`canvas` on the card), saved at once by `services.layout` on drop or by Arrange (columns by reference, so the arrows
+  point right), neither staged nor audited: it changes nothing that runs. A card that was never moved is placed by the
+  page (`placeNodes`, a grid below the placed ones) and saved only once moved; a duplicate goes 40px down and right of
+  its original. Scrolling or dragging empty space pans, pinching or Ctrl+scroll zooms; the zoom and pan are this
+  browser's, per project (`localStorage`), and the first visit fits the cards. A card stays a button (a click after a
+  drag doesn't open it; React Flow takes no focus and selects nothing), and a service opened from elsewhere that is out
+  of sight is panned to. The heading and the staged changes bar float over the canvas.
 - Resource limits (Advanced tab, `ResourcesSection`): the CPU limit, memory limit and memory reservation are each a
   `LimitField` (`features/limit-field.tsx`): a slider (`components/ui/slider.tsx`, shadcn/ui's shape on the
   `radix-ui` package's Slider), a number field kept in step with it, and "No limit" (null, the slider dimmed at its

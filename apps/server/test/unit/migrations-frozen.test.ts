@@ -13,6 +13,7 @@ const FROZEN: Record<string, string> = {
   '001_init.sql': '385fa61e3bf3fedb9b94280f64bf76652cd0b13fc80c8f7a78c3201c83020026',
   '002_service_icon_color.sql': '3f199c6f2c03b1625c38fdc92870983f4b37f5919fe7b4f214d862a412104f30',
   '003_tracked_images.sql': '1d9837be37220a370f3a92676c7fd11a483287f3994c41ebe15d9b80b8c93133',
+  '004_service_canvas_position.sql': 'ee11de089dc0613104f83313711469241615910782cc8cd3da37adc2ebdb7ef3',
 }
 
 const dir = fileURLToPath(new URL('../../src/db/migrations/', import.meta.url))

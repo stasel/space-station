@@ -90,6 +90,7 @@ before changing it.
 | the accent colour (theme), the favicon    | `packages/shared/src/theme.ts`, `core/theme.ts`, `lib/theme.ts` (web)    |
 | the command palette, focus after it       | `components/command-palette.tsx`, `hooks/use-return-focus.ts` (web)      |
 | context menus: service card, canvas       | `features/service-card-menu.tsx`, `project-canvas-menu.tsx` (web)        |
+| the project canvas: places, arrows, zoom  | `features/project-canvas.tsx`, `lib/canvas.ts`, `core/references.ts`     |
 | toasts of several lines                   | `apps/web/src/lib/toast-lines.ts`, `lib/toast-error.ts` (`toastError`)   |
 | UI text rules, tooltips, blocked buttons  | `docs/development.md` (UI text), `components/common.tsx`, `page.tsx`     |
 | the project settings page                 | `apps/web/src/pages/project-settings.tsx`                                |

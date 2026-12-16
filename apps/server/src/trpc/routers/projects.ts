@@ -10,6 +10,7 @@ import {
 import { z } from 'zod'
 import { domainNames } from '#/core/env.ts'
 import { getProjectBySlug, listServices, type ProjectRow, toProject } from '#/core/records.ts'
+import { serviceReferences } from '#/core/references.ts'
 import { hostDataDir, VOLUMES_FOLDER } from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
 import { derivedRedeploys, stagedSummary } from '#/engine/apply.ts'
@@ -97,6 +98,8 @@ export const projectsRouter = router({
       description: project.description,
       sharedCount: Object.keys(project.sharedDraft ?? project.shared).length,
       services: services.map((s) => serviceCard(app, s, project, { redeployStaged: redeploys.has(s.id) })),
+      /** The canvas's arrows: which service references which (core/references.ts). */
+      references: serviceReferences(project, services),
       stagedCount: staged.count,
       stagedErrors: staged.errors.length + staged.items.reduce((n, i) => n + i.errors.length, 0),
     }

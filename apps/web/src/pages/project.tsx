@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { Braces, Plus, Settings, TriangleAlert } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { InfoTip, LoadError, Loading } from '@/components/common'
 import { PageHeader } from '@/components/page'
 import { ProjectSwitcher } from '@/components/project-switcher'
@@ -19,8 +19,8 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Spinner } from '@/components/ui/spinner'
 import { NewServiceDialog } from '@/features/new-service-dialog'
-import { ProjectCanvasMenu } from '@/features/project-canvas-menu'
-import { ServiceCard } from '@/features/service-card'
+import { ProjectCanvas } from '@/features/project-canvas'
+import { openCanvasMenu, ProjectCanvasMenu } from '@/features/project-canvas-menu'
 import { ServiceSheet } from '@/features/service-sheet'
 import { ReviewDialog, StagedBar } from '@/features/staged-changes'
 import { VariablesEditor } from '@/features/variables'
@@ -51,6 +51,8 @@ export function ProjectPage() {
     setAdding(false)
   }
   const sharedFocus = useReturnFocus()
+  /** The canvas menu's trigger layer, under the canvas, which opens the menu on it (openCanvasMenu). */
+  const canvasMenu = useRef<HTMLDivElement>(null)
 
   const p = project.data
   const selected = p?.services.find((s) => s.slug === search.service)
@@ -99,6 +101,49 @@ export function ProjectPage() {
       </>
     )
 
+  const refreshError = project.error && (
+    <Alert variant="destructive" className="pointer-events-auto-unless-modal mb-6 w-fit max-w-full py-2">
+      <TriangleAlert />
+      <AlertTitle>Could not refresh the project; showing what was last loaded</AlertTitle>
+      <AlertDescription className="flex flex-wrap items-center gap-2">
+        <span className="whitespace-pre-line">{errorMessage(project.error)}</span>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={project.isFetching}
+          onClick={() => void project.refetch()}
+        >
+          {project.isFetching && <Spinner />}
+          Retry
+        </Button>
+      </AlertDescription>
+    </Alert>
+  )
+  const heading = p && (
+    <div className="mb-6">
+      {/* can take the focus, like PageTitle's (pageHeading) */}
+      <h1
+        tabIndex={-1}
+        className="pointer-events-auto-unless-modal w-fit font-semibold text-2xl tracking-tight outline-none"
+      >
+        {p.name}
+      </h1>
+      {p.description && (
+        <p className="pointer-events-auto-unless-modal mt-1 w-fit text-muted-foreground text-sm">
+          {p.description}
+        </p>
+      )}
+    </div>
+  )
+  const stagedBar = p && (
+    <StagedBar
+      projectId={p.id}
+      count={p.stagedCount}
+      errors={p.stagedErrors}
+      onReview={() => setSearch((prev) => ({ ...prev, review: true }))}
+    />
+  )
+
   return (
     <>
       <PageHeader
@@ -135,94 +180,65 @@ export function ProjectPage() {
           )
         }
       />
-      <div className="canvas-dots relative flex flex-1 flex-col">
-        {p && <ProjectCanvasMenu project={p} onNewService={newService} />}
-        {!p ? (
+      {!p ? (
+        <div className="canvas-dots relative flex flex-1 flex-col">
           <Loading className="flex-1" />
-        ) : (
-          // Over the canvas menu's trigger, and transparent to the pointer where it shows nothing: a right click there
-          // is on the canvas's empty space. What it shows takes the pointer again, but not while a menu or a dialog is
-          // open (pointer-events-auto-unless-modal); the cards do too, and the staged changes bar's own wrapper lets it
-          // through around the bar
+        </div>
+      ) : p.services.length === 0 ? (
+        <div className="canvas-dots relative flex flex-1 flex-col">
+          <ProjectCanvasMenu project={p} onNewService={newService} />
+          {/* Over the canvas menu's trigger, and transparent to the pointer where it shows nothing: a right click there
+              is on the canvas's empty space. What it shows takes the pointer again, but not while a menu or a dialog is
+              open (pointer-events-auto-unless-modal); the staged changes bar's own wrapper lets it through around the
+              bar */}
           <div className="pointer-events-none relative mx-auto w-full max-w-7xl flex-1 px-6 py-8">
-            {project.error && (
-              <Alert variant="destructive" className="pointer-events-auto-unless-modal mb-6 py-2">
-                <TriangleAlert />
-                <AlertTitle>Could not refresh the project; showing what was last loaded</AlertTitle>
-                <AlertDescription className="flex flex-wrap items-center gap-2">
-                  <span className="whitespace-pre-line">{errorMessage(project.error)}</span>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={project.isFetching}
-                    onClick={() => void project.refetch()}
-                  >
-                    {project.isFetching && <Spinner />}
-                    Retry
-                  </Button>
-                </AlertDescription>
-              </Alert>
-            )}
-            <div className="mb-6">
-              {/* can take the focus, like PageTitle's (pageHeading) */}
-              <h1
-                tabIndex={-1}
-                className="pointer-events-auto-unless-modal w-fit font-semibold text-2xl tracking-tight outline-none"
-              >
-                {p.name}
-              </h1>
-              {p.description && (
-                <p className="pointer-events-auto-unless-modal mt-1 w-fit text-muted-foreground text-sm">
-                  {p.description}
-                </p>
-              )}
-            </div>
-            {p.services.length === 0 ? (
-              <Empty className="border border-dashed bg-background/60">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <Plus />
-                  </EmptyMedia>
-                  <EmptyTitle>Add the first service</EmptyTitle>
-                  <EmptyDescription>Nothing starts until you deploy.</EmptyDescription>
-                </EmptyHeader>
-                <EmptyContent>
-                  <Button className="pointer-events-auto-unless-modal" onClick={() => newService('image')}>
-                    <Plus />
-                    New service
-                  </Button>
-                </EmptyContent>
-              </Empty>
-            ) : (
-              <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
-                {p.services.map((s) => (
-                  <ServiceCard
-                    key={s.id}
-                    s={s}
-                    selected={s.slug === search.service}
-                    // on the General tab, whichever tab was open before, or on the tab its menu chose
-                    onOpen={(tab) =>
-                      setSearch((prev) => ({
-                        ...prev,
-                        service: s.slug,
-                        tab,
-                        deployment: undefined,
-                      }))
-                    }
-                    onDuplicated={(slug) => void openStaged(slug)}
-                  />
-                ))}
-              </div>
-            )}
-            <StagedBar
-              projectId={p.id}
-              count={p.stagedCount}
-              errors={p.stagedErrors}
-              onReview={() => setSearch((prev) => ({ ...prev, review: true }))}
+            {refreshError}
+            {heading}
+            <Empty className="border border-dashed bg-background/60">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <Plus />
+                </EmptyMedia>
+                <EmptyTitle>Add the first service</EmptyTitle>
+                <EmptyDescription>Nothing starts until you deploy.</EmptyDescription>
+              </EmptyHeader>
+              <EmptyContent>
+                <Button className="pointer-events-auto-unless-modal" onClick={() => newService('image')}>
+                  <Plus />
+                  New service
+                </Button>
+              </EmptyContent>
+            </Empty>
+            {stagedBar}
+          </div>
+        </div>
+      ) : (
+        // the canvas fills the rest of the window (the layout's column is at least the window's height); the heading
+        // and the staged changes bar float over it, transparent to the pointer where they show nothing, as above
+        <div className="relative min-h-96 flex-1">
+          <ProjectCanvasMenu project={p} onNewService={newService} trigger={canvasMenu} />
+          <div className="absolute inset-0 bg-background">
+            {/* one per project: a project switch starts from that project's own zoom and pan */}
+            <ProjectCanvas
+              key={p.id}
+              project={p}
+              selectedSlug={search.service}
+              // on the General tab, whichever tab was open before, or on the tab its menu chose
+              onOpen={(slug, tab) =>
+                setSearch((prev) => ({ ...prev, service: slug, tab, deployment: undefined }))
+              }
+              onDuplicated={(slug) => void openStaged(slug)}
+              onCanvasMenu={(x, y) => openCanvasMenu(canvasMenu.current, x, y)}
             />
           </div>
-        )}
-      </div>
+          <div className="pointer-events-none absolute inset-0 flex flex-col px-6 pt-6">
+            {refreshError}
+            {heading}
+            <div className="flex-1" />
+            {stagedBar}
+          </div>
+        </div>
+      )}
 
       {p && (
         <>

@@ -161,6 +161,10 @@ export function serviceCard(
     /** How the running container differs from its deployment (the reconciler's drift check); null when it does not. */
     drift,
     privateDomain: privateDomain(project.slug, svc.slug),
+    /** Its card's place on the project canvas; null until moved or arranged (the page places it then). */
+    canvas: svc.canvas,
+    /** Its place in the project's order: the canvas places unplaced cards, and the focus moves, in this order. */
+    position: svc.position,
   }
 }
 

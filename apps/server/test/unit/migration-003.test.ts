@@ -51,7 +51,10 @@ describe('migration 003: tracked images', () => {
     expect(db.prepare('SELECT * FROM tracked_images').all()).toEqual([
       { image_id: 'sha256:aaa', ref: 'nginx:1.27', kind: 'backfill', first_seen_at: 100, unused_since: null },
     ])
-    expect(db.prepare('SELECT max(version) AS v FROM schema_migrations').get()).toEqual({ v: 3 })
+    // applied, whatever later migrations ran after it
+    expect(db.prepare('SELECT version FROM schema_migrations WHERE version = 3').get()).toEqual({
+      version: 3,
+    })
     db.close()
   })
 })
