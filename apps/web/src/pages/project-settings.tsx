@@ -72,13 +72,7 @@ const SECTIONS: readonly SettingsSection[] = [
   {
     id: 'network',
     title: 'Network',
-    description: (
-      <>
-        The project's own network, where its services reach each other by name, and the services on it. A
-        subnet set before the first deploy is used when Docker creates the network; one changed later is
-        applied with Recreate network, which reconnects the services in place.
-      </>
-    ),
+    info: "The project's own network, where its services reach each other by name, and the services on it. A subnet set before the first deploy is used when Docker creates the network; one changed later is applied with Recreate network, which reconnects the services in place.",
     render: (p) => <ProjectNetworkSettings projectId={p.id} />,
   },
   {

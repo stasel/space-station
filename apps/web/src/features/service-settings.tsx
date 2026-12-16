@@ -590,12 +590,7 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
   return (
     <SectionCard
       title="Networks"
-      description={
-        <>
-          Services in this project always reach each other by name. Join a shared network to reach services of
-          other projects as <span className="font-mono">service.project.internal</span>.
-        </>
-      }
+      info="Services in this project always reach each other by name. Join a shared network to reach services of other projects as `service.project.internal`."
       staged={isStaged(service, 'networking')}
       dirty={dirty}
       valid={portProblems.length === 0}
@@ -606,6 +601,7 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
       onReset={() => setNet(initial)}
     >
       <div className="space-y-4">
+        <ServiceAddresses serviceId={service.id} />
         <div>
           <Label className="mb-2 block">Shared networks</Label>
           {networks.data?.length === 0 ? (
@@ -648,7 +644,8 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
         <Field orientation="horizontal">
           <FieldContent>
             <FieldLabel htmlFor="host-mode">Host network mode</FieldLabel>
-            <FieldDescription>
+            {/* a risk, so it stays visible rather than behind an info button */}
+            <FieldDescription id="host-mode-hint">
               Shares the server's network stack: no private DNS, every open port is on the host and port
               mappings publish nothing (list the ports the app opens, so that no other service takes them).
               Only for tools that need it (some VPNs, DHCP, Home Assistant discovery).
@@ -657,7 +654,7 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
           <Switch
             id="host-mode"
             checked={net.mode === 'host'}
-            aria-describedby={portProblems.length ? 'host-mode-ports' : undefined}
+            aria-describedby={portProblems.length ? 'host-mode-hint host-mode-ports' : 'host-mode-hint'}
             onCheckedChange={(v) => setNet({ mode: v ? 'host' : 'bridge', shared: v ? [] : net.shared })}
           />
         </Field>
@@ -693,6 +690,52 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
         </div>
       </div>
     </SectionCard>
+  )
+}
+
+/**
+ * The addresses of the service's container on its networks (services.addresses): its project's network first, then
+ * its shared ones, each with its address there and on the network's private names twin, where its names lead. Nothing
+ * without a container or in host network mode; the reason when Docker cannot be asked.
+ */
+function ServiceAddresses({ serviceId }: { serviceId: string }) {
+  const addresses = useQuery(trpc.services.addresses.queryOptions({ id: serviceId }))
+  const data = addresses.data
+  if (!data) return null
+  if (data.unavailable) return <p className="text-muted-foreground text-sm">{data.unavailable}</p>
+  if (data.networks.length === 0) return null
+  const ip = (value: string | null, what: string, network: string) =>
+    value ? (
+      <span className="inline-flex items-center gap-1">
+        {value}
+        <CopyButton value={value} label={`Copy ${what} on ${network}`} />
+      </span>
+    ) : (
+      '–'
+    )
+  return (
+    <div className="overflow-hidden rounded-lg border">
+      <table aria-label="Addresses" className="w-full text-sm">
+        <thead className="text-muted-foreground text-xs">
+          <tr className="border-b">
+            <th className="px-3 py-1.5 text-left font-medium">Network</th>
+            <th className="px-3 py-1.5 text-left font-medium">Address</th>
+            <th className="px-3 py-1.5 text-left font-medium">Private names</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y">
+          {data.networks.map((n) => (
+            <tr key={n.network}>
+              <td className="px-3 py-1.5 font-mono text-xs">{n.network}</td>
+              <td className="px-3 py-1.5 font-mono text-xs">{ip(n.ip, 'the address', n.network)}</td>
+              <td className="px-3 py-1.5 font-mono text-xs">
+                {ip(n.namesIp, 'the private names address', n.network)}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   )
 }
 

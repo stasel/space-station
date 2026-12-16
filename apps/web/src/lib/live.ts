@@ -11,8 +11,9 @@ const EVERYTHING = '*'
 const RETRY_MS = [2_000, 5_000, 10_000]
 
 /**
- * Staging and deploying change which services use a volume or shared network, and a deploy creates them (the
- * networks' members, addresses and state; projects.network refreshes with the projects path). The sizes
+ * Staging and deploying change which services use a volume or a network, and a deploy creates them (the networks'
+ * members, addresses and state, on the Networks page's two tables; projects.network refreshes with the projects path,
+ * a service's own addresses, services.addresses, with the services path). The sizes
  * too, for a volume a deploy just created: the server measures only folders it has no size of from the last minute
  * (core/volume-sizes.ts), so a refetch costs little. Not volumes.storage: while its check fails, each call starts a
  * helper container. The recreate dialog's preview too: its refusals (a service deploying, a container paused) and
@@ -23,6 +24,7 @@ const usage = () => [
   trpc.volumes.list.queryKey(),
   trpc.volumes.sizes.queryKey(),
   trpc.networks.list.queryKey(),
+  trpc.networks.projects.queryKey(),
   trpc.networks.recreatePreview.queryKey(),
 ]
 
@@ -41,12 +43,14 @@ const imagePorts = () => [trpc.ports.exposed.queryKey()]
 /** Which query groups to refetch for each kind of server-side change. */
 const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // a project deleted or renamed takes its routes, or their links, with it; a deleted one its network's addresses,
-  // which other networks' overlap checks count, and its variables' names, which the environment editor suggests in
-  // the other projects (a variable or service edit refreshes them through the variables path below)
+  // which other networks' overlap checks count, and its row on the Networks page, and its variables' names, which the
+  // environment editor suggests in the other projects (a variable or service edit refreshes them through the
+  // variables path below)
   projects: () => [
     trpc.projects.pathKey(),
     ...domainRoutes(),
     trpc.networks.list.queryKey(),
+    trpc.networks.projects.queryKey(),
     trpc.variables.suggestions.queryKey(),
   ],
   // the server-wide variables: their editor, and the redeploys and resolved values of every project that uses them
@@ -101,8 +105,13 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // the proxy's image pull or build output, every 1.5 s at most while it runs
   caddy: () => [trpc.domains.caddy.queryKey()],
   // network settings saved: every network's overlap check counts the others' addresses, the project networks' too;
-  // also sent when the LAN IP changed, which the checks name when a subnet holds it
-  networks: () => [trpc.networks.pathKey(), trpc.projects.network.queryKey()],
+  // also sent when the LAN IP changed, which the checks name when a subnet holds it, and after a recreate (networks.
+  // projects is under the networks path), which gives each container on the pair a new address: services.addresses
+  networks: () => [
+    trpc.networks.pathKey(),
+    trpc.projects.network.queryKey(),
+    trpc.services.addresses.queryKey(),
+  ],
   // a delete; not volumes.storage (see usage)
   volumes: () => [trpc.volumes.list.queryKey(), trpc.volumes.sizes.queryKey()],
   // the staged changes' host port warnings depend on the LAN IP; auth.state carries the accent colour, so other tabs

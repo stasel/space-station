@@ -14,10 +14,13 @@
  *
  * Also here: what is wrong with settings beyond their own rules (an overlap with a Docker network, with another
  * network's settings, or the server's LAN IP inside the block), who is on a network (its members: the services that
- * use it, with their addresses, and containers Space station did not put there, which it never touches), and whether
- * Docker's networks match the settings.
+ * use it, with their addresses, and containers Space station did not put there, which it never touches), whether
+ * Docker's networks match the settings, a free block to suggest (suggestBlock), and a service's addresses on its
+ * networks (serviceAddresses).
  */
 import {
+  type Cidr,
+  cidrBlock,
   cidrContainsIp,
   cidrOverlaps,
   cleanNetworkSettings,
@@ -199,16 +202,15 @@ export interface DockerNetworkInfo {
 /** Docker's networks, all of them (not only Space station's), or why they could not be listed. */
 export type DockerNetworks = { networks: DockerNetworkInfo[] } | { error: string }
 
+/** Why Docker could not be asked, in words: not connected, or what it answered. */
+const dockerErrorText = (err: unknown): string =>
+  err instanceof DockerUnavailableError ? `Docker is unavailable: ${err.message}` : dockerErrorMessage(err)
+
 export async function listDockerNetworks(app: App): Promise<DockerNetworks> {
   try {
     return { networks: (await app.docker.get().docker.listNetworks()) as DockerNetworkInfo[] }
   } catch (err) {
-    return {
-      error:
-        err instanceof DockerUnavailableError
-          ? `Docker is unavailable: ${err.message}`
-          : dockerErrorMessage(err),
-    }
+    return { error: dockerErrorText(err) }
   }
 }
 
@@ -320,6 +322,107 @@ export function checkNetworkProblems(
       ),
     )
   return problems
+}
+
+// ── suggesting a block ───────────────────────────────────────────────────────
+
+/**
+ * Where Docker takes the addresses of networks created without a subnet when its daemon names no pools of its own
+ * (`default-address-pools`): 172.17.0.0/16 to 172.31.0.0/16, then /20s of 192.168.0.0/16, as Docker documents them.
+ * Swarm's overlay pool (10.0.0.0/8) is not counted: Space station creates local bridge networks only, and skipping
+ * 10/8 would leave few blocks to suggest.
+ */
+export const DOCKER_DEFAULT_POOLS = [
+  '172.17.0.0/16',
+  '172.18.0.0/15',
+  '172.20.0.0/14',
+  '172.24.0.0/13',
+  '192.168.0.0/16',
+] as const
+
+/**
+ * Where networks.suggest looks, in order: from 10.20.0.0 (the block the form's examples use) to the end of 10.0.0.0/8,
+ * then the other private ranges from their start, for a daemon whose own pools take 10/8. Only upward, so the same
+ * networks give the same suggestion; a /8 is the one block that cannot start at or above 10.20.0.0, so it is 10.0.0.0/8.
+ */
+const SUGGEST_FROM: readonly { from: string; within: string }[] = [
+  { from: '10.20.0.0', within: '10.0.0.0/8' },
+  { from: '172.16.0.0', within: '172.16.0.0/12' },
+  { from: '192.168.0.0', within: '192.168.0.0/16' },
+]
+
+/** Docker's address pools (`docker info`), or its documented defaults when the daemon names none. Throws Docker's error. */
+async function dockerAddressPools(app: App): Promise<string[]> {
+  const info = (await app.docker.get().docker.info()) as {
+    DefaultAddressPools?: { Base?: string; Size?: number }[] | null
+  }
+  const pools = (info.DefaultAddressPools ?? []).map((p) => cleanCidr(p.Base)).filter((b) => b !== null)
+  return pools.length ? pools : [...DOCKER_DEFAULT_POOLS]
+}
+
+/**
+ * The first free block of `prefix` for a network (networks.suggest, the form's "Suggest a block"), from 10.20.0.0 up
+ * (SUGGEST_FROM). It skips Docker's address pools, where Docker puts the networks it picks addresses for (a block
+ * there may be free now and taken by the next network created without a subnet), the /16 around the server's LAN IP
+ * (its neighbours on the LAN are likely there too), and every block checkNetworkProblems has anything to say about,
+ * warnings included: an overlap with a Docker network or another network's settings. `target` is as checkNetworkProblems
+ * takes it, so the network's own addresses are no overlap. Refused (NetworkSettingsError) when Docker cannot be asked,
+ * since a block not checked against its networks may well be taken, and when no block of that size is free.
+ */
+export async function suggestBlock(
+  app: App,
+  target: { kind: NetworkKind; id?: string; slug?: string },
+  prefix: number,
+): Promise<string> {
+  const docker = await listDockerNetworks(app)
+  if ('error' in docker)
+    throw new NetworkSettingsError(`Cannot suggest a block: ${docker.error}`, 'PRECONDITION_FAILED')
+  let pools: string[]
+  try {
+    pools = await dockerAddressPools(app)
+  } catch (err) {
+    throw new NetworkSettingsError(`Cannot suggest a block: ${dockerErrorText(err)}`, 'PRECONDITION_FAILED')
+  }
+  const taken: Cidr[] = []
+  const add = (block: string | null | undefined) => {
+    const c = block ? parseCidr(block) : null
+    if (c) taken.push(cidrBlock(c))
+  }
+  pools.forEach(add)
+  const lan = parseIpv4(app.settings.get('serverLanIp') ?? '')
+  if (lan !== null && lan !== 0) taken.push(cidrBlock({ address: lan, prefix: 16 }))
+  // a first pass that jumps past what is taken; checkNetworkProblems below has the last word
+  const own = target.slug ? Object.values(dockerNamesOf({ kind: target.kind, slug: target.slug })) : []
+  for (const n of docker.networks)
+    if (!own.includes(n.Name)) for (const c of n.IPAM?.Config ?? []) add(c.Subnet)
+  for (const other of storedBlocks(app))
+    if (!(other.kind === target.kind && (other.id === target.id || other.slug === target.slug)))
+      add(other.subnet)
+  const size = 2 ** (32 - prefix)
+  const alignUp = (n: number) => Math.ceil(n / size) * size
+  for (const range of SUGGEST_FROM) {
+    const within = parseCidr(range.within) as Cidr
+    if (prefix < within.prefix) continue
+    const end = within.address + 2 ** (32 - within.prefix)
+    const from = parseIpv4(range.from) as number
+    // a block too big to fit above `from` (a /8 from 10.20.0.0) starts where it contains `from` instead: 10.0.0.0/8
+    let address = alignUp(from) + size <= end ? alignUp(from) : Math.floor(from / size) * size
+    while (address + size <= end) {
+      const block: Cidr = { address, prefix }
+      const hits = taken.filter((t) => cidrOverlaps(t, block))
+      if (hits.length) {
+        address = alignUp(Math.max(...hits.map((t) => t.address + 2 ** (32 - t.prefix))))
+        continue
+      }
+      const subnet = formatCidr(block)
+      if (checkNetworkProblems(app, target, { subnet }, docker).length === 0) return subnet
+      address += size
+    }
+  }
+  throw new NetworkSettingsError(
+    `No free /${prefix} block: Docker's networks and address pools, other networks' settings and the LAN take every one from 10.20.0.0 up`,
+    'PRECONDITION_FAILED',
+  )
 }
 
 // ── state ────────────────────────────────────────────────────────────────────
@@ -495,6 +598,15 @@ const ipOn = (c: Docker.ContainerInfo, network: string): string | null =>
   c.NetworkSettings?.Networks?.[network]?.IPAddress || null
 
 /**
+ * How one of a service's containers ranks for the one whose addresses are shown (lower first): the active container
+ * (the engine's), else one that runs, else any (earlier deployments are kept stopped). networkMembers and
+ * serviceAddresses pick by it, so a member's address on the Networks page is the one its service sheet shows.
+ */
+export function containerRank(c: Pick<Docker.ContainerInfo, 'Id' | 'State'>, active: string | null): number {
+  return c.Id === active ? 0 : c.State === 'running' ? 1 : 2
+}
+
+/**
  * The members of a network: the services `uses` lists (core/usage.ts), each with its status and the addresses of its
  * container there (the active one when it is on the network, else one that runs, else any), and the other containers
  * Docker has on the network or its twin: those Space station did not create, and containers of services that no
@@ -547,7 +659,7 @@ export function networkMembers(
     const serviceId = ours && role === 'service' ? c.Labels?.[LABEL.serviceId] : undefined
     const m = serviceId ? byService.get(serviceId) : undefined
     if (m) {
-      const rank = c.Id === m.active ? 0 : c.State === 'running' ? 1 : 2
+      const rank = containerRank(c, m.active)
       if (rank < m.rank) {
         m.rank = rank
         m.member.ip = ip
@@ -572,6 +684,89 @@ function labelOf(app: App, serviceId: string): string {
     { id: serviceId },
   )
   return row ? `${row.p}/${row.s}` : 'a deleted service'
+}
+
+// ── a service's addresses ────────────────────────────────────────────────────
+
+/** A service's container on one network of Space station: its project's own network, or a shared one. */
+export interface ServiceNetworkAddress {
+  /** The Docker network, `p-shop` or `s-data`. */
+  network: string
+  kind: NetworkKind
+  /** The project's or the shared network's slug. */
+  slug: string
+  /** The container's address there, and on the network's private-names twin; null while it is stopped, say. */
+  ip: string | null
+  namesIp: string | null
+}
+
+/**
+ * What services.addresses answers: the networks of the service's container (one entry per project or shared network,
+ * the project's first, then the shared ones by slug), empty without a container or in host network mode. When Docker
+ * cannot be asked, `unavailable` says why and `networks` is empty; it is null when Docker answered.
+ */
+export interface ServiceAddresses {
+  unavailable: string | null
+  networks: ServiceNetworkAddress[]
+}
+
+/** The project or shared network a Docker network name belongs to, and whether it is the `_names` twin. */
+function pairOf(name: string): { kind: NetworkKind; slug: string; names: boolean } | null {
+  const m = name === EDGE_NETWORK || name === INTERNAL_NETWORK ? null : NAME_RE.exec(name)
+  if (!m) return null
+  return { kind: m[1] === 'p' ? 'project' : 'shared', slug: m[2] ?? '', names: m[3] !== undefined }
+}
+
+/**
+ * The addresses of a service's container on its networks, as the Networks section of its sheet shows them: the
+ * container picked as networkMembers picks a member's (containerRank), from one list of the service's containers.
+ * The proxy's networks (edge, internal) are not listed: the user's services never reach each other there. Only reads.
+ */
+export async function serviceAddresses(app: App, svc: Service): Promise<ServiceAddresses> {
+  let list: Docker.ContainerInfo[]
+  try {
+    list = await app.docker.get().docker.listContainers({
+      all: true,
+      filters: {
+        label: [
+          `${LABEL.managed}=true`,
+          `${LABEL.instance}=${app.instanceId}`,
+          `${LABEL.serviceId}=${svc.id}`,
+          `${LABEL.role}=service`,
+        ],
+      },
+    })
+  } catch (err) {
+    return { unavailable: dockerErrorText(err), networks: [] }
+  }
+  const active = app.engine.status(svc).active?.container_id ?? null
+  let picked: Docker.ContainerInfo | null = null
+  for (const c of list) {
+    // the filter says so already; checked again as every other read of Space station's containers is
+    if (!isOurs(c.Labels, app.instanceId) || c.Labels?.[LABEL.serviceId] !== svc.id) continue
+    if (!picked || containerRank(c, active) < containerRank(picked, active)) picked = c
+  }
+  if (!picked || picked.HostConfig?.NetworkMode === 'host') return { unavailable: null, networks: [] }
+  const byPair = new Map<string, ServiceNetworkAddress>()
+  for (const name of Object.keys(picked.NetworkSettings?.Networks ?? {})) {
+    const pair = pairOf(name)
+    if (!pair) continue
+    const network = pair.names ? name.slice(0, -NAMES_SUFFIX.length) : name
+    const entry = byPair.get(network) ?? {
+      network,
+      kind: pair.kind,
+      slug: pair.slug,
+      ip: null,
+      namesIp: null,
+    }
+    if (pair.names) entry.namesIp = ipOn(picked, name)
+    else entry.ip = ipOn(picked, name)
+    byPair.set(network, entry)
+  }
+  const networks = [...byPair.values()].sort((a, b) =>
+    a.kind !== b.kind ? (a.kind === 'project' ? -1 : 1) : a.slug.localeCompare(b.slug),
+  )
+  return { unavailable: null, networks }
 }
 
 // ── one network, all of it ───────────────────────────────────────────────────
@@ -665,6 +860,25 @@ export function reportFor(
     ...networkMembers(app, target, uses, ctx.services, ctx.containers),
     unfinishedRecreate: unfinished ? { startedAt: unfinished.t } : null,
     recreating: running,
+  }
+}
+
+/**
+ * A report for a network whose own could not be made (reportFor threw), so a list of networks still answers for the
+ * others: Docker's side compared with no settings, as for settings that cannot be read, and no members. The list
+ * says why next to it (`unreadable`).
+ */
+export function bareReport(app: App, target: NetworkTarget, ctx: ReportContext): NetworkReport {
+  const dockerNames = dockerNamesOf(target)
+  return {
+    settings: {},
+    halves: null,
+    dockerNames,
+    state: networkState(app, target, {}, ctx.docker),
+    members: [],
+    others: [],
+    unfinishedRecreate: null,
+    recreating: isRecreating(app, dockerNames.network),
   }
 }
 

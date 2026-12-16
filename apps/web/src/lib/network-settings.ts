@@ -1,41 +1,64 @@
 /**
- * What the network settings form says (features/network-settings.tsx): the form's fields as text and back, the
- * problems to show under each field (the rules at once, in the browser; overlaps once the server has checked what is
- * typed), the state's pill and its explanation, and the addresses Docker's networks have (lib/usage.ts marks the
- * members), and what the recreate's button and dialog say. The server's answers are projects.network, networks.list,
- * networks.check (apps/server/src/engine/networks.ts) and networks.recreatePreview (engine/network-recreate.ts). Pure,
- * so the unit tests import it (no imports from the web app).
+ * What the network settings form says (features/network-settings.tsx): the form's fields as text and back (the
+ * Addresses toggle, the prefix select, the "Use …" block), the problems to show under each field (the rules at once,
+ * in the browser; overlaps once the server has checked what is typed) and the positive state when there are none, the
+ * block's details, the state's pill and its explanation, the addresses Docker's networks have (lib/usage.ts marks the
+ * members), what the Networks page's list shows of each network, and what the recreate's button and dialog say. The
+ * server's answers are projects.network, networks.list, networks.projects, networks.check
+ * (apps/server/src/engine/networks.ts) and networks.recreatePreview (engine/network-recreate.ts). Pure, so the unit
+ * tests import it (no imports from the web app).
  */
 import {
+  type Cidr,
+  cidrBlock,
+  cidrContainsIp,
   cleanNetworkSettings,
+  formatCidr,
+  formatIpv4,
+  isAligned,
   type NetworkField,
   type NetworkKind,
   type NetworkProblem,
   type NetworkSettings,
   networkSettingsProblems,
+  parseCidr,
+  parseIpv4,
+  SUBNET_MAX_PREFIX,
+  SUBNET_MIN_PREFIX,
   type SubnetHalves,
   sameNetworkSettings,
+  settingsHalves,
   type Tone,
 } from '@space-station/shared'
 
-/** The form's fields, as typed. */
+/**
+ * The form's fields, as typed. `mode` is the Addresses toggle: `auto` leaves the addresses to Docker and stands for
+ * no subnet, gateway or IP range, whatever the hidden fields still hold (switching back to Custom shows them again);
+ * Internal is not an address and counts in both.
+ */
 export interface NetworkDraft {
+  mode: 'auto' | 'custom'
   subnet: string
   gateway: string
   ipRange: string
   internal: boolean
 }
 
+/** The draft of stored settings: Custom when they have a subnet (a gateway or an IP range needs one). */
 export const draftOf = (s: NetworkSettings): NetworkDraft => ({
+  mode: s.subnet ? 'custom' : 'auto',
   subnet: s.subnet ?? '',
   gateway: s.gateway ?? '',
   ipRange: s.ipRange ?? '',
   internal: !!s.internal,
 })
 
-/** The settings the draft stands for: cleaned, so empty fields are not set and a project's take no IP range. */
+/**
+ * The settings the draft stands for: cleaned, so empty fields are not set and a project's take no IP range; in
+ * Automatic mode only Internal.
+ */
 export const settingsOf = (d: NetworkDraft, kind: NetworkKind): NetworkSettings =>
-  cleanNetworkSettings(d, kind)
+  cleanNetworkSettings(d.mode === 'auto' ? { internal: d.internal } : d, kind)
 
 /** Whether the draft changes the saved settings. */
 export const draftChanged = (d: NetworkDraft, saved: NetworkSettings, kind: NetworkKind): boolean =>
@@ -77,6 +100,97 @@ export const saveDisabled = (o: {
   problems: readonly NetworkProblem[]
   pending: boolean
 }): boolean => (!o.changed && !o.extraChanged) || (o.changed && hasErrors(o.problems)) || o.pending
+
+/**
+ * Whether the server found nothing in the way of the draft's block: it answered for exactly these settings, and
+ * neither the rules nor the server fault the subnet. A warning of the rules' own (a block outside the private
+ * ranges) does not count: it is no overlap. The server's warning that Docker could not be asked does, as then
+ * nothing was checked. The positive state's condition (NO_OVERLAP_TEXT).
+ */
+export function noOverlap(
+  d: NetworkDraft,
+  kind: NetworkKind,
+  checked: { settings: NetworkSettings; problems: readonly NetworkProblem[] } | null,
+): boolean {
+  const settings = settingsOf(d, kind)
+  if (!settings.subnet || !checked || !sameNetworkSettings(checked.settings, settings)) return false
+  const rules = networkSettingsProblems(settings, kind).filter((p) => p.field === 'subnet')
+  if (hasErrors(rules)) return false
+  return !checked.problems.some((p) => p.field === 'subnet' && !rules.some((r) => r.message === p.message))
+}
+
+/** The positive state under the subnet, and what it cannot know (in an InfoTip beside it). */
+export const NO_OVERLAP_TEXT = "No overlap with Docker's networks or other networks' settings"
+export const NO_OVERLAP_INFO =
+  "Space station checks Docker's networks, the other networks' settings and the server's LAN IP. It cannot see your VPNs or the other networks on your LAN: make sure they do not use this block."
+
+/** The prefix lengths the prefix select offers, /8 to /26 (the rules' range). */
+export const SUBNET_PREFIXES: readonly number[] = Array.from(
+  { length: SUBNET_MAX_PREFIX - SUBNET_MIN_PREFIX + 1 },
+  (_, i) => SUBNET_MIN_PREFIX + i,
+)
+
+/** The block the select starts a suggestion with when the subnet has no prefix of its own. */
+export const DEFAULT_PREFIX = 24
+
+/**
+ * The prefix the select shows for what is typed in Subnet: the number after the slash, when it is one the select
+ * offers. Anything else (no slash, /27, /4) selects nothing, so the field's own message says what is wrong rather
+ * than a select that seems to have fixed it.
+ */
+export function subnetPrefix(subnet: string): number | null {
+  const m = /\/(\d{1,2})$/.exec(subnet.trim())
+  const n = m ? Number(m[1]) : Number.NaN
+  return n >= SUBNET_MIN_PREFIX && n <= SUBNET_MAX_PREFIX && String(n) === m?.[1] ? n : null
+}
+
+/**
+ * Subnet with the prefix the select picked: the address typed stays (an address that no longer starts its block
+ * gets the "Use …" button), and the prefix replaces the one after the slash or is added.
+ */
+export function withPrefix(subnet: string, prefix: number): string {
+  const text = subnet.trim()
+  const slash = text.indexOf('/')
+  return `${slash === -1 ? text : text.slice(0, slash)}/${prefix}`
+}
+
+/**
+ * The block a subnet written from another of its addresses names (`10.20.0.5/24` → `10.20.0.0/24`), for the "Use …"
+ * button; null when it is aligned, not a block, or of a size the rules refuse anyway (their message comes first).
+ */
+export function alignedBlock(subnet: string): string | null {
+  const c = parseCidr(subnet)
+  if (!c || isAligned(c) || c.prefix < SUBNET_MIN_PREFIX || c.prefix > SUBNET_MAX_PREFIX) return null
+  return formatCidr(cidrBlock(c))
+}
+
+const blockRange = (c: Cidr): [number, number] => {
+  const b = cidrBlock(c)
+  return [b.address, b.address + 2 ** (32 - b.prefix) - 1]
+}
+
+/**
+ * What the containers' half holds, beside the halves: `Gateway 10.20.0.1 · Range 10.20.0.0/25 · 125 usable
+ * addresses`. The gateway is the one set or Docker's (the half's first address after its own), the range is the IP
+ * range or the whole half, and the count is what Docker can give containers from it: the range without the half's
+ * own address, its broadcast address and the gateway. Null unless the settings are valid and have a subnet.
+ */
+export function halvesDetailText(settings: NetworkSettings, kind: NetworkKind): string | null {
+  const halves = settingsHalves(settings)
+  if (!halves || hasErrors(networkSettingsProblems(settings, kind))) return null
+  const half = parseCidr(halves.containers) as Cidr
+  const [first, last] = blockRange(half)
+  const gateway = settings.gateway ? (parseIpv4(settings.gateway) as number) : first + 1
+  const range = settings.ipRange ? (parseCidr(settings.ipRange) as Cidr) : half
+  const [from, to] = blockRange(range)
+  const taken = [first, last, gateway].filter((ip) => cidrContainsIp(range, ip)).length
+  const usable = Math.max(0, to - from + 1 - taken)
+  return [
+    `Gateway ${formatIpv4(gateway)}`,
+    `Range ${formatCidr(cidrBlock(range))}`,
+    `${usable} usable ${usable === 1 ? 'address' : 'addresses'}`,
+  ].join(' · ')
+}
 
 /** `Containers: 10.20.0.0/25 · Private names: 10.20.0.128/25`; Docker's choice without a subnet. */
 export function halvesText(halves: SubnetHalves | null): string {
@@ -128,6 +242,53 @@ export interface DockerAddressesLike {
   ipRange: string | null
   internal: boolean
   ours: boolean
+}
+
+/**
+ * A network's addresses in the Networks page's list: Docker's while Space station's network exists (they are what the
+ * containers have, whatever the settings say), else the settings' block, else none (`subnet` null: "Automatic", as
+ * Docker picks them at the first deploy). A network of the name that is not Space station's has someone else's
+ * addresses, so the settings' are shown then. `custom` says the settings have a block of their own.
+ */
+export function listedAddresses(r: {
+  settings: NetworkSettings
+  halves: SubnetHalves | null
+  state: { docker: { network: DockerAddressesLike | null; names: DockerAddressesLike | null } }
+}): { subnet: string | null; detail: string | null; custom: boolean } {
+  const custom = !!r.settings.subnet
+  const { network, names } = r.state.docker
+  if (network?.ours && network.subnet) {
+    const detail = [
+      network.gateway && `Gateway ${network.gateway}`,
+      names?.ours && names.subnet && `Private names ${names.subnet}`,
+    ].filter(Boolean)
+    return { subnet: network.subnet, detail: detail.length ? detail.join(' · ') : null, custom }
+  }
+  if (r.settings.subnet)
+    return {
+      subnet: r.settings.subnet,
+      detail: r.halves ? `Containers ${r.halves.containers} · Private names ${r.halves.names}` : null,
+      custom,
+    }
+  return { subnet: null, detail: null, custom }
+}
+
+/**
+ * The marks beside a network's name in the Networks page's list, for what is worth seeing while it holds: not
+ * created yet, a state that is not in sync (stateMark), a recreate running or one that did not finish. None when all
+ * is well.
+ */
+export function listedMarks(r: {
+  state: { state: NetworkStateKind }
+  unfinishedRecreate: unknown
+  recreating: boolean
+}): { label: string; tone: Tone }[] {
+  const out: { label: string; tone: Tone }[] = []
+  if (r.state.state === 'not-created') out.push({ label: 'not created yet', tone: 'muted' })
+  else if (r.state.state !== 'in-sync') out.push(stateMark(r.state.state))
+  if (r.recreating) out.push({ label: 'being recreated', tone: 'muted' })
+  else if (r.unfinishedRecreate) out.push({ label: 'recreate did not finish', tone: 'warning' })
+  return out
 }
 
 /**
@@ -204,14 +365,36 @@ export const RECREATING_TEXT =
 export const UNFINISHED_TEXT =
   'A recreate of these networks did not finish and could not be undone. Space station tries it again at its next start, and puts the old networks back if that fails; Recreate network tries it now.'
 
-/** Why "Recreate network" is off while the form has unsaved changes: a recreate applies the saved settings. */
+/**
+ * Why "Recreate network" is off while the form has unsaved changes: a recreate applies the saved settings. The
+ * blocked button's reason (BlockedButton).
+ */
 export const SAVE_FIRST_TEXT = 'Save or reset your changes first: a recreate applies the saved settings.'
 
-/** What a recreate does to each container on the networks, for its confirm dialog (engine/network-recreate.ts). */
-export const RECREATE_EFFECTS: readonly string[] = [
-  'Each container loses the networks for a moment and gets a new address on them.',
-  'Open connections over them drop: clients reconnect by name.',
-  'Nothing restarts: running containers keep running, stopped ones stay stopped and start on the new networks.',
+/**
+ * The recreate dialog's note when a save opened it (the outcome was `pending`): the save is done whatever the user
+ * picks here.
+ */
+export const SAVED_PENDING_TEXT =
+  'The settings are saved. Docker keeps the old addresses until the networks are recreated: Cancel leaves the change pending.'
+
+/**
+ * What a recreate does, in one line for its confirm dialog (engine/network-recreate.ts): `count` containers are
+ * reconnected in place. One that did not finish (`unfinished`) also starts again the containers that ran when it
+ * began, which a restart of Docker or the host stopped.
+ */
+export function recreateSummary(count: number, unfinished = false): string {
+  const again = unfinished ? ' Containers that were running when it began are started again.' : ''
+  if (count === 0) return `No container is on these networks, so none is reconnected.${again}`
+  const reconnects =
+    count === 1
+      ? 'Reconnects 1 container in place, with a new address.'
+      : `Reconnects ${count} containers in place, each with a new address.`
+  return `${reconnects} Nothing restarts.${again} Open connections over these networks drop.`
+}
+
+/** The recreate dialog's fold: when a service needs a restart after all. */
+export const RECREATE_CAVEATS: readonly string[] = [
   'Services that keep IP addresses instead of names (some proxies and caches) may need a restart.',
   'Port mappings follow the new addresses; on Docker Desktop, one stops answering from the Mac until its service restarts.',
 ]
@@ -233,12 +416,6 @@ export function containerStateText(state: string): string {
     default:
       return state
   }
-}
-
-/** The heading of the recreate dialog's list of the containers it puts back. */
-export function reconnectHeading(count: number): string {
-  if (count === 0) return 'No container to reconnect'
-  return count === 1 ? 'The container to reconnect' : `The ${count} containers to reconnect`
 }
 
 /**

@@ -351,30 +351,43 @@ private names during a start-first deploy.
 
 ## Network addresses
 
-By default Docker picks a network's addresses from its pools (see
-[Network address pools](#network-address-pools-recommended)). A project's settings page (section Network) and a
-shared network's Edit sheet on the Networks page take a subnet of your own instead, such as `10.20.0.0/24`:
+The Networks page lists every network: the shared ones, which you create, edit and delete there, and each project's
+own, whose row links to the project's settings page (section Network). A row shows the addresses Docker's network has
+once it exists, else the block its settings ask for, else "Automatic"; a block of your own is marked "custom", and the
+row says when the network is not created yet, differs from Docker, has its name taken in Docker, or a recreate of it
+did not finish. Each service's sheet shows its own addresses, on its project's network and its shared ones (tab
+Networking, section Networks), with copy buttons.
 
-- It is one IPv4 block, from /8 to /26, starting at its first address. Space station splits it in two: the lower half
-  (`10.20.0.0/25`) is the network's, where containers get their addresses; the upper half (`10.20.0.128/25`) is its
-  private names network's, where the names lead (see [Private DNS names](#private-dns-names)). A /26 leaves 32
-  addresses for each, so about 30 containers.
+By default (**Addresses: Automatic**) Docker picks a network's addresses from its pools (see
+[Network address pools](#network-address-pools-recommended)). A project's settings page (section Network), a shared
+network's Edit sheet and the New network dialog take a subnet of your own instead (**Custom**), such as
+`10.20.0.0/24`. **Suggest a block** fills in a free one of the size the prefix select shows (/24 when none): it
+starts at `10.20.0.0` and goes up, skipping Docker's networks and its address pools, the other networks' settings and
+the /16 around the server's LAN IP.
+
+- It is one IPv4 block, from /8 to /26, starting at its first address (a block typed from another of its addresses
+  gets a button that puts the first one in). Space station splits it in two: the lower half (`10.20.0.0/25`) is the
+  network's, where containers get their addresses; the upper half (`10.20.0.128/25`) is its private names network's,
+  where the names lead (see [Private DNS names](#private-dns-names)). A /26 leaves 32 addresses for each, so about 30
+  containers; the form says how many the containers' half has room for.
 - Pick a private block (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) that your LAN, your VPNs and Docker's own
   address pools don't use: while a Docker network holds addresses, the server sends traffic for them to that network,
   not to your LAN. Space station refuses a block that overlaps another Docker network (its own or not), another
-  network's settings, or the server's LAN IP, and warns about one outside the private ranges. It cannot know your
-  VPNs' routes: check those yourself.
-- The gateway (optional) is an address of the containers' half, by default its first one. A shared network also takes
-  an IP range, a block inside the containers' half that Docker gives containers addresses from, so the rest stays free
-  for addresses you hand out yourself.
+  network's settings, or the server's LAN IP, and warns about one outside the private ranges; once it has checked a
+  block and found nothing, the form says so. It cannot know your VPNs' routes or the other networks on your LAN: check
+  those yourself.
+- The gateway (optional, under Advanced) is an address of the containers' half, by default its first one. A shared
+  network also takes an IP range (under Advanced too), a block inside the containers' half that Docker gives
+  containers addresses from, so the rest stays free for addresses you hand out yourself.
 - **Internal**, for a shared network: Docker gives it no route out (its containers get no default route through it),
   so traffic on it stays between the containers on it. Docker still gives it its gateway address. It does not cut a
   service off the internet: every service is also on its project's network and goes out through that one.
 
 Set the subnet before the first deploy: the first deploy that needs the network creates both with these settings.
-Docker cannot change the addresses of a network it has, so a change saved afterwards is stored, the section reads
-"Differs from Docker" with what differs, and the networks keep the addresses they were created with until you
-recreate them (a private names network created later gets Docker's addresses too, so the two never mix old and new).
+Docker cannot change the addresses of a network it has, so a change saved afterwards is stored (the recreate dialog
+opens at once; Cancel leaves the change pending), the section reads "Differs from Docker" with what differs, and the
+networks keep the addresses they were created with until you recreate them (a private names network created later
+gets Docker's addresses too, so the two never mix old and new).
 That includes clearing the subnet or the gateway: the networks remember the addresses their settings gave them, so
 "leave it to Docker" or "the first address" reads as a difference until a recreate applies it.
 The section shows the addresses Docker's networks have now, the ones Docker picked included, so you can choose a
@@ -389,7 +402,8 @@ Space station never touches.
 While the section reads "Differs from Docker", **Recreate network** applies the saved settings (save or reset what
 you typed first: the button is off while the form has unsaved changes): Space station removes the network and its
 private names network, creates them again with the new halves, and puts every container that was on them back, in
-place. Its dialog lists those containers first. What it does to them:
+place. Its dialog says in one line what it does to them and lists them; when a service needs a restart after all is
+folded away under it. What it does to them:
 
 - Nothing restarts: the same containers keep running (or stay stopped), with their data, their processes and their
   other networks. A stopped one gets its new addresses when it starts.

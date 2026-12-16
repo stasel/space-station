@@ -15,7 +15,8 @@ import { bootPanel, type Harness, waitForDeployment } from './harness.ts'
 // recreates the networks (network-recreate.test.ts). Only networks of this test's own instance are created or changed
 // (the harness removes them).
 //
-// The blocks are free 10.x.y.0/24 blocks (free-block.ts).
+// services.addresses and networks.projects give the addresses Docker inspects. The blocks are free 10.x.y.0/24 blocks
+// (free-block.ts), never networks.suggest's: the test must not depend on what it checks.
 
 let h: Harness
 const tag = Math.floor(Math.random() * 1e6)
@@ -149,6 +150,19 @@ describe('network settings', () => {
       ],
     ])
     expect(report.others).toEqual([])
+    // the service sheet's addresses are the inspected ones, on the project network alone (not the proxy's)
+    expect(await h.api.services.addresses.query({ id: api })).toEqual({
+      unavailable: null,
+      networks: [{ network: projectNetwork(project), kind: 'project', slug: project, ip, namesIp }],
+    })
+    // and the Networks page's row of the project has the same report
+    expect((await h.api.networks.projects.query()).find((p) => p.slug === project)).toMatchObject({
+      id,
+      unreadable: null,
+      settings: { subnet: blockA, gateway },
+      state: { state: 'in-sync', docker: { network: { subnet: halves.containers, gateway, ours: true } } },
+      members: report.members,
+    })
 
     // once the networks exist, a change is stored but Docker keeps their addresses: nothing is recreated
     const moved = await h.api.projects.setNetwork.mutate({ id, settings: { subnet: blockC } })
@@ -201,6 +215,28 @@ describe('network settings', () => {
     // (busybox prints the whole table: its default line is the one that counts)
     const via = /^default via (\S+)/m.exec(route.stdout)?.[1] ?? ''
     expect(cidrContainsIp(blockB, via), route.stdout).toBe(false)
+
+    // the db's addresses: its project's network first, then the shared one, as Docker has them
+    const dbProject = `${otherProject}a`
+    expect(await h.api.services.addresses.query({ id: db })).toEqual({
+      unavailable: null,
+      networks: [
+        {
+          network: projectNetwork(dbProject),
+          kind: 'project',
+          slug: dbProject,
+          ip: await ipOf(dbC, projectNetwork(dbProject)),
+          namesIp: await ipOf(dbC, projectNamesNetwork(dbProject)),
+        },
+        {
+          network: sharedNetwork(shared),
+          kind: 'shared',
+          slug: shared,
+          ip: await ipOf(dbC, sharedNetwork(shared)),
+          namesIp: dbNamesIp,
+        },
+      ],
+    })
 
     const listed = (await h.api.networks.list.query()).find((n) => n.slug === shared)
     expect(listed).toMatchObject({

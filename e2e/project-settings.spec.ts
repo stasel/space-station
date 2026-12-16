@@ -6,12 +6,14 @@ import { call, openProject, openReview, query, stubQuery, withSignedInPage } fro
 
 // A project's settings page (pages/project-settings.tsx): the project page's gear button opens it, the project
 // switcher stays on it, it renames the project, edits the shared variables the project page's sheet shows, sets the
-// project network's subnet (both halves and the problems shown as typed), exports the project, and deletes it with
+// project network's subnet (the Addresses toggle, Suggest a block, the prefix select, both halves and the problems
+// shown as typed), exports the project, and deletes it with
 // its services, typed to confirm. Where the focus goes after each dialog. Two projects of its own whose services are
 // only staged, so nothing of them reaches Docker but the delete itself; a third one is deployed with a subnet, for the
 // network's members and their addresses, then its network is recreated with another subnet (the dialog's refusals and
-// the notice of a recreate that did not finish are stubbed). Also a shared network's addresses and members, on the
-// Networks page: the New network dialog's Addresses part and the edit sheet. The blocks are 10.x.y.0/24 that the
+// the notice of a recreate that did not finish are stubbed). Also the Networks page: a project's row, which leads to
+// its settings, and a shared network's addresses and members, from the New network dialog's Custom addresses and the
+// edit sheet. The blocks are 10.x.y.0/24 that the
 // server's own check finds free and that hold none of the host's addresses or routes.
 
 test.describe.configure({ mode: 'serial' })
@@ -153,11 +155,21 @@ test("the gear button opens the project's settings, and the switcher stays on th
   await expect(page.getByRole('heading', { level: 1, name: TWO.name })).toBeVisible()
 })
 
-test("the Networks page leads to a project's own network, on its settings page", async ({ page }) => {
+test("the Networks page lists a project's own network and leads to it, on its settings page", async ({
+  page,
+}) => {
   await page.goto('/networks')
-  // the projects' own networks are not on this page: it says where they are
-  await page.getByRole('main').getByRole('button', { name: 'Project settings → Network' }).click()
-  await page.getByRole('menuitem', { name: ONE.name, exact: true }).click()
+  // the projects' networks have a table of their own; a project's settings are on its settings page
+  const projects = page.getByRole('table', { name: 'Project networks' })
+  const link = page.getByRole('link', { name: `Edit the network of ${ONE.name}`, exact: true })
+  const row = projects.getByRole('row').filter({ has: link })
+  // never deployed and no subnet: Docker picks the addresses at the first deploy
+  await expect(row).toContainText('not created yet')
+  await expect(row).toContainText('Automatic')
+  await expect(row).toContainText(`p-${ONE.slug}`)
+  // its staged service is a member already
+  await expect(row.getByRole('listitem').filter({ hasText: `${ONE.slug}/web` })).toContainText('staged')
+  await link.click()
   await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}/settings#network$`))
   // the page opens at the section, its heading focused as a link to an anchor does
   await expect(page.getByRole('heading', { level: 2, name: 'Network', exact: true })).toBeFocused()
@@ -261,20 +273,54 @@ test("sets the project network's subnet before its first deploy: both halves, an
     'No subnet: Docker picks the addresses of the network and of its private names network',
   )
   await expect(save).toBeDisabled()
+  // Automatic: no address fields until Custom is picked
+  await expect(subnet).toHaveCount(0)
+  await section.getByRole('radio', { name: 'Custom' }).click()
+  await expect(subnet).toHaveValue('')
 
-  // the rules at once, while typing
+  // a block the server finds free, at the prefix the select shows (none yet: /24)
+  await section.getByRole('button', { name: 'Suggest a block' }).click()
+  await expect(subnet).toHaveValue(/^\d+\.\d+\.\d+\.0\/24$/)
+  await expect(section).toContainText("No overlap with Docker's networks or other networks' settings")
+
+  // the rules at once, while typing, and a button that puts the block's first address in
   await subnet.fill(`${p}5/24`)
   await expect(section).toContainText(
     `${p}5/24 does not start at the first address of its block: use ${block}`,
   )
   await expect(halves).toHaveCount(0)
   await expect(save).toBeDisabled()
-  // the halves of a block
-  await subnet.fill(block)
+  await section.getByRole('button', { name: `Use ${block}` }).click()
+  // the halves of a block, what the containers' half holds, and nothing in the way
+  await expect(subnet).toHaveValue(block)
+  // the button is gone: the focus is on the field it changed, not back at the top of the page
+  await expect(subnet).toBeFocused()
   await expect(halves).toHaveText(`Containers: ${p}0/25 · Private names: ${p}128/25`)
+  await expect(section.getByTestId('network-halves-detail')).toHaveText(
+    `Gateway ${p}1 · Range ${p}0/25 · 125 usable addresses`,
+  )
+  await expect(section).toContainText("No overlap with Docker's networks or other networks' settings")
   await expect(save).toBeEnabled()
-  // a gateway of the private names' half
+  // the prefix select mirrors the block, and picking another prefix keeps its address
+  const prefix = section.getByRole('combobox', { name: 'Prefix length' })
+  await expect(prefix).toHaveText('/24')
+  await prefix.click()
+  await page.getByRole('option', { name: '/25', exact: true }).click()
+  await expect(subnet).toHaveValue(`${p}0/25`)
+  await expect(halves).toHaveText(`Containers: ${p}0/26 · Private names: ${p}64/26`)
+  await prefix.click()
+  await page.getByRole('option', { name: '/24', exact: true }).click()
+  await expect(subnet).toHaveValue(block)
+  // Automatic stands for no addresses, which are the saved ones; Custom shows what was typed again
+  await section.getByRole('radio', { name: 'Automatic' }).click()
+  await expect(subnet).toHaveCount(0)
+  await expect(save).toBeDisabled()
+  await section.getByRole('radio', { name: 'Custom' }).click()
+  await expect(subnet).toHaveValue(block)
+  // a gateway of the private names' half, under Advanced
   const gateway = section.getByLabel('Gateway', { exact: true })
+  await expect(gateway).toHaveCount(0)
+  await section.getByRole('button', { name: 'Advanced' }).click()
   await gateway.fill(`${p}129`)
   await expect(section).toContainText(`Use an address of the containers' half, ${p}0/25`)
   await expect(save).toBeDisabled()
@@ -373,21 +419,48 @@ test("lists the deployed project's members with their addresses in the two halve
     `In Docker: Containers ${p}0/25, gateway ${p}1 · Private names ${p}128/25`,
   )
 
-  // a change now is saved, but Docker keeps the network's addresses; Enter saves, and the focus stays in the field
+  // a change now is saved, but Docker keeps the network's addresses: Enter saves, and the recreate dialog opens to
+  // apply it; Cancel leaves it pending, with the focus on Recreate network
   const next = await freeBlock(page, [...taken, block])
   const subnet = section.getByLabel('Subnet', { exact: true })
   await subnet.fill(next)
   await expect(section.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
   await subnet.press('Enter')
-  await expect(page.getByText('Saved, not applied yet')).toBeVisible()
+  const dialog = page.getByRole('alertdialog', { name: `Recreate p-${NET.slug}?` })
+  await expect(dialog.getByTestId('recreate-after-save')).toHaveText(
+    'The settings are saved. Docker keeps the old addresses until the networks are recreated: Cancel leaves the change pending.',
+  )
+  await expect(dialog).toContainText('Reconnects 1 container in place, with a new address.')
+  await expect(page.getByText('Saved, not applied yet')).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(section.getByRole('button', { name: 'Recreate network' })).toBeFocused()
   await expect(section.getByTestId('network-state')).toContainText('Differs from Docker')
   await expect(section.getByTestId('network-state')).toContainText('nothing changed in Docker')
   await expect(section.getByTestId('network-state')).toContainText(
     `p-${NET.slug}: Docker has the subnet ${p}0/25, the settings ${prefixOf(next)}0/25`,
   )
-  await expect(subnet).toBeFocused()
   await expect(subnet).toHaveValue(next)
   await expect(section.getByRole('button', { name: 'Save', exact: true })).toBeDisabled()
+
+  // the service sheet's Networking tab has the same addresses (Docker keeps them until a recreate), with copy buttons
+  type Addresses = { networks: { network: string; ip: string | null; namesIp: string | null }[] }
+  const { networks } = await query<Addresses>(page, 'services.addresses', { id })
+  expect(networks.map((n) => n.network)).toEqual([`p-${NET.slug}`])
+  const own = networks[0]
+  expect(own?.ip).toMatch(lower)
+  expect(own?.namesIp).toMatch(upper)
+  await page.goto(`/projects/${NET.slug}?service=app&tab=networking`)
+  const line = page
+    .getByRole('table', { name: 'Addresses' })
+    .getByRole('row')
+    .filter({ hasText: `p-${NET.slug}` })
+  await expect(line.getByRole('cell').nth(1)).toContainText(own?.ip ?? '?')
+  await expect(line.getByRole('cell').nth(2)).toContainText(own?.namesIp ?? '?')
+  await expect(line.getByRole('button', { name: `Copy the address on p-${NET.slug}` })).toBeVisible()
+  await expect(
+    line.getByRole('button', { name: `Copy the private names address on p-${NET.slug}` }),
+  ).toBeVisible()
 })
 
 test('recreates the network with the saved subnet: the dialog lists its containers, then it is in sync', async ({
@@ -427,14 +500,17 @@ test('recreates the network with the saved subnet: the dialog lists its containe
   await expect(dialog).toContainText(`creates them again with the saved settings (Containers: ${p}0/25`)
   // the containers it takes off the networks and puts back, and what that does to them
   const list = dialog.getByRole('list', { name: 'Containers to reconnect' })
-  await expect(dialog).toContainText('The container to reconnect')
+  await expect(dialog).toContainText(
+    'Reconnects 1 container in place, with a new address. Nothing restarts. Open connections over these networks drop.',
+  )
+  await expect(dialog.getByTestId('recreate-after-save')).toHaveCount(0)
   await expect(list.getByRole('listitem')).toHaveCount(1)
   await expect(list).toContainText(`${NET.slug}-app-`)
   await expect(list).toContainText(`${NET.slug}/app · running`)
   await expect(list).toContainText(' · private names ')
-  await expect(dialog).toContainText('gets a new address on them')
-  await expect(dialog).toContainText('Open connections over them drop')
-  await expect(dialog).toContainText('Nothing restarts')
+  // when a service needs a restart after all: folded away
+  await expect(dialog).not.toContainText('may need a restart')
+  await dialog.getByRole('button', { name: 'When a service needs a restart' }).click()
   await expect(dialog).toContainText('may need a restart')
   await expect(dialog.getByTestId('recreate-refusals')).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Recreate network' }).click()
@@ -537,7 +613,7 @@ test('the recreate dialog says why it would be refused, with its button off, and
   await expect(open).toBeFocused()
 })
 
-test("a shared network's addresses and members: the New network dialog's Addresses part, then its edit sheet", async ({
+test("a shared network's addresses and members: the New network dialog's Custom addresses, then its edit sheet", async ({
   page,
 }) => {
   const slug = `settings-${RUN}-shared`
@@ -558,17 +634,24 @@ test("a shared network's addresses and members: the New network dialog's Address
     await page.getByRole('button', { name: 'New network' }).first().click()
     const dialog = page.getByRole('dialog', { name: 'New shared network' })
     await dialog.getByLabel('Name', { exact: true }).fill(slug)
-    // optional, and folded away
+    // Automatic unless Custom is picked
+    await expect(dialog.getByRole('radio', { name: 'Automatic' })).toBeChecked()
     await expect(dialog.getByLabel('Subnet', { exact: true })).toHaveCount(0)
-    await dialog.getByRole('button', { name: 'Addresses (optional)' }).click()
+    await dialog.getByRole('radio', { name: 'Custom' }).click()
     await dialog.getByLabel('Subnet', { exact: true }).fill(`${p}0/27`)
     await expect(dialog).toContainText('Use a block from /8 to /26')
+    // a prefix the select does not offer: it selects nothing
+    await expect(dialog.getByRole('combobox', { name: 'Prefix length' })).toHaveText('/…')
     await expect(dialog.getByRole('button', { name: 'Create network' })).toBeDisabled()
     await dialog.getByLabel('Subnet', { exact: true }).fill(block)
     await expect(dialog.getByTestId('network-halves')).toHaveText(
       `Containers: ${p}0/25 · Private names: ${p}128/25`,
     )
+    await dialog.getByRole('button', { name: 'Advanced' }).click()
     await dialog.getByLabel('IP range', { exact: true }).fill(`${p}64/26`)
+    await expect(dialog.getByTestId('network-halves-detail')).toHaveText(
+      `Gateway ${p}1 · Range ${p}64/26 · 63 usable addresses`,
+    )
     const internal = dialog.getByRole('checkbox', { name: /^Internal/ })
     await expect(dialog).toContainText('It does not cut them off the internet')
     await internal.check()
@@ -576,10 +659,15 @@ test("a shared network's addresses and members: the New network dialog's Address
     await expect(dialog).toBeHidden()
     await expect(page.getByText('Network created')).toBeVisible()
 
-    const row = page.getByRole('row').filter({ hasText: slug })
+    const row = page
+      .getByRole('table', { name: 'Shared networks' })
+      .getByRole('row')
+      .filter({ hasText: slug })
+    // not created yet: the settings' block, marked custom
     await expect(row).toContainText(block)
     await expect(row).toContainText(`Containers ${p}0/25 · Private names ${p}128/25`)
-    await expect(row).toContainText('created on first use')
+    await expect(row).toContainText('not created yet')
+    await expect(row).toContainText('custom')
     await expect(row).toContainText('internal')
     await expect(row).toContainText('none')
 

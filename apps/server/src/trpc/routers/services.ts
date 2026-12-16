@@ -33,6 +33,7 @@ import {
 import { audit } from '#/db/audit.ts'
 import { ApplyError, rollbackTo } from '#/engine/apply.ts'
 import { DeployError } from '#/engine/engine.ts'
+import { serviceAddresses } from '#/engine/networks.ts'
 import { newId } from '#/ids.ts'
 import { fail, notFound, protectedProcedure, router } from '../init.ts'
 import { requireProject, requireService, serviceDetail } from '../views.ts'
@@ -134,6 +135,16 @@ export const servicesRouter = router({
       const svc = requireService(ctx.app, row.id)
       return serviceDetail(ctx.app, svc, requireProject(ctx.app, svc.projectId))
     }),
+
+  /**
+   * The addresses of the service's container on its project's network and its shared networks, each with its
+   * private-names address (engine/networks.ts serviceAddresses): `{ unavailable, networks }`. `networks` is empty
+   * without a container and in host network mode; when Docker cannot be asked, `unavailable` says why instead of an
+   * error, so the sheet shows the rest. Only reads Docker.
+   */
+  addresses: protectedProcedure
+    .input(z.object({ id: idSchema }))
+    .query(({ ctx, input }) => serviceAddresses(ctx.app, requireService(ctx.app, input.id))),
 
   /** Stages a new service. Nothing runs until the change is applied. */
   create: protectedProcedure

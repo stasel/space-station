@@ -5,6 +5,8 @@ import {
   networkSettingsSchema,
   normalizeImageRef,
   SLUG_RE,
+  SUBNET_MAX_PREFIX,
+  SUBNET_MIN_PREFIX,
   slugSchema,
 } from '@space-station/shared'
 import { TRPCError } from '@trpc/server'
@@ -33,6 +35,7 @@ import {
   recreatePreview,
 } from '#/engine/network-recreate.ts'
 import {
+  bareReport,
   checkNetworkProblems,
   createSharedNetwork,
   listDockerNetworks,
@@ -43,6 +46,7 @@ import {
   reportFor,
   SAVES,
   saveNetworkSettings,
+  suggestBlock,
 } from '#/engine/networks.ts'
 import { createBackupToken } from '#/http/backup-download.ts'
 import { fail, protectedProcedure, router } from '../init.ts'
@@ -109,6 +113,25 @@ function networkTarget(app: App, input: { kind: 'project' | 'shared'; id: string
   return { kind: input.kind, id: input.id, slug: row.slug }
 }
 
+/** What networks.check and networks.suggest take: the network being edited, or a shared one not created yet. */
+const formTarget = {
+  kind: z.enum(['project', 'shared']),
+  id: idSchema.optional(),
+  slug: z.string().max(64).optional(),
+}
+
+/**
+ * The network a form edits (formTarget): with `id`, an existing one, by its slug now; else a shared network not
+ * created yet, by the slug typed so far when it is one.
+ */
+function formNetwork(
+  app: App,
+  input: { kind: 'project' | 'shared'; id?: string; slug?: string },
+): { kind: 'project' | 'shared'; id?: string; slug?: string } {
+  if (input.id) return networkTarget(app, { kind: input.kind, id: input.id })
+  return { kind: input.kind, slug: input.slug && SLUG_RE.test(input.slug) ? input.slug : undefined }
+}
+
 export const networksRouter = router({
   /**
    * The shared networks, each with the services that use it (as names, `services`, for the delete check's words),
@@ -149,6 +172,32 @@ export const networksRouter = router({
         created: !!report.state.docker.network?.ours,
         unreadable,
         ...report,
+      }
+    })
+  }),
+
+  /**
+   * Every project's own network (`p-<project>` and its names twin), by project name, with its settings report as
+   * projects.network gives it for one, all from one list of Docker's networks and one of their containers
+   * (reportContext). A project whose settings cannot be read, or whose report cannot be made, still has its row:
+   * `unreadable` says why, with Docker's side compared with no settings and no members (bareReport); null otherwise.
+   */
+  projects: protectedProcedure.query(async ({ ctx }) => {
+    const { app } = ctx
+    const rows = app.db.all<{ id: string; slug: string; name: string; network: string }>(
+      'SELECT id, slug, name, network FROM projects ORDER BY name COLLATE NOCASE',
+    )
+    const targets: NetworkTarget[] = rows.map((r) => ({ kind: 'project', id: r.id, slug: r.slug }))
+    const context = await reportContext(app, targets)
+    const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
+    return rows.map((r, i) => {
+      const target = targets[i] as NetworkTarget
+      const row = { id: r.id, slug: r.slug, name: r.name }
+      try {
+        const settings = parseNetworkSettings(r.network, 'project', `the project ${r.slug}`)
+        return { ...row, unreadable: null as string | null, ...reportFor(app, target, settings, context) }
+      } catch (err) {
+        return { ...row, unreadable: message(err) as string | null, ...bareReport(app, target, context) }
       }
     })
   }),
@@ -226,27 +275,30 @@ export const networksRouter = router({
    * own settings and Docker networks are no overlap; `slug` a shared network not created yet.
    */
   check: protectedProcedure
-    .input(
-      z.object({
-        kind: z.enum(['project', 'shared']),
-        id: idSchema.optional(),
-        slug: z.string().max(64).optional(),
-        settings: networkSettingsSchema,
-      }),
-    )
+    .input(z.object({ ...formTarget, settings: networkSettingsSchema }))
     .query(async ({ ctx, input }) => {
       const { app } = ctx
-      let slug = input.slug && SLUG_RE.test(input.slug) ? input.slug : undefined
-      if (input.id) {
-        const row =
-          input.kind === 'project'
-            ? app.db.get<{ slug: string }>('SELECT slug FROM projects WHERE id = :id', { id: input.id })
-            : app.db.get<{ slug: string }>('SELECT slug FROM networks WHERE id = :id', { id: input.id })
-        if (!row) fail(input.kind === 'project' ? 'Project not found' : 'Network not found', 'NOT_FOUND')
-        slug = row.slug
-      }
+      const target = formNetwork(app, input)
       const docker = input.settings.subnet?.trim() ? await listDockerNetworks(app) : { networks: [] }
-      return checkNetworkProblems(app, { kind: input.kind, id: input.id, slug }, input.settings, docker)
+      return checkNetworkProblems(app, target, input.settings, docker)
+    }),
+
+  /**
+   * A free block for the network a form edits (engine/networks.ts suggestBlock): the first of `prefix` from 10.20.0.0
+   * up that is clear of Docker's address pools, the /16 around the server's LAN IP and everything networks.check
+   * would say about it. `kind`, `id` and `slug` as networks.check takes them. A mutation: each press asks Docker
+   * again. Refused, with the reason as the message, when Docker cannot be asked or no block of that size is free.
+   */
+  suggest: protectedProcedure
+    .input(
+      z.object({
+        ...formTarget,
+        prefix: z.number().int().min(SUBNET_MIN_PREFIX).max(SUBNET_MAX_PREFIX).default(24),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const target = formNetwork(ctx.app, input)
+      return { subnet: await settingsCall(() => suggestBlock(ctx.app, target, input.prefix)) }
     }),
 
   /**

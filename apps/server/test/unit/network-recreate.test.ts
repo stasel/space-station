@@ -26,10 +26,10 @@ import { appRouter } from '#/trpc/router.ts'
 import {
   canRecreate,
   containerStateText,
-  RECREATE_EFFECTS,
-  reconnectHeading,
+  RECREATE_CAVEATS,
   recreateContainerText,
   recreatedText,
+  recreateSummary,
   UNFINISHED_TEXT,
 } from '../../../web/src/lib/network-settings.ts'
 
@@ -1367,10 +1367,21 @@ describe('the dialog (apps/web/src/lib/network-settings.ts)', () => {
     expect(UNFINISHED_TEXT).toMatch(
       /tries it again at its next start, and puts the old networks back if that fails/,
     )
-    expect(RECREATE_EFFECTS.join(' ')).toMatch(/loses the networks for a moment and gets a new address/)
-    expect(RECREATE_EFFECTS.join(' ')).toMatch(/Open connections over them drop/)
-    expect(RECREATE_EFFECTS.join(' ')).toMatch(/Nothing restarts/)
-    expect(RECREATE_EFFECTS.join(' ')).toMatch(/may need a restart/)
+    // what it does in one line, the containers counted; the restarts it may need after all, folded away
+    expect(recreateSummary(3)).toBe(
+      'Reconnects 3 containers in place, each with a new address. Nothing restarts. Open connections over these networks drop.',
+    )
+    expect(recreateSummary(1)).toBe(
+      'Reconnects 1 container in place, with a new address. Nothing restarts. Open connections over these networks drop.',
+    )
+    expect(recreateSummary(0)).toBe('No container is on these networks, so none is reconnected.')
+    // finishing one a restart cut short starts again what ran when it began (startAgain)
+    expect(recreateSummary(2, true)).toBe(
+      'Reconnects 2 containers in place, each with a new address. Nothing restarts. Containers that were running when it began are started again. Open connections over these networks drop.',
+    )
+    expect(recreateSummary(0, true)).toMatch(/started again\.$/)
+    expect(RECREATE_CAVEATS.join(' ')).toMatch(/may need a restart/)
+    expect(RECREATE_CAVEATS.join(' ')).toMatch(/until its service restarts/)
     expect(
       recreateContainerText({
         ours: true,
@@ -1403,11 +1414,6 @@ describe('the dialog (apps/web/src/lib/network-settings.ts)', () => {
       'stopped',
       'being removed',
       'being removed',
-    ])
-    expect([0, 1, 3].map(reconnectHeading)).toEqual([
-      'No container to reconnect',
-      'The container to reconnect',
-      'The 3 containers to reconnect',
     ])
     expect(recreatedText({ containers: ['shop-api-2', 'shop-db-1'], started: [], notStarted: [] })).toEqual({
       title: 'Network recreated',

@@ -52,6 +52,8 @@ before changing it.
 | network settings: checks, state, members  | `apps/server/src/engine/networks.ts`, `engine/locks.ts`                  |
 | recreating a network, resuming at start   | `apps/server/src/engine/network-recreate.ts`, `trpc/routers/infra.ts`    |
 | the Network section, the Networks sheet   | `features/network-settings.tsx`, `lib/network-settings.ts` (web)         |
+| the Networks page, its two tables         | `apps/web/src/pages/networks.tsx`, `lib/network-settings.ts` (`listed*`) |
+| a service's addresses (Networking tab)    | `engine/networks.ts` (`serviceAddresses`), `trpc/routers/services.ts`    |
 | volume folders, the storage check         | `apps/server/src/core/volume-storage.ts`, `engine/infra.ts`              |
 | volume states and sizes (`volumes.*`)     | `core/volume-list.ts`, `core/volume-sizes.ts`, `trpc/routers/infra.ts`   |
 | volume backup downloads                   | `apps/server/src/docker/volume-backup.ts`, `http/backup-download.ts`     |

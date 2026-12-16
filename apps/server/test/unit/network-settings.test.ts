@@ -56,6 +56,8 @@ interface FakeContainer {
   Labels: Labels
   /** By network name: the container's address there ('' while stopped). */
   networks: Record<string, string>
+  /** Docker's NetworkMode: the project network, or `host`. */
+  mode?: string
 }
 
 /** A gate: `wait` resolves once `open` is called. */
@@ -69,6 +71,8 @@ function gate() {
 
 class FakeDocker {
   calls: string[] = []
+  /** The reads asked, by method: calls lists only what changes Docker. */
+  reads: string[] = []
   networks = new Map<string, FakeNetwork>()
   containers: FakeContainer[] = []
   /** Held before a create and before a list of the networks answers, when set. */
@@ -76,6 +80,10 @@ class FakeDocker {
   listGate: Promise<void> | null = null
   /** What the next create throws, when set. */
   createError: Error | null = null
+  /** The daemon's `default-address-pools` as `docker info` gives them; none: Docker's own defaults apply. */
+  pools: { Base: string; Size: number }[] | undefined = undefined
+  /** What info() throws, when set. */
+  infoError: Error | null = null
   /** Where Docker would put a network that does not say: the next of 172.18–31.0.0/16. */
   #next = 18
 
@@ -93,6 +101,7 @@ class FakeDocker {
   }
 
   async listNetworks() {
+    this.reads.push('listNetworks')
     await this.listGate
     return [...this.networks].map(([Name, n]) => ({ Name, ...n }))
   }
@@ -124,15 +133,30 @@ class FakeDocker {
     return { id: o.Name, options: o }
   }
 
-  async listContainers(opts: { all?: boolean; filters?: { network?: string[] } }) {
-    const wanted = opts.filters?.network ?? []
+  async info() {
+    this.reads.push('info')
+    if (this.infoError) throw this.infoError
+    return { ServerVersion: '28.0.0', ...(this.pools ? { DefaultAddressPools: this.pools } : {}) }
+  }
+
+  /** As Docker filters: a container on any of the networks, carrying every one of the labels (`key=value`). */
+  async listContainers(opts: { all?: boolean; filters?: { network?: string[]; label?: string[] } }) {
+    this.reads.push('listContainers')
+    const networks = opts.filters?.network
+    const labels = (opts.filters?.label ?? []).map((l) => l.split('=') as [string, string])
     return this.containers
-      .filter((c) => (opts.all || c.State === 'running') && wanted.some((n) => n in c.networks))
+      .filter(
+        (c) =>
+          (opts.all || c.State === 'running') &&
+          (!networks || networks.some((n) => n in c.networks)) &&
+          labels.every(([k, v]) => c.Labels[k] === v),
+      )
       .map((c) => ({
         Id: c.Id,
         Names: c.Names,
         State: c.State,
         Labels: c.Labels,
+        HostConfig: { NetworkMode: c.mode ?? Object.keys(c.networks)[0] ?? 'bridge' },
         NetworkSettings: {
           Networks: Object.fromEntries(Object.entries(c.networks).map(([n, ip]) => [n, { IPAddress: ip }])),
         },
@@ -859,6 +883,227 @@ describe('members', () => {
   })
 })
 
+describe('networks.projects', () => {
+  it("lists every project's network with its report from one read of Docker, and a broken row as unreadable", async () => {
+    const shop = project('shop')
+    project('blog')
+    const broken = project('broken')
+    await api.projects.setNetwork({ id: shop, settings: { subnet: '10.20.0.0/24' } })
+    db.run('UPDATE projects SET network = \'{"subnet":42}\' WHERE id = :id', { id: broken })
+    const api1 = service(shop, 'api', { spec: spec() })
+    statuses.set(api1, { status: 'online', container: 'c-api' })
+    dockerNetwork('p-shop', '10.20.0.0/25')
+    dockerNetwork('p-shop_names', '10.20.0.128/25', { internal: true })
+    dockerNetwork('p-broken', '172.18.0.0/16')
+    fake.containers = [
+      {
+        Id: 'c-api',
+        Names: ['/shop-api-1'],
+        State: 'running',
+        Labels: { ...baseLabels(INSTANCE, 'service'), [LABEL.serviceId]: api1 },
+        networks: { 'p-shop': '10.20.0.2', 'p-shop_names': '10.20.0.130' },
+      },
+    ]
+    fake.reads.length = 0
+    const rows = await api.networks.projects()
+    expect(fake.reads).toEqual(['listNetworks', 'listContainers'])
+    expect(rows.map((r) => [r.name, r.unreadable === null, r.state.state])).toEqual([
+      ['blog', true, 'not-created'],
+      ['broken', false, 'in-sync'],
+      ['shop', true, 'in-sync'],
+    ])
+    const [blog, bad, shopRow] = rows
+    expect(blog).toMatchObject({ slug: 'blog', settings: {}, halves: null, members: [], others: [] })
+    expect(bad?.unreadable).toMatch(/^The network settings of the project broken cannot be read/)
+    expect(bad).toMatchObject({ settings: {}, members: [], dockerNames: { network: 'p-broken' } })
+    expect(shopRow).toMatchObject({
+      id: shop,
+      slug: 'shop',
+      settings: { subnet: '10.20.0.0/24' },
+      halves: { containers: '10.20.0.0/25', names: '10.20.0.128/25' },
+      unfinishedRecreate: null,
+      recreating: false,
+    })
+    expect(shopRow?.members.map((m) => [m.label, m.ip, m.namesIp])).toEqual([
+      ['shop/api', '10.20.0.2', '10.20.0.130'],
+    ])
+    // without Docker: the settings still, Docker's side unknown
+    holder.conn = null
+    holder.error = 'down'
+    const offline = await api.networks.projects()
+    expect(offline.map((r) => r.state.state)).toEqual(['unknown', 'unknown', 'unknown'])
+    expect(offline[2]?.settings).toEqual({ subnet: '10.20.0.0/24' })
+  })
+})
+
+describe('services.addresses', () => {
+  const svcLabels = (serviceId: string, instance = INSTANCE): Labels => ({
+    ...baseLabels(instance, 'service'),
+    [LABEL.serviceId]: serviceId,
+  })
+
+  it("gives the picked container's address on each project and shared network, never the proxy's", async () => {
+    const shop = project('shop')
+    const api1 = service(shop, 'api', { spec: spec(['data']) })
+    const web = service(shop, 'web', { spec: spec() })
+    statuses.set(api1, { status: 'online', container: 'c-api-2' })
+    fake.containers = [
+      // an earlier deployment, kept stopped, and one still running: the active one is picked
+      {
+        Id: 'c-api-1',
+        Names: ['/shop-api-1'],
+        State: 'exited',
+        Labels: svcLabels(api1),
+        networks: { 'p-shop': '' },
+      },
+      {
+        Id: 'c-api-3',
+        Names: ['/shop-api-3'],
+        State: 'running',
+        Labels: svcLabels(api1),
+        networks: { 'p-shop': '10.20.0.9' },
+      },
+      {
+        Id: 'c-api-2',
+        Names: ['/shop-api-2'],
+        State: 'running',
+        Labels: svcLabels(api1),
+        networks: {
+          's-data': '10.30.0.2',
+          's-data_names': '10.30.0.130',
+          'p-shop': '10.20.0.2',
+          'p-shop_names': '10.20.0.130',
+          [EDGE_NETWORK]: '172.18.0.5',
+          [INTERNAL_NETWORK]: '172.19.0.5',
+        },
+      },
+      // another service's container, and one of another install with this service's id: not this service's
+      {
+        Id: 'c-web',
+        Names: ['/shop-web-1'],
+        State: 'running',
+        Labels: svcLabels(web),
+        networks: { 'p-shop': '10.20.0.3' },
+      },
+      {
+        Id: 'c-elsewhere',
+        Names: ['/x'],
+        State: 'running',
+        Labels: svcLabels(api1, 'another-install'),
+        networks: { 'p-shop': '10.20.0.4' },
+      },
+    ]
+    fake.reads.length = 0
+    expect(await api.services.addresses({ id: api1 })).toEqual({
+      unavailable: null,
+      networks: [
+        { network: 'p-shop', kind: 'project', slug: 'shop', ip: '10.20.0.2', namesIp: '10.20.0.130' },
+        { network: 's-data', kind: 'shared', slug: 'data', ip: '10.30.0.2', namesIp: '10.30.0.130' },
+      ],
+    })
+    expect(fake.reads).toEqual(['listContainers'])
+    expect(fake.calls).toEqual([])
+    // with no active container, one that runs
+    statuses.clear()
+    expect((await api.services.addresses({ id: api1 })).networks.map((n) => n.ip)).toEqual(['10.20.0.9'])
+  })
+
+  it('is empty without a container and in host network mode, and says when Docker cannot be asked', async () => {
+    const shop = project('shop')
+    const fresh = service(shop, 'new', { draft: spec() })
+    const vpn = service(shop, 'vpn', { spec: spec([], 'host') })
+    fake.containers = [
+      {
+        Id: 'c-vpn',
+        Names: ['/shop-vpn-1'],
+        State: 'running',
+        Labels: svcLabels(vpn),
+        networks: { host: '' },
+        mode: 'host',
+      },
+    ]
+    expect(await api.services.addresses({ id: fresh })).toEqual({ unavailable: null, networks: [] })
+    expect(await api.services.addresses({ id: vpn })).toEqual({ unavailable: null, networks: [] })
+    holder.conn = null
+    holder.error = 'down'
+    expect(await api.services.addresses({ id: vpn })).toEqual({
+      unavailable: 'Docker is unavailable: down',
+      networks: [],
+    })
+    await expect(api.services.addresses({ id: 'svc_missing0' })).rejects.toThrow('Service not found')
+  })
+})
+
+describe('networks.suggest', () => {
+  it("gives the first free block from 10.20.0.0 up, clear of Docker's networks and other settings", async () => {
+    const shop = project('shop')
+    const blog = project('blog')
+    expect(await api.networks.suggest({ kind: 'shared', slug: 'new' })).toEqual({ subnet: '10.20.0.0/24' })
+    expect(await api.networks.suggest({ kind: 'shared', prefix: 16 })).toEqual({ subnet: '10.20.0.0/16' })
+    expect(await api.networks.suggest({ kind: 'shared', prefix: 13 })).toEqual({ subnet: '10.24.0.0/13' })
+    // a Docker network and another project's settings take the next blocks
+    dockerNetwork('p-shop', '10.20.0.0/25')
+    await api.projects.setNetwork({ id: blog, settings: { subnet: '10.20.1.0/24' } })
+    dockerNetwork('someone-elses', '10.20.2.0/23', { labels: null })
+    expect(await api.networks.suggest({ kind: 'shared' })).toEqual({ subnet: '10.20.4.0/24' })
+    expect(await api.networks.suggest({ kind: 'shared', prefix: 26 })).toEqual({ subnet: '10.20.0.128/26' })
+    // a network's own addresses are no overlap, as networks.check has it
+    expect(await api.networks.suggest({ kind: 'project', id: shop })).toEqual({ subnet: '10.20.0.0/24' })
+    expect(await api.networks.suggest({ kind: 'project', id: blog })).toEqual({ subnet: '10.20.1.0/24' })
+    // what it suggests, the check has nothing to say about
+    const { subnet } = await api.networks.suggest({ kind: 'project', id: shop, prefix: 22 })
+    expect(subnet).toBe('10.20.4.0/22')
+    expect(await api.networks.check({ kind: 'project', id: shop, settings: { subnet } })).toEqual([])
+    expect(fake.calls).toEqual([])
+  })
+
+  it("skips Docker's address pools and the /16 around the LAN IP", async () => {
+    // Docker's own defaults: 172.17–31 and 192.168 are left out, 172.16.0.0/16 is free
+    lanIp = '10.20.7.1'
+    expect(await api.networks.suggest({ kind: 'shared' })).toEqual({ subnet: '10.21.0.0/24' })
+    expect(fake.reads).toContain('info')
+    lanIp = ''
+    fake.pools = [
+      { Base: '10.0.0.0/8', Size: 24 },
+      { Base: 'fd00::/104', Size: 112 },
+    ]
+    expect(await api.networks.suggest({ kind: 'shared' })).toEqual({ subnet: '172.16.0.0/24' })
+    // the daemon's own pools replace the defaults: 172.17.0.0/16 is free then
+    fake.pools = [
+      { Base: '10.0.0.0/8', Size: 24 },
+      { Base: '172.16.0.0/16', Size: 24 },
+    ]
+    expect(await api.networks.suggest({ kind: 'shared', prefix: 16 })).toEqual({ subnet: '172.17.0.0/16' })
+    fake.pools = [
+      { Base: '10.0.0.0/8', Size: 24 },
+      { Base: '172.16.0.0/12', Size: 24 },
+      { Base: '192.168.0.0/16', Size: 24 },
+    ]
+    await expect(api.networks.suggest({ kind: 'shared' })).rejects.toThrow(
+      "No free /24 block: Docker's networks and address pools, other networks' settings and the LAN take every one from 10.20.0.0 up",
+    )
+  })
+
+  it('refuses without Docker, and a size outside /8 to /26', async () => {
+    fake.pools = undefined
+    // a /8 cannot start above 10.20.0.0: the one that holds it
+    expect(await api.networks.suggest({ kind: 'shared', prefix: 8 })).toEqual({ subnet: '10.0.0.0/8' })
+    fake.pools = [{ Base: '10.0.0.0/8', Size: 24 }]
+    await expect(api.networks.suggest({ kind: 'shared', prefix: 8 })).rejects.toThrow('No free /8 block')
+    await expect(api.networks.suggest({ kind: 'shared', prefix: 27 })).rejects.toThrow()
+    await expect(api.networks.suggest({ kind: 'project', id: 'prj_missing0' })).rejects.toThrow(
+      'Project not found',
+    )
+    fake.infoError = dockerError(500, 'info failed')
+    await expect(api.networks.suggest({ kind: 'shared' })).rejects.toThrow('Cannot suggest a block: ')
+    holder.conn = null
+    holder.error = 'down'
+    await expect(api.networks.suggest({ kind: 'shared' })).rejects.toThrow(
+      'Cannot suggest a block: Docker is unavailable: down',
+    )
+  })
+})
+
 describe('stored settings', () => {
   it('fail a deploy rather than quietly creating the network without them when they cannot be read', async () => {
     const id = project('shop')
@@ -883,7 +1128,13 @@ describe('stored settings', () => {
 describe('the form (apps/web/src/lib/network-settings.ts)', () => {
   it('turns the fields into settings and back, and tells a change', () => {
     const draft = draftOf({ subnet: '10.20.0.0/24' })
-    expect(draft).toEqual({ subnet: '10.20.0.0/24', gateway: '', ipRange: '', internal: false })
+    expect(draft).toEqual({
+      mode: 'custom',
+      subnet: '10.20.0.0/24',
+      gateway: '',
+      ipRange: '',
+      internal: false,
+    })
     expect(settingsOf({ ...draft, ipRange: '10.20.0.0/26', internal: true }, 'project')).toEqual({
       subnet: '10.20.0.0/24',
     })

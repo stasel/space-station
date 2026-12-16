@@ -335,12 +335,26 @@ holds a volume lock while it asks for another lock); a recreate takes the first 
 networks again for the state it answers. A LAN IP change emits a `networks` change too, so the forms ask
 `networks.check` again: its problems name a subnet that holds it.
 
-`projects.network` and `networks.list` carry a report per network (`reportFor`): the settings, the halves, the
+"Suggest a block" asks `networks.suggest` (`suggestBlock`, a mutation, so each press asks Docker again) for the first
+free block of a size: from 10.20.0.0 up to the end of 10.0.0.0/8, then 172.16.0.0/12 and 192.168.0.0/16. It skips
+Docker's address pools (`docker info`'s `DefaultAddressPools`, else Docker's documented defaults, 172.17–31.0.0/16 and
+192.168.0.0/16), where Docker puts networks created without a subnet, the /16 around the server's LAN IP, and every
+block `checkNetworkProblems` says anything about, warnings included. Without Docker it refuses: an unchecked block may
+be taken. Tests never take their blocks from it (Docker tests use `freeBlock()`).
+
+`projects.network`, `networks.list` (the shared networks) and `networks.projects` (every project's network, for the
+Networks page) carry a report per network (`reportFor`): the settings, the halves, the
 state with the addresses Docker's networks have (the UI shows them, Docker's own choice included), and
 the members (`networkMembers`): each service that uses it (`core/usage.ts`, applied, staged or leaving, marked by
 `apps/web/src/lib/usage.ts` as the Volumes page marks a volume's users), its status, and its addresses on the network
-and on the `_names` twin, from its active container. Other containers Docker has on these networks (not Space
-station's, or of a service that left them) are listed apart, and never touched. A save writes the answer into the
+and on the `_names` twin, from its active container, else one that runs, else any (`containerRank`). Other containers
+Docker has on these networks (not Space station's, or of a service that left them) are listed apart, and never
+touched. A list reads Docker's networks and their containers once for all its rows (`reportContext`); in
+`networks.projects` a project whose settings or report cannot be read keeps its row, with why (`unreadable`) and
+Docker's side alone (`bareReport`). `services.addresses` gives one service's addresses the same way, from one list of
+its own containers (`serviceAddresses`): one entry per project or shared network with the `_names` address, never the
+proxy's networks, none in host network mode or without a container, and `unavailable` with why, rather than an error,
+when Docker cannot be asked. A save writes the answer into the
 query's cache (`features/network-settings.tsx`), so the form keeps its focus and follows the save without the live
 connection. What is wrong with the settings is not in the report: the form shows `networks.check`'s answer for what is
 typed, the stored settings included.
@@ -836,8 +850,9 @@ name proved to be this instance's (or there is none).
 - A project's settings page (`pages/project-settings.tsx`), behind the gear button of the project page and the
   command palette's "Project settings": General (name and description; an untouched field follows the stored value),
   Shared variables (the same `VariablesEditor` and queries as the project page's Shared variables sheet, which stays),
-  Network (`ProjectNetworkSettings` in `features/network-settings.tsx`: the subnet and gateway, both halves, the
-  problems as typed, the state and the members, which link to each service's Networking tab), Export (the
+  Network (`ProjectNetworkSettings` in `features/network-settings.tsx`: the address fields, the problems as typed, the
+  state, Recreate network, which a save that leaves the change pending opens at once, and the members, which link to
+  each service's Networking tab), Export (the
   docker-compose.yml download) and the Danger zone. Its sections are a list (`SECTIONS`) later settings
   add to; a link to one (`…/settings#network`) opens the page there, its heading focused, once the project has loaded.
   The palette finds it by what it holds (`PROJECT_SETTINGS_WORDS` in `lib/palette-score.ts`: the network's subnet and
@@ -850,12 +865,22 @@ name proved to be this instance's (or there is none).
   the palette's service and project actions) keep its scroll only when it is open already (`useProjectPageSlug`,
   `hooks/use-project-page.ts`; the settings page has the same `projectSlug` parameter); from elsewhere it opens at the
   top.
-- The Networks page (`pages/networks.tsx`) lists the shared networks with their addresses, state and members; its
-  description says a project's own network is set on its settings page, with a menu of the projects that opens one
-  there (Project settings → Network). Its Edit button opens a sheet with `SharedNetworkSettings` (`features/network-settings.tsx`: description, subnet,
-  gateway, IP range, Internal, members), and the New network dialog has an optional Addresses part with the same
-  fields (`NetworkAddressFields`). The drafts, the problems as typed (the shared rules, plus the server's check once
-  it is for the same settings) and the state's words are in `lib/network-settings.ts`.
+- The Networks page (`pages/networks.tsx`) has two tables: Shared networks (`networks.list`) and Project networks
+  (`networks.projects`), each row with its addresses (`listedAddresses` in `lib/network-settings.ts`: Docker's subnet
+  and gateway while Space station's network exists, else the settings' block, else "Automatic"; marked custom and
+  internal), its marks (`listedMarks`: not created yet, differs, "Name taken in Docker", a recreate running or one that
+  did not finish) and its members as list items (link, staged or leaving pill, address). A shared row's Edit button
+  opens a sheet with `SharedNetworkSettings` (`features/network-settings.tsx`: description, the address fields,
+  members) and its Delete is blocked while a service uses it; a project row has one link, to its settings page at
+  `#network`. The New network dialog has the same address fields (`NetworkAddressFields`: the Addresses toggle,
+  Automatic or Custom; in Custom the subnet with its prefix select, "Suggest a block" (`networks.suggest`, for the
+  name typed), the halves and their details, the "Use …" button of an unaligned block, the positive line once the
+  server's check finds nothing, and Advanced with the gateway and IP range; Internal in both modes). The drafts, the
+  problems as typed (the shared rules, plus the server's check once it is for the same settings) and the state's words
+  are in `lib/network-settings.ts`.
+- The service sheet's Networking tab, section Networks (`NetworkingSection` in `features/service-settings.tsx`): the
+  container's addresses (`services.addresses`), a row per network with Address and Private names, each with a copy
+  button, then the shared networks to join and host network mode.
 - The New service dialog (`features/new-service-dialog.tsx`) has one height on both tabs (Docker image, GitHub
   repository) and both steps, so switching never resizes it; the header and footer stay and the body scrolls. The
   image field suggests Docker Hub images, each with its pull count (`compactCount` in `lib/format.ts`; its stars when
