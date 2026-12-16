@@ -527,7 +527,7 @@ describe('a recreate that did not finish', () => {
       // stopped without removing anything: the next start, on the same database and Docker objects, finishes it
       await first.panel.close()
       firstOpen = false
-      second = await startPanel(cfg, { retryDocker: false })
+      second = await startPanel(cfg, { retryDocker: false, daemonCleanup: false, autoCleanup: false })
       const panel = second
       const until = Date.now() + 60_000
       while (panel.app.db.get('SELECT network FROM network_recreates')) {

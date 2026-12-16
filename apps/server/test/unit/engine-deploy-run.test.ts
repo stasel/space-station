@@ -14,6 +14,7 @@ import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { ContainerStates } from '#/docker/state.ts'
 import { Engine, type RoutesResult } from '#/engine/engine.ts'
+import { imageWorkRunning } from '#/engine/image-tracking.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
@@ -54,6 +55,13 @@ class FakeDocker {
   readonly missingImages = new Set<string>()
   /** Pulls go through (an empty progress stream); by default the registry is offline. */
   pullOk = false
+  /**
+   * The image a pull that goes through leaves the reference on; null leaves it as it was (Docker already had it, the
+   * pull fetched nothing).
+   */
+  fetches: string | null = null
+  /** Image ids by reference, where a pull put another image than the default. */
+  readonly imageIds = new Map<string, string>()
   readonly modem = {
     followProgress: (_stream: unknown, onFinished: (err: Error | null, output: unknown[]) => void) =>
       queueMicrotask(() => onFinished(null, [])),
@@ -162,7 +170,8 @@ class FakeDocker {
       inspect: async () => {
         this.imageCalls.push(`inspect ${ref}`)
         if (this.missingImages.has(ref)) throw dockerError(404, `No such image: ${ref}`)
-        return { Id: ref.startsWith('sha256:') ? ref : 'sha256:img', RepoDigests: [], Config: {} }
+        const id = ref.startsWith('sha256:') ? ref : (this.imageIds.get(ref) ?? 'sha256:img')
+        return { Id: id, RepoDigests: [], Config: {} }
       },
     }
   }
@@ -170,8 +179,12 @@ class FakeDocker {
   pull(ref: string, _o: unknown, cb: (err: Error | null, stream?: object) => void) {
     this.imageCalls.push(`pull ${ref}`)
     this.hooks.pull?.(ref)
-    if (this.pullOk) cb(null, {})
-    else cb(new Error('offline'))
+    if (!this.pullOk) return cb(new Error('offline'))
+    if (this.fetches) {
+      this.imageIds.set(ref, this.fetches)
+      this.missingImages.delete(ref)
+    }
+    cb(null, {})
   }
 
   getNetwork(name: string) {
@@ -439,6 +452,103 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
     })
   })
 
+  const tracked = (s: Setup) =>
+    s.app.db.all<{
+      image_id: string
+      ref: string
+      kind: string
+      first_seen_at: number
+      unused_since: number | null
+    }>('SELECT * FROM tracked_images')
+
+  it('records an image a pull fetched as one Space station pulled, for the cleanup', async () => {
+    const s = setup()
+    fresh(s, spec())
+    s.docker.pullOk = true
+    s.docker.fetches = 'sha256:new'
+    // while the source step runs, the cleanup removes no image
+    let during: boolean | null = null
+    s.docker.hooks.pull = () => {
+      during = imageWorkRunning()
+    }
+    await deploy(s).done
+    expect(during).toBe(true)
+    expect(imageWorkRunning()).toBe(false)
+    expect(tracked(s)).toEqual([
+      {
+        image_id: 'sha256:new',
+        ref: 'nginx:alpine',
+        kind: 'pulled',
+        first_seen_at: expect.any(Number),
+        unused_since: null,
+      },
+    ])
+  })
+
+  it('never records the local image a failed pull fell back to', async () => {
+    const s = setup()
+    fresh(s, spec())
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id).status).toBe('active')
+    expect(tracked(s)).toEqual([])
+    expect(imageWorkRunning()).toBe(false)
+  })
+
+  it('turns an image known from before tracking into a pulled one, keeping when it was first seen', async () => {
+    const s = setup()
+    fresh(s, spec())
+    s.app.db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at, unused_since)
+       VALUES ('sha256:new', 'nginx:alpine', 'backfill', 5, 7)`,
+    )
+    s.docker.pullOk = true
+    s.docker.fetches = 'sha256:new'
+    await deploy(s).done
+    expect(tracked(s)).toEqual([
+      { image_id: 'sha256:new', ref: 'nginx:alpine', kind: 'pulled', first_seen_at: 5, unused_since: null },
+    ])
+  })
+
+  it('never records an image a pull found up to date, and keeps a known one as it was, used now', async () => {
+    const s = setup()
+    fresh(s, spec())
+    s.docker.pullOk = true
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id).status).toBe('active')
+    // Docker had the image already: perhaps one the admin pulled for other work
+    expect(tracked(s)).toEqual([])
+
+    s.app.db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at, unused_since)
+       VALUES ('sha256:img', 'nginx:alpine', 'backfill', 5, 7)`,
+    )
+    // a redeploy pulls again, and Docker answers that the image is up to date
+    const again = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(again)
+    expect(s.docker.imageCalls.filter((c) => c === 'pull nginx:alpine')).toHaveLength(2)
+    expect(tracked(s)).toEqual([
+      { image_id: 'sha256:img', ref: 'nginx:alpine', kind: 'backfill', first_seen_at: 5, unused_since: null },
+    ])
+  })
+
+  it('starts the week of a tracked image again when a deployment uses it without a pull', async () => {
+    const s = setup()
+    fresh(s, spec())
+    s.app.db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at, unused_since)
+       VALUES ('sha256:img', 'nginx:alpine', 'pulled', 5, 7)`,
+    )
+    // the registry is offline: the deploy uses the local copy, which a pass had found unused long ago
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id).status).toBe('active')
+    expect(tracked(s)).toEqual([
+      { image_id: 'sha256:img', ref: 'nginx:alpine', kind: 'pulled', first_seen_at: 5, unused_since: null },
+    ])
+  })
+
   it("is cancelled when the deployment is, and never falls back to the server's copy then", async () => {
     const s = setup()
     fresh(s, spec())
@@ -452,8 +562,10 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
     expect(cancelled).toBe(true)
     expect(row(s, id).status).toBe('cancelled')
     expect(logOf(s, id)).not.toContain(fallbackLine)
-    expect(s.docker.imageCalls).toContain('pull nginx:alpine')
-    expect(s.docker.imageCalls).not.toContain('inspect nginx:alpine')
+    // no look for a local copy after the pull (the one before it only tells whether the pull fetched anything)
+    const calls = s.docker.imageCalls
+    expect(calls).toContain('pull nginx:alpine')
+    expect(calls.slice(calls.indexOf('pull nginx:alpine'))).not.toContain('inspect nginx:alpine')
     expect(s.docker.calls.filter((c) => c.startsWith('create'))).toEqual([])
   })
 })

@@ -63,6 +63,7 @@ import { newId } from '#/ids.ts'
 import { createRedactor } from '#/security/redact.ts'
 import { DriftChecker, type DriftReport } from './drift.ts'
 import { healthGate } from './health.ts'
+import { beginImageWork, markImageUsed, trackPulledImage } from './image-tracking.ts'
 import {
   type ImageInfo,
   inspectImage,
@@ -627,6 +628,7 @@ export class Engine {
     /** The switch-over has committed: this deployment is the active one, and a later error does not undo that. */
     let activated = false
     let outcome: { status: 'failed' | 'cancelled'; error: string } | null = null
+    let releaseSource = () => {}
     try {
       // inside the try: without Docker the deployment fails with that reason instead of staying queued
       const { docker } = app.docker.get()
@@ -636,6 +638,8 @@ export class Engine {
         `Deployment #${dep.seq} of ${project.slug}/${svc.slug} (${opts.trigger === 'rollback' && opts.from ? `rollback to #${opts.from.seq}` : opts.trigger})`,
       )
 
+      // the cleanup removes no image from here until the deployment has recorded the one it uses
+      releaseSource = beginImageWork()
       const source = await steps.run('source', async () =>
         spec.source.type === 'github'
           ? this.#githubImage({
@@ -651,13 +655,22 @@ export class Engine {
               log,
               signal: ac.signal,
             })
-          : { image: await this.#resolveImage(docker, spec, prev, prevSpec, opts, log, ac.signal), env },
+          : await this.#resolveImage(docker, spec, prev, prevSpec, opts, log, ac.signal).then((r) => {
+              // only an image a pull fetched is one the cleanup may remove once unused, never a local fallback or
+              // an image Docker already had
+              if (r.pulledRef) trackPulledImage(app, r.info.id, r.pulledRef)
+              return { image: r.info, env }
+            }),
       )
       const { image } = source
       // with the commit of a GitHub build in SPACE_STATION_GIT_SHA: what the container gets, and what tells a
       // live update
       env = source.env
       updateDeployment(app, id, { image_id: image.id, repo_digest: image.repoDigest })
+      // the deployment names its image now, which keeps it from the cleanup; a tracked image's week starts again
+      // (a rollback or a kept image is used without a pull)
+      markImageUsed(app, image.id)
+      releaseSource()
       checkpoint()
 
       await steps.run('infrastructure', () =>
@@ -889,6 +902,7 @@ export class Engine {
         outcome = { status: cancelled ? 'cancelled' : 'failed', error: message }
       }
     } finally {
+      releaseSource()
       this.#running.delete(id)
       // refresh the cached state of every container this deploy touched before the final status is written,
       // so nobody sees "failed" next to a stale container state
@@ -1031,6 +1045,11 @@ export class Engine {
     return { image: built, env }
   }
 
+  /**
+   * The image of an image-source deployment, with the reference a pull fetched it by (`pulledRef`); null when it is
+   * an image Docker already had, the local copy a failed pull fell back to and a pull that found it up to date
+   * included. Only a pulled image is tracked for the cleanup (engine/image-tracking.ts).
+   */
   async #resolveImage(
     docker: Docker,
     spec: ServiceSpec,
@@ -1039,7 +1058,7 @@ export class Engine {
     opts: EnqueueOptions,
     log: DeploymentLogger,
     signal: AbortSignal,
-  ): Promise<ImageInfo> {
+  ): Promise<{ info: ImageInfo; pulledRef: string | null }> {
     const short = (id: string) => id.replace(/^sha256:/, '').slice(0, 12)
     // An image whose tag a later pull moved reports no repo digest on the containerd image store, so the digest
     // already recorded for the same image id is carried forward: a rollback can still re-pull it once it is pruned.
@@ -1049,13 +1068,13 @@ export class Engine {
       let info = opts.from.image_id ? await inspectImage(docker, opts.from.image_id) : null
       if (info) {
         log.sys(`Using image ${short(info.id)} from deployment #${opts.from.seq}`)
-        return withDigest(info, opts.from)
+        return { info: withDigest(info, opts.from), pulledRef: null }
       }
       if (opts.from.repo_digest) {
         log.sys(`The image is gone; pulling ${opts.from.repo_digest}`)
         await pullImage(docker, opts.from.repo_digest, { onLine: (l) => log.out(l), signal })
         info = await inspectImage(docker, opts.from.repo_digest)
-        if (info) return info
+        if (info) return { info, pulledRef: opts.from.repo_digest }
       }
       throw new DeployError('The image of that deployment no longer exists and cannot be pulled by digest')
     }
@@ -1066,7 +1085,7 @@ export class Engine {
       const info = await inspectImage(docker, prev.image_id)
       if (info) {
         log.sys(`Keeping the current image ${ref} (${short(info.id)}). Redeploy pulls a newer one.`)
-        return withDigest(info, prev)
+        return { info: withDigest(info, prev), pulledRef: null }
       }
     }
     log.sys(`Pulling ${ref}`)
@@ -1078,13 +1097,13 @@ export class Engine {
       if (!(err instanceof PullError)) throw err
       throw new DeployError(err.kind === 'missing' ? err.message : `Pull failed: ${err.message}`)
     }
-    const { info, fallback } = pulled
+    const { info, fallback, fetched } = pulled
     if (fallback !== null) {
       log.err(`Pull failed (${fallback}); using the local image ${short(info.id)}`)
-      return info
+      return { info, pulledRef: null }
     }
     log.sys(`Image ${short(info.id)}${info.repoDigest ? ` · ${info.repoDigest}` : ''}`)
-    return info
+    return { info, pulledRef: fetched ? ref : null }
   }
 
   /** `stayStopped`: the stopped service's container is not started, and keeps restart policy 'no' (see stop()). */

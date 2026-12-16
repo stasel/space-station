@@ -8,19 +8,31 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { type App, DockerHolder } from '#/app.ts'
 import { startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
-import { builtImageRepo } from '#/core/naming.ts'
+import { builtImageRepo, EDGE_NETWORK, INTERNAL_NETWORK } from '#/core/naming.ts'
 import { storeSpec } from '#/core/specs.ts'
 import { listAudit } from '#/db/audit.ts'
 import { listBackups, migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import type { DockerConnection } from '#/docker/client.ts'
+import {
+  CLEANUP_EVERY_MS,
+  FIRST_CLEANUP_DELAY_MS,
+  PULLED_UNUSED_MS,
+  runAutomaticCleanup,
+  single,
+  startCleanupSchedule,
+} from '#/engine/cleanup.ts'
+import { ServicesBusyError } from '#/engine/engine.ts'
+import { beginImageWork } from '#/engine/image-tracking.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
 // Settings and System page server parts: tool versions (fake CLIs on PATH), database backups (temp dirs, a real
 // panel start with Docker pointed at a socket that doesn't exist), the Caddy log, services left on an old LAN IP and
-// the label-scoped cleanup, against a fake Docker that applies label filters like the real one. No Docker.
+// the label-scoped cleanup and the cleanup pass (engine/cleanup.ts: pulled images, orphan networks, the button's two
+// options), against a fake Docker that applies label filters like the real one. No Docker: nothing here may remove
+// an object of the machine's own Docker.
 
 const quiet = {
   info() {},
@@ -101,8 +113,35 @@ interface FakeContainer {
   State: string
   Created: number
   Labels: Labels
+  /** The image it was created from (`ancestor` filter). */
+  ImageID?: string
+  /** The networks it is on, stopped or not (`network` filter). */
+  Networks?: string[]
   PortBindings?: Record<string, { HostIp: string; HostPort: string }[]>
   logs?: Buffer
+}
+interface FakeNetwork {
+  Id: string
+  Name: string
+  /** ISO time, as Docker reports it. */
+  Created: string
+  Labels: Labels
+  /** Running containers on it, as inspect lists them. */
+  Containers?: Record<string, object>
+}
+interface FakeState {
+  images: FakeImage[]
+  containers: FakeContainer[]
+  networks?: FakeNetwork[]
+  inUse?: Set<string>
+  /** Docker's build cache records (`/system/df`). */
+  buildCache?: { Size: number; InUse: boolean; Shared: boolean }[]
+  /** What a build cache prune answers it reclaimed. */
+  reclaim?: number
+  /** Runs once, right after the next listImages answered: something changes between a listing and a removal. */
+  afterListImages?: () => void
+  /** Runs once, right after the next look for an image's containers (`ancestor`): the last check before a removal. */
+  afterAncestor?: () => void
 }
 
 const notFound = () => Object.assign(new Error('no such object'), { statusCode: 404 })
@@ -116,31 +155,93 @@ function matches(labels: Labels | null | undefined, filters?: { label?: string[]
   })
 }
 
-function fakeDocker(state: { images: FakeImage[]; containers: FakeContainer[]; inUse?: Set<string> }) {
+interface Filters {
+  label?: string[]
+  dangling?: string[]
+  network?: string[]
+  ancestor?: string[]
+}
+
+function fakeDocker(state: FakeState) {
   const calls: string[] = []
   const findImage = (ref: string) => state.images.find((i) => i.Id === ref || i.RepoTags.includes(ref))
   const findContainer = (ref: string) =>
     state.containers.find((c) => c.Id === ref || c.Names.includes(`/${ref}`))
+  const findNetwork = (ref: string) => state.networks?.find((n) => n.Id === ref || n.Name === ref)
   const docker = {
     calls,
-    listImages: async (opts: { filters?: { label?: string[] } } = {}) =>
-      state.images
+    listImages: async (opts: { filters?: Filters } = {}) => {
+      calls.push(`listImages ${JSON.stringify(opts.filters ?? {})}`)
+      const listed = state.images
         .filter((i) => matches(i.Labels, opts.filters))
-        .map((i) => ({ ...i, RepoTags: i.RepoTags.length ? i.RepoTags : ['<none>:<none>'] })),
-    listContainers: async (opts: { filters?: { label?: string[] } } = {}) =>
-      state.containers.filter((c) => matches(c.Labels, opts.filters)),
+        // Docker's dangling filter: images without a tag
+        .filter((i) => opts.filters?.dangling?.[0] !== 'true' || i.RepoTags.length === 0)
+        .map((i) => ({ ...i, RepoTags: i.RepoTags.length ? [...i.RepoTags] : ['<none>:<none>'] }))
+      const after = state.afterListImages
+      state.afterListImages = undefined
+      after?.()
+      return listed
+    },
+    listContainers: async (opts: { all?: boolean; filters?: Filters } = {}) => {
+      calls.push(`listContainers ${JSON.stringify(opts.filters ?? {})}`)
+      const f = opts.filters
+      if (f?.ancestor) {
+        const after = state.afterAncestor
+        state.afterAncestor = undefined
+        after?.()
+      }
+      return state.containers
+        .filter((c) => matches(c.Labels, f))
+        .filter((c) => !f?.network || f.network.some((n) => c.Networks?.includes(n)))
+        .filter((c) => !f?.ancestor || f.ancestor.some((a) => c.ImageID === a))
+        .map((c) => ({ ImageID: '', ...c }))
+    },
+    listNetworks: async (opts: { filters?: Filters } = {}) => {
+      calls.push(`listNetworks ${JSON.stringify(opts.filters ?? {})}`)
+      return (state.networks ?? []).filter((n) => matches(n.Labels, opts.filters)).map((n) => ({ ...n }))
+    },
+    getNetwork: (ref: string) => ({
+      inspect: async () => {
+        const n = findNetwork(ref)
+        if (!n) throw notFound()
+        return { ...n, Containers: n.Containers ?? {} }
+      },
+      remove: async () => {
+        calls.push(`network.remove ${ref}`)
+        const n = findNetwork(ref)
+        if (!n || !state.networks) throw notFound()
+        if (state.inUse?.has(n.Id)) throw conflict()
+        state.networks.splice(state.networks.indexOf(n), 1)
+      },
+    }),
+    df: async () => {
+      calls.push('df')
+      return { BuildCache: state.buildCache ?? [] }
+    },
+    modem: {
+      // requests dockerode has no method for (the build cache prune): the path tells what was asked
+      dial: (
+        opts: { path: string; method: string; options?: object },
+        cb: (err: Error | null, data?: unknown) => void,
+      ) => {
+        calls.push(`dial ${opts.method} ${opts.path} ${JSON.stringify(opts.options ?? {})}`)
+        queueMicrotask(() => cb(null, { SpaceReclaimed: state.reclaim ?? 0 }))
+      },
+    },
     getImage: (ref: string) => ({
       inspect: async () => {
         const img = findImage(ref)
         if (!img) throw notFound()
-        return { Id: img.Id, RepoTags: img.RepoTags, Config: { Labels: img.Labels } }
+        return { Id: img.Id, RepoTags: [...img.RepoTags], Config: { Labels: img.Labels } }
       },
       remove: async (opts?: object) => {
         calls.push(`image.remove ${ref} ${JSON.stringify(opts ?? {})}`)
         const img = findImage(ref)
         if (!img) throw notFound()
         if (state.inUse?.has(img.Id)) throw conflict()
-        img.RepoTags = img.RepoTags.filter((t) => t !== ref)
+        // by id, Docker removes an image with one tag at most (more need force)
+        if (ref === img.Id && img.RepoTags.length > 1) throw conflict()
+        img.RepoTags = ref === img.Id ? [] : img.RepoTags.filter((t) => t !== ref)
         if (img.RepoTags.length === 0) state.images.splice(state.images.indexOf(img), 1)
       },
     }),
@@ -166,7 +267,9 @@ function fakeDocker(state: { images: FakeImage[]; containers: FakeContainer[]; i
         return findContainer(ref)?.logs ?? Buffer.alloc(0)
       },
     }),
-    // what the cleanup must never call: Docker's prune endpoints remove whatever is unused, the user's objects too
+    // what the cleanup must never call: Docker's image, container, volume and network prune endpoints remove whatever
+    // is unused, the user's objects too. The build cache prune goes through modem.dial (its path is recorded), and
+    // only the button's ticked option may ask for it
     pruneImages: async () => calls.push('pruneImages'),
     pruneContainers: async () => calls.push('pruneContainers'),
     pruneVolumes: async () => calls.push('pruneVolumes'),
@@ -234,22 +337,31 @@ function deployment(
     imageRef?: string | null
     imageId?: string | null
     active?: boolean
+    /** An image pulled by reference has one; a local image (or a GitHub build) has none. */
+    repoDigest?: string | null
+    rollbackOf?: string | null
+    /** The commit of a GitHub build. */
+    gitSha?: string | null
   },
 ): string {
   const id = newRowId('d')
   db.run(
-    `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, image_ref, image_id, container_id, container_name, created_at)
-     VALUES (:id, :s, :seq, :st, 'apply', :spec, :ref, :img, :c, :cn, 1)`,
+    `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, image_ref, image_id, repo_digest, git_sha, container_id, container_name, rollback_of, created_at)
+     VALUES (:id, :s, :seq, :st, :trigger, :spec, :ref, :img, :digest, :sha, :c, :cn, :rb, 1)`,
     {
       id,
       s: serviceId,
       seq: ++seq,
       st: cols.status,
+      trigger: cols.rollbackOf ? 'rollback' : 'apply',
       spec: storeSpec(box, spec),
       ref: cols.imageRef ?? null,
       img: cols.imageId ?? null,
+      digest: cols.repoDigest ?? null,
+      sha: cols.gitSha ?? null,
       c: cols.container ?? null,
       cn: cols.container ? `ctr-${cols.container}` : null,
+      rb: cols.rollbackOf ?? null,
     },
   )
   if (cols.active)
@@ -258,6 +370,9 @@ function deployment(
 }
 
 function clearRows(): void {
+  db.run('DELETE FROM tracked_images')
+  db.run('DELETE FROM network_recreates')
+  db.run('DELETE FROM networks')
   db.run('DELETE FROM deployments')
   db.run('DELETE FROM services')
   db.run('DELETE FROM projects')
@@ -656,7 +771,12 @@ describe('cleanup of leftovers', () => {
       active: true,
     })
     // built, then the deploy failed before a container existed: nothing removes its image
-    deployment(web, spec, { status: 'failed', imageRef: `${repo}:3-ccccccc`, imageId: 'sha256:failed' })
+    deployment(web, spec, {
+      status: 'failed',
+      imageRef: `${repo}:3-ccccccc`,
+      imageId: 'sha256:failed',
+      gitSha: 'ccccccc',
+    })
     // a build of api is running: one of its images may be about to be reused
     deployment(api2, spec, { status: 'building' })
 
@@ -770,10 +890,37 @@ describe('cleanup of leftovers', () => {
       'image.remove sha256:dangling {}',
     ])
     expect(docker.calls).toContain('container.remove probe-old {"v":false}')
-    expect(docker.calls.filter((c) => c.startsWith('prune'))).toEqual([])
+    // a download helper too: by itself, never forced
+    expect(docker.calls).toContain('container.remove helper-old {"v":false}')
+    expect(docker.calls.filter((c) => c.includes('"force":true'))).toEqual([])
+    expect(docker.calls.filter((c) => c.startsWith('prune') || c.startsWith('dial'))).toEqual([])
     const entry = listAudit(db, 1)[0]
     expect(entry?.action).toBe('system.cleanup')
     expect(entry?.detail).toContain('3 images')
+  })
+
+  it('keeps the previous version of a service, and waits for a cleanup already running', async () => {
+    const { web, state } = setup()
+    const found = await api.system.leftovers()
+    // the failed build was deployed once and superseded since: a rollback reuses it
+    deployment(web, imageSpec(), {
+      status: 'superseded',
+      imageRef: `${repo}:3-ccccccc`,
+      imageId: 'sha256:failed',
+      gitSha: 'ccccccc',
+    })
+    expect((await api.system.leftovers()).images.map((i) => i.id)).not.toContain('sha256:failed')
+    let release = () => {}
+    const running = single(app, () => new Promise<void>((r) => (release = r)))
+    const busy = await api.system
+      .cleanup({ images: found.images.map((i) => i.id), containers: [] })
+      .catch((e: unknown) => e)
+    expect(busy).toMatchObject({ code: 'CONFLICT' })
+    release()
+    await running
+    const r = await api.system.cleanup({ images: found.images.map((i) => i.id), containers: [] })
+    expect(r.images).toBe(2)
+    expect(state.images.map((i) => i.Id)).toContain('sha256:failed')
   })
 
   it('keeps an image a deploy started to use meanwhile, or one Docker refuses to remove', async () => {
@@ -789,5 +936,789 @@ describe('cleanup of leftovers', () => {
     expect(state.images.map((i) => i.Id)).toEqual(
       expect.arrayContaining(['sha256:failed', 'sha256:dangling', 'sha256:orphan']),
     )
+  })
+})
+
+// ── the cleanup pass (engine/cleanup.ts) ─────────────────────────────────────
+
+describe('the cleanup pass', () => {
+  const DAY = 24 * 3_600_000
+  let busy = new Set<string>()
+  /** The services of each Engine.exclusive the pass asked for. */
+  const held: string[][] = []
+  /** While set, Engine.exclusive waits for it: a cleanup that takes its time. */
+  let gate: Promise<void> | null = null
+  let caddy: { activity: string | null; logKind: 'pull' | 'build' | null } = { activity: null, logKind: null }
+  const changes: { kind: string }[] = []
+  const capp = {
+    ...app,
+    bus: { change: (c: { kind: string }) => changes.push(c) },
+    daemonCleanup: true,
+    caddy: { apply: vi.fn(async () => {}), status: () => ({ ...caddy }) },
+    engine: {
+      // as Engine.exclusive: refused at once while one of the services is busy
+      exclusive: async <T>(ids: readonly string[], fn: () => Promise<T>): Promise<T> => {
+        const b = ids.filter((id) => busy.has(id))
+        if (b.length) throw new ServicesBusyError(b)
+        held.push([...ids].sort())
+        if (gate) await gate
+        return fn()
+      },
+    },
+  } as unknown as App
+  const capi = caller(capp)
+
+  afterEach(() => {
+    vi.useRealTimers()
+    clearRows()
+    disconnect()
+    busy = new Set()
+    held.length = 0
+    gate = null
+    caddy = { activity: null, logKind: null }
+    changes.length = 0
+    app.settings.set('lastCleanup', null)
+  })
+
+  const image = (id: string, tags: string[], labels: Labels = {}, size = 50_000_000): FakeImage => ({
+    Id: id,
+    RepoTags: tags,
+    Size: size,
+    Created: oldSeconds(),
+    Labels: labels,
+  })
+  /** A tracked_images row, unused for eight days unless said otherwise. */
+  function track(
+    id: string,
+    ref: string,
+    kind: 'pulled' | 'backfill' = 'pulled',
+    unusedSince?: number | null,
+  ) {
+    db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at, unused_since)
+       VALUES (:id, :ref, :kind, 1, :u)`,
+      { id, ref, kind, u: unusedSince === undefined ? Date.now() - 8 * DAY : unusedSince },
+    )
+  }
+  const row = (id: string) =>
+    db.get<{ kind: string; unused_since: number | null }>(
+      'SELECT * FROM tracked_images WHERE image_id = :id',
+      {
+        id,
+      },
+    )
+  const ids = (state: FakeState) => state.images.map((i) => i.Id).sort()
+  const removes = (docker: ReturnType<typeof fakeDocker>) =>
+    docker.calls.filter((c) => c.startsWith('image.remove') || c.startsWith('network.remove'))
+  const digest = (n: string) => `postgres@sha256:${n}`
+
+  /** Project shop with service web, deployed from postgres images over time. */
+  function shop() {
+    const p = project('shop')
+    const spec = imageSpec()
+    const web = service(p, 'web', spec)
+    return { p, spec, web }
+  }
+
+  it('removes a pulled image nothing has used for over a week, by the tag it pulled, and audits it', async () => {
+    const { spec, web } = shop()
+    deployment(web, spec, {
+      status: 'superseded',
+      imageRef: 'postgres:15',
+      imageId: 'sha256:old',
+      repoDigest: digest('a'),
+    })
+    deployment(web, spec, {
+      status: 'superseded',
+      imageRef: 'postgres:16',
+      imageId: 'sha256:prev',
+      repoDigest: digest('b'),
+    })
+    deployment(web, spec, {
+      status: 'active',
+      container: 'c-active',
+      imageRef: 'postgres:17',
+      imageId: 'sha256:active',
+      repoDigest: digest('c'),
+      active: true,
+    })
+    track('sha256:old', 'postgres:15')
+    track('sha256:prev', 'postgres:16')
+    track('sha256:active', 'postgres:17')
+    track('sha256:recent', 'redis:7', 'pulled', Date.now() - 3 * DAY)
+    // pulled in the New service dialog, never deployed
+    track('sha256:dialog', 'docker.io/library/nginx:alpine')
+    const state: FakeState = {
+      images: [
+        image('sha256:old', ['postgres:15']),
+        image('sha256:prev', ['postgres:16']),
+        image('sha256:active', ['postgres:17']),
+        image('sha256:recent', ['redis:7']),
+        image('sha256:dialog', ['nginx:alpine']),
+        // the user's own, or a local image a deploy fell back to: never tracked, never removed
+        image('sha256:local', ['mine:dev']),
+      ],
+      containers: [
+        {
+          Id: 'c-active',
+          Names: ['/shop-web-3'],
+          State: 'running',
+          Created: oldSeconds(),
+          Labels: ours('service'),
+          ImageID: 'sha256:active',
+        },
+      ],
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+
+    const r = await runAutomaticCleanup(capp)
+    expect(r).toMatchObject({
+      images: 2,
+      freed: 100_000_000,
+      removed: ['postgres:15', 'nginx:alpine'],
+      kept: [],
+    })
+    // by the tag it was pulled by, never forced; the previous version (postgres:16) stays for a rollback
+    expect(removes(docker)).toEqual(['image.remove postgres:15 {}', 'image.remove nginx:alpine {}'])
+    expect(ids(state)).toEqual(['sha256:active', 'sha256:local', 'sha256:prev', 'sha256:recent'])
+    // under the locks of the services that deployed it; the dialog's image has none
+    expect(held).toEqual([[web], []])
+    expect(row('sha256:old')).toBeUndefined()
+    expect(row('sha256:active')?.unused_since).toBeNull()
+    expect(row('sha256:prev')?.unused_since).toBeNull()
+    expect(row('sha256:recent')?.unused_since).not.toBeNull()
+    const entry = listAudit(db, 1)[0]
+    expect(entry).toMatchObject({ actor: 'Space station', action: 'system.cleanup_auto' })
+    expect(entry?.detail).toContain('2 images')
+    expect(app.settings.get('lastCleanup')).toMatchObject({ removed: 2, freed: 100_000_000 })
+    expect(changes).toContainEqual({ kind: 'cleanup' })
+    // the automatic pass never empties the build cache, nor lists the host's untagged images
+    expect(docker.calls.filter((c) => c.startsWith('dial') || c.startsWith('prune') || c === 'df')).toEqual(
+      [],
+    )
+    expect(docker.calls).not.toContain('listImages {"dangling":["true"]}')
+  })
+
+  it('keeps the previous version across redeploys of the same image', async () => {
+    const { spec, web } = shop()
+    deployment(web, spec, { status: 'superseded', imageId: 'sha256:oldest', repoDigest: digest('z') })
+    deployment(web, spec, { status: 'superseded', imageId: 'sha256:a', repoDigest: digest('a') })
+    deployment(web, spec, { status: 'superseded', imageId: 'sha256:b', repoDigest: digest('b') })
+    deployment(web, spec, { status: 'removed', imageId: 'sha256:b', repoDigest: digest('b') })
+    deployment(web, spec, {
+      status: 'active',
+      container: 'c1',
+      imageId: 'sha256:b',
+      repoDigest: digest('b'),
+      active: true,
+    })
+    for (const id of ['sha256:oldest', 'sha256:a', 'sha256:b']) track(id, `postgres:${id.slice(7)}`)
+    const state: FakeState = {
+      images: [
+        image('sha256:oldest', ['postgres:oldest']),
+        image('sha256:a', ['postgres:a']),
+        image('sha256:b', ['postgres:b']),
+      ],
+      containers: [],
+    }
+    connect(fakeDocker(state))
+    await runAutomaticCleanup(capp)
+    // the newest version that differs from the active one is a, not the redeploys of b
+    expect(ids(state)).toEqual(['sha256:a', 'sha256:b'])
+  })
+
+  it('keeps the image a queued rollback goes back to, and any image that could not be pulled again', async () => {
+    const { spec, web } = shop()
+    const target = deployment(web, spec, {
+      status: 'superseded',
+      imageId: 'sha256:target',
+      repoDigest: digest('t'),
+    })
+    deployment(web, spec, { status: 'superseded', imageId: 'sha256:prev', repoDigest: digest('p') })
+    deployment(web, spec, {
+      status: 'active',
+      container: 'c1',
+      imageId: 'sha256:cur',
+      repoDigest: digest('c'),
+      active: true,
+    })
+    // the rollback has not resolved its image yet
+    deployment(web, spec, { status: 'queued', rollbackOf: target })
+    // a local image (no repo digest): gone, it could not be pulled again
+    deployment(web, spec, { status: 'failed', imageId: 'sha256:local' })
+    deployment(web, spec, { status: 'failed', imageId: 'sha256:gone', repoDigest: digest('g') })
+    for (const id of ['sha256:target', 'sha256:prev', 'sha256:local', 'sha256:gone'])
+      track(id, `pg:${id.slice(7)}`)
+    const state: FakeState = {
+      images: ['target', 'prev', 'local', 'gone'].map((n) => image(`sha256:${n}`, [`pg:${n}`])),
+      containers: [],
+    }
+    connect(fakeDocker(state))
+    await runAutomaticCleanup(capp)
+    expect(ids(state)).toEqual(['sha256:local', 'sha256:prev', 'sha256:target'])
+  })
+
+  it('keeps an image tagged again between the listing and its removal', async () => {
+    track('sha256:t', 'redis:7')
+    const img = image('sha256:t', ['redis:7'])
+    const state: FakeState = {
+      images: [img],
+      containers: [],
+      afterListImages: () => img.RepoTags.push('mine:latest'),
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+    const r = await runAutomaticCleanup(capp)
+    expect(r).toMatchObject({ images: 0, removed: [], kept: [] })
+    expect(removes(docker)).toEqual([])
+    expect(img.RepoTags).toEqual(['redis:7', 'mine:latest'])
+  })
+
+  it('leaves a tag that moved to another image right before the removal: it names that one now', async () => {
+    track('sha256:t', 'redis:7')
+    const old = image('sha256:t', ['redis:7'])
+    const state: FakeState = { images: [old], containers: [] }
+    // someone pulls redis:7 outside Space station while the cleanup checks the old image
+    state.afterAncestor = () => {
+      old.RepoTags = []
+      state.images.unshift(image('sha256:newer', ['redis:7']))
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+    const r = await runAutomaticCleanup(capp)
+    expect(r).toMatchObject({ images: 0, removed: [], kept: [] })
+    expect(removes(docker)).toEqual([])
+    expect(ids(state)).toEqual(['sha256:newer', 'sha256:t'])
+  })
+
+  it('keeps an image Docker refuses to remove, silently', async () => {
+    track('sha256:t', 'redis:7')
+    const state: FakeState = {
+      images: [image('sha256:t', ['redis:7'])],
+      containers: [],
+      inUse: new Set(['sha256:t']),
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+    const before = listAudit(db, 1)[0]?.id
+    const r = await runAutomaticCleanup(capp)
+    expect(r).toMatchObject({ images: 0, removed: [], kept: [] })
+    expect(removes(docker)).toEqual(['image.remove redis:7 {}'])
+    expect(ids(state)).toEqual(['sha256:t'])
+    // nothing removed: no audit entry, the run is still recorded
+    expect(listAudit(db, 1)[0]?.id).toBe(before)
+    expect(app.settings.get('lastCleanup')).toMatchObject({ removed: 0, freed: 0 })
+  })
+
+  it('leaves the image of a busy service for the next run', async () => {
+    const { spec, web } = shop()
+    deployment(web, spec, { status: 'failed', imageId: 'sha256:t', repoDigest: digest('t') })
+    track('sha256:t', 'redis:7')
+    const state: FakeState = { images: [image('sha256:t', ['redis:7'])], containers: [] }
+    connect(fakeDocker(state))
+    busy.add(web)
+    expect(await runAutomaticCleanup(capp)).toMatchObject({ images: 0, kept: [] })
+    expect(ids(state)).toEqual(['sha256:t'])
+    busy = new Set()
+    expect(await runAutomaticCleanup(capp)).toMatchObject({ images: 1 })
+    expect(ids(state)).toEqual([])
+  })
+
+  it('removes nothing while a deploy source step or a dialog pull runs', async () => {
+    track('sha256:t', 'redis:7')
+    const state: FakeState = { images: [image('sha256:t', ['redis:7'])], containers: [] }
+    connect(fakeDocker(state))
+    const release = beginImageWork()
+    try {
+      expect(await runAutomaticCleanup(capp)).toMatchObject({ images: 0 })
+      expect(ids(state)).toEqual(['sha256:t'])
+    } finally {
+      release()
+    }
+    expect(await runAutomaticCleanup(capp)).toMatchObject({ images: 1 })
+  })
+
+  it('counts a week from when it first saw the image unused, and starts again once it is used', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    track('sha256:t', 'redis:7', 'pulled', null)
+    const state: FakeState = { images: [image('sha256:t', ['redis:7'])], containers: [] }
+    connect(fakeDocker(state))
+    await runAutomaticCleanup(capp)
+    const since = row('sha256:t')?.unused_since
+    expect(since).toBe(Date.now())
+    // set once: a later run keeps it
+    vi.setSystemTime(Date.now() + 3 * DAY)
+    await runAutomaticCleanup(capp)
+    expect(row('sha256:t')?.unused_since).toBe(since)
+    // used meanwhile: the clock starts again
+    state.containers.push({
+      Id: 'x',
+      Names: ['/x'],
+      State: 'exited',
+      Created: oldSeconds(),
+      Labels: {},
+      ImageID: 'sha256:t',
+    })
+    await runAutomaticCleanup(capp)
+    expect(row('sha256:t')?.unused_since).toBeNull()
+    state.containers.length = 0
+    await runAutomaticCleanup(capp)
+    const again = row('sha256:t')?.unused_since ?? 0
+    vi.setSystemTime(again + PULLED_UNUSED_MS)
+    await runAutomaticCleanup(capp)
+    expect(ids(state)).toEqual(['sha256:t'])
+    vi.setSystemTime(again + PULLED_UNUSED_MS + 60_000)
+    await runAutomaticCleanup(capp)
+    expect(ids(state)).toEqual([])
+  })
+
+  it('drops the row of an image Docker no longer has', async () => {
+    track('sha256:gone', 'redis:7')
+    connect(fakeDocker({ images: [], containers: [] }))
+    await runAutomaticCleanup(capp)
+    expect(row('sha256:gone')).toBeUndefined()
+  })
+
+  it("removes this install's orphan networks only, each checked again", async () => {
+    project('shop')
+    db.run(
+      `INSERT INTO network_recreates (network, phase, old, new, containers, actor, started_at)
+       VALUES ('s-moving', 'forward', '{}', '{}', '[]', 'admin', 1)`,
+    )
+    const old = new Date(Date.now() - 2 * 3_600_000).toISOString()
+    const net = (
+      name: string,
+      labels: Labels = ours('network', { 'space-station.network': name }),
+      created = old,
+    ) => ({
+      Id: `id-${name}`,
+      Name: name,
+      Created: created,
+      Labels: labels,
+    })
+    const state: FakeState = {
+      images: [],
+      containers: [
+        {
+          Id: 'stopped',
+          Names: ['/stopped'],
+          State: 'exited',
+          Created: oldSeconds(),
+          Labels: {},
+          Networks: ['s-stopped'],
+        },
+      ],
+      networks: [
+        net('p-gone'),
+        net('p-gone_names'),
+        net('p-shop'),
+        net('s-stopped'),
+        net('s-moving'),
+        net('s-moving_names'),
+        net('p-young', undefined, new Date().toISOString()),
+        net(EDGE_NETWORK),
+        net(INTERNAL_NETWORK),
+        net('p-users', { 'space-station.managed': 'true', 'space-station.role': 'network' }),
+        net('s-other', ours('service')),
+      ],
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+    const r = await runAutomaticCleanup(capp)
+    expect(r).toMatchObject({ networks: 2, removed: ['p-gone', 'p-gone_names'] })
+    expect(removes(docker)).toEqual(['network.remove p-gone', 'network.remove p-gone_names'])
+    expect(changes).toContainEqual({ kind: 'networks' })
+
+    // a deployment in flight may be about to create one: none is removed meanwhile
+    state.networks?.push(net('p-later'))
+    const { spec, web } = shop2()
+    deployment(web, spec, { status: 'queued' })
+    expect(await runAutomaticCleanup(capp)).toMatchObject({ networks: 0 })
+    expect(state.networks?.map((n) => n.Name)).toContain('p-later')
+  })
+
+  function shop2() {
+    const p = project('other')
+    const spec = imageSpec()
+    return { spec, web: service(p, 'web', spec) }
+  }
+
+  it('also removes unused built images and stopped helpers, keeping the previous version of a built service', async () => {
+    const { spec, web } = shop()
+    const repo = builtImageRepo('shop', 'web')
+    deployment(web, spec, { status: 'superseded', imageRef: `${repo}:1-aaaaaaa`, imageId: 'sha256:b1' })
+    deployment(web, spec, { status: 'superseded', imageRef: `${repo}:2-bbbbbbb`, imageId: 'sha256:b2' })
+    deployment(web, spec, {
+      status: 'active',
+      container: 'c3',
+      imageRef: `${repo}:3-ccccccc`,
+      imageId: 'sha256:b3',
+      active: true,
+    })
+    // built images carry a commit, not a repo digest: the "could not be pulled again" rule is for image sources
+    db.run(`UPDATE deployments SET git_sha = 'abc' WHERE service_id = :s`, { s: web })
+    const built = ours('image', { 'space-station.service-id': web })
+    const state: FakeState = {
+      images: [
+        image('sha256:b1', [`${repo}:1-aaaaaaa`], built),
+        image('sha256:b2', [`${repo}:2-bbbbbbb`], built),
+        image('sha256:b3', [`${repo}:3-ccccccc`], built),
+      ],
+      containers: [
+        {
+          Id: 'probe-old',
+          Names: ['/eager_probe'],
+          State: 'exited',
+          Created: oldSeconds(),
+          Labels: ours('probe'),
+        },
+      ],
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+    expect(await runAutomaticCleanup(capp)).toMatchObject({ images: 1, containers: 1 })
+    expect(ids(state)).toEqual(['sha256:b2', 'sha256:b3'])
+    expect(docker.calls).toContain('container.remove probe-old {"v":false}')
+  })
+
+  it("audits a button run that found nothing to remove: it is the admin's action", async () => {
+    connect(fakeDocker({ images: [], containers: [] }))
+    const r = await capi.system.cleanupRun({})
+    expect(r).toMatchObject({ removed: [], kept: [] })
+    expect(listAudit(db, 1)[0]).toMatchObject({
+      actor: 'admin',
+      action: 'system.cleanup',
+      detail: '0 images, 0 containers, 0 networks (0 B freed)',
+    })
+  })
+
+  it('removes backfill images on the button only, never automatically', async () => {
+    const { spec, web } = shop()
+    deployment(web, spec, {
+      status: 'failed',
+      imageId: 'sha256:bf',
+      imageRef: 'postgres:14',
+      repoDigest: digest('f'),
+    })
+    // deployed before tracking began, from a local image: it could not be pulled again
+    deployment(web, spec, { status: 'failed', imageId: 'sha256:bf-local', imageRef: 'mine:1' })
+    track('sha256:bf', 'postgres:14', 'backfill', null)
+    track('sha256:bf-local', 'mine:1', 'backfill', null)
+    const state: FakeState = {
+      images: [image('sha256:bf', ['postgres:14']), image('sha256:bf-local', ['mine:1'])],
+      containers: [],
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+    expect(await runAutomaticCleanup(capp)).toMatchObject({ images: 0 })
+    expect(ids(state)).toEqual(['sha256:bf', 'sha256:bf-local'])
+
+    const preview = await capi.system.cleanupPreview()
+    expect(preview.images.map((i) => [i.id, i.source])).toEqual([['sha256:bf', 'backfill']])
+    const r = await capi.system.cleanupRun({})
+    expect(r).toMatchObject({ images: 1, removed: ['postgres:14'] })
+    expect(ids(state)).toEqual(['sha256:bf-local'])
+    expect(listAudit(db, 1)[0]).toMatchObject({ actor: 'admin', action: 'system.cleanup' })
+    // the button never reaches the host's build cache or other images unless ticked
+    expect(docker.calls.filter((c) => c.startsWith('dial') || c.startsWith('prune'))).toEqual([])
+  })
+
+  it('previews the two options with sizes, and removes only the untagged images it showed', async () => {
+    const { spec, web } = shop()
+    deployment(web, spec, { status: 'failed', imageId: 'sha256:protected' })
+    const state: FakeState = {
+      images: [
+        image('sha256:dangling-a', [], {}, 10),
+        image('sha256:dangling-b', [], {}, 20),
+        // pulled by digest, used by a container: kept
+        image('sha256:used', [], {}, 40),
+        // an image a Space station labelled, or one the database still needs: never among them
+        image('sha256:labelled', [], { 'space-station.managed': 'true' }, 80),
+        image('sha256:protected', [], {}, 160),
+        image('sha256:tagged', ['mine:1'], {}, 320),
+      ],
+      containers: [
+        {
+          Id: 'u',
+          Names: ['/u'],
+          State: 'exited',
+          Created: oldSeconds(),
+          Labels: {},
+          ImageID: 'sha256:used',
+        },
+      ],
+      buildCache: [
+        { Size: 1000, InUse: false, Shared: false },
+        { Size: 2000, InUse: true, Shared: false },
+        { Size: 4000, InUse: false, Shared: true },
+      ],
+      reclaim: 900,
+    }
+    const docker = fakeDocker(state)
+    connect(docker)
+    const preview = await capi.system.cleanupPreview()
+    expect(preview.buildCache).toEqual({ size: 1000, unavailable: null })
+    expect(preview.untagged.images.map((i) => i.id)).toEqual(['sha256:dangling-a', 'sha256:dangling-b'])
+    expect(preview.untagged).toMatchObject({ size: 30, unavailable: null })
+
+    // dangling-b appeared after the preview was shown, someone else's: left alone
+    const r = await capi.system.cleanupRun({
+      buildCache: true,
+      untagged: ['sha256:dangling-a', 'sha256:protected'],
+    })
+    expect(r).toMatchObject({ images: 1, buildCache: 900, freed: 910 })
+    expect(ids(state)).toEqual([
+      'sha256:dangling-b',
+      'sha256:labelled',
+      'sha256:protected',
+      'sha256:tagged',
+      'sha256:used',
+    ])
+    expect(docker.calls.filter((c) => c.startsWith('dial'))).toEqual(['dial POST /build/prune? {"all":true}'])
+    expect(docker.calls.filter((c) => c.startsWith('prune'))).toEqual([])
+    expect(listAudit(db, 1)[0]?.detail).toContain('the build cache')
+  })
+
+  it('leaves the build cache while the proxy builds its image', async () => {
+    const docker = fakeDocker({
+      images: [],
+      containers: [],
+      buildCache: [{ Size: 5, InUse: false, Shared: false }],
+    })
+    connect(docker)
+    caddy = { activity: 'Building the Caddy image with DNS modules', logKind: 'build' }
+    expect((await capi.system.cleanupPreview()).buildCache.unavailable).toBe(
+      'The proxy is building its image',
+    )
+    const r = await capi.system.cleanupRun({ buildCache: true })
+    expect(r.buildCache).toBeNull()
+    expect(r.kept).toEqual(['Build cache: kept while a build runs'])
+    expect(docker.calls.filter((c) => c.startsWith('dial'))).toEqual([])
+  })
+
+  it('refuses the two options before asking Docker anything when they are switched off', async () => {
+    const off = caller({ ...capp, daemonCleanup: false } as App)
+    const st: FakeState = {
+      images: [image('sha256:dangling', [])],
+      containers: [],
+      buildCache: [{ Size: 5, InUse: false, Shared: false }],
+    }
+    const docker = fakeDocker(st)
+    connect(docker)
+    await expect(off.system.cleanupRun({ buildCache: true })).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    await expect(off.system.cleanupRun({ untagged: ['sha256:dangling'] })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    })
+    expect(docker.calls).toEqual([])
+    // the preview says so, without looking at the host's build cache or untagged images
+    const preview = await off.system.cleanupPreview()
+    expect(preview.buildCache).toEqual({ size: 0, unavailable: 'Not available on this Space station' })
+    expect(preview.untagged).toEqual({
+      images: [],
+      size: 0,
+      unavailable: 'Not available on this Space station',
+    })
+    expect(docker.calls.filter((c) => c === 'df' || c.includes('dangling') || c.startsWith('dial'))).toEqual(
+      [],
+    )
+    // the rest still works
+    expect(await off.system.cleanupRun({})).toMatchObject({ images: 0 })
+    expect(ids(st)).toEqual(['sha256:dangling'])
+  })
+
+  it('switches off pulled and untagged images while another Space station uses this Docker', async () => {
+    track('sha256:t', 'redis:7')
+    const st: FakeState = {
+      images: [image('sha256:t', ['redis:7']), image('sha256:dangling', [])],
+      containers: [
+        {
+          Id: 'theirs',
+          Names: ['/their-caddy'],
+          State: 'running',
+          Created: oldSeconds(),
+          Labels: { ...ours('caddy'), 'space-station.instance': 'another-install' },
+        },
+      ],
+    }
+    connect(fakeDocker(st))
+    const preview = await capi.system.cleanupPreview()
+    expect(preview.pulledImagesOff).toMatch(/Another Space station uses this Docker/)
+    expect(preview.images).toEqual([])
+    expect(preview.untagged).toMatchObject({
+      images: [],
+      unavailable: expect.stringMatching(/Another Space station/),
+    })
+    await runAutomaticCleanup(capp)
+    const r = await capi.system.cleanupRun({ untagged: ['sha256:dangling'] })
+    expect(r.images).toBe(0)
+    expect(ids(st)).toEqual(['sha256:dangling', 'sha256:t'])
+  })
+
+  it('runs one cleanup at a time: the button answers CONFLICT meanwhile', async () => {
+    const { spec, web } = shop()
+    deployment(web, spec, { status: 'failed', imageId: 'sha256:t', repoDigest: digest('t') })
+    track('sha256:t', 'redis:7')
+    connect(fakeDocker({ images: [image('sha256:t', ['redis:7'])], containers: [] }))
+    const open = Promise.withResolvers<void>()
+    gate = open.promise
+    const automatic = runAutomaticCleanup(capp)
+    await vi.waitFor(() => expect(held).toHaveLength(1))
+    expect((await capi.system.cleanupPreview()).running).toBe(true)
+    await expect(capi.system.cleanupRun({})).rejects.toMatchObject({ code: 'CONFLICT' })
+    // a second automatic run meanwhile is skipped
+    expect(await runAutomaticCleanup(capp)).toBeNull()
+    open.resolve()
+    expect(await automatic).toMatchObject({ images: 1 })
+    expect(await capi.system.cleanupRun({})).toMatchObject({ images: 0 })
+  })
+
+  it('does nothing automatically without Docker', async () => {
+    disconnect()
+    expect(await runAutomaticCleanup(capp)).toBeNull()
+    expect(app.settings.get('lastCleanup')).toBeNull()
+  })
+
+  describe('the schedule', () => {
+    const HOUR = 3_600_000
+    /** Each pass lists the images once: the number of automatic runs so far. */
+    const passes = (docker: ReturnType<typeof fakeDocker>) =>
+      docker.calls.filter((c) => c.startsWith('listImages')).length
+    function schedule() {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+      const s = startCleanupSchedule(capp)
+      cleanup.push(() => void s.stop())
+      return s
+    }
+    afterEach(() => {
+      app.settings.set('autoCleanup', true)
+    })
+
+    it('runs 10 minutes after the start, then daily', async () => {
+      const docker = fakeDocker({ images: [], containers: [] })
+      connect(docker)
+      const audited = listAudit(db, 1)[0]?.id
+      schedule()
+      const start = Date.now()
+      await vi.advanceTimersByTimeAsync(FIRST_CLEANUP_DELAY_MS - 1)
+      expect(passes(docker)).toBe(0)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(passes(docker)).toBe(1)
+      expect(app.settings.get('lastCleanup')).toEqual({
+        at: start + FIRST_CLEANUP_DELAY_MS,
+        removed: 0,
+        freed: 0,
+      })
+      await vi.advanceTimersByTimeAsync(CLEANUP_EVERY_MS - 1)
+      expect(passes(docker)).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(passes(docker)).toBe(2)
+      await vi.advanceTimersByTimeAsync(CLEANUP_EVERY_MS)
+      expect(passes(docker)).toBe(3)
+      // nothing removed: no audit entry
+      expect(listAudit(db, 1)[0]?.id).toBe(audited)
+    })
+
+    it('waits for the day to be up after a run under 20 hours ago, not after an older one', async () => {
+      const docker = fakeDocker({ images: [], containers: [] })
+      connect(docker)
+      app.settings.set('lastCleanup', { at: Date.now() - 19 * HOUR, removed: 0, freed: 0 })
+      let s = schedule()
+      await vi.advanceTimersByTimeAsync(FIRST_CLEANUP_DELAY_MS)
+      expect(passes(docker)).toBe(0)
+      await vi.advanceTimersByTimeAsync(5 * HOUR - FIRST_CLEANUP_DELAY_MS - 1)
+      expect(passes(docker)).toBe(0)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(passes(docker)).toBe(1)
+      await s.stop()
+
+      app.settings.set('lastCleanup', { at: Date.now() - 21 * HOUR, removed: 0, freed: 0 })
+      s = schedule()
+      await vi.advanceTimersByTimeAsync(FIRST_CLEANUP_DELAY_MS)
+      expect(passes(docker)).toBe(2)
+      await s.stop()
+
+      // a clock set back: the last run looks like the future, and still a day at most is waited
+      app.settings.set('lastCleanup', { at: Date.now() + 30 * 24 * HOUR, removed: 0, freed: 0 })
+      schedule()
+      await vi.advanceTimersByTimeAsync(CLEANUP_EVERY_MS)
+      expect(passes(docker)).toBe(3)
+    })
+
+    it('skips a run with the Automatic switch off or without Docker, and goes on daily', async () => {
+      const docker = fakeDocker({ images: [], containers: [] })
+      connect(docker)
+      app.settings.set('autoCleanup', false)
+      schedule()
+      await vi.advanceTimersByTimeAsync(FIRST_CLEANUP_DELAY_MS)
+      expect(passes(docker)).toBe(0)
+      expect(app.settings.get('lastCleanup')).toBeNull()
+      app.settings.set('autoCleanup', true)
+      disconnect()
+      await vi.advanceTimersByTimeAsync(CLEANUP_EVERY_MS)
+      expect(app.settings.get('lastCleanup')).toBeNull()
+      connect(docker)
+      await vi.advanceTimersByTimeAsync(CLEANUP_EVERY_MS)
+      expect(passes(docker)).toBe(1)
+    })
+
+    it('runs one cleanup at a time, and stop() plans no more and waits for the run in flight', async () => {
+      const { spec, web } = shop()
+      deployment(web, spec, { status: 'failed', imageId: 'sha256:t', repoDigest: digest('t') })
+      track('sha256:t', 'redis:7')
+      const state: FakeState = { images: [image('sha256:t', ['redis:7'])], containers: [] }
+      const docker = fakeDocker(state)
+      connect(docker)
+      const open = Promise.withResolvers<void>()
+      gate = open.promise
+      const s = schedule()
+      await vi.advanceTimersByTimeAsync(FIRST_CLEANUP_DELAY_MS)
+      expect(held).toHaveLength(1)
+      await expect(capi.system.cleanupRun({})).rejects.toMatchObject({ code: 'CONFLICT' })
+      // a day passes while the run hangs: no second run starts beside it
+      await vi.advanceTimersByTimeAsync(2 * CLEANUP_EVERY_MS)
+      expect(passes(docker)).toBe(1)
+
+      let stopped = false
+      const stopping = s.stop().then(() => {
+        stopped = true
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(stopped).toBe(false)
+      open.resolve()
+      await stopping
+      expect(ids(state)).toEqual([])
+      expect(listAudit(db, 1)[0]).toMatchObject({ action: 'system.cleanup_auto', actor: 'Space station' })
+      // stopped: the run that ended plans no next one
+      await vi.advanceTimersByTimeAsync(3 * CLEANUP_EVERY_MS)
+      expect(passes(docker)).toBe(1)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+  })
+})
+
+// ── the Automatic switch ─────────────────────────────────────────────────────
+
+describe('settings.autoCleanup', () => {
+  it('is on by default, and a switch is stored, audited and announced', async () => {
+    const change = vi.spyOn(app.bus, 'change')
+    cleanup.push(() => {
+      change.mockRestore()
+      app.settings.set('autoCleanup', true)
+    })
+    const on = caller({ ...app, autoCleanupScheduled: true } as App)
+    expect(await on.settings.autoCleanup()).toEqual({ enabled: true, scheduled: true })
+    expect(await on.settings.setAutoCleanup({ enabled: false })).toEqual({ enabled: false, scheduled: true })
+    expect(await on.settings.autoCleanup()).toEqual({ enabled: false, scheduled: true })
+    // stored, not only cached: a new reader of the database sees it
+    expect(new Settings(db).get('autoCleanup')).toBe(false)
+    expect(change).toHaveBeenCalledWith({ kind: 'settings' })
+    const entry = listAudit(db, 1)[0]
+    expect(entry).toMatchObject({ action: 'settings.auto_cleanup', detail: 'off', actor: 'admin' })
+  })
+
+  it('says when this start schedules no automatic run, whatever the switch says', async () => {
+    const off = caller({ ...app, autoCleanupScheduled: false } as App)
+    expect(await off.settings.autoCleanup()).toEqual({ enabled: true, scheduled: false })
   })
 })

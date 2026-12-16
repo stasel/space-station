@@ -42,6 +42,16 @@ export interface SettingsShape {
   lastBackupAt: number | null
   /** Why the last nightly database copy failed; null once one succeeds. */
   lastBackupError: string | null
+  /**
+   * The last automatic cleanup (engine/cleanup.ts runAutomaticCleanup): when it ran, how many objects it removed and
+   * the bytes that freed.
+   */
+  lastCleanup: { at: number; removed: number; freed: number } | null
+  /**
+   * Whether the daily automatic cleanup runs (System → Clean up, engine/cleanup.ts). On by default; the manual
+   * "Clean up now" works either way.
+   */
+  autoCleanup: boolean
   /** A constant sealed with the master key: a key file that doesn't belong to this database is refused at start. */
   keyCheck: string | null
 }
@@ -58,6 +68,8 @@ const DEFAULTS: { [K in keyof SettingsShape]: () => SettingsShape[K] } = {
   githubLogin: () => null,
   lastBackupAt: () => null,
   lastBackupError: () => null,
+  lastCleanup: () => null,
+  autoCleanup: () => true,
   keyCheck: () => null,
 }
 

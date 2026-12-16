@@ -173,16 +173,24 @@ export interface PulledImage {
   info: ImageInfo
   /** The registry's message when the pull failed and the copy Docker already had is used instead; else null. */
   fallback: string | null
+  /**
+   * The pull brought an image Docker did not have under this reference (none before, or another one). False for a
+   * fallback, and for a pull that found the image up to date: an image someone pulled for other work stays theirs,
+   * and the cleanup never counts it among those Space station pulled.
+   */
+  fetched: boolean
 }
 
 /**
  * The pull rule of deploys and of the New service dialog: pull the image; when that fails (the registry is down or
  * rate limited, or the tag was only ever built on this server), use the copy Docker already has, with the registry's
  * message as `fallback`. A cancelled pull never falls back. Without a local copy it fails (PullError 'failed') with
- * the registry's message.
+ * the registry's message. `fetched` tells a pull that brought an image from one that found it up to date.
  */
 export async function pullOrLocal(docker: Docker, ref: string, opts: PullOptions = {}): Promise<PulledImage> {
   const full = normalizeImageRef(ref)
+  // what the reference named before: a pull that leaves it on the same image fetched nothing
+  const before = await inspectImage(docker, full)
   try {
     await pullImage(docker, full, opts)
   } catch (err) {
@@ -190,11 +198,11 @@ export async function pullOrLocal(docker: Docker, ref: string, opts: PullOptions
     if (opts.signal?.aborted) throw new PullError(message, 'cancelled')
     const local = await inspectImage(docker, full)
     if (!local) throw new PullError(message, 'failed')
-    return { info: local, fallback: message }
+    return { info: local, fallback: message, fetched: false }
   }
   const info = await inspectImage(docker, full)
   if (!info) throw new PullError(`Image ${full} is missing after the pull`, 'missing')
-  return { info, fallback: null }
+  return { info, fallback: null, fetched: before?.id !== info.id }
 }
 
 /** Pulls only when the image is not present locally. */

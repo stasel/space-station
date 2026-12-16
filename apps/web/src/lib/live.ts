@@ -122,6 +122,14 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.changes.pathKey(),
     trpc.auth.state.queryKey(),
   ],
+  // a cleanup ran (the button, or the automatic pass): what is left to clean, the disk usage, and the audit log that
+  // records it. Not the rest of the System page
+  cleanup: () => [
+    trpc.system.cleanupPreview.queryKey(),
+    trpc.system.leftovers.queryKey(),
+    trpc.system.diskUsage.queryKey(),
+    ['audit-log'],
+  ],
   // Docker connected: the System page, and system.host, the server's size the resource sliders end at
   system: () => [trpc.system.pathKey()],
 }

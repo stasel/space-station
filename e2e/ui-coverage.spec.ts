@@ -16,13 +16,14 @@ import {
   query,
   serviceCard,
   stageImageService,
+  stubMutation,
   stubQuery,
   withSignedInPage,
 } from './helpers.ts'
 import { readState } from './instance.ts'
 
 /**
- * Back up now on the System page, and parts of the UI that only had server-side tests: the exposed ports of a service's
+ * Back up now and Clean up (stubbed) on the System page, and parts of the UI that only had server-side tests: the exposed ports of a service's
  * image and the port scan in its settings, the HTTP health check port they suggest, staging its port mappings and
  * HTTP addresses apart (host network mode too), the resource limit sliders, the capability pickers, the drift badge
  * and banner with their fixes, the controls on a service's General tab, and the build log of a GitHub deployment. Its
@@ -194,6 +195,132 @@ test('a copy made while the page still loads its list shows up in the list and t
 
   await expect(section.getByRole('row').filter({ hasText: name })).toContainText('on demand')
   await expect(page.getByRole('row').filter({ hasText: 'system.backup' }).first()).toContainText(name)
+})
+
+test('Clean up shows what it would remove and the two options unticked, and runs what was confirmed', async ({
+  page,
+}) => {
+  // the preview and both mutations are stubbed: the e2e panel shares the machine's Docker, and no test may clean it
+  const MB = 1024 ** 2
+  const now = Date.now()
+  const image = (c: string, o: Record<string, unknown>) => ({
+    id: `sha256:${c.repeat(64)}`,
+    createdAt: now - 30 * 86_400_000,
+    service: null,
+    unusedSince: null,
+    ...o,
+  })
+  const preview = {
+    images: [
+      image('a', {
+        tags: ['postgres:16'],
+        size: 400 * MB,
+        source: 'pulled',
+        unusedSince: now - 8 * 86_400_000,
+      }),
+      image('b', { tags: [], size: 100 * MB, source: 'built', service: 'shop/web' }),
+      image('c', { tags: ['redis:7'], size: 50 * MB, source: 'backfill', unusedSince: now - 86_400_000 }),
+    ],
+    containers: [{ id: 'c1', name: 'space-station-probe-1', state: 'exited', createdAt: now, volume: null }],
+    networks: [{ id: 'n1', name: 'p-gone', createdAt: now }],
+    size: 550 * MB,
+    pulledImagesOff: null,
+    buildCache: { size: 2048 * MB, unavailable: null },
+    untagged: {
+      images: [{ id: `sha256:${'d'.repeat(64)}`, size: 30 * MB, createdAt: now }],
+      size: 30 * MB,
+      unavailable: null,
+    },
+    lastRun: { at: now - 3 * 3_600_000, removed: 4, freed: 200 * MB },
+    running: false,
+  }
+  await stubQuery(page, 'system.cleanupPreview', () => preview)
+  const runs: unknown[] = []
+  await stubMutation(page, 'system.cleanupRun', (input) => {
+    runs.push(input)
+    return {
+      removed: [],
+      kept: [],
+      images: 3,
+      containers: 1,
+      networks: 1,
+      freed: 2598 * MB,
+      buildCache: 2048 * MB,
+    }
+  })
+  let auto = true
+  let scheduled = true
+  const switched: unknown[] = []
+  await stubQuery(page, 'settings.autoCleanup', () => ({ enabled: auto, scheduled }))
+  await stubMutation(page, 'settings.setAutoCleanup', (input) => {
+    switched.push(input)
+    auto = (input as { enabled: boolean }).enabled
+    return { enabled: auto, scheduled }
+  })
+
+  await page.goto('/system')
+  const section = page
+    .locator('section')
+    .filter({ has: page.getByRole('heading', { level: 2, name: 'Clean up' }) })
+  await expect(section.getByText('Up to 550.0 MB reclaimable', { exact: true })).toBeVisible()
+  await expect(
+    section.getByText('Last automatic run 3 hours ago · freed up to 200.0 MB', { exact: true }),
+  ).toBeVisible()
+  const automatic = section.getByRole('switch', { name: 'Automatic' })
+  await expect(automatic).toBeChecked()
+  await automatic.click()
+  await expect(automatic).not.toBeChecked()
+  expect(switched).toEqual([{ enabled: false }])
+
+  await section.getByRole('button', { name: 'Clean up now' }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Clean up now' })
+  await expect(dialog).toBeVisible()
+  const pulled = dialog.getByRole('region', { name: 'Pulled images unused for 7 days' })
+  await expect(pulled).toContainText('400.0 MB')
+  await expect(pulled.getByRole('listitem')).toHaveCount(1)
+  await expect(pulled.getByRole('listitem')).toContainText('postgres:16')
+  await expect(dialog.getByRole('region', { name: 'Built images no deployment uses' })).toContainText(
+    `untagged image ${'b'.repeat(12)} · for shop/web`,
+  )
+  await expect(dialog.getByRole('region', { name: 'Older images' })).toContainText('redis:7')
+  await expect(dialog.getByRole('region', { name: 'Helper containers' })).toContainText(
+    'space-station-probe-1 · helper, exited',
+  )
+  await expect(dialog.getByRole('region', { name: 'Networks left behind' })).toContainText('p-gone')
+
+  // the two options of the whole Docker host start unticked, each with what it costs
+  const cache = dialog.getByRole('checkbox', { name: 'Build cache (whole Docker host)' })
+  const untagged = dialog.getByRole('checkbox', { name: 'Untagged images from other Docker work' })
+  await expect(cache).not.toBeChecked()
+  await expect(untagged).not.toBeChecked()
+  await expect(cache).toHaveAccessibleDescription(/starts without a cache next time/)
+  await expect(untagged).toHaveAccessibleDescription(/pulled by digest/)
+  await expect(dialog).toContainText('up to 2.0 GB')
+  // the untagged images: how many, not only their size
+  await expect(dialog).toContainText('1 image, up to 30.0 MB')
+  await expect(dialog.getByRole('button', { name: 'Clean up (up to 550.0 MB)' })).toBeVisible()
+  await cache.click()
+  await dialog.getByRole('button', { name: 'Clean up (up to 2.5 GB)' }).click()
+  await expect(dialog.getByRole('status')).toHaveText(
+    'Removed 3 images, 1 container, 1 network and the build cache. Up to 2.5 GB freed.',
+  )
+  expect(runs).toEqual([{ buildCache: true, untagged: [] }])
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await expect(dialog).toBeHidden()
+
+  // while a cleanup runs (the automatic one, say), the button says so and opens nothing; a start that schedules no
+  // automatic run (development, test) says so beside the switch
+  preview.running = true
+  scheduled = false
+  await page.reload()
+  await expect(automatic).toHaveAccessibleDescription(/This start runs no automatic cleanup/)
+  const button = section.getByRole('button', { name: 'Clean up now' })
+  await expect(button).toHaveAccessibleDescription('A cleanup is running')
+  await expect(button).toHaveAttribute('aria-disabled', 'true')
+  // a click that would wait for the button to be enabled: forced, it still opens nothing
+  await button.click({ force: true })
+  await expect(dialog).toBeHidden()
+  expect(runs).toHaveLength(1)
 })
 
 test('stages and deploys nginx serving a port its image does not expose', async ({ page }) => {

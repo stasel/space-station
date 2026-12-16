@@ -25,6 +25,7 @@ import { HUB_SEARCH_LIMIT, HubError, listHubTags, searchHub } from '#/docker/hub
 import { isOurs } from '#/docker/labels.ts'
 import { BackupRefusedError, backupFilename, prepareVolumeBackup } from '#/docker/volume-backup.ts'
 import { DeployError } from '#/engine/engine.ts'
+import { beginImageWork, markImageUsed, trackPulledImage } from '#/engine/image-tracking.ts'
 import { type ImageInfo, type PullLayer, pullOrLocal } from '#/engine/images.ts'
 import { containersUsing, VolumeRefusedError } from '#/engine/infra.ts'
 import { withNetworkLocks } from '#/engine/locks.ts'
@@ -538,7 +539,8 @@ export const imagesRouter = router({
    * Pulls an image for the New service dialog, by the rule deploys follow (`pullOrLocal`): progress at most every
    * PULL_PROGRESS_MS, then what the dialog pre-fills from. A failed pull uses the local copy with a warning, and fails
    * ("Cannot pull <ref>: <reason>") only without one. Unsubscribing (Cancel pull, the dialog closes) stops the pull,
-   * which then never falls back. Nothing is recorded: the pull only changes Docker's image cache, as a deploy's does.
+   * which then never falls back. A pull that fetched an image is recorded as one Space station made (`tracked_images`),
+   * as a deploy's is: the cleanup removes the image once nothing has used it for a week.
    */
   pull: protectedProcedure.input(z.object({ ref: imageRefSchema })).subscription(async function* ({
     ctx,
@@ -572,13 +574,24 @@ export const imagesRouter = router({
       layers.set(layer.id, layer)
       timer ??= setTimeout(send, Math.max(0, sentAt + PULL_PROGRESS_MS - Date.now()))
     }
+    // the cleanup removes no image while this pull runs (it may tag one the cleanup saw as unused)
+    const releasePull = beginImageWork()
     // settles either way: a pull that rejects after the browser left must not become an unhandled rejection
     const outcome = pullOrLocal(docker, ref, { onLayer, signal: abort.signal })
       .then(
-        (pulled) => ({ pulled }),
+        (pulled) => {
+          // a pull that fetched an image, even one the browser no longer waits for, is an image the cleanup may
+          // remove once unused; the local copy a failed pull fell back to, or one already up to date, never is
+          if (pulled.fetched) trackPulledImage(ctx.app, pulled.info.id, ref)
+          else if (pulled.fallback === null) markImageUsed(ctx.app, pulled.info.id)
+          return { pulled }
+        },
         (error: unknown) => ({ error }),
       )
-      .finally(() => ch.close())
+      .finally(() => {
+        releasePull()
+        ch.close()
+      })
     try {
       for await (const snapshot of ch.iterator) yield { type: 'progress', layers: snapshot }
       if (abort.signal.aborted) return

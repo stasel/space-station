@@ -1,9 +1,9 @@
 import { formatBytes } from '@space-station/shared'
 import { type QueryKey, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CircleAlert, DatabaseBackup, Search, Trash2, TriangleAlert } from 'lucide-react'
-import { type ReactNode, useState } from 'react'
+import { CircleAlert, DatabaseBackup, TriangleAlert } from 'lucide-react'
+import type { ReactNode } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, InfoTip, Loading } from '@/components/common'
+import { Code, InfoTip, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -11,10 +11,10 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { CleanupRow } from '@/features/cleanup'
 import { ProxyStatusCard } from '@/features/proxy-status'
-import { dateTime, duration, plural } from '@/lib/format'
+import { dateTime, duration } from '@/lib/format'
 import { toastError } from '@/lib/toast-error'
-import { toastLines } from '@/lib/toast-lines'
 import { errorMessage, trpc, trpcClient, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -132,7 +132,12 @@ export function SystemPage() {
                 <Stat label="Build cache" value={disk.data ? formatBytes(disk.data.buildCache) : null} />
               </div>
             </Section>
-            {info.data.docker && <CleanupSection />}
+            <Section
+              title="Clean up"
+              info="Removes what Space station pulled that nothing has used for 7 days, the images it built that no deployment uses, helper containers left behind and networks whose project is gone. Never volumes, and never an image a container or a rollback needs. Automatic runs once a day; Clean up now also offers the build cache and the untagged images of the whole Docker host."
+            >
+              <CleanupRow docker={!!info.data.docker} />
+            </Section>
           </>
         )}
         <BackupsSection />
@@ -270,137 +275,6 @@ function BackupsSection() {
           </p>
         </>
       )}
-    </Section>
-  )
-}
-
-/**
- * This install's leftovers (a dry run first, then a confirmed removal): images it built that nothing uses, and
- * helper containers left behind. Everything else on the host is out of reach by design.
- */
-function CleanupSection() {
-  const qc = useQueryClient()
-  const [look, setLook] = useState(false)
-  const [confirm, setConfirm] = useState(false)
-  const q = useQuery({
-    ...trpc.system.leftovers.queryOptions(undefined, UNBATCHED),
-    enabled: look,
-    staleTime: 0,
-  })
-  const cleanup = useMutation(
-    trpc.system.cleanup.mutationOptions({
-      onSuccess: (r) => {
-        setConfirm(false)
-        toast.success(`Removed ${plural(r.images, 'image')} and ${plural(r.containers, 'container')}`, {
-          description: r.freed ? `Up to ${formatBytes(r.freed)} freed` : undefined,
-        })
-        if (r.kept.length)
-          toast.warning(`${plural(r.kept.length, 'item')} kept`, { description: toastLines(r.kept) })
-        void q.refetch()
-        void qc.invalidateQueries({ queryKey: trpc.system.diskUsage.queryKey() })
-        void qc.invalidateQueries({ queryKey: ['audit-log'] })
-      },
-      onError: (e) => toastError(e),
-    }),
-  )
-  const d = q.data
-  const count = d ? d.images.length + d.containers.length : 0
-  const size = d ? d.images.reduce((a, i) => a + i.size, 0) : 0
-  return (
-    <Section
-      title="Clean up"
-      description="Only this Space station's own objects: images it built that no deployment uses, and helper containers left behind. Volumes are deleted on the Volumes page. Pulled images carry no Space station labels, so they are yours to prune; docker image prune -a keeps every image a container uses, and a rollback to an earlier image pulls it again."
-      actions={
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={q.isFetching}
-          onClick={() => (look ? void q.refetch() : setLook(true))}
-        >
-          {q.isFetching ? <Spinner /> : <Search />}
-          {look ? 'Look again' : 'Look for leftovers'}
-        </Button>
-      }
-    >
-      {!look ? null : q.isPending ? (
-        <Loading />
-      ) : q.error ? (
-        <p className="text-destructive text-sm">{errorMessage(q.error)}</p>
-      ) : count === 0 ? (
-        <p className="text-muted-foreground text-sm">Nothing to clean up.</p>
-      ) : (
-        <>
-          <div className="overflow-hidden rounded-lg border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Leftover</TableHead>
-                  <TableHead>For</TableHead>
-                  <TableHead className="w-44">Created</TableHead>
-                  <TableHead className="text-right">Size</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {q.data.images.map((i) => (
-                  <TableRow key={i.id}>
-                    <TableCell className="font-mono text-xs">
-                      {i.tags.length ? i.tags.join(', ') : `untagged image ${i.id.slice(7, 19)}`}
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      {i.service ?? <span className="text-muted-foreground">a deleted service</span>}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground text-xs">{dateTime(i.createdAt)}</TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">{formatBytes(i.size)}</TableCell>
-                  </TableRow>
-                ))}
-                {q.data.containers.map((c) => (
-                  <TableRow key={c.id}>
-                    <TableCell className="font-mono text-xs">{c.name}</TableCell>
-                    <TableCell className="text-xs">
-                      {c.volume ? `download helper of volume ${c.volume}` : 'helper container'} ({c.state})
-                    </TableCell>
-                    <TableCell className="text-muted-foreground text-xs">{dateTime(c.createdAt)}</TableCell>
-                    <TableCell />
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-          <div className="mt-3 flex items-center gap-3">
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={cleanup.isPending}
-              onClick={() => setConfirm(true)}
-            >
-              <Trash2 />
-              Remove {plural(count, 'leftover')}
-            </Button>
-            {size > 0 && (
-              <span className="text-muted-foreground text-xs">
-                up to {formatBytes(size)} (layers other images share stay)
-              </span>
-            )}
-          </div>
-        </>
-      )}
-      <ConfirmDialog
-        open={confirm}
-        onOpenChange={setConfirm}
-        title={`Remove ${plural(count, 'leftover')}?`}
-        description={
-          <p>
-            Each is checked again first: one that a deployment started to use meanwhile is kept, and Docker
-            keeps an image that any container uses. The removal is recorded in the audit log.
-          </p>
-        }
-        confirmLabel="Remove"
-        pending={cleanup.isPending}
-        onConfirm={() =>
-          d &&
-          cleanup.mutate({ images: d.images.map((i) => i.id), containers: d.containers.map((c) => c.id) })
-        }
-      />
     </Section>
   )
 }

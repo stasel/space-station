@@ -22,7 +22,8 @@ Docker host: <prefix>-caddy on 80/443 · networks p-<project>, s-<shared>, their
 
 Space station calls the Docker Engine API directly and never runs `docker compose`. Every service is one container, and
 each deploy creates a new one (except live updates). Every Docker object Space station creates carries its labels, and
-it never changes an object without them.
+it never changes an object without them, except in the cleanup: images it pulled itself, and the two options an admin
+confirms (see [Cleanup](#cleanup)).
 
 ## Workspaces
 
@@ -55,7 +56,9 @@ Imports: the server and the web import `@space-station/shared` (its TypeScript s
    removal of stale helper containers, `removeLeftoverFolders()` in the background (the folders of deleted volumes a
    stop left half removed, `core/volume-storage.ts`) and `caddy.apply()`.
 6. Every 60 seconds: `states.refresh()`, then the drift check. Daily: a database copy (when the last is more than 20
-   hours old) and removal of expired sessions and year-old audit entries.
+   hours old) and removal of expired sessions and year-old audit entries. The automatic cleanup
+   (`startCleanupSchedule`, see [Cleanup](#cleanup)): 10 minutes after the start unless the last run was less than 20
+   hours ago, then daily; a development start schedules it only with `SPACE_STATION_AUTO_CLEANUP=1`.
 7. Starts the metrics sampler and the Caddy manager, registers the HTTP routes and listens.
 
 On SIGTERM it cancels running deployments (5 s at most), then closes. `main.ts --smoke` (`npm run smoke`) boots a
@@ -99,6 +102,7 @@ shape that changes (specs, drafts, snapshots, settings) gets a transform where i
 | `deployment_steps`  | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)       |
 | `networks`          | shared networks, with their address settings (`settings`)                                          |
 | `network_recreates` | a network recreate in progress: old and new networks, the containers to put back (see Recovery)    |
+| `tracked_images`    | images Space station pulled (or deployed before it tracked pulls), since when unused               |
 | `dns_credentials`   | DNS provider tokens (encrypted)                                                                    |
 | `domains`           | public domains: certificate mode and status, DNS check                                             |
 | `audit_log`         | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes     |
@@ -687,6 +691,48 @@ suggestion is highlighted and Enter takes it.
 - Volume backup downloads (`http/backup-download.ts`) use a one-time token that expires after a minute, and are
   audited.
 
+### Cleanup
+
+`engine/cleanup.ts` holds one pass that the automatic run (`runAutomaticCleanup`, daily) and the System page's "Clean
+up now" (`system.cleanupPreview`, `system.cleanupRun`, `features/cleanup.tsx`) share. It may remove:
+
+- **Images Space station pulled.** A deploy's source step and the New service dialog's pull
+  (`engine/image-tracking.ts`, `trackPulledImage`) write a `tracked_images` row (`pulled`) only after a pull that
+  fetched an image (`pullOrLocal` answers `fetched`), never for an image Docker already had (a pull that found it up
+  to date included) or a local image a deploy fell back to. Each pass sets `unused_since` once an image is neither
+  protected nor used by any container, clears it when it is again, and drops the rows of images Docker no longer has;
+  a deployment that records its image clears it too (`markImageUsed`), as does a pull that found it up to date. An
+  image unused for more than 7 days is removed, by the tag Space station pulled (a tag someone else added keeps it, and
+  a tag that moved to another image meanwhile is left alone) or by id when untagged.
+- **Images deployed before tracking began** (`backfill` rows, from migration 003): they can't be told apart from a
+  local image a deploy fell back to, so only the button removes them, once unprotected and unused.
+- **Built images** no deployment uses, **stopped helper containers** older than 10 minutes (`findLeftovers`) and
+  **orphan networks**: this install's project or shared networks (and their `_names` twins, never the proxy's two)
+  whose project or record is gone, with no recreate marker, no deployment in flight, older than an hour and no
+  container on them, checked again under `withNetworkLocks`.
+
+Protected, from the database (`protectedImages`): the image of any deployment that has its container, is in progress
+or is active; a rollback's target while the rollback is in flight; per service the previous version (the newest
+superseded or removed deployment whose image differs from the active one's); and any image-source deployment without
+a repo digest, which could not be pulled again. Right before each removal the image is inspected again (same id,
+still tracked and unused, unprotected, no container, and each tag still naming it), inside `engine.exclusive(...)` for the services whose deployments
+name it: a busy service keeps it until the next run. Nothing is forced, and a 409 keeps the object silently. The pass
+skips images while a deploy's source step or a dialog pull runs (`beginImageWork`). When another Space station's
+containers or networks are on the same Docker, pulled, backfill and untagged images are left alone: its rollback
+images would look unused here.
+
+The button can also, only when the admin ticks it and confirms, empty the whole Docker host's build cache
+(`POST /build/prune` with `all`, inside the build slot, refused while a build or the proxy's image build runs) and
+remove untagged ("dangling") images from other Docker work, by the ids the preview showed, each checked again. These
+two options and the pulled images are the only removals of objects without Space station's labels. A server started
+with `daemonCleanup: false` (Docker tests, e2e, `npm run smoke`) refuses the two options before any Docker call.
+
+Never: volumes, forced removals, Docker's image, network or volume prune endpoints. One cleanup runs at a time; the
+button answers CONFLICT meanwhile (so does the older `system.cleanup` procedure, which keeps protected images too). The
+button is audited as `system.cleanup` on every run; the automatic run as `system.cleanup_auto` by `Space station`,
+only when it removed something, and its last run (when, how many objects, bytes freed) is stored
+in `settings`. The bus kind `cleanup` refreshes the cleanup queries, `system.diskUsage` and the audit log.
+
 ### Docker safety
 
 Labels (`docker/labels.ts`): `space-station.managed`, `space-station.instance`, `space-station.role` (service, probe, caddy, network,
@@ -694,7 +740,9 @@ volume, image), `space-station.project`, `space-station.service`, `space-station
 `space-station.volume`, `space-station.network`. `isOurs(labels, instanceId)` guards every call that changes or removes an object;
 list calls filter on `instanceFilter()`; `volumes.list` reads Docker's whole volume list, only to notice a same-named
 volume of someone else. Objects without Space station's labels, and other instances' objects, are never
-changed. Docker's build cache is shared by every build on the host, so Space station leaves it to Docker. Folders are
+changed, with the exceptions in `engine/cleanup.ts` only: images Space station pulled itself (`tracked_images`), and the
+two options of the manual clean-up the admin confirms, the build cache and dangling images (see [Cleanup](#cleanup)).
+Docker's build cache is shared by every build on the host, so no timer prunes it. Folders are
 removed only inside the data dir's `volumes/`, by a validated volume name, and only after the Docker volume of that
 name proved to be this instance's (or there is none).
 

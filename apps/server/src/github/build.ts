@@ -15,6 +15,22 @@ import { fetchCommit, readCommit } from './git.ts'
 /** Builds run one at a time: they are heavy on CPU, memory and disk. */
 const builds = new Semaphore(1)
 
+/** A build of this install runs or waits for the slot. */
+export function buildRunning(): boolean {
+  return builds.full
+}
+
+/**
+ * Runs `fn` holding the build slot when no build runs or waits for it, else answers null at once. The manual cleanup
+ * empties Docker's build cache this way (engine/cleanup.ts): a prune while a build runs would take the layers it is
+ * using, and a build asked for meanwhile waits until the prune is done.
+ */
+export function tryBuildSlot<T>(fn: () => Promise<T>): Promise<T> | null {
+  // the check and Semaphore.run's claim of the slot happen in the same tick
+  if (builds.full) return null
+  return builds.run(fn)
+}
+
 export const BUILD_KEY_LABEL = 'space-station.build-key'
 
 export interface BuildInput {

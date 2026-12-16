@@ -111,7 +111,7 @@ describe('a Space station restart while a recreate stops the previous container'
       firstOpen = false
       expect((await c.inspect()).State.Running).toBe(true)
 
-      second = await startPanel(cfg, { retryDocker: false })
+      second = await startPanel(cfg, { retryDocker: false, daemonCleanup: false, autoCleanup: false })
       const panel = second
       const until = Date.now() + (stopTimeout + 30) * 1000
       while (getDeployment(panel.app, interrupted)?.status !== 'failed' || panel.app.engine.busy(id)) {

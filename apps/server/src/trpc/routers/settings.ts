@@ -190,6 +190,31 @@ export const settingsRouter = router({
     return { color: input.color }
   }),
 
+  /**
+   * Whether the daily automatic cleanup runs (engine/cleanup.ts); the System page's Automatic switch. `scheduled` is
+   * false on a start that schedules no automatic run (development, test, smoke), whatever the switch says.
+   */
+  autoCleanup: protectedProcedure.query(({ ctx }) => ({
+    enabled: ctx.app.settings.get('autoCleanup'),
+    scheduled: ctx.app.autoCleanupScheduled,
+  })),
+
+  /**
+   * Switches the automatic cleanup on or off. The schedule reads the setting before each run, so nothing restarts;
+   * a run already going finishes.
+   */
+  setAutoCleanup: protectedProcedure.input(z.object({ enabled: z.boolean() })).mutation(({ ctx, input }) => {
+    ctx.app.settings.set('autoCleanup', input.enabled)
+    audit(ctx.app.db, {
+      actor: ctx.user.username,
+      action: 'settings.auto_cleanup',
+      detail: input.enabled ? 'on' : 'off',
+      ip: ctx.ip,
+    })
+    ctx.app.bus.change({ kind: 'settings' })
+    return { enabled: input.enabled, scheduled: ctx.app.autoCleanupScheduled }
+  }),
+
   /** Services still publishing host ports on an earlier LAN IP (see staleHostPorts). */
   staleHostPorts: protectedProcedure.query(async ({ ctx }) => staleHostPorts(ctx.app)),
 

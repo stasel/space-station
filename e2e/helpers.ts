@@ -193,6 +193,19 @@ export async function stubQuery(page: Page, path: string, data: unknown): Promis
   }))
 }
 
+/**
+ * Answers a tRPC mutation in this page with what `answer` gives for its input, like `stubQuery` (the same route), so
+ * the server never runs it: for a mutation a test must not let the e2e panel carry out, such as a cleanup, which
+ * would reach the machine's own Docker.
+ */
+export async function stubMutation(
+  page: Page,
+  path: string,
+  answer: (input: unknown) => unknown,
+): Promise<void> {
+  await answerQuery(page, path, async (input) => ({ result: { data: await answer(input) } }))
+}
+
 /** tRPC's JSON-RPC code and HTTP status of the refusals `failQuery` gives. */
 const REFUSALS = {
   BAD_REQUEST: { code: -32600, httpStatus: 400 },
@@ -247,10 +260,13 @@ async function answerQuery(page: Page, path: string, answer: Answer): Promise<vo
     const paths = decodeURIComponent(url.pathname.replace('/api/trpc/', '')).split(',')
     // nothing stubbed in this request: on to the page's other routes, or the server
     if (!paths.some((p) => answers.has(p))) return route.fallback()
+    // mutations batched with a stubbed one: sending the batch on would run the stubbed one on the server too
+    if (route.request().method() === 'POST' && !paths.every((p) => answers.has(p))) return route.abort()
     const batched = url.searchParams.has('batch')
-    // a GET's inputs are JSON in `input`: one object by index when batched
-    const raw = url.searchParams.get('input')
-    const inputs: unknown = raw === null ? undefined : JSON.parse(raw)
+    // a GET's inputs are JSON in `input`, a mutation's (POST) are its body: one object by index when batched
+    const raw =
+      route.request().method() === 'POST' ? route.request().postData() : url.searchParams.get('input')
+    const inputs: unknown = raw ? JSON.parse(raw) : undefined
     const inputOf = (i: number) => (batched ? (inputs as Record<string, unknown> | undefined)?.[i] : inputs)
     const answered = async (results: unknown[]) => {
       // only the stubbed answers change; the rest are the server's

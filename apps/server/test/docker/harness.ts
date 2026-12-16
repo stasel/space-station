@@ -37,7 +37,12 @@ export async function bootPanel(env: Record<string, string> = {}): Promise<Harne
     SPACE_STATION_LOG_LEVEL: 'warn',
     ...env,
   })
-  const panel = await startPanel(cfg, { setupToken: SETUP_TOKEN, retryDocker: false })
+  const panel = await startPanel(cfg, {
+    setupToken: SETUP_TOKEN,
+    retryDocker: false,
+    daemonCleanup: false,
+    autoCleanup: false,
+  })
   let cookie = ''
   const api = createTRPCClient<AppRouter>({
     links: [

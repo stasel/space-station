@@ -106,7 +106,12 @@ const cfg = loadConfig({
   SPACE_STATION_LOG_LEVEL: process.env.SPACE_STATION_LOG_LEVEL ?? 'warn',
 })
 
-const panel = await startPanel(cfg, { setupToken: SETUP_TOKEN, retryDocker: false }).catch((err: unknown) => {
+const panel = await startPanel(cfg, {
+  setupToken: SETUP_TOKEN,
+  retryDocker: false,
+  daemonCleanup: false,
+  autoCleanup: false,
+}).catch((err: unknown) => {
   rmSync(dataDir, { recursive: true, force: true })
   console.error('The e2e panel did not start:', err)
   process.exit(1)

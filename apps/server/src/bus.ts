@@ -14,6 +14,8 @@ export type Change =
   | { kind: 'settings' }
   /** The server-wide variables were saved: every project's pending redeploys can change with them. */
   | { kind: 'variables' }
+  /** A cleanup ran (the button or the automatic pass): what is left to clean, the disk usage and the audit log. */
+  | { kind: 'cleanup' }
   | { kind: 'system' }
 
 /** Which log of a deployment a line belongs to: its deploy steps, or the output of its image build. */

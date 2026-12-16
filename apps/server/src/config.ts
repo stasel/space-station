@@ -30,6 +30,12 @@ export interface Config {
   caddyHttpsPort: number
   /** ACME directory for DNS-01 certificates; null = Let's Encrypt production. Set the staging URL to try things out. */
   acmeCa: string | null
+  /**
+   * Schedule the automatic cleanup (engine/cleanup.ts): on a server, and in development only with
+   * SPACE_STATION_AUTO_CLEANUP=1, so a development start never removes images the developer pulled for other work.
+   * The Automatic switch on the System page still turns it off; StartOptions.autoCleanup: false overrides both.
+   */
+  autoCleanup: boolean
 }
 
 function portFrom(name: string, value: string | undefined, fallback: number, allowZero = false): number {
@@ -72,5 +78,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     caddyHttpPort: portFrom('SPACE_STATION_CADDY_HTTP_PORT', env.SPACE_STATION_CADDY_HTTP_PORT, 80),
     caddyHttpsPort: portFrom('SPACE_STATION_CADDY_HTTPS_PORT', env.SPACE_STATION_CADDY_HTTPS_PORT, 443),
     acmeCa,
+    autoCleanup: production || env.SPACE_STATION_AUTO_CLEANUP === '1',
   }
 }

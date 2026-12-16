@@ -57,9 +57,9 @@ network yourself instead, see [Network addresses](#network-addresses).
 ### Build cache
 
 Services built from GitHub go through Docker's own builder, so their cache sits in Docker's build cache together with
-that of every other build on the host. Space station never prunes it, because it can't tell its own cache apart. Docker
-cleans the cache up on its own (BuildKit's garbage collection, on by default). To cap its size, add a `builder` entry
-to the same `/etc/docker/daemon.json` and restart Docker:
+that of every other build on the host. Space station can't tell its own cache apart, so its automatic cleanup never
+prunes it. Docker cleans the cache up on its own (BuildKit's garbage collection, on by default). To cap its size, add a
+`builder` entry to the same `/etc/docker/daemon.json` and restart Docker:
 
 ```json
 {
@@ -68,8 +68,10 @@ to the same `/etc/docker/daemon.json` and restart Docker:
 }
 ```
 
-The System page shows how much the build cache holds. `sudo docker builder prune` clears the unused part by hand, for
-every build on the host.
+The System page shows how much the build cache holds. To empty it, tick "Build cache" in **Clean up now** on the
+System page and confirm, or run `sudo docker builder prune --all`. Either way it clears the unused cache of every build
+on the host, not only Space station's, so the next build of each starts from scratch. The option is refused while a
+build runs.
 
 ## 2. LAN DNS: a wildcard record
 
@@ -490,6 +492,28 @@ stopped it. Space station is reachable at once: this recovery runs in the backgr
 **Recovering** until it is done. Deploys and actions of that service wait for it, so none starts before. A container
 that ignores its stop signal takes its whole stop timeout to stop.
 
+## Cleanup
+
+Space station cleans up after itself once a day, on its own:
+
+- images it pulled itself, once no container has used them for 7 days. An image you already had before Space station
+  pulled it (the pull found it up to date) is not one of them. The version a service would roll back to, and any
+  image a deployment still needs, stay. An image is removed by the tag Space station pulled; if you tagged it again
+  yourself, it stays. Nothing is forced: an image Docker says is in use stays;
+- images it built that no deployment uses, and stopped helper containers it left behind;
+- networks of projects and shared networks that no longer exist, once nothing is connected to them.
+
+It never removes volumes, and never anything of another Space station. When another Space station uses the same
+Docker, it leaves pulled and untagged images alone, as the other one's rollback images would look unused; the System
+page says so.
+
+**Clean up now** on the System page shows what the cleanup would remove, with sizes, and removes it when you confirm,
+plus images deployed before the upgrade that added the cleanup (it can't tell whether Space station pulled those). Two
+options there reach the whole Docker host, and are off until you tick them: the build cache (see
+[Build cache](#build-cache)), and untagged images from other Docker work, which includes images pulled by digest that
+no container uses. The sizes are upper bounds: images share layers. Switch the daily run off with the **Automatic**
+switch beside it. Each run of the button, and each automatic run that removed something, is in the audit log.
+
 ## Upgrades
 
 ```bash
@@ -501,6 +525,12 @@ sudo docker compose -f deploy/docker-compose.yml up -d --build
 Your services and the proxy keep running while Space station restarts: they are separate containers. Before a database
 migration, Space station copies its database to `backups/pre-migrate-<time>.db` in the data folder (see
 [Backups](#backups)).
+
+The upgrade that adds the automatic cleanup turns it on (see [Cleanup](#cleanup)); its first run is 10 minutes after
+the start. It removes no pulled image for the first 7 days, as it starts counting at the upgrade, and never removes
+images deployed before the upgrade on its own. Built images no deployment uses, leftover helper containers and
+networks of deleted projects can go on that first run. To switch it off, use the **Automatic** switch under **Clean
+up** on the System page.
 
 ### The published image
 
@@ -652,6 +682,7 @@ service the copy doesn't know before you add that service again: a deploy of it 
   of the data folder (it was moved), or by hand. See "Moving the data folder" in
   [The data folder and volumes](#the-data-folder-and-volumes).
 - **Objects Space station doesn't know about.** Space station only touches Docker objects labelled with its own
-  instance id (`space-station.managed=true`, `space-station.instance=…`). Everything else on the host is left alone, so you can run
-  other containers next to it. Docker's build cache is shared by every build on the host, so Space station leaves it to
-  Docker's own garbage collection (see [Build cache](#build-cache)).
+  instance id (`space-station.managed=true`, `space-station.instance=…`), and the images it pulled itself. Everything
+  else on the host is left alone, so you can run other containers next to it, unless you tick one of the two options of
+  **Clean up now** that reach the whole host (see [Cleanup](#cleanup)). Docker's build cache is shared by every build
+  on the host, so the automatic cleanup leaves it to Docker's own garbage collection (see [Build cache](#build-cache)).

@@ -107,6 +107,11 @@ export async function prepareVolumeBackup(app: App, volume: string): Promise<str
 /** Helper containers whose archive this process is reading. */
 const activeHelpers = new Set<string>()
 
+/** A download of this process is reading a volume through this helper container: it must stay. */
+export function helperInUse(id: string): boolean {
+  return activeHelpers.has(id)
+}
+
 /**
  * A gzipped tar of a volume's folder, streamed. Its entries are relative to the folder (./file), so
  * `tar -xzf … -C <dir>` into an emptied folder restores it (unpacked over the current files, it would keep every file

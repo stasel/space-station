@@ -1,4 +1,8 @@
-/** Every Docker object the panel creates carries these labels; nothing without them is ever modified or removed. */
+/**
+ * Every Docker object the panel creates carries these labels, and nothing without them is modified or removed, with
+ * the exceptions in engine/cleanup.ts only: images Space station pulled itself (`tracked_images`), and the two options
+ * of the manual clean-up the admin confirms (the build cache, dangling images).
+ */
 export const LABEL = {
   managed: 'space-station.managed',
   instance: 'space-station.instance',

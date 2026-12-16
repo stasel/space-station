@@ -42,6 +42,17 @@ export interface App {
   readonly allowedHosts: Set<string>
   readonly startedAt: number
   readonly version: string
+  /**
+   * Whether the manual cleanup may offer what reaches beyond Space station's own objects: the whole Docker host's
+   * build cache and untagged images (engine/cleanup.ts). False for test and smoke starts (StartOptions.daemonCleanup),
+   * which share the developer's Docker: the server then refuses both before asking Docker anything.
+   */
+  readonly daemonCleanup: boolean
+  /**
+   * Whether this start schedules the automatic cleanup (Config.autoCleanup and StartOptions.autoCleanup): a
+   * development, test or smoke start does not, whatever the Automatic switch says, and the System page says so.
+   */
+  readonly autoCleanupScheduled: boolean
   /** Set right after the App object is built (the engine needs the App). */
   engine: Engine
   metrics: MetricsSampler

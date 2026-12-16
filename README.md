@@ -83,8 +83,11 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   (Project settings → Export).
 
 Space station talks to the Docker Engine API directly. It doesn't use docker compose, and it only touches Docker objects
-it labelled itself. Docker's build cache, which every build on the host shares, is left to Docker's own garbage
-collection ([docs/server-setup.md](docs/server-setup.md#build-cache)).
+it labelled itself, with one exception: images it pulled itself, which a daily clean-up removes once nothing has used
+them for 7 days (never the version a service would roll back to). Docker's build cache, which every build on the host
+shares, is left to Docker's own garbage collection. The System page's "Clean up now" can also empty it, and remove
+untagged images from other Docker work, but only when you tick those options and confirm
+([docs/server-setup.md](docs/server-setup.md#build-cache)).
 
 ## Install on a server
 

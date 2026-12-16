@@ -18,6 +18,7 @@ import { Db } from '#/db/sqlite.ts'
 import { connectDocker, dockerErrorMessage } from '#/docker/client.ts'
 import { ContainerStates } from '#/docker/state.ts'
 import { removeStaleHelpers } from '#/docker/volume-backup.ts'
+import { startCleanupSchedule } from '#/engine/cleanup.ts'
 import { Engine } from '#/engine/engine.ts'
 import { sleep } from '#/engine/locks.ts'
 import { resumeNetworkRecreates } from '#/engine/network-recreate.ts'
@@ -41,6 +42,16 @@ export interface StartOptions {
   setupToken?: string
   /** Keep retrying the Docker connection in the background (off for smoke tests). */
   retryDocker?: boolean
+  /**
+   * Let the manual cleanup offer the whole Docker host's build cache and untagged images (default true). Test, e2e
+   * and smoke starts pass false: they share the developer's Docker, whose other work those options would reach.
+   */
+  daemonCleanup?: boolean
+  /**
+   * Schedule the automatic cleanup when the config allows it (default true; Config.autoCleanup). Test, e2e and smoke
+   * starts pass false, whatever the environment says: their Docker is the developer's.
+   */
+  autoCleanup?: boolean
 }
 
 export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<Panel> {
@@ -81,6 +92,8 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
     allowedHosts: new Set(cfg.allowedHosts),
     startedAt: Date.now(),
     version: pkg.version ?? '0.0.0',
+    daemonCleanup: opts.daemonCleanup !== false,
+    autoCleanupScheduled: opts.autoCleanup !== false && cfg.autoCleanup,
   } as App
   syncAllowedHosts(app)
   const states = new ContainerStates(app)
@@ -173,8 +186,9 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
   const lastBackup = settings.get('lastBackupAt')
   if (!lastBackup || Date.now() - lastBackup > 20 * 3_600_000) backup()
 
-  // Expired sessions and year-old audit entries. Build cache is left to Docker's own garbage collection: the panel
-  // shares the daemon's builder, so a prune would also remove other projects' cache.
+  // Expired sessions and year-old audit entries. No timer prunes the build cache, the automatic cleanup included: the
+  // panel shares the daemon's builder, so a prune also removes other projects' cache. Docker's own garbage collection
+  // handles it, and the System page's "Clean up now" offers it only as an option the admin ticks (engine/cleanup.ts).
   const cleanUp = () => {
     try {
       const sessions = purgeExpiredSessions(db)
@@ -191,6 +205,11 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
     cleanUp()
   }, 24 * 3_600_000)
   housekeeping.unref()
+
+  // The automatic cleanup of what Space station pulled, built or created and no longer uses: on a server only. A
+  // development start (the developer's own instance, whose Docker holds their other work) and test or smoke starts
+  // schedule nothing; the System page's Automatic switch is read at each run.
+  const cleanupSchedule = app.autoCleanupScheduled ? startCleanupSchedule(app) : null
 
   app.metrics.start()
   app.caddy.start()
@@ -209,6 +228,8 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
       clearTimeout(dockerRetry)
       clearInterval(reconcile)
       clearInterval(housekeeping)
+      // waits for a cleanup in flight: it would go on with a closed database
+      await cleanupSchedule?.stop()
       app.metrics.stop()
       // a recovery still running would go on with a closed database; what it has not done yet, the next start does
       const wait = new AbortController()

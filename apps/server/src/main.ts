@@ -16,7 +16,14 @@ if (process.argv.includes('--smoke')) {
     SPACE_STATION_HOST: '127.0.0.1',
     NODE_ENV: 'test',
   })
-  const panel = await startPanel({ ...cfg, port: 0 }, { retryDocker: false })
+  const panel = await startPanel(
+    { ...cfg, port: 0 },
+    {
+      retryDocker: false,
+      daemonCleanup: false,
+      autoCleanup: false,
+    },
+  )
   let ok = false
   try {
     const res = await fetch(`${panel.url}/api/health`, { headers: { host: 'localhost' } })

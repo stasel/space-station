@@ -77,7 +77,11 @@ describe('download helpers left behind by a restart', () => {
     })
 
     // the same data dir and instance id, as after a restart: the new process has no download running yet
-    const restarted = await startPanel(h.panel.app.cfg, { retryDocker: false })
+    const restarted = await startPanel(h.panel.app.cfg, {
+      retryDocker: false,
+      daemonCleanup: false,
+      autoCleanup: false,
+    })
     try {
       await expect(helper.inspect()).rejects.toMatchObject({ statusCode: 404 })
       expect((await probe.inspect()).Id).toBe(probe.id)

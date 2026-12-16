@@ -7,7 +7,8 @@ Instructions for coding agents working in this repository. Read this first, then
 Space station is a control panel for the Docker services on one server, used on a LAN. You create services from a
 Docker image or a GitHub repository, stage changes, review them and deploy. Deploys are health-checked, switch over
 without downtime where they can, and roll back on their own. Space station calls the Docker Engine API directly (no
-compose) and only touches Docker objects carrying its own labels.
+compose) and only touches Docker objects carrying its own labels, besides the images it pulled itself and what an admin
+confirms in the manual clean-up.
 
 - Node 26 runs the server's TypeScript directly (type stripping): there is no server build.
 - npm workspaces: `packages/shared` (`@space-station/shared`), `apps/server` (`@space-station/server`), `apps/web` (`@space-station/web`),
@@ -65,6 +66,7 @@ before changing it.
 | absolute path rules (mounts, lookups)     | `packages/shared/src/paths.ts`                                           |
 | the folder helper, own container lookup   | `apps/server/src/docker/folder-helper.ts`, `docker/self.ts`              |
 | Docker labels and the ownership check     | `apps/server/src/docker/labels.ts` (`isOurs`)                            |
+| the clean-up, tracking pulled images      | `engine/cleanup.ts`, `image-tracking.ts`, `features/cleanup.tsx` (web)   |
 | container state, logs, port detection     | `docker/state.ts`, `docker/logs.ts`, `docker/probe.ts`                   |
 | the proxy (Caddy)                         | `apps/server/src/caddy/manager.ts`, `render.ts`, `image.ts`              |
 | domains, DNS providers                    | `core/domains.ts`, `dns/providers.ts`, `trpc/routers/domains.ts`         |
@@ -125,7 +127,8 @@ These protect the developer's machine and data. Follow them even when a task see
 - **Docker objects.** Change or remove only objects labelled `space-station.managed=true` with the instance id of a test
   instance you started, or objects of a throwaway project you created. Never touch objects without Space station's
   labels: the machine runs other containers and databases. Every new mutating Docker call in the code checks
-  `isOurs(labels, instanceId)`.
+  `isOurs(labels, instanceId)`; the only exceptions are in `engine/cleanup.ts`: images Space station pulled itself
+  (`tracked_images`), and the two options of the manual clean-up the admin confirms (build cache, dangling images).
 - **The dev instance** (`apps/server/data` and its Docker objects) holds the developer's own projects and settings.
   Don't change, redeploy or delete them, don't write to `apps/server/data`, and don't run `npm run dev:reset -- --yes`
   unless asked. For UI checks, prefer the e2e throwaway instance, or create a throwaway project and remove it after.

@@ -8,6 +8,7 @@ import { type App, DockerHolder } from '#/app.ts'
 import { createSession, validateSession } from '#/auth/sessions.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
+import { imageWorkRunning } from '#/engine/image-tracking.ts'
 import { PullError, type PullLayer, pullImage, pullOrLocal } from '#/engine/images.ts'
 import { REDACTED, redactUrls } from '#/security/redact.ts'
 import { appRouter } from '#/trpc/router.ts'
@@ -287,6 +288,48 @@ describe('images.pull', () => {
     expect(fake.pulls).toEqual([])
   })
 
+  it('records an image the pull fetched for the cleanup, never the copy a failed pull fell back to', async () => {
+    db.run('DELETE FROM tracked_images')
+    const sub = await subscribe('redis')
+    // the cleanup removes no image while the pull runs
+    expect(imageWorkRunning()).toBe(true)
+    fake.finish(undefined, image('sha256:redis'))
+    expect(await sub.ended).toBeNull()
+    expect(imageWorkRunning()).toBe(false)
+    expect(db.all('SELECT image_id, ref, kind, unused_since FROM tracked_images')).toEqual([
+      { image_id: 'sha256:redis', ref: 'redis:latest', kind: 'pulled', unused_since: null },
+    ])
+
+    fake.images.set('nginx:alpine', NGINX)
+    const fallback = await subscribe('nginx:alpine')
+    fake.finish('toomanyrequests: You have reached your pull rate limit')
+    expect(await fallback.ended).toBeNull()
+    expect(fallback.items.at(-1)).toMatchObject({ type: 'done', fallback: expect.any(String) })
+    expect(db.all('SELECT image_id FROM tracked_images')).toEqual([{ image_id: 'sha256:redis' }])
+    expect(imageWorkRunning()).toBe(false)
+  })
+
+  it('never records an image the pull found up to date: it may be one the admin pulled for other work', async () => {
+    db.run('DELETE FROM tracked_images')
+    db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at, unused_since)
+       VALUES ('sha256:redis', 'redis:latest', 'backfill', 5, 7)`,
+    )
+    fake.images.set('nginx:alpine', NGINX)
+    fake.images.set('redis:latest', image('sha256:redis'))
+    const same = await subscribe('nginx:alpine')
+    fake.finish(undefined, NGINX)
+    expect(await same.ended).toBeNull()
+    expect(same.items.at(-1)).toMatchObject({ type: 'done', fallback: null })
+    // an image the table knows from before keeps its kind, and counts as used now
+    const known = await subscribe('redis')
+    fake.finish(undefined, image('sha256:redis'))
+    expect(await known.ended).toBeNull()
+    expect(db.all('SELECT image_id, kind, first_seen_at, unused_since FROM tracked_images')).toEqual([
+      { image_id: 'sha256:redis', kind: 'backfill', first_seen_at: 5, unused_since: null },
+    ])
+  })
+
   it('stops the pull when the browser unsubscribes, and never falls back then', async () => {
     fake.images.set('nginx:alpine', NGINX)
     const ac = new AbortController()
@@ -315,7 +358,20 @@ describe('pullOrLocal, the pull rule of deploys and the dialog', () => {
     const pulled = pullOrLocal(fake as never, 'nginx:alpine')
     await settle()
     fake.finish(undefined, NGINX)
-    expect(await pulled).toMatchObject({ info: { id: 'sha256:nginx' }, fallback: null })
+    expect(await pulled).toMatchObject({ info: { id: 'sha256:nginx' }, fallback: null, fetched: true })
+  })
+
+  it('tells a pull that found the image up to date from one that brought it', async () => {
+    fake.images.set('nginx:alpine', NGINX)
+    const same = pullOrLocal(fake as never, 'nginx:alpine')
+    await settle()
+    fake.finish(undefined, NGINX)
+    expect(await same).toMatchObject({ info: { id: 'sha256:nginx' }, fallback: null, fetched: false })
+    // the tag moved to another image: that one was fetched
+    const moved = pullOrLocal(fake as never, 'nginx:alpine')
+    await settle()
+    fake.finish(undefined, image('sha256:newer'))
+    expect(await moved).toMatchObject({ info: { id: 'sha256:newer' }, fetched: true })
   })
 
   it('a cancelled pull fails as cancelled, even with a local copy', async () => {

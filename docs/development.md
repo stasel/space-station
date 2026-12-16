@@ -60,6 +60,7 @@ All are optional. `config.ts` reads them, except `SPACE_STATION_DOCKER_PREFIX` (
 | `SPACE_STATION_CADDY_CONTAINER`                                   | `<prefix>-caddy`                                  | Name of the proxy container                                                           |
 | `SPACE_STATION_CADDY_HTTP_PORT`, `SPACE_STATION_CADDY_HTTPS_PORT` | `80`, `443`                                       | Host ports of the proxy; set others on a Mac to keep 80/443 free                      |
 | `SPACE_STATION_ACME_CA`                                           | Let's Encrypt production                          | ACME directory URL, e.g. Let's Encrypt staging                                        |
+| `SPACE_STATION_AUTO_CLEANUP`                                      | on in production, else off                        | `1` schedules the automatic cleanup in development too                                |
 | `SPACE_STATION_SETUP_TOKEN`                                       | random                                            | A fixed setup token (the tests use it)                                                |
 | `SPACE_STATION_SELF_CONTAINER`                                    | the container's hostname                          | Space station's own container, which joins the internal network so Caddy reaches it   |
 
@@ -107,7 +108,11 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
 
 - Functions take `app: App` first and reach the database, Docker and the bus through it.
 - Before changing or removing any Docker object, check `isOurs(labels, app.instanceId)`; filter lists with
-  `instanceFilter()`. Label every object you create (`baseLabels` in `docker/labels.ts`).
+  `instanceFilter()`. Label every object you create (`baseLabels` in `docker/labels.ts`). The only exceptions are in
+  `engine/cleanup.ts`: images Space station pulled itself (`tracked_images`), and the two options of the manual
+  clean-up the admin confirms (build cache, dangling images). Don't add others. Even there, nothing is forced, Docker's
+  prune endpoints for images, networks and volumes are never called, and each removal is checked again right before it
+  happens.
 - Run child processes through `run()` in `security/spawn.ts`: argv only, no shell, explicit environment.
 - After changing data a page shows, call `app.bus.change({ kind: … })`, and make sure `apps/web/src/lib/live.ts`
   refetches the right queries for that kind.
