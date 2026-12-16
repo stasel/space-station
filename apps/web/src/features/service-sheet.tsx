@@ -14,12 +14,15 @@ import {
   ScrollText,
   Settings2,
   Square,
+  SquareTerminal,
   TriangleAlert,
   Variable,
   Wrench,
 } from 'lucide-react'
 import {
+  lazy,
   type ReactNode,
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -65,8 +68,12 @@ const TAB_ICONS: Record<ServiceTab, LucideIcon> = {
   deployments: History,
   metrics: ChartLine,
   logs: ScrollText,
+  terminal: SquareTerminal,
   advanced: Wrench,
 }
+
+/** xterm.js and the tab around it come in a chunk of their own, on the tab's first visit. */
+const ServiceTerminal = lazy(() => import('@/features/service-terminal'))
 
 type Reporter = (section: string, dirty: boolean) => void
 
@@ -193,6 +200,10 @@ export function ServiceSheet({
         // Radix would focus the first focusable, the header's Copy private hostname button, whose tooltip then opens
         // on every opening and takes the first Escape. Start on the open tab instead; with the service still
         // loading there is none yet, and the effect above moves the focus there once it shows.
+        // Escape typed into the Terminal tab is the shell's (vim, a line being edited): the sheet stays open
+        onEscapeKeyDown={(e) => {
+          if (e.target instanceof Element && e.target.closest('[data-terminal]')) e.preventDefault()
+        }}
         onOpenAutoFocus={(e) => {
           returnFocus.onOpenAutoFocus()
           const active = tabList.current?.querySelector<HTMLElement>('[role="tab"][data-state="active"]')
@@ -298,8 +309,8 @@ export function ServiceSheet({
                         value={t}
                         aria-label={tabName(SERVICE_TAB_LABELS[t], marks)}
                         className="flex-none"
-                        // nothing has run yet: no metrics or logs to show
-                        disabled={(t === 'metrics' || t === 'logs') && s.isNew}
+                        // nothing has run yet: no metrics, logs or container to show
+                        disabled={(t === 'metrics' || t === 'logs' || t === 'terminal') && s.isNew}
                       >
                         <Icon />
                         {SERVICE_TAB_LABELS[t]}
@@ -390,6 +401,19 @@ export function ServiceSheet({
                     fileName={`${s.slug}-${s.activeDeployment?.seq ?? 'none'}-container.log`}
                     className="h-[calc(100vh-15rem)]"
                   />
+                )}
+              </TabsContent>
+              {/* mounted from the first visit until the sheet closes, hidden meanwhile: the shell stays open */}
+              <TabsContent
+                value="terminal"
+                forceMount={(visited.has('terminal') && !s.isNew) || undefined}
+                tabIndex={-1}
+                className="data-[state=inactive]:hidden"
+              >
+                {visited.has('terminal') && !s.isNew && (
+                  <Suspense fallback={<Loading />}>
+                    <ServiceTerminal serviceId={s.id} />
+                  </Suspense>
                 )}
               </TabsContent>
               <TabsContent

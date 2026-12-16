@@ -140,6 +140,7 @@ test("a card's menu opens the sheet's tabs, and the focus goes back to the card"
   await expect(menu.getByRole('menuitem')).toHaveText([
     'Open',
     'Logs',
+    'Terminal',
     'Deployments',
     'Stop',
     'Restart',
@@ -222,6 +223,8 @@ test("Shift+F10 and the context-menu key open a focused card's menu on its first
   // one at a time: Radix moves the focus in a timeout after each key, so a second key read at once starts over
   await page.keyboard.press('ArrowDown')
   await expect(item(menu, 'Logs')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(item(menu, 'Terminal')).toBeFocused()
   await page.keyboard.press('ArrowDown')
   await expect(item(menu, 'Deployments')).toBeFocused()
   await page.keyboard.press('Enter')
@@ -407,13 +410,13 @@ test('a service never deployed: nothing to control, and Delete… removes it at 
     await expect(card).toContainText('New · staged')
     const menu = await openCardMenu(page, 'menu-new')
     const why = 'Not deployed yet: deploy the staged changes first'
-    for (const name of ['Logs', 'Start', 'Restart', 'Pull and redeploy']) {
+    for (const name of ['Logs', 'Terminal', 'Start', 'Restart', 'Pull and redeploy']) {
       await expect(item(menu, name)).toHaveAttribute('aria-disabled', 'true')
       await expect(item(menu, name)).toHaveAccessibleDescription(why)
       // not printed: a mouse gets it on hover, a screen reader as the description
       await expect(item(menu, name)).toHaveAttribute('title', why)
     }
-    await expect(menu.getByText(why)).toHaveCount(4)
+    await expect(menu.getByText(why)).toHaveCount(5)
     for (const reason of await menu.getByText(why).all()) await expect(reason).toHaveClass(/sr-only/)
     // dimmed as a whole, one line
     await expect(item(menu, 'Logs')).toHaveCSS('opacity', '0.5')

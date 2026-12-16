@@ -15,6 +15,7 @@ import { renderIndexHtml, themeColor } from '#/core/theme.ts'
 import { createContextFactory } from '#/trpc/context.ts'
 import type { AppRouter } from '#/trpc/router.ts'
 import { registerBackupDownload } from './backup-download.ts'
+import { registerTerminal } from './terminal.ts'
 
 /** Pretty one-line logs in development; JSON lines (for docker logs / log shippers) in production. */
 function devLogStream() {
@@ -152,6 +153,7 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
       .send(faviconSvg(req.query.theme === undefined ? themeColor(app) : parseThemeColor(req.query.theme))),
   )
   registerBackupDownload(fastify, app)
+  registerTerminal(fastify, app)
 
   if (cfg.webDist && existsSync(join(cfg.webDist, 'index.html'))) {
     const indexPath = join(cfg.webDist, 'index.html')

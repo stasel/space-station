@@ -45,6 +45,11 @@ export function signedOut(err: unknown): boolean {
   return true
 }
 
+/** The session is gone, as a socket of its own says (the Terminal tab's, closed with 4401): hands it on. */
+export function sessionEnded(): void {
+  onSignedOut?.()
+}
+
 export const queryClient = new QueryClient({
   queryCache: new QueryCache({
     onError: (err) => {

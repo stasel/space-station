@@ -43,6 +43,7 @@ export type ServiceControl = 'stop' | 'start' | 'restart' | 'redeploy' | 'update
 export type ServiceMenuAction =
   | 'open'
   | 'logs'
+  | 'terminal'
   | 'deployments'
   | ServiceControl
   | 'open-url'
@@ -121,6 +122,7 @@ export function serviceMenu(s: ServiceMenuInput, pending: ServiceControl | null 
   const tabs: ServiceMenuItem[] = [
     { action: 'open', label: 'Open', unavailable: null },
     { action: 'logs', label: 'Logs', unavailable: s.isNew ? NOT_DEPLOYED : null },
+    { action: 'terminal', label: 'Terminal', unavailable: s.isNew ? NOT_DEPLOYED : null },
     { action: 'deployments', label: 'Deployments', unavailable: null },
   ]
   const redeploy = control('redeploy', state.redeployLabel, redeployWhy)

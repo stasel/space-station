@@ -25,6 +25,7 @@ import {
   ScrollText,
   Settings2,
   Square,
+  SquareTerminal,
   Trash2,
   Undo2,
 } from 'lucide-react'
@@ -60,6 +61,7 @@ import type { ServiceTab } from '@/lib/service-tabs'
 const ICONS: Record<ServiceMenuAction, LucideIcon> = {
   open: Settings2,
   logs: ScrollText,
+  terminal: SquareTerminal,
   deployments: History,
   stop: Square,
   start: Play,
@@ -110,6 +112,7 @@ export function ServiceCardMenu({
       case 'open':
         return later(() => onOpen())
       case 'logs':
+      case 'terminal':
       case 'deployments':
         return later(() => onOpen(action))
       case 'stop':

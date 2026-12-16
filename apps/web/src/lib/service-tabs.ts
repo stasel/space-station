@@ -12,6 +12,7 @@ export const SERVICE_TABS = [
   'deployments',
   'metrics',
   'logs',
+  'terminal',
   'advanced',
 ] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
@@ -24,6 +25,7 @@ export const SERVICE_TAB_LABELS: Record<ServiceTab, string> = {
   deployments: 'Deployments',
   metrics: 'Metrics',
   logs: 'Logs',
+  terminal: 'Terminal',
   advanced: 'Advanced',
 }
 

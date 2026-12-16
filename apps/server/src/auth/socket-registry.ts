@@ -1,8 +1,9 @@
+import { SESSION_ENDED_CLOSE_CODE } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { now } from '#/db/sqlite.ts'
 
 /** Close code for a WebSocket whose session ended (signed out, revoked or expired): the browser signs in again. */
-export const SESSION_ENDED_CLOSE_CODE = 4401
+export { SESSION_ENDED_CLOSE_CODE }
 
 /** What the registry needs of a `ws` WebSocket. */
 export interface SessionSocket {

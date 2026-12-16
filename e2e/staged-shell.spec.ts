@@ -413,12 +413,13 @@ test('a card opens its sheet on General, and a link opens the tab it names, or G
   const sheet = serviceSheet(page, 'cache')
   await expect(sheet.getByRole('tab', { name: 'General', selected: true })).toBeVisible()
   await expect(page).toHaveURL(new RegExp(`/projects/${ONE.slug}\\?service=cache$`))
-  // the name, the source and the Danger zone; nothing has run yet to show metrics or logs of
+  // the name, the source and the Danger zone; nothing has run yet to show metrics or logs of, or to open a terminal in
   await expect(sheet.getByLabel('Name', { exact: true })).toHaveValue('cache')
   await expect(sheet.getByLabel('Image', { exact: true })).toHaveValue('redis:8-alpine')
   await expect(sheet.getByRole('button', { name: 'Delete…' })).toBeVisible()
   await expect(sheet.getByRole('tab', { name: 'Metrics' })).toBeDisabled()
   await expect(sheet.getByRole('tab', { name: 'Logs' })).toBeDisabled()
+  await expect(sheet.getByRole('tab', { name: 'Terminal' })).toBeDisabled()
   await sheet.getByRole('tab', { name: 'Volumes' }).click()
   await expect(page).toHaveURL(/[?&]tab=volumes\b/)
   await page.keyboard.press('Escape')

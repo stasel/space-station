@@ -42,6 +42,7 @@ describe('the tabs', () => {
       'deployments',
       'metrics',
       'logs',
+      'terminal',
       'advanced',
     ])
     const labels = SERVICE_TABS.map((t) => SERVICE_TAB_LABELS[t])
@@ -53,6 +54,7 @@ describe('the tabs', () => {
       'Deployments',
       'Metrics',
       'Logs',
+      'Terminal',
       'Advanced',
     ])
     expect([...EDIT_TABS].sort()).toEqual(['advanced', 'environment', 'general', 'networking', 'volumes'])

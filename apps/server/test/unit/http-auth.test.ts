@@ -4,6 +4,7 @@ import { request } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { defaultSpec } from '@space-station/shared'
 import type { CreateFastifyContextOptions } from '@trpc/server/adapters/fastify'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { hashPassword } from '#/auth/password.ts'
@@ -11,6 +12,7 @@ import { COOKIE_PLAIN, COOKIE_SECURE, createSession, SESSION_TTL_MS } from '#/au
 import { closeEndedSessionSockets, SESSION_ENDED_CLOSE_CODE } from '#/auth/socket-registry.ts'
 import { type Panel, startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
+import { storeSpec } from '#/core/specs.ts'
 import { HSTS } from '#/http/server.ts'
 import { newId } from '#/ids.ts'
 import { createContextFactory } from '#/trpc/context.ts'
@@ -272,7 +274,13 @@ describe('request guard', () => {
 
   it('refuses WebSocket upgrades from other origins on every path', async () => {
     const cookie = `\r\nCookie: ${p.cookie}`
-    for (const path of ['/api/trpc', '/%61pi/trpc', '/ap%69/trpc', '/elsewhere']) {
+    for (const path of [
+      '/api/trpc',
+      '/%61pi/trpc',
+      '/ap%69/trpc',
+      '/elsewhere',
+      '/api/services/svc_0000000001/terminal?cols=80&rows=24',
+    ]) {
       expect(await upgradeStatus(p, path, `${cookie}\r\nOrigin: ${FOREIGN}`), path).toBe(403)
       expect(await upgradeStatus(p, path, cookie), path).toBe(403)
     }
@@ -381,6 +389,94 @@ describe('WebSocket sessions', () => {
     expect((await ws.call(2, 'subscription', 'events.changes')).error?.data?.code).toBe('UNAUTHORIZED')
     expect(closeEndedSessionSockets(p.panel.app)).toBe(1)
     expect(await ws.closed).toBe(SESSION_ENDED_CLOSE_CODE)
+  })
+})
+
+/** Opens a service's terminal and waits for the server to close it: the messages it sent first, and the close code. */
+async function terminalAnswer(
+  p: TestPanel,
+  path: string,
+  cookie: string,
+): Promise<{ messages: unknown[]; code: number }> {
+  const ws = new WebSocket(`ws://${p.host}${path}`, { headers: { cookie, origin: p.origin } })
+  const messages: unknown[] = []
+  ws.addEventListener('message', (e) => messages.push(JSON.parse(String(e.data))))
+  const code = await new Promise<number>((resolve) => ws.addEventListener('close', (e) => resolve(e.code)))
+  return { messages, code }
+}
+
+describe('terminal socket', () => {
+  // The checks before any Docker call (http/terminal.ts): this panel has no Docker, so a terminal never opens. The
+  // shell itself is test/docker/terminal.test.ts.
+  let p: TestPanel
+  let deployed: string
+  let undeployed: string
+  beforeAll(async () => {
+    p = await boot('operator')
+    const { db, box } = p.panel.app
+    db.run('INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES (:id, :s, :s, 0, 0)', {
+      id: 'prj_0000000001',
+      s: 'shop',
+    })
+    const service = (id: string, slug: string) =>
+      db.run(
+        `INSERT INTO services (id, project_id, slug, name, created_at, updated_at)
+         VALUES (:id, 'prj_0000000001', :slug, :slug, 0, 0)`,
+        { id, slug },
+      )
+    deployed = 'svc_0000000001'
+    undeployed = 'svc_0000000002'
+    service(deployed, 'web')
+    service(undeployed, 'worker')
+    db.run(
+      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, container_id, created_at)
+       VALUES ('dep_0000000001', :s, 1, 'active', 'apply', :spec, :env, 'c0ffee', 0)`,
+      {
+        s: deployed,
+        spec: storeSpec(box, defaultSpec({ type: 'image', image: 'nginx:alpine' })),
+        env: box.seal('{}'),
+      },
+    )
+    db.run(`UPDATE services SET active_deployment_id = 'dep_0000000001' WHERE id = :s`, { s: deployed })
+  })
+  afterAll(() => shutdown(p))
+
+  const path = (id: string, query = 'cols=80&rows=24') => `/api/services/${id}/terminal?${query}`
+  const refused = (message: string) => ({ messages: [{ type: 'error', message }], code: 1000 })
+
+  it('signs a socket without a session out at once', async () => {
+    expect(await terminalAnswer(p, path(deployed), '')).toEqual({
+      messages: [],
+      code: SESSION_ENDED_CLOSE_CODE,
+    })
+    const gone = newSession(p)
+    p.panel.app.db.run('DELETE FROM sessions WHERE token_hash = :h', { h: gone.tokenHash })
+    expect(await terminalAnswer(p, path(deployed), gone.cookie)).toEqual({
+      messages: [],
+      code: SESSION_ENDED_CLOSE_CODE,
+    })
+  })
+
+  it('says why it cannot open: an unknown service, one never deployed, Docker down, a size out of range', async () => {
+    expect(await terminalAnswer(p, path('svc_9999999999'), p.cookie)).toEqual(refused('Service not found'))
+    expect(await terminalAnswer(p, path(undeployed), p.cookie)).toEqual(refused('The service is not running'))
+    const docker = await terminalAnswer(p, path(deployed), p.cookie)
+    expect(docker.code).toBe(1000)
+    expect(docker.messages).toEqual([
+      { type: 'error', message: expect.stringMatching(/^Docker is unavailable: /) },
+    ])
+    for (const query of ['cols=1&rows=24', 'cols=80&rows=201', 'cols=80', 'cols=eighty&rows=24', ''])
+      expect(await terminalAnswer(p, path(deployed, query), p.cookie), query).toEqual(
+        refused('The terminal’s size is out of range'),
+      )
+    // nothing opened, so nothing was audited
+    expect(
+      p.panel.app.db.get('SELECT * FROM audit_log WHERE action = :a', { a: 'service.terminal' }),
+    ).toBeFalsy()
+  })
+
+  it('answers a plain GET with 404', async () => {
+    expect((await get(p, path(deployed), { cookie: p.cookie })).statusCode).toBe(404)
   })
 })
 

@@ -177,7 +177,7 @@ describe("serviceMenu (web app): a service card's context menu", () => {
 
   it('offers the tabs, the controls, the private hostname and Delete for a running service', () => {
     expect(shown(serviceMenu(base))).toEqual([
-      ['Open', 'Logs', 'Deployments'],
+      ['Open', 'Logs', 'Terminal', 'Deployments'],
       ['Stop', 'Restart', 'Pull and redeploy'],
       ['Copy private hostname'],
       ['Duplicate…', 'Delete…'],
@@ -270,7 +270,7 @@ describe("serviceMenu (web app): a service card's context menu", () => {
     })
     const why = 'Not deployed yet: deploy the staged changes first'
     expect(shown(items)).toEqual([
-      ['Open', `Logs (${why})`, 'Deployments'],
+      ['Open', `Logs (${why})`, `Terminal (${why})`, 'Deployments'],
       [`Start (${why})`, `Restart (${why})`, `Pull and redeploy (${why})`],
       ['Copy private hostname'],
       // Discard would remove it too, without the typed confirmation of Delete…; a staged service can be duplicated

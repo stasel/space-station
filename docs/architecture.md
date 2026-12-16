@@ -680,6 +680,35 @@ suggestion is highlighted and Enter takes it.
   subscription: the layers at most every 250 ms (`PULL_PROGRESS_MS`), then what the dialog fills in from and the
   fallback warning, or the error "Cannot pull <ref>: <reason>". Unsubscribing stops the pull.
 
+### Terminal
+
+The service sheet's Terminal tab is a shell in the service's running container, over a WebSocket of its own:
+`GET /api/services/:id/terminal?cols=&rows=[&root=1]` (`http/terminal.ts`; a plain GET gets 404). Not a tRPC
+subscription, which carries the server's messages only. Binary frames are the terminal's bytes, both ways; text frames
+are JSON (`packages/shared/src/terminal.ts`): `resize` from the browser, `ready`, `exit` and `error` from the server.
+
+- Checks: the request guard (Host, a same-origin Origin) runs on its upgrade like any other. The route reads the session
+  from the cookie and tracks the socket with it (`auth/socket-registry.ts`), so signing out, or a revoked or expired
+  session, closes it with 4401 and the browser signs in again. The container is the active deployment's, and must pass
+  `isOurs` and be running. Each terminal that opens is audited (`service.terminal`, "as root" when asked); what is
+  typed is never stored or logged.
+- The shell (`docker/terminal.ts`): an exec with a TTY and stdin, of the size the browser asked for, as the container's
+  user or uid 0. It runs `sh -c` that prints its PID, then `exec`s bash when the image has it, else sh: the same
+  process. The PID line is read off the output and never reaches the browser. An image without `sh` on its PATH gets
+  "This image has no shell". Once the shell ends on its own (exit, or its container stopped or replaced by a deploy),
+  the browser gets `exit` with the code and whether the container stopped, after the last of the output.
+- Ending it: Docker has no call that ends an exec, and a shell whose connection drops keeps running. So when the socket
+  closes, `end()` signals the shell's PID from a second, short exec as the same user: HUP, then KILL if it still runs
+  after 2 s, and only while Docker says the exec still runs, so the PID is the shell's and never a reused one. A
+  shutdown ends every open terminal's shell before the server closes (`preClose`, at most 5 s).
+- Limits: 8 terminals at once on a server; a ping every 25 s, the socket closed after 10 s without a pong (a browser
+  that vanished); the shell's output paused while more than 1 MiB waits for the browser.
+- The web (`features/service-terminal.tsx`, rules in `lib/terminal.ts`): xterm.js and its fit add-on, in a chunk of
+  their own that the sheet loads on the tab's first visit. The tab then stays mounted until the sheet closes, so a look
+  at another tab keeps the session; closing the sheet closes the socket. Escape typed in it is the shell's (the sheet's
+  `onEscapeKeyDown` lets it be), as is Tab, so Ctrl+M (Control+Shift+M on a Mac) takes the focus back to the tabs.
+  Open as root, and back, starts a new session; the old one's shell ends.
+
 ### Auth and request checks
 
 - First run: the setup token (`auth/setup-token.ts`) is needed to create the one admin account. Passwords use
@@ -693,6 +722,8 @@ suggestion is highlighted and Enter takes it.
 - tRPC procedures are `publicProcedure` or `protectedProcedure` (`trpc/init.ts`); almost everything is protected.
 - Volume backup downloads (`http/backup-download.ts`) use a one-time token that expires after a minute, and are
   audited.
+- The Terminal tab's WebSocket (`http/terminal.ts`) is the second one: the same guard, the session from the cookie,
+  tracked like the tRPC socket's (see [Terminal](#terminal)).
 
 ### Cleanup
 
@@ -838,13 +869,15 @@ name proved to be this instance's (or there is none).
   mount on their first visit and then stay mounted, so edits not staged yet survive a tab switch (each keeps its scroll
   position too); the sections and the raw variables editor report those edits (`features/unstaged-edits.ts`), their tabs
   show a dot, and closing the sheet asks first. Tabs also mark staged changes (`stagedTabs`, from the service's
-  `changes`) and risky settings (`warningTab`, from `specWarnings`). General's Duplicate section, above the Danger zone
-  (`DuplicateServiceDialog`), stages a copy and opens it; edits not staged yet are left out, as the dialog says.
+  `changes`) and risky settings (`warningTab`, from `specWarnings`). Terminal (`features/service-terminal.tsx`, see
+  [Terminal](#terminal)) mounts on its first visit too and stays mounted until the sheet closes, which keeps its shell
+  open across tab switches. General's Duplicate section, above the Danger zone (`DuplicateServiceDialog`), stages a
+  copy and opens it; edits not staged yet are left out, as the dialog says.
 - Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A service
   card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10 on the
-  focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or Start,
-  Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private hostname,
-  Duplicate…, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
+  focused card itself, `openMenuFromKeyboard`) has Open, Logs, Terminal and Deployments (the sheet on that tab), Stop
+  or Start, Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private
+  hostname, Duplicate…, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
   `lib/service-actions.ts` lists them, by the rule of the sheet's controls (`serviceActionState`), and the actions
   and dialogs are the sheet's (`features/service-actions.tsx`: `useServiceActions`, `DeleteServiceDialog`,
   `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu has
@@ -1125,6 +1158,9 @@ name proved to be this instance's (or there is none).
   (API 1.45 or newer), with the folder created before the container.
 - Not covered by the cleanup: the proxy's superseded images and Space station's own previous image. Neither is
   tracked, so they stay until removed by hand.
+- A terminal lives as long as its service's sheet: there is no session to come back to after closing it or reloading,
+  no idle timeout, and no shell for a service that is not running (a shell in a stopped container's image would be a
+  container of its own).
 - `feedback-1.md` at the repository root holds the owner's first product review. Done: the accent colour, the
   station mark, dropping the certificate email, the service sheet's tabs, the Domains page's empty state with
   the DNS key form inside the domain dialogs, the New service dialog's look (fixed size, tabs, the GitHub

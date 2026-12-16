@@ -73,6 +73,7 @@ before changing it.
 | the sheet's header controls (stop, …)     | `apps/web/src/features/service-controls.tsx`                             |
 | the clean-up, tracking pulled images      | `engine/cleanup.ts`, `image-tracking.ts`, `features/cleanup.tsx` (web)   |
 | container state, logs, port detection     | `docker/state.ts`, `docker/logs.ts`, `docker/probe.ts`                   |
+| a service's terminal: shell, socket, tab  | `docker/terminal.ts`, `http/terminal.ts`, `service-terminal.tsx` (web)   |
 | the proxy (Caddy)                         | `apps/server/src/caddy/manager.ts`, `render.ts`, `image.ts`              |
 | domains, DNS providers                    | `core/domains.ts`, `dns/providers.ts`, `trpc/routers/domains.ts`         |
 | the Domains page, Add a domain dialog     | `apps/web/src/pages/domains.tsx`, `features/add-domain-dialog.tsx`       |
@@ -178,6 +179,9 @@ These protect the developer's machine and data. Follow them even when a task see
   Runtime names are `space-station`: Docker labels (`space-station.*`), the default prefix, `SPACE_STATION_*`
   variables, `space-station.db`.
 - Vitest accepts TypeScript that Node can't strip; `npm run check` (erasableSyntaxOnly) and `npm run smoke` catch it.
+- A web helper that unit tests import is type-checked with the server (`tsc -p apps/server`), which has no DOM types:
+  spell out what it needs of a DOM type, and import no types from a package whose typings pull in the DOM
+  (`@xterm/xterm`), or Node's `WebSocket` type breaks in the server's tests.
 - `pgrep -f node_modules/.bin/vite` also matches Vitest; anchor it with `vite$`.
 - A killed Vite leaves lock files in `apps/web/node_modules/.vite/lock/`; remove one only when its process is gone.
 - On Docker Desktop the detected LAN IP is the VM's (192.168.65.x).

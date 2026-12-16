@@ -76,6 +76,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   dongle or the render group's number for `/dev/dri`, when its image runs as a user that is not root.
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
+- **Terminal**: a shell in a service's running container, on its Terminal tab (bash when the image has it, else sh), as
+  the container's user or, when you ask, as root. It stays open while you look at other tabs, and ends when you close
+  the service or sign out. Each terminal that opens is recorded in the audit log.
 - **Accent colour**: pick one of sixteen colours at the top of Settings (blue by default); every browser, the sign-in
   page and the tab's icon (favicon) follow it. The page itself stays near-black whatever the colour.
 - **Service icons**: each service has an icon and a colour, guessed from its image or repository, or picked from line
@@ -90,10 +93,10 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   tick "Also delete its volumes", and even then one a service of another project mounts stays; the dialog lists which.
 - **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
   service, open the project's settings, review the staged changes or sign out.
-- **Context menus**: right-click a service card (or press Shift+F10 on it) to open its logs or deployments, stop,
-  start, restart, redeploy or update it, open its address, copy its private hostname, or duplicate, discard or delete
-  it; right-click the project's empty space to add a service from an image or a GitHub repository, or open the
-  project's settings.
+- **Context menus**: right-click a service card (or press Shift+F10 on it) to open its logs, terminal or
+  deployments, stop, start, restart, redeploy or update it, open its address, copy its private hostname, or duplicate,
+  discard or delete it; right-click the project's empty space to add a service from an image or a GitHub repository,
+  or open the project's settings.
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
   (Project settings → Export).
 
@@ -169,5 +172,8 @@ docs              server setup, architecture, development
   it up separately, and keep it out of copies of the database. When the key file of an existing database is missing
   or doesn't belong to it, Space station refuses to start rather than create a new key.
 - The update checks ask the registries of the images in use, and GitHub, anonymously: no credentials are sent.
+- The Terminal tab is a shell in a service's container, behind the same session and Origin checks as the rest. Each
+  terminal that opens is audited (with "as root" when root was chosen); what is typed is never stored or logged. On
+  the direct port it travels as plain HTTP, like everything else there: use a domain with HTTPS off your own LAN.
 - Space station runs `docker` and `git` without a shell, with an explicit environment. Tokens reach `git` through
   environment config, never through the command line.
