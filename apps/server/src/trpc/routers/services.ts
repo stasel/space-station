@@ -51,10 +51,15 @@ function stage(app: App, serviceId: string, applied: ServiceSpec | null, next: S
   saveDraft(app, serviceId, applied && sameSpec(applied, next) ? null : next)
 }
 
+/**
+ * A variable of a new service, as the New service dialog's editor holds it. `buildArg` is stored as variables.upsert
+ * stores it; the dialog sends it only for a GitHub source, as an image is never built.
+ */
 const initialVariable = z.object({
   key: envKeySchema,
   value: z.string().max(VARIABLE_VALUE_MAX),
   secret: z.boolean().default(false),
+  buildArg: z.boolean().default(false),
 })
 
 /** A service staged for deletion is frozen: no setting changes and no new deployments until that is settled. */
@@ -155,7 +160,7 @@ export const servicesRouter = router({
         routes: input.routes,
         mounts: input.mounts,
         variables: Object.fromEntries(
-          input.variables.map((v) => [v.key, { value: v.value, secret: v.secret, buildArg: false }]),
+          input.variables.map((v) => [v.key, { value: v.value, secret: v.secret, buildArg: v.buildArg }]),
         ),
       })
       const id = newId()

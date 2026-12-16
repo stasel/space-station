@@ -6,7 +6,6 @@ import {
   MAX_PORTS,
   MAX_ROUTES,
   type Mount,
-  parseDotenv,
   RESERVED_SERVICE_SLUGS,
   SLUG_HINT,
   SLUG_RE,
@@ -16,7 +15,17 @@ import {
   uniqueVolumeName,
 } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Box, CircleCheck, Container, GitBranch, Lock, Search, Star, TriangleAlert, X } from 'lucide-react'
+import {
+  Box,
+  CircleCheck,
+  Container,
+  Download,
+  GitBranch,
+  Search,
+  Star,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
 import { Progress as ProgressPrimitive } from 'radix-ui'
 import {
   type KeyboardEvent,
@@ -32,7 +41,7 @@ import {
 import { toast } from 'sonner'
 import { AutocompleteInput } from '@/components/autocomplete-input'
 import { Combobox, type ComboItem } from '@/components/combobox'
-import { InfoTip, LabelInfo } from '@/components/common'
+import { BlockedButton, InfoTip, LabelInfo } from '@/components/common'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -47,16 +56,22 @@ import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Textarea } from '@/components/ui/textarea'
 import { ExposedPorts } from '@/features/exposed-ports'
 import { emptyGithubSource, GithubSourceFields, githubSourceValid } from '@/features/github-source'
 import { HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
 import { IconPicker } from '@/features/service-settings'
+import { DraftVariablesEditor } from '@/features/variables'
 import { useDebounced } from '@/hooks/use-debounced'
 import { useReturnFocus } from '@/hooks/use-return-focus'
-import { plural, timeAgo } from '@/lib/format'
+import {
+  draftVariablesToCreate,
+  emptyVariablesDraft,
+  rawProblem,
+  type VariablesDraft,
+} from '@/lib/draft-variables'
+import { compactCount, plural, timeAgo } from '@/lib/format'
 import { GithubIcon, guessIcon } from '@/lib/icons'
 import {
   type DraftMapping,
@@ -84,8 +99,6 @@ function portSummary(e: Exposed): string {
   if (e.ports.length === 0) return plural(e.ranges.length, 'port range')
   return `${plural(e.ports.length, 'port')} + ${plural(e.ranges.length, 'range')}`
 }
-
-const SECRET_KEY = /pass|secret|token|key|salt|private|credential/i
 
 /** A tag as Docker's reference grammar allows it: what the tag picker takes when typed. */
 const TAG_RE = /^\w[\w.-]{0,127}$/
@@ -171,11 +184,20 @@ function ImageField({
             <span className="block truncate text-muted-foreground text-xs">{r.description}</span>
           )}
         </span>
-        <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
-          <Star className="size-3" />
-          {r.stars >= 1000 ? `${Math.round(r.stars / 100) / 10}k` : r.stars}
-          <span className="sr-only"> stars</span>
-        </span>
+        {/* pulls say how much an image is used; stars only when the daemon's search answered, which has none */}
+        {r.pulls != null ? (
+          <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
+            <Download className="size-3" />
+            {compactCount(r.pulls)}
+            <span className="sr-only"> pulls</span>
+          </span>
+        ) : (
+          <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
+            <Star className="size-3" />
+            {r.stars >= 1000 ? `${Math.round(r.stars / 100) / 10}k` : r.stars}
+            <span className="sr-only"> stars</span>
+          </span>
+        )}
       </>
     ),
   }))
@@ -492,7 +514,11 @@ export function NewServiceDialog({
   const [mappings, setMappings] = useState<DraftMapping[]>([])
   const [routes, setRoutes] = useState<DraftRoute[]>([])
   const [mountRows, setMountRows] = useState<MountRow[]>([])
-  const [envText, setEnvText] = useState('')
+  /**
+   * The variables, with the raw view's text while it is open: kept here, not in the editor, so that "Change" (which
+   * unmounts it) loses nothing, and a text that does not parse blocks Stage service in the same render (rawProblem).
+   */
+  const [variables, setVariables] = useState<VariablesDraft>(emptyVariablesDraft)
   /** "Pin a commit" is on in the GitHub fields but no commit is chosen yet. */
   const [ghPinPending, setGhPinPending] = useState(false)
   /**
@@ -567,7 +593,7 @@ export function NewServiceDialog({
   }
   const exposed = useMemo(() => (inspected ? groupExposedPorts(inspected.exposedPorts) : null), [inspected])
 
-  const env = parseDotenv(envText)
+  const variablesProblem = rawProblem(variables)
   const effectiveSlug = slugTouched ? slug : slugify(name)
   const slugReserved = RESERVED_SERVICE_SLUGS.has(effectiveSlug)
   const slugOk = SLUG_RE.test(effectiveSlug) && !existingSlugs.includes(effectiveSlug) && !slugReserved
@@ -632,7 +658,7 @@ export function NewServiceDialog({
     setMappings([])
     setRoutes([])
     setMountRows([])
-    setEnvText('')
+    setVariables(emptyVariablesDraft)
   }, [open, cancelPull, resetCreate])
 
   const ghOk = githubSourceValid(gh) && !ghPinPending
@@ -646,7 +672,7 @@ export function NewServiceDialog({
     portsOk &&
     mountsValid(mounts) &&
     defaultsChecked &&
-    env.errors.length === 0
+    variablesProblem === null
   const submit = () => {
     if (!valid || create.isPending) return
     const staged = name.trim()
@@ -660,7 +686,8 @@ export function NewServiceDialog({
         ports: stagedMappings(mappings, false),
         routes: stagedRoutes(routes),
         mounts,
-        variables: env.entries.map((e) => ({ key: e.key, value: e.value, secret: SECRET_KEY.test(e.key) })),
+        // a build arg only for a source that is built
+        variables: draftVariablesToCreate(variables, kind === 'github'),
       },
       {
         onSuccess: (r) => {
@@ -896,49 +923,14 @@ export function NewServiceDialog({
             </section>
 
             <section className="space-y-2">
-              <h3 id="ns-env-label" className="font-medium text-sm">
-                Variables
-              </h3>
-              <Textarea
-                aria-labelledby="ns-env-label"
-                aria-describedby={env.errors.length > 0 || env.entries.length > 0 ? 'ns-env-hint' : undefined}
-                aria-invalid={env.errors.length > 0}
-                rows={4}
-                spellCheck={false}
-                className="font-mono text-[13px]"
-                placeholder={
-                  '# optional: paste a .env file\nPOSTGRES_PASSWORD=change-me\nTZ=Europe/Amsterdam'
-                }
-                value={envText}
-                onChange={(e) => setEnvText(e.target.value)}
+              <h3 className="font-medium text-sm">Variables</h3>
+              <DraftVariablesEditor
+                value={variables}
+                onChange={setVariables}
+                projectId={projectId}
+                self={effectiveSlug}
+                buildArgs={kind === 'github'}
               />
-              {env.errors.length > 0 ? (
-                <FieldError id="ns-env-hint">
-                  Line {env.errors[0]?.line}: {env.errors[0]?.message}
-                </FieldError>
-              ) : (
-                env.entries.length > 0 && (
-                  <p
-                    id="ns-env-hint"
-                    className="flex flex-wrap items-center gap-1.5 text-muted-foreground text-xs"
-                  >
-                    {plural(env.entries.length, 'variable')}
-                    {env.entries.some((e) => SECRET_KEY.test(e.key)) && (
-                      <>
-                        · stored as secrets:
-                        {env.entries
-                          .filter((e) => SECRET_KEY.test(e.key))
-                          .map((e) => (
-                            <span key={e.key} className="inline-flex items-center gap-0.5 font-mono">
-                              <Lock className="size-3" />
-                              {e.key}
-                            </span>
-                          ))}
-                      </>
-                    )}
-                  </p>
-                )
-              )}
             </section>
             {create.error && (
               <Alert variant="destructive">
@@ -983,6 +975,11 @@ export function NewServiceDialog({
               {pulling && <X />}
               {pulling ? 'Cancel pull' : 'Continue'}
             </Button>
+          ) : variablesProblem ? (
+            // the raw variables text, which can sit scrolled out of sight, is what blocks it: the reason is given
+            <BlockedButton key="stage" data-action="stage" blocked={variablesProblem}>
+              Stage service
+            </BlockedButton>
           ) : (
             <Button
               key="stage"

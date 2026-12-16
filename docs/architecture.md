@@ -578,6 +578,13 @@ address next to Caddy's own `X-Forwarded-For`: some apps (Vaultwarden) read only
 - `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log.
 - `packages/shared/src/dotenv.ts` parses the raw .env editor without interpolation, so `$`, `#`, quotes and newlines
   stay as written. Env values go into the container's `Env` array as they are.
+- The editor (`features/variables.tsx`) is made of parts that show variables and know nothing of where they are
+  kept (`VariablesPanel`, `VariableRowView`, `VariableDialog`, `RawEditorView`: rows, words and callbacks that return
+  promises). `VariablesEditor` puts them together for the variables the server keeps (a service's, the shared ones,
+  the server-wide ones): a call per change, a secret's value only through the audited reveal, and a raw editor that
+  saves against the snapshot it loaded and says when the variables changed elsewhere. `DraftVariablesEditor` puts
+  them together for the New service dialog (below). What a value can reference is behind the info button beside
+  the count.
 - Suggestions in the editor (`variables.suggestions`, `core/variable-names.ts`): the names in use on the server
   (every project's services, applied or staged, and shared variables; the most used first, with how many services
   and projects use each), and for references this project's shared variables, its services but those staged for
@@ -642,7 +649,8 @@ suggestion is highlighted and Enter takes it.
 - Port detection: `docker/probe.ts` and `docker/proc-net.ts` read the ports a service's container listens on, from
   `/proc/net` in a busybox helper that shares its network namespace, for the exposed ports list ("Scan the running
   container", `ports.detect`): what the container really opens, which its image may not EXPOSE. `docker/hub.ts`
-  lists Docker Hub tags.
+  lists Docker Hub tags (`images.tags`) and searches Docker Hub's repositories (`images.search`, with pull counts;
+  when Docker Hub cannot answer, the daemon's own search, stars only).
 - Images: `engine/images.ts` reads an image (`inspectImage`: exposed ports, volumes, health check, user) and pulls
   one (`pullImage`, with readable lines for a deploy log and per-layer progress, `onLayer`; its signal ends the request
   to Docker, which stops the pull). `images.pull` (`trpc/routers/infra.ts`) is the New service dialog's pull, a
@@ -848,7 +856,8 @@ name proved to be this instance's (or there is none).
   it is for the same settings) and the state's words are in `lib/network-settings.ts`.
 - The New service dialog (`features/new-service-dialog.tsx`) has one height on both tabs (Docker image, GitHub
   repository) and both steps, so switching never resizes it; the header and footer stay and the body scrolls. The
-  image field suggests Docker Hub images and tags (`components/autocomplete-input.tsx`, `components/combobox.tsx`).
+  image field suggests Docker Hub images, each with its pull count (`compactCount` in `lib/format.ts`; its stars when
+  the daemon's search answered), and tags (`components/autocomplete-input.tsx`, `components/combobox.tsx`).
   A reference Docker could never pull (`imageRefSchema`, which the server checks too) is flagged at the field and
   never sent. Continue pulls the image (`images.pull`) with a progress bar (a share of the bytes once Docker has
   said every layer's size; before that a sweeping segment, or a striped bar with reduced motion, never a full one;
@@ -862,6 +871,13 @@ name proved to be this instance's (or there is none).
   (other registries set their own, or none). Closing the dialog or
   choosing the GitHub tab stops the pull too, and an answer that comes after changes nothing (`useImagePull`). A
   fallback warning shows on the next step; a failed pull shows its reason on the first.
+  Its Variables are the same editor on a draft the dialog keeps, the raw view's text included, so Change loses
+  nothing (`DraftVariablesEditor`, `lib/draft-variables.ts`): the raw view is live (a text that parses is applied as
+  it is typed; one that does not keeps Stage service and the Table button blocked, its errors under it), shows every
+  value, secrets included, as nothing is stored yet, and a name new since it opened starts as a secret when it looks
+  like one (`SECRET_KEY`); the other names keep their flags. The table and the text scroll inside the dialog, and
+  the variable dialog opened from it closes on Escape without closing it. A GitHub source sends each variable's
+  build-time flag too (`services.create` stores `buildArg` as `variables.upsert` does).
   The GitHub tab is `features/github-source.tsx` (see GitHub builds). Its build fields each take a row, and Root
   directory, Dockerfile and Build target explain themselves behind info buttons (`LabelInfo` in
   `components/common.tsx`, which a tap or a click opens too, and whose text is the field's description).

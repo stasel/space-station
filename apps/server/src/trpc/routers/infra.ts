@@ -19,7 +19,7 @@ import { volumeSizes } from '#/core/volume-sizes.ts'
 import { checkedStorage, hostDataDir, StorageError, volumeFolders } from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
 import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
-import { HubError, listHubTags } from '#/docker/hub.ts'
+import { HUB_SEARCH_LIMIT, HubError, listHubTags, searchHub } from '#/docker/hub.ts'
 import { isOurs } from '#/docker/labels.ts'
 import { BackupRefusedError, backupFilename, prepareVolumeBackup } from '#/docker/volume-backup.ts'
 import { DeployError } from '#/engine/engine.ts'
@@ -553,12 +553,24 @@ export const imagesRouter = router({
     }
   }),
 
+  /**
+   * Image suggestions for the New service dialog's image field. Docker Hub's search comes first, as only it gives
+   * pull counts and it needs no Docker. When Docker Hub cannot answer (a HubError), the daemon's search answers
+   * instead (`docker search`: stars only, so `pulls` is null). An empty answer from Docker Hub is an answer, and an
+   * abort (the browser went away) ends the request without asking the daemon. When both fail there are no
+   * suggestions: typing a name always works.
+   */
   search: protectedProcedure
     .input(z.object({ term: z.string().trim().min(2).max(100) }))
-    .query(async ({ ctx, input }) => {
-      const { docker } = ctx.app.docker.get()
+    .query(async ({ ctx, input, signal }) => {
       try {
-        const results = (await docker.searchImages({ term: input.term, limit: 12 })) as {
+        return await searchHub(input.term, { signal, limit: HUB_SEARCH_LIMIT })
+      } catch (err) {
+        if (!(err instanceof HubError)) throw err
+      }
+      try {
+        const { docker } = ctx.app.docker.get()
+        const results = (await docker.searchImages({ term: input.term, limit: HUB_SEARCH_LIMIT })) as {
           name: string
           description: string
           star_count: number
@@ -568,6 +580,7 @@ export const imagesRouter = router({
           name: r.name,
           description: r.description,
           stars: r.star_count,
+          pulls: null,
           official: r.is_official,
         }))
       } catch {

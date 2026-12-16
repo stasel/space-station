@@ -1,13 +1,18 @@
-import {
-  BUILTIN_VARIABLES,
-  ENV_KEY_MAX,
-  LOOSE_ENV_KEY_RE,
-  parseDotenv,
-  RESERVED_ENV_KEY,
-} from '@space-station/shared'
+/**
+ * The variables editor: a table of variables with an edit dialog, and a raw .env view of them all.
+ *
+ * The parts that show them (`VariablesPanel`, `VariableRowView`, `VariableDialog`, `RawEditorView`) take rows, words
+ * and callbacks that return promises, and know nothing of where the variables are kept. Two editors put them
+ * together:
+ * - `VariablesEditor`, for variables the server keeps (a service's, a project's shared ones, the server-wide ones):
+ *   each change is a call (staged, or saved at once for the server-wide ones), a secret's value is never in the
+ *   browser unless revealed (an audited call), and the raw editor saves its text against the snapshot it loaded.
+ * - `DraftVariablesEditor`, for the New service dialog: nothing is stored until the service is staged, so every value
+ *   is in the browser and the raw view is live (lib/draft-variables.ts has its rules).
+ */
+import { BUILTIN_VARIABLES, type DotenvError, parseDotenv } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Braces,
   Eye,
   EyeOff,
   FileCode,
@@ -21,9 +26,18 @@ import {
   Undo2,
   WandSparkles,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { type ReactNode, type Ref, useEffect, useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, CopyButton, Loading, randomSecret } from '@/components/common'
+import {
+  BlockedButton,
+  ConfirmDialog,
+  CopyButton,
+  EmptyHint,
+  InfoTip,
+  LabelInfo,
+  Loading,
+  randomSecret,
+} from '@/components/common'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -34,14 +48,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import {
-  Field,
-  FieldContent,
-  FieldDescription,
-  FieldError,
-  FieldGroup,
-  FieldLabel,
-} from '@/components/ui/field'
+import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -53,15 +60,49 @@ import {
   VariableNameInput,
 } from '@/features/variable-suggest'
 import { useReturnFocus } from '@/hooks/use-return-focus'
+import {
+  closeRaw,
+  editRaw,
+  openRaw,
+  portableKey,
+  rawErrors,
+  removeDraft,
+  upsertDraft,
+  type VariablesDraft,
+  variableKeyProblem,
+} from '@/lib/draft-variables'
 import { plural } from '@/lib/format'
 import { toastError } from '@/lib/toast-error'
 import { errorCode, errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
-import { dotenvKeyAt } from '@/lib/variable-suggest'
+import { dotenvKeyAt, type ReferenceSources } from '@/lib/variable-suggest'
 
 export type VariableTarget = RouterInputs['variables']['list']['target']
 type Row = RouterOutputs['variables']['list'][number]
 type RawSnapshot = RouterOutputs['variables']['raw']
+
+/** A row of the table, from the server's list or from a draft. */
+export interface VariableRowData {
+  key: string
+  /** null: a secret whose value the browser does not have. */
+  value: string | null
+  secret: boolean
+  buildArg: boolean
+  /** Whether shells and most tools can read the name; Docker passes the others as well. */
+  portable: boolean
+  /** The staged state, for variables that are staged; none for the server-wide ones and for drafts. */
+  state?: Row['state']
+}
+
+/** What the variable dialog asks to save. `value` undefined: an existing variable keeps the value it has. */
+export interface VariableSubmit {
+  key: string
+  previousKey?: string
+  value?: string
+  secret: boolean
+  buildArg: boolean
+}
+
 /** Where the suggestions come from: the project (variables.suggestions) and the service the variables are of. */
 interface SuggestContext {
   projectId: string | undefined
@@ -70,157 +111,139 @@ interface SuggestContext {
   inGlobal: boolean
 }
 
+type ReferenceScope = 'service' | 'shared' | 'global'
+
 const STATE_STYLE: Record<NonNullable<Row['state']>, { label: string; className: string }> = {
   added: { label: 'added', className: 'bg-success/12 text-success' },
   changed: { label: 'changed', className: 'bg-staged/15 text-staged' },
   removed: { label: 'removed', className: 'bg-destructive/12 text-destructive' },
 }
 
-export function VariablesEditor({
-  target,
-  service,
-  buildArgs = false,
-  disabled,
+const BUILTINS = Object.keys(BUILTIN_VARIABLES)
+  .map((k) => `\`${k}\``)
+  .join(', ')
+
+/** What a value can reference, for the info button beside the count. */
+function referencesInfo(scope: ReferenceScope): string {
+  if (scope === 'global')
+    return 'A value here can name another one here as `${{KEY}}`, but nothing of a project. Saving restarts nothing: each service that references a changed variable shows as a pending redeploy in its project.'
+  const own = scope === 'shared' ? 'another shared variable' : 'another variable of this service'
+  return `A value can reference \`\${{KEY}}\` ${own}, \`\${{shared.KEY}}\` a shared variable of the project, \`\${{db.KEY}}\` a variable of the service db, \`\${{global.KEY}}\` a server-wide variable, and the built-ins ${BUILTINS}. References resolve when deploying; services that reference others deploy after them.`
+}
+
+const EMPTY = 'No variables yet. Add one, or paste a .env file in the raw editor.'
+
+// ── The parts that show variables ───────────────────────────────────────────
+
+/**
+ * The editor's frame: the count with what a value can reference, the Raw editor / Table switch and New variable,
+ * then the table or the raw view (`children`). `rawBlocked`: why the table cannot come back yet. `ref`: its frame, for
+ * finding a row's buttons (`editButton`).
+ */
+export function VariablesPanel({
+  ref,
+  count,
+  scope,
+  raw,
+  rawBlocked = null,
+  onToggleRaw,
+  onNew,
+  children,
 }: {
-  target: VariableTarget
-  /**
-   * For a service's variables: its project, whose shared variables and services a reference can name, and its slug,
-   * which a reference does not need (`${{KEY}}` names its own variables). A shared target names its project itself.
-   */
-  service?: { projectId: string; slug: string }
-  buildArgs?: boolean
-  disabled?: string
+  count: number
+  scope: ReferenceScope
+  raw: boolean
+  rawBlocked?: string | null
+  onToggleRaw: () => void
+  onNew: () => void
+  children: ReactNode
+  ref?: Ref<HTMLDivElement>
 }) {
-  const list = useQuery({ ...trpc.variables.list.queryOptions({ target }), enabled: !disabled })
-  const [raw, setRaw] = useState(false)
-  // the row stays set while the dialog closes, so its exit animation keeps the title and fields it had
-  const [editing, setEditing] = useState<Row | 'new' | null>(null)
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const edit = (r: Row | 'new') => {
-    setEditing(r)
-    setDialogOpen(true)
-  }
-
-  if (disabled)
-    return (
-      <p className="rounded-lg border border-dashed p-8 text-center text-muted-foreground text-sm">
-        {disabled}
-      </p>
-    )
-  if (list.isPending) return <Loading />
-  if (list.error) return <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
-
-  const rows = list.data
-  const live = rows.filter((r) => r.state !== 'removed').length
-  // a key staged for removal can be added again, as the server allows
-  const existing = rows.filter((r) => r.state !== 'removed').map((r) => r.key)
-  const suggest = {
-    projectId: target.kind === 'shared' ? target.projectId : service?.projectId,
-    self: service?.slug,
-    inGlobal: target.kind === 'global',
-  }
   return (
-    <div className="space-y-4">
+    <div ref={ref} className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-muted-foreground text-sm">{plural(live, 'variable')}</span>
+        <span className="text-muted-foreground text-sm">{plural(count, 'variable')}</span>
+        <InfoTip label="About references" text={referencesInfo(scope)} />
         <div className="ml-auto flex gap-2">
-          <Button size="sm" variant={raw ? 'secondary' : 'outline'} onClick={() => setRaw((r) => !r)}>
+          <BlockedButton
+            size="sm"
+            variant={raw ? 'secondary' : 'outline'}
+            blocked={raw ? rawBlocked : null}
+            onClick={onToggleRaw}
+          >
             <FileCode />
             {raw ? 'Table' : 'Raw editor'}
-          </Button>
+          </BlockedButton>
           {!raw && (
-            <Button size="sm" onClick={() => edit('new')}>
+            <Button size="sm" onClick={onNew}>
               <Plus />
               New variable
             </Button>
           )}
         </div>
       </div>
-
-      {raw ? (
-        <RawEditor target={target} suggest={suggest} onDone={() => setRaw(false)} />
-      ) : rows.length === 0 ? (
-        <div className="rounded-lg border border-dashed p-10 text-center">
-          <Braces className="mx-auto mb-2 size-5 text-muted-foreground" />
-          <p className="text-muted-foreground text-sm">
-            No variables yet. Add them one by one or paste a .env file in the raw editor.
-          </p>
-        </div>
-      ) : (
-        <div className="overflow-hidden rounded-lg border">
-          <table className="w-full table-fixed text-sm">
-            <tbody className="divide-y">
-              {rows.map((r) => (
-                <VariableRow
-                  key={r.key}
-                  row={r}
-                  target={target}
-                  loadedAt={list.dataUpdatedAt}
-                  onEdit={() => edit(r)}
-                />
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      <ReferenceHelp target={target} />
-      <VariableDialog
-        target={target}
-        row={editing === 'new' ? null : editing}
-        open={dialogOpen}
-        buildArgs={buildArgs}
-        existing={existing}
-        suggest={suggest}
-        onOpenChange={setDialogOpen}
-      />
+      {children}
     </div>
   )
 }
 
-function VariableRow({
-  row,
-  target,
-  loadedAt,
-  onEdit,
+/** A row's Edit button inside a panel (`VariablesPanel`'s ref), found by the name it is labelled with. */
+function editButton(panel: HTMLElement | null, key: string): HTMLElement | null {
+  return panel?.querySelector<HTMLElement>(`button[aria-label="Edit ${CSS.escape(key)}"]`) ?? null
+}
+
+/** The rows, or the one-line empty state. `className` bounds it where it must not grow (it scrolls then). */
+function VariablesTable({
+  children,
+  empty,
+  className,
 }: {
-  row: Row
-  target: VariableTarget
-  /** When the list was last fetched: a revealed value only belongs to the list it was revealed in. */
-  loadedAt: number
-  onEdit: () => void
+  children: ReactNode
+  empty: boolean
+  className?: string
 }) {
-  // the list never says whether a secret's value changed (an edit, a discard, another tab), so a reveal
-  // is dropped as soon as the list is fetched again rather than showing and copying an old value
-  const [shown, setShown] = useState<{ value: string; at: number } | null>(null)
-  const reveal = useMutation(trpc.variables.reveal.mutationOptions({ onError: (e) => toastError(e) }))
-  const qc = useQueryClient()
-  // a server-wide variable is removed at once, with no staged state to undo: asked first
-  const [confirming, setConfirming] = useState(false)
-  const global = target.kind === 'global'
-  // pending until the list shows the new state, so the button cannot be clicked again on the old row
-  const refetch = () => qc.invalidateQueries({ queryKey: trpc.variables.list.queryKey({ target }) })
-  const remove = useMutation(
-    trpc.variables.remove.mutationOptions({
-      onSuccess: async () => {
-        await refetch()
-        if (global) {
-          setConfirming(false)
-          toast.success(`${row.key} removed`)
-        }
-      },
-      onError: (e) => toastError(e),
-    }),
+  if (empty) return <EmptyHint>{EMPTY}</EmptyHint>
+  return (
+    <div className={cn('overflow-hidden rounded-lg border', className)}>
+      <table className="w-full table-fixed text-sm">
+        <tbody className="divide-y">{children}</tbody>
+      </table>
+    </div>
   )
-  const restore = useMutation(
-    trpc.variables.restore.mutationOptions({
-      onSuccess: refetch,
-      onError: (e) => toastError(e),
-    }),
-  )
-  const busy = remove.isPending || restore.isPending
+}
+
+/**
+ * One variable: its name with its flags and staged state, its value (a secret's masked unless `shown`), and its
+ * actions, named after it. `onToggleShown` absent: no reveal button. A removed row offers only Undo removal.
+ */
+export function VariableRowView({
+  row,
+  shown,
+  onToggleShown,
+  revealTitle,
+  revealPending = false,
+  busy = false,
+  onEdit,
+  onRemove,
+  onRestore,
+  children,
+}: {
+  row: VariableRowData
+  /** A secret's value while it is shown; null while hidden. */
+  shown: string | null
+  onToggleShown?: () => void
+  /** The reveal button's tooltip: what revealing does besides showing. */
+  revealTitle: string
+  revealPending?: boolean
+  busy?: boolean
+  onEdit: () => void
+  onRemove: () => void
+  onRestore?: () => void
+  /** A confirmation dialog of the row's own. */
+  children?: ReactNode
+}) {
   const removed = row.state === 'removed'
-  const revealed = shown && shown.at === loadedAt && row.secret && !removed ? shown.value : null
+  const revealed = row.secret && !removed ? shown : null
   const value = row.secret ? revealed : row.value
   return (
     <tr className={cn('group hover:bg-muted/30', removed && 'opacity-60')}>
@@ -281,23 +304,14 @@ function VariableRow({
               <ValueText value={value ?? ''} />
             )}
           </span>
-          {row.secret && !removed && (
+          {row.secret && !removed && onToggleShown && (
             <Button
               size="icon-xs"
               variant="ghost"
               className="text-muted-foreground"
-              disabled={reveal.isPending}
-              onClick={() => {
-                if (revealed !== null) setShown(null)
-                else {
-                  const at = loadedAt
-                  reveal.mutate(
-                    { target, key: row.key },
-                    { onSuccess: (r) => setShown({ value: r.value, at }) },
-                  )
-                }
-              }}
-              title={revealed === null ? 'Reveal (recorded in the audit log)' : 'Hide'}
+              disabled={revealPending}
+              onClick={onToggleShown}
+              title={revealed === null ? revealTitle : 'Hide'}
               aria-label={`${revealed === null ? 'Reveal' : 'Hide'} ${row.key}`}
             >
               {revealed === null ? <Eye /> : <EyeOff />}
@@ -320,7 +334,7 @@ function VariableRow({
             title="Undo removal"
             aria-label={`Undo removal of ${row.key}`}
             disabled={busy}
-            onClick={() => restore.mutate({ target, key: row.key })}
+            onClick={onRestore}
           >
             <Undo2 />
           </Button>
@@ -341,27 +355,13 @@ function VariableRow({
               title="Remove"
               aria-label={`Remove ${row.key}`}
               disabled={busy}
-              onClick={() => (global ? setConfirming(true) : remove.mutate({ target, key: row.key }))}
+              onClick={onRemove}
             >
               <Trash2 />
             </Button>
           </span>
         )}
-        {global && (
-          <ConfirmDialog
-            open={confirming}
-            onOpenChange={setConfirming}
-            title={`Remove ${row.key}?`}
-            description={
-              row.secret
-                ? 'It is removed at once, for every project. Its value is secret, so it cannot be read back.'
-                : 'It is removed at once, for every project.'
-            }
-            confirmLabel="Remove"
-            pending={remove.isPending}
-            onConfirm={() => remove.mutate({ target, key: row.key })}
-          />
-        )}
+        {children}
       </td>
     </tr>
   )
@@ -386,22 +386,41 @@ function ValueText({ value }: { value: string }) {
   )
 }
 
-function VariableDialog({
-  target,
+/**
+ * Adds or edits one variable (`row` null: a new one). `onSubmit` saves it; the dialog closes when it resolves and
+ * shows its error when it rejects. A secret the browser has no value of (`row.value` null) keeps its value unless
+ * one is typed or generated, and turning it plain needs the value typed in again.
+ */
+export function VariableDialog({
   row,
   open,
+  onOpenChange,
   buildArgs,
   existing,
   suggest,
-  onOpenChange,
+  description,
+  descriptionVisible = false,
+  secretInfo,
+  submitLabel,
+  onSubmit,
+  returnFocusTo,
 }: {
-  target: VariableTarget
-  row: Row | null
+  row: VariableRowData | null
   open: boolean
+  onOpenChange: (o: boolean) => void
   buildArgs: boolean
+  /** The names the variables have already: a new name must not be one of them. */
   existing: string[]
   suggest: SuggestContext
-  onOpenChange: (o: boolean) => void
+  /** What saving does; on screen only when `descriptionVisible` (it acts at once), else for screen readers. */
+  description: string
+  descriptionVisible?: boolean
+  /** What a secret is, behind the Secret switch's info button. */
+  secretInfo: string
+  submitLabel: string
+  onSubmit: (v: VariableSubmit) => Promise<unknown>
+  /** Where the focus goes back to after saving `key` when the button that opened the dialog is gone. */
+  returnFocusTo?: (key: string) => HTMLElement | null
 }) {
   const [key, setKey] = useState('')
   const [value, setValue] = useState('')
@@ -410,52 +429,57 @@ function VariableDialog({
   const [keepSecret, setKeepSecret] = useState(false)
   // an existing variable keeps its value unless the user types (or generates) a new one
   const [valueTouched, setValueTouched] = useState(false)
-  // opened by plain buttons (New variable, a row's edit), not a trigger: closing it sends the focus back to that one
-  const returnFocus = useReturnFocus()
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState<unknown>(null)
+  // the name last saved, for returnFocusTo
+  const saved = useRef<string | null>(null)
+  // opened by plain buttons (New variable, a row's edit), not a trigger: closing it sends the focus back to that one.
+  // A rename replaces the row and its Edit button, so the focus goes to the renamed row's instead.
+  const returnFocus = useReturnFocus(() => (saved.current ? returnFocusTo?.(saved.current) : null))
   const suggestions = useVariableSuggestions(suggest.projectId, open)
 
   useEffect(() => {
     if (!open) return
+    saved.current = null
     setKey(row?.key ?? '')
     setValue(row?.value ?? '')
     setSecret(row?.secret ?? false)
     setBuildArg(row?.buildArg ?? false)
-    setKeepSecret(!!row?.secret)
+    // only a value the browser does not have is kept: a draft's secret shows its value like any other
+    setKeepSecret(!!row?.secret && row.value === null)
     setValueTouched(false)
+    setPending(false)
+    setError(null)
   }, [open, row])
 
-  const upsert = useMutation(
-    trpc.variables.upsert.mutationOptions({
-      onSuccess: () => {
-        toast.success(
-          suggest.inGlobal ? 'Variable saved' : row ? 'Variable staged' : 'Variable added (staged)',
-        )
-        onOpenChange(false)
-      },
-    }),
-  )
-  const keyProblem = !LOOSE_ENV_KEY_RE.test(key)
-    ? 'Start with a letter or _, then letters, digits, _ . or -'
-    : key.length > ENV_KEY_MAX
-      ? `Use at most ${ENV_KEY_MAX} characters`
-      : key === RESERVED_ENV_KEY
-        ? `${key} is a reserved name`
-        : null
+  const keyProblem = variableKeyProblem(key)
   const keyOk = keyProblem === null
   // only while open: once saved, the list has the key, and the closing dialog would flash "already exists"
   const duplicate = open && key !== row?.key && existing.includes(key)
   // a secret's value never reaches the browser: making it plain needs the value typed in again
-  const needsValue = !!row?.secret && !secret && value === ''
+  const needsValue = !!row?.secret && row.value === null && !secret && value === ''
   const submit = () => {
-    if (!keyOk || duplicate || needsValue) return
-    upsert.mutate({
-      target,
+    if (!keyOk || duplicate || needsValue || pending) return
+    setPending(true)
+    setError(null)
+    onSubmit({
       key,
       previousKey: row && row.key !== key ? row.key : undefined,
+      // an untouched value is left out, so a newer one saved elsewhere since the dialog opened is kept
       value: row && !valueTouched ? undefined : value,
       secret,
       buildArg,
-    })
+    }).then(
+      () => {
+        saved.current = key
+        setPending(false)
+        onOpenChange(false)
+      },
+      (e: unknown) => {
+        setPending(false)
+        setError(e)
+      },
+    )
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -463,15 +487,15 @@ function VariableDialog({
         <form
           onSubmit={(e) => {
             e.preventDefault()
+            // inside another dialog's form (none today) it must not submit that one too
+            e.stopPropagation()
             submit()
           }}
         >
           <DialogHeader>
             <DialogTitle>{row ? `Edit ${row.key}` : 'New variable'}</DialogTitle>
-            <DialogDescription>
-              {suggest.inGlobal
-                ? 'Saved at once. Services that reference it get the new value on their next deploy.'
-                : 'Changes are staged and reach the container on the next deploy.'}
+            <DialogDescription className={cn(!descriptionVisible && 'sr-only')}>
+              {description}
             </DialogDescription>
           </DialogHeader>
           <FieldGroup className="py-5">
@@ -491,7 +515,12 @@ function VariableDialog({
             </Field>
             <Field>
               <div className="flex items-center justify-between">
-                <FieldLabel htmlFor="var-value">Value</FieldLabel>
+                <LabelInfo
+                  htmlFor="var-value"
+                  label="Value"
+                  info="Any characters work, including $, #, quotes and newlines. Nothing is interpolated except `${{ }}` references."
+                  descriptionId="var-value-info"
+                />
                 <Button
                   type="button"
                   size="xs"
@@ -520,6 +549,7 @@ function VariableDialog({
               ) : (
                 <ReferenceTextarea
                   id="var-value"
+                  aria-describedby="var-value-info"
                   autoFocus={!!row}
                   rows={value.includes('\n') ? 6 : 2}
                   className="font-mono text-[13px]"
@@ -542,20 +572,18 @@ function VariableDialog({
                 />
               )}
               {needsValue && <FieldError>Enter the value to turn a secret into a plain variable</FieldError>}
-              <FieldDescription>
-                Any characters work, including $, #, quotes and newlines. Nothing is interpolated except{' '}
-                {'${{ }}'} references.
-              </FieldDescription>
             </Field>
             <Field orientation="horizontal">
-              <FieldContent>
-                <FieldLabel htmlFor="var-secret">Secret</FieldLabel>
-                <FieldDescription>
-                  Hidden in the UI and redacted from logs. Revealing it is recorded.
-                </FieldDescription>
-              </FieldContent>
+              <LabelInfo
+                htmlFor="var-secret"
+                label="Secret"
+                info={secretInfo}
+                descriptionId="var-secret-info"
+                className="flex-auto"
+              />
               <Switch
                 id="var-secret"
+                aria-describedby="var-secret-info"
                 checked={secret}
                 onCheckedChange={(v) => {
                   setSecret(v)
@@ -565,31 +593,267 @@ function VariableDialog({
             </Field>
             {buildArgs && (
               <Field orientation="horizontal">
-                <FieldContent>
-                  <FieldLabel htmlFor="var-build">Available at build time</FieldLabel>
-                  <FieldDescription>
-                    Passed to the Docker build as --build-arg (secrets as --secret).
-                  </FieldDescription>
-                </FieldContent>
-                <Switch id="var-build" checked={buildArg} onCheckedChange={setBuildArg} />
+                <LabelInfo
+                  htmlFor="var-build"
+                  label="Available at build time"
+                  info="Passed to the Docker build as `--build-arg` (secrets as `--secret`)."
+                  descriptionId="var-build-info"
+                  className="flex-auto"
+                />
+                <Switch
+                  id="var-build"
+                  aria-describedby="var-build-info"
+                  checked={buildArg}
+                  onCheckedChange={setBuildArg}
+                />
               </Field>
             )}
-            {upsert.error && (
-              <FieldError className="whitespace-pre-line">{errorMessage(upsert.error)}</FieldError>
-            )}
+            {error !== null && <FieldError className="whitespace-pre-line">{errorMessage(error)}</FieldError>}
           </FieldGroup>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!keyOk || duplicate || needsValue || upsert.isPending}>
-              {upsert.isPending && <Spinner />}
-              {suggest.inGlobal ? (row ? 'Save' : 'Add variable') : row ? 'Stage change' : 'Add variable'}
+            <Button type="submit" disabled={!keyOk || duplicate || needsValue || pending}>
+              {pending && <Spinner />}
+              {submitLabel}
             </Button>
           </DialogFooter>
         </form>
       </DialogContent>
     </Dialog>
+  )
+}
+
+/**
+ * A whole .env text in one textarea, completing `${{` references; its parse errors under it. `notices` go above the
+ * text, `children` under the errors. Cmd/Ctrl+Enter calls `onSubmitShortcut`.
+ */
+export function RawEditorView({
+  text,
+  onTextChange,
+  sources,
+  errors,
+  onSubmitShortcut,
+  className,
+  notices,
+  children,
+}: {
+  text: string
+  onTextChange: (text: string) => void
+  sources: ReferenceSources | null
+  errors: readonly DotenvError[]
+  onSubmitShortcut?: () => void
+  /** The textarea's size. */
+  className?: string
+  notices?: ReactNode
+  children?: ReactNode
+}) {
+  const errorsId = useId()
+  return (
+    <div className="space-y-3">
+      {notices}
+      <ReferenceTextarea
+        className={cn('min-h-72 font-mono text-[13px] leading-relaxed', className)}
+        aria-label="Raw .env text"
+        aria-invalid={errors.length > 0}
+        aria-describedby={errors.length > 0 ? errorsId : undefined}
+        value={text}
+        onValueChange={onTextChange}
+        // `${{KEY}}` names a variable of the text, or a secret it leaves out, but not the one whose value it is in
+        sources={sources}
+        editingAt={(t, open) => [dotenvKeyAt(t, open)]}
+        placeholder={'# paste a .env file\nAPI_URL=https://example.com\nGREETING="hello # not a comment"'}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSubmitShortcut?.()
+        }}
+      />
+      {errors.length > 0 && (
+        <Alert variant="destructive">
+          <TriangleAlert />
+          <AlertDescription id={errorsId}>
+            {errors.slice(0, 5).map((e) => (
+              <div key={e.line}>
+                Line {e.line}: {e.message}
+              </div>
+            ))}
+          </AlertDescription>
+        </Alert>
+      )}
+      {children}
+    </div>
+  )
+}
+
+// ── Variables the server keeps ──────────────────────────────────────────────
+
+export function VariablesEditor({
+  target,
+  service,
+  buildArgs = false,
+  disabled,
+}: {
+  target: VariableTarget
+  /**
+   * For a service's variables: its project, whose shared variables and services a reference can name, and its slug,
+   * which a reference does not need (`${{KEY}}` names its own variables). A shared target names its project itself.
+   */
+  service?: { projectId: string; slug: string }
+  buildArgs?: boolean
+  disabled?: string
+}) {
+  const list = useQuery({ ...trpc.variables.list.queryOptions({ target }), enabled: !disabled })
+  const upsert = useMutation(trpc.variables.upsert.mutationOptions())
+  const [raw, setRaw] = useState(false)
+  // the row stays set while the dialog closes, so its exit animation keeps the title and fields it had
+  const [editing, setEditing] = useState<Row | 'new' | null>(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const panel = useRef<HTMLDivElement>(null)
+  const edit = (r: Row | 'new') => {
+    setEditing(r)
+    setDialogOpen(true)
+  }
+
+  if (disabled) return <EmptyHint>{disabled}</EmptyHint>
+  if (list.isPending) return <Loading />
+  if (list.error) return <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
+
+  const rows = list.data
+  const global = target.kind === 'global'
+  const live = rows.filter((r) => r.state !== 'removed').length
+  // a key staged for removal can be added again, as the server allows
+  const existing = rows.filter((r) => r.state !== 'removed').map((r) => r.key)
+  const suggest = {
+    projectId: target.kind === 'shared' ? target.projectId : service?.projectId,
+    self: service?.slug,
+    inGlobal: global,
+  }
+  const row = editing === 'new' ? null : editing
+  return (
+    <VariablesPanel
+      ref={panel}
+      count={live}
+      scope={target.kind}
+      raw={raw}
+      onToggleRaw={() => setRaw((r) => !r)}
+      onNew={() => edit('new')}
+    >
+      {raw ? (
+        <RawEditor target={target} suggest={suggest} onDone={() => setRaw(false)} />
+      ) : (
+        <VariablesTable empty={rows.length === 0}>
+          {rows.map((r) => (
+            <ServerVariableRow
+              key={r.key}
+              row={r}
+              target={target}
+              loadedAt={list.dataUpdatedAt}
+              onEdit={() => edit(r)}
+            />
+          ))}
+        </VariablesTable>
+      )}
+      <VariableDialog
+        row={row}
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        buildArgs={buildArgs}
+        existing={existing}
+        suggest={suggest}
+        description={
+          global
+            ? 'Saved at once. Services that reference it get the new value on their next deploy.'
+            : 'Changes are staged and reach the container on the next deploy.'
+        }
+        // saved at once, with nothing to undo: said on screen
+        descriptionVisible={global}
+        secretInfo="Hidden in the UI and redacted from logs. Revealing it is recorded."
+        submitLabel={global ? (row ? 'Save' : 'Add variable') : row ? 'Stage change' : 'Add variable'}
+        returnFocusTo={(key) => editButton(panel.current, key)}
+        onSubmit={async (v) => {
+          await upsert.mutateAsync({ target, ...v })
+          toast.success(global ? 'Variable saved' : row ? 'Variable staged' : 'Variable added (staged)')
+        }}
+      />
+    </VariablesPanel>
+  )
+}
+
+function ServerVariableRow({
+  row,
+  target,
+  loadedAt,
+  onEdit,
+}: {
+  row: Row
+  target: VariableTarget
+  /** When the list was last fetched: a revealed value only belongs to the list it was revealed in. */
+  loadedAt: number
+  onEdit: () => void
+}) {
+  // the list never says whether a secret's value changed (an edit, a discard, another tab), so a reveal
+  // is dropped as soon as the list is fetched again rather than showing and copying an old value
+  const [shown, setShown] = useState<{ value: string; at: number } | null>(null)
+  const reveal = useMutation(trpc.variables.reveal.mutationOptions({ onError: (e) => toastError(e) }))
+  const qc = useQueryClient()
+  // a server-wide variable is removed at once, with no staged state to undo: asked first
+  const [confirming, setConfirming] = useState(false)
+  const global = target.kind === 'global'
+  // pending until the list shows the new state, so the button cannot be clicked again on the old row
+  const refetch = () => qc.invalidateQueries({ queryKey: trpc.variables.list.queryKey({ target }) })
+  const remove = useMutation(
+    trpc.variables.remove.mutationOptions({
+      onSuccess: async () => {
+        await refetch()
+        if (global) {
+          setConfirming(false)
+          toast.success(`${row.key} removed`)
+        }
+      },
+      onError: (e) => toastError(e),
+    }),
+  )
+  const restore = useMutation(
+    trpc.variables.restore.mutationOptions({
+      onSuccess: refetch,
+      onError: (e) => toastError(e),
+    }),
+  )
+  const revealed = shown && shown.at === loadedAt ? shown.value : null
+  return (
+    <VariableRowView
+      row={row}
+      shown={revealed}
+      revealTitle="Reveal (recorded in the audit log)"
+      revealPending={reveal.isPending}
+      onToggleShown={() => {
+        if (revealed !== null) setShown(null)
+        else {
+          const at = loadedAt
+          reveal.mutate({ target, key: row.key }, { onSuccess: (r) => setShown({ value: r.value, at }) })
+        }
+      }}
+      busy={remove.isPending || restore.isPending}
+      onEdit={onEdit}
+      onRemove={() => (global ? setConfirming(true) : remove.mutate({ target, key: row.key }))}
+      onRestore={() => restore.mutate({ target, key: row.key })}
+    >
+      {global && (
+        <ConfirmDialog
+          open={confirming}
+          onOpenChange={setConfirming}
+          title={`Remove ${row.key}?`}
+          description={
+            row.secret
+              ? 'It is removed at once, for every project. Its value is secret, so it cannot be read back.'
+              : 'It is removed at once, for every project.'
+          }
+          confirmLabel="Remove"
+          pending={remove.isPending}
+          onConfirm={() => remove.mutate({ target, key: row.key })}
+        />
+      )}
+    </VariableRowView>
   )
 }
 
@@ -646,64 +910,57 @@ function RawEditor({
     if (canSave) save.mutate({ target, text, base: loaded.base })
   }
   return (
-    <div className="space-y-3">
-      {changedElsewhere && raw.data && (
-        <Alert variant="warning">
-          <TriangleAlert />
-          <AlertDescription>
-            <p>
-              The variables changed elsewhere since you opened the editor. Staging this text would undo those
-              changes. Reload to start from the current variables (your edits here are lost).
+    <RawEditorView
+      text={text}
+      onTextChange={setText}
+      sources={referenceSources(suggestions.data, {
+        own: [...new Set([...parsed.entries.map((e) => e.key), ...loaded.secrets])],
+        self: suggest.self,
+        inGlobal: suggest.inGlobal,
+      })}
+      errors={parsed.errors}
+      onSubmitShortcut={submit}
+      notices={
+        <>
+          {changedElsewhere && raw.data && (
+            <Alert variant="warning">
+              <TriangleAlert />
+              <AlertDescription>
+                <p>
+                  The variables changed elsewhere since you opened the editor. Staging this text would undo
+                  those changes; Reload starts from the current variables and drops your edits here.
+                </p>
+                <Button size="xs" variant="outline" onClick={() => raw.data && reload(raw.data)}>
+                  Reload
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+          {loaded.secrets.length > 0 && (
+            <p className="flex flex-wrap items-center gap-x-1 text-muted-foreground text-xs">
+              <span>
+                {plural(loaded.secrets.length, 'secret')} not shown, kept as they are:{' '}
+                <span className="font-mono">{loaded.secrets.join(', ')}</span>
+              </span>
+              <InfoTip
+                label="About secrets in the raw editor"
+                text="Adding one of them here replaces its value, and it stays secret. Make it a plain variable in its edit dialog."
+              />
             </p>
-            <Button size="xs" variant="outline" onClick={() => raw.data && reload(raw.data)}>
-              Reload
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
-      <ReferenceTextarea
-        className="min-h-72 font-mono text-[13px] leading-relaxed"
-        aria-label="Raw .env text"
-        value={text}
-        onValueChange={setText}
-        // `${{KEY}}` names a variable of the text, or a secret it leaves out, but not the one whose value it is in
-        sources={referenceSources(suggestions.data, {
-          own: [...new Set([...parsed.entries.map((e) => e.key), ...loaded.secrets])],
-          self: suggest.self,
-          inGlobal: suggest.inGlobal,
-        })}
-        editingAt={(t, open) => [dotenvKeyAt(t, open)]}
-        placeholder={'# paste a .env file\nAPI_URL=https://example.com\nGREETING="hello # not a comment"'}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
-        }}
-      />
-      {loaded.secrets.length > 0 && (
-        <p className="text-muted-foreground text-xs">
-          {plural(loaded.secrets.length, 'secret')} not shown and kept as they are:{' '}
-          <span className="font-mono">{loaded.secrets.join(', ')}</span>. Adding one of them here replaces its
-          value and it stays secret (make it a plain variable in its edit dialog).
-        </p>
-      )}
-      {parsed.errors.length > 0 && (
-        <Alert variant="destructive">
-          <TriangleAlert />
-          <AlertDescription>
-            {parsed.errors.slice(0, 5).map((e) => (
-              <div key={e.line}>
-                Line {e.line}: {e.message}
-              </div>
-            ))}
-          </AlertDescription>
-        </Alert>
-      )}
+          )}
+        </>
+      }
+    >
       {save.error && (
         <p className="whitespace-pre-line text-destructive text-sm">{errorMessage(save.error)}</p>
       )}
       <div className="flex items-center justify-end gap-2">
-        <span className="mr-auto text-muted-foreground text-xs">
-          {plural(parsed.entries.length, 'variable')} · lines without = are errors · removing a line removes
-          the variable
+        <span className="mr-auto inline-flex items-center gap-1 text-muted-foreground text-xs">
+          {plural(parsed.entries.length, 'variable')}
+          <InfoTip
+            label="About the raw editor"
+            text="One `KEY=value` per line, as in a .env file; a line without = is an error. Removing a line removes the variable."
+          />
         </span>
         <Button variant="outline" size="sm" onClick={onDone}>
           Cancel
@@ -713,52 +970,107 @@ function RawEditor({
           {suggest.inGlobal ? 'Save variables' : 'Stage variables'}
         </Button>
       </div>
-    </div>
+    </RawEditorView>
   )
 }
 
-function ReferenceHelp({ target }: { target: VariableTarget }) {
-  if (target.kind === 'global')
-    return (
-      <details className="group rounded-lg border bg-card/40 px-4 py-3 text-sm">
-        <summary className="cursor-pointer select-none text-muted-foreground marker:text-muted-foreground/60">
-          Use them in a service
-        </summary>
-        <div className="mt-3 space-y-2 text-muted-foreground text-xs leading-relaxed">
-          <p>
-            Set a variable of a service, or a shared variable of a project, to{' '}
-            <code className="text-primary">{'${{global.TZ}}'}</code>. A value here can reference another one
-            here as <code className="text-primary">{'${{KEY}}'}</code>, but nothing of a project.
-          </p>
-          <p>
-            Saving does not restart anything: each service that references a changed variable shows as a
-            pending redeploy in its project, and gets the new value when that is applied.
-          </p>
-        </div>
-      </details>
-    )
+// ── Variables of a service not staged yet ───────────────────────────────────
+
+/**
+ * The New service dialog's variables: the same table, dialog and raw view, on a draft the dialog keeps
+ * (lib/draft-variables.ts). `self` is the slug the service will have, for the built-ins a `${{` offers; `buildArgs`
+ * shows the build-time switch (a GitHub source). Bounded in height: the table and the text scroll inside the dialog.
+ */
+export function DraftVariablesEditor({
+  value,
+  onChange,
+  projectId,
+  self,
+  buildArgs,
+}: {
+  value: VariablesDraft
+  onChange: (draft: VariablesDraft) => void
+  projectId: string
+  self: string
+  buildArgs: boolean
+}) {
+  const suggestions = useVariableSuggestions(projectId, value.raw !== null)
+  const [editing, setEditing] = useState<VariableRowData | 'new' | null>(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const panel = useRef<HTMLDivElement>(null)
+  // nothing is stored yet, so a secret's value is here already: shown and hidden without a call
+  const [shown, setShown] = useState<ReadonlySet<string>>(new Set())
+  const edit = (r: VariableRowData | 'new') => {
+    setEditing(r)
+    setDialogOpen(true)
+  }
+  // a build arg kept from a GitHub source that was changed back to an image is not sent, so not shown either
+  const rows: VariableRowData[] = value.variables.map((v) => ({
+    ...v,
+    buildArg: buildArgs && v.buildArg,
+    portable: portableKey(v.key),
+  }))
+  const existing = value.variables.map((v) => v.key)
+  const suggest = { projectId, self: self || undefined, inGlobal: false }
+  const errors = rawErrors(value)
+  const row = editing === 'new' ? null : editing
   return (
-    <details className="group rounded-lg border bg-card/40 px-4 py-3 text-sm">
-      <summary className="cursor-pointer select-none text-muted-foreground marker:text-muted-foreground/60">
-        Reference other variables
-      </summary>
-      <div className="mt-3 space-y-2 text-muted-foreground text-xs leading-relaxed">
-        <p>
-          <code className="text-primary">{'${{global.KEY}}'}</code> a server-wide variable (Settings →
-          Variables) · <code className="text-primary">{'${{shared.KEY}}'}</code> a shared variable of this
-          project · <code className="text-primary">{'${{db.KEY}}'}</code> a variable of the service{' '}
-          <span className="font-mono">db</span> · <code className="text-primary">{'${{KEY}}'}</code>{' '}
-          {target.kind === 'shared' ? 'another shared variable' : 'another variable of this service'}.
-        </p>
-        <p>References resolve when deploying. Services that reference others deploy after them.</p>
-        <ul className="grid gap-1 sm:grid-cols-2">
-          {Object.entries(BUILTIN_VARIABLES).map(([k, v]) => (
-            <li key={k}>
-              <code className="text-foreground/80">{k}</code> {v}
-            </li>
+    <VariablesPanel
+      ref={panel}
+      count={value.variables.length}
+      scope="service"
+      raw={value.raw !== null}
+      rawBlocked={errors.length > 0 ? 'Fix the errors in the text first.' : null}
+      onToggleRaw={() => onChange(value.raw ? closeRaw(value) : openRaw(value))}
+      onNew={() => edit('new')}
+    >
+      {value.raw ? (
+        <RawEditorView
+          text={value.raw.text}
+          onTextChange={(text) => onChange(editRaw(value, text))}
+          sources={referenceSources(suggestions.data, { own: existing, self: suggest.self })}
+          errors={errors}
+          className="max-h-80 min-h-40"
+        />
+      ) : (
+        <VariablesTable empty={rows.length === 0} className="max-h-80 overflow-y-auto">
+          {rows.map((r) => (
+            <VariableRowView
+              key={r.key}
+              row={r}
+              shown={shown.has(r.key) ? r.value : null}
+              revealTitle="Reveal"
+              onToggleShown={() =>
+                setShown((s) => {
+                  const next = new Set(s)
+                  if (!next.delete(r.key)) next.add(r.key)
+                  return next
+                })
+              }
+              onEdit={() => edit(r)}
+              onRemove={() => onChange(removeDraft(value, r.key))}
+            />
           ))}
-        </ul>
-      </div>
-    </details>
+        </VariablesTable>
+      )}
+      <VariableDialog
+        row={row}
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        buildArgs={buildArgs}
+        existing={existing}
+        suggest={suggest}
+        description="Added with the service when you stage it."
+        secretInfo="Hidden in the UI and redacted from logs once the service is staged."
+        submitLabel={row ? 'Save' : 'Add variable'}
+        returnFocusTo={(key) => editButton(panel.current, key)}
+        onSubmit={async (v) => {
+          // the row shows no build arg while the source is an image, but the variable keeps the one it has
+          const before = row && value.variables.find((d) => d.key === row.key)
+          const buildArg = buildArgs ? v.buildArg : (before?.buildArg ?? false)
+          onChange(upsertDraft(value, { ...v, value: v.value ?? row?.value ?? '', buildArg }))
+        }}
+      />
+    </VariablesPanel>
   )
 }

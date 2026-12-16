@@ -124,4 +124,25 @@ describe('creating a service', () => {
     await api.services.update({ id: r.id, change: { section: 'routes', value: routes(MAX_ROUTES) } })
     expect(getService(app, r.id)?.draft?.routes).toHaveLength(MAX_ROUTES)
   })
+
+  it('stages its variables with their secret and build-time flags', async () => {
+    const projectId = project()
+    const github = { type: 'github' as const, repo: 'acme/app', branch: 'main', dockerfile: 'Dockerfile' }
+    const r = await api.services.create({
+      projectId,
+      name: 'App',
+      source: github,
+      variables: [
+        { key: 'NODE_ENV', value: 'production', buildArg: true },
+        { key: 'NPM_TOKEN', value: 's3cret', secret: true, buildArg: true },
+        // both flags default to off, as before the dialog sent them
+        { key: 'TZ', value: 'Europe/Amsterdam' },
+      ],
+    })
+    expect(getService(app, r.id)?.draft?.variables).toEqual({
+      NODE_ENV: { value: 'production', secret: false, buildArg: true },
+      NPM_TOKEN: { value: 's3cret', secret: true, buildArg: true },
+      TZ: { value: 'Europe/Amsterdam', secret: false, buildArg: false },
+    })
+  })
 })

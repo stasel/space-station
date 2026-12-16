@@ -17,11 +17,15 @@ test.describe.configure({ mode: 'serial' })
 // the size the suggestions were clipped at
 test.use({ viewport: { width: 1280, height: 800 } })
 
-/** Twelve search results, the most the panel asks Docker for. */
+/**
+ * Twelve search results, the most the panel asks Docker Hub for. The last has no pull count, as when the daemon's
+ * search answered, so it shows its stars.
+ */
 const RESULTS = Array.from({ length: 12 }, (_, i) => ({
   name: i === 0 ? 'postgres' : `someone/postgres-${i}`,
   description: `PostgreSQL image number ${i}`,
   stars: 1000 - i,
+  pulls: i === 11 ? null : i === 0 ? 13_286_955_153 : 1234 * i,
   official: i === 0,
 }))
 const DAY = 86_400_000
@@ -287,10 +291,14 @@ test('the image suggestions are not clipped and are picked with the keyboard', a
     (await options.first().getAttribute('id')) ?? '',
   )
   await expect(options.first()).toHaveAccessibleName(
-    /^postgres\s*, official image\s+PostgreSQL image number 0\s+1k stars$/,
+    /^postgres\s*, official image\s+PostgreSQL image number 0\s+13B pulls$/,
   )
+  // the count is compact; a result without one shows its stars
+  await expect(options.first()).toContainText('13B')
+  await expect(options.nth(1)).toHaveAccessibleName(/\s1\.2K pulls$/)
   await input.press('ArrowUp')
   const last = options.last()
+  await expect(last).toHaveAccessibleName(/\s989 stars$/)
   await expect(last).toHaveAttribute('aria-selected', 'true')
   await expect(options.first()).toHaveAttribute('aria-selected', 'false')
   // the highlighted option scrolls into the list's view
@@ -1027,15 +1035,64 @@ test("Add a domain… in an address's Domain list gives that address the new dom
   await expect(dialog).toBeHidden()
 })
 
-test('the variable rows name their buttons after the variable', async ({ page }) => {
+test('the New service dialog edits its variables as the sheet does, and the rows name their buttons after them', async ({
+  page,
+}) => {
   await stubImagePull(page, 'nginx:alpine')
   const dialog = await openNewService(page)
   await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
   await dialog.getByRole('button', { name: 'Continue' }).click()
-  const env = dialog.getByRole('textbox', { name: 'Variables' })
-  await env.fill('GREETING=hello\nAPI_TOKEN=s3cret')
-  await expect(env).toHaveAccessibleDescription(/^2 variables\s*· stored as secrets:\s*API_TOKEN$/)
-  await dialog.getByRole('button', { name: 'Stage service' }).click()
+  const stage = dialog.getByRole('button', { name: 'Stage service' })
+
+  // the raw view is live: what parses is applied, a name that looks secret starts as a secret
+  await dialog.getByRole('button', { name: 'Raw editor' }).click()
+  const raw = dialog.getByRole('textbox', { name: 'Raw .env text' })
+  await raw.fill('GREETING=hello\nAPI_TOKEN=s3cret\nBROKEN')
+  await expect(raw).toHaveAccessibleDescription(/^Line 3: /)
+  // blocked with the reason, as the error can sit scrolled out of sight
+  await expect(stage).toHaveAttribute('aria-disabled', 'true')
+  await expect(stage).toHaveAccessibleDescription(/^Variables, line 3: /)
+  // the table cannot take the place of a text that does not parse
+  await expect(dialog.getByRole('button', { name: 'Table', exact: true })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  )
+  await raw.fill('GREETING=hello\nAPI_TOKEN=s3cret')
+  await expect(stage).toBeEnabled()
+  await expect(dialog.getByText('2 variables', { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Table', exact: true }).click()
+  const draftToken = dialog.getByRole('row').filter({ hasText: 'API_TOKEN' })
+  await expect(draftToken).not.toContainText('s3cret')
+  await expect(draftToken.getByRole('button', { name: 'Reveal API_TOKEN', exact: true })).toBeVisible()
+
+  // the variable dialog closes with Escape, and the New service dialog stays
+  await dialog.getByRole('button', { name: 'New variable' }).click()
+  const variable = page.getByRole('dialog', { name: 'New variable' })
+  await expect(variable.getByRole('combobox', { name: 'Name' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(variable).toBeHidden()
+  await expect(dialog).toBeVisible()
+
+  // a rename replaces the row: the focus goes to the renamed row's Edit button, and back
+  for (const [from, to] of [
+    ['GREETING', 'HELLO'],
+    ['HELLO', 'GREETING'],
+  ] as const) {
+    await dialog.getByRole('button', { name: `Edit ${from}`, exact: true }).click()
+    const edit = page.getByRole('dialog', { name: `Edit ${from}` })
+    await edit.getByRole('combobox', { name: 'Name' }).fill(to)
+    await edit.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(edit).toBeHidden()
+    await expect(dialog.getByRole('button', { name: `Edit ${to}`, exact: true })).toBeFocused()
+  }
+
+  // the raw view shows every value, and Change keeps the variables
+  await dialog.getByRole('button', { name: 'Raw editor' }).click()
+  await expect(raw).toHaveValue('GREETING=hello\nAPI_TOKEN=s3cret\n')
+  await dialog.getByRole('button', { name: 'Change', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await expect(raw).toHaveValue('GREETING=hello\nAPI_TOKEN=s3cret\n')
+  await stage.click()
   await expect(dialog).toBeHidden()
 
   const sheet = serviceSheet(page, 'nginx')

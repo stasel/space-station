@@ -97,9 +97,19 @@ test('the project switcher lists every project with its staged mark and switches
   const two = menu.getByRole('menuitemradio', { name: TWO.name, exact: true })
   await expect(two).toHaveAttribute('aria-checked', 'false')
 
-  // the arrow keys move through the menu, Enter chooses
-  for (let i = 0; i < 30 && !(await two.evaluate((el) => el.matches(':focus'))); i++)
+  // the arrow keys move through the menu, Enter chooses. Radix moves the focus a moment after the key (a timeout), so
+  // each press waits for it to land: a check before it lands would press once more, and Enter would choose the next
+  const focused = () =>
+    page.evaluate(
+      () =>
+        (globalThis as unknown as { document: { activeElement: { textContent: string | null } | null } })
+          .document.activeElement?.textContent ?? '',
+    )
+  for (let i = 0; i < 30 && !(await two.evaluate((el) => el.matches(':focus'))); i++) {
+    const before = await focused()
     await page.keyboard.press('ArrowDown')
+    await expect.poll(focused).not.toBe(before)
+  }
   await expect(two).toBeFocused()
   await page.keyboard.press('Enter')
 

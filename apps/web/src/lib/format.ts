@@ -28,3 +28,27 @@ export function duration(ms: number | null | undefined): string {
 export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`
 }
+
+const COUNT_UNITS = [
+  [1e9, 'B'],
+  [1e6, 'M'],
+  [1e3, 'K'],
+] as const
+
+/**
+ * A count in a few characters, for numbers that only need their size, like an image's pulls: 999 → "999",
+ * 1234 → "1.2K", 10_000_000 → "10M". One decimal under 10 of a unit, where it still tells images apart, none above.
+ * A count that rounds up to the next unit takes it (999_960 → "1M", not "1000K").
+ */
+export function compactCount(n: number): string {
+  for (const [i, [size, unit]] of COUNT_UNITS.entries()) {
+    if (n < size) continue
+    const v = n / size
+    const shown = v < 10 ? Math.round(v * 10) / 10 : Math.round(v)
+    // 999_960 is 999.96K, which rounds to 1000K: the unit above says it in fewer characters
+    const above = COUNT_UNITS[i - 1]
+    if (above && shown >= 1000) return `${Math.round((n / above[0]) * 10) / 10}${above[1]}`
+    return `${shown}${unit}`
+  }
+  return String(Math.round(n))
+}
