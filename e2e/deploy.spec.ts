@@ -32,7 +32,7 @@ test('stages nginx from its image, with a variable', async ({ page }) => {
   await sheet.getByRole('button', { name: 'New variable' }).click()
   const dialog = page.getByRole('dialog', { name: 'New variable' })
   await dialog.getByLabel('Name').fill('GREETING')
-  await dialog.getByLabel('Value').fill('hello')
+  await dialog.getByLabel('Value', { exact: true }).fill('hello')
   await dialog.getByRole('button', { name: 'Add variable' }).click()
   await expect(dialog).toBeHidden()
   await expect(sheet.getByRole('row').filter({ hasText: 'GREETING' })).toContainText('hello')
@@ -52,10 +52,10 @@ test('stages busybox with a volume and a start command', async ({ page }) => {
   })
 
   await sheet.getByRole('tab', { name: 'Advanced' }).click()
-  await sheet.getByLabel('Start command').fill(COMMAND)
+  await sheet.getByLabel('Start command', { exact: true }).fill(COMMAND)
   await sheet.getByRole('button', { name: 'Stage changes' }).click()
   await expect(sheet.getByRole('button', { name: 'Stage changes' })).toBeHidden()
-  await expect(sheet.getByLabel('Start command')).toHaveValue(/e2e heartbeat/)
+  await expect(sheet.getByLabel('Start command', { exact: true })).toHaveValue(/e2e heartbeat/)
 })
 
 // The two first deployments run side by side, and both need the project's network.

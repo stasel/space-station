@@ -2,9 +2,9 @@ import { formatBytes } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { CircleAlert, Download, HardDrive, Trash2 } from 'lucide-react'
-import { type ReactNode, useId, useRef, useState } from 'react'
+import { type ReactNode, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, CopyButton, InfoTip, Loading, useTapTooltip } from '@/components/common'
+import { Code, ConfirmDialog, CopyButton, InfoTip, Loading, RowAction } from '@/components/common'
 import { PageBody, PageHeader, PageTitle } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -12,7 +12,6 @@ import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { timeAgo } from '@/lib/format'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
@@ -347,64 +346,6 @@ function SizeCell({
       {text}
       <InfoTip label={`Why the size of ${v.volume} is not exact`} text={why} />
     </span>
-  )
-}
-
-/**
- * An icon button of a row, named after the action and the volume, with its name in a tooltip. When the action is not
- * possible it stays focusable but does nothing (aria-disabled, not disabled: a disabled button takes neither focus nor
- * hover), and says why in a tooltip, which a tap opens too, and as its description. `action` marks the button for the
- * page's focus handling (the Delete of the next row, once a volume is deleted).
- */
-function RowAction({
-  action,
-  label,
-  blocked,
-  onClick,
-  children,
-}: {
-  action?: string
-  label: string
-  blocked: string | null
-  onClick: () => void
-  children: ReactNode
-}) {
-  const id = useId()
-  const tip = useTapTooltip()
-  if (!blocked)
-    return (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button size="icon-sm" variant="ghost" aria-label={label} data-action={action} onClick={onClick}>
-            {children}
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>{label}</TooltipContent>
-      </Tooltip>
-    )
-  return (
-    <>
-      <Tooltip {...tip.root}>
-        <TooltipTrigger asChild>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label={label}
-            aria-disabled
-            aria-describedby={id}
-            data-action={action}
-            className="cursor-not-allowed opacity-50"
-            {...tip.trigger}
-          >
-            {children}
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent className="max-w-xs">{blocked}</TooltipContent>
-      </Tooltip>
-      <span id={id} className="sr-only">
-        {blocked}
-      </span>
-    </>
   )
 }
 

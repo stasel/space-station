@@ -83,6 +83,7 @@ before changing it.
 | the command palette, focus after it       | `components/command-palette.tsx`, `hooks/use-return-focus.ts` (web)      |
 | context menus: service card, canvas       | `features/service-card-menu.tsx`, `project-canvas-menu.tsx` (web)        |
 | toasts of several lines                   | `apps/web/src/lib/toast-lines.ts`, `lib/toast-error.ts` (`toastError`)   |
+| UI text rules: info buttons, blocked ones | `docs/development.md` (UI text), `components/common.tsx`, `page.tsx`     |
 | the project settings page                 | `apps/web/src/pages/project-settings.tsx`                                |
 | the service sheet and its tabs            | `apps/web/src/features/service-sheet.tsx`, `lib/service-tabs.ts`         |
 | the tabs' contents, settings sections     | `apps/web/src/features/service-tabs.tsx`, `service-settings.tsx`         |

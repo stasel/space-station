@@ -4,7 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { ChevronDown, ChevronRight, FolderKanban, Network, Plus, Settings2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, LoadError, Loading } from '@/components/common'
+import { Code, ConfirmDialog, LoadError, Loading, RowAction } from '@/components/common'
 import { PageBody, PageHeader, PageTitle } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
@@ -241,28 +241,23 @@ export function NetworksPage() {
                     </TableCell>
                     <TableCell className="align-top">
                       <div className="flex justify-end gap-1">
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          aria-label={`Edit network ${n.slug}`}
-                          title="Settings and members"
+                        <RowAction
+                          label={`Edit network ${n.slug}`}
+                          blocked={null}
                           onClick={() => {
                             setEditing(n.id)
                             setEditOpen(true)
                           }}
                         >
                           <Settings2 />
-                        </Button>
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          aria-label={`Delete network ${n.slug}`}
-                          disabled={n.services.length > 0}
-                          title={n.services.length ? 'Detach the services first' : 'Delete'}
+                        </RowAction>
+                        <RowAction
+                          label={`Delete network ${n.slug}`}
+                          blocked={n.services.length ? 'Detach its services first' : null}
                           onClick={() => setDeleting(n)}
                         >
                           <Trash2 />
-                        </Button>
+                        </RowAction>
                       </div>
                     </TableCell>
                   </TableRow>

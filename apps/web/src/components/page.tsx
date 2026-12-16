@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
 import { CommandPaletteTrigger } from '@/components/command-palette'
+import { InfoTip } from '@/components/common'
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -115,26 +116,50 @@ export function pageHeading(): HTMLElement | null {
   return document.querySelector<HTMLElement>('main h1[tabindex="-1"]')
 }
 
+/**
+ * The info button beside a page's or a section's heading (the UI text rules in docs/development.md: an explanation
+ * that helps only sometimes is shown on demand). It is the heading's sibling, never its child: inside the heading
+ * its name would join the heading's, and the section's, which takes its name from the heading.
+ */
+function HeadingInfo({ title, info, label }: { title: ReactNode; info: string; label?: string }) {
+  return (
+    <InfoTip
+      label={label ?? (typeof title === 'string' ? `About ${title}` : 'About this section')}
+      text={info}
+    />
+  )
+}
+
 export function PageTitle({
   id,
   title,
   description,
+  info,
+  infoLabel,
   actions,
 }: {
   /** For a page that something elsewhere sends the focus to by id (the projects page, after a project is deleted). */
   id?: string
   title: ReactNode
+  /** A line under the title, for what the page cannot do without; anything else goes in `info`. */
   description?: ReactNode
+  /** What the page is for, behind an info button beside the title. Code goes in backticks (InfoTip). */
+  info?: string
+  /** The info button's name when the title is not plain text; else "About <title>". */
+  infoLabel?: string
   actions?: ReactNode
 }) {
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
       <div className="min-w-0">
-        {/* it can take the focus (tabIndex -1, no ring), so the next Tab goes on from the top of the page: see
-            pageHeading */}
-        <h1 id={id} tabIndex={-1} className="font-semibold text-2xl tracking-tight outline-none">
-          {title}
-        </h1>
+        <div className="flex items-center gap-1">
+          {/* it can take the focus (tabIndex -1, no ring), so the next Tab goes on from the top of the page: see
+              pageHeading */}
+          <h1 id={id} tabIndex={-1} className="font-semibold text-2xl tracking-tight outline-none">
+            {title}
+          </h1>
+          {info && <HeadingInfo title={title} info={info} label={infoLabel} />}
+        </div>
         {description && <p className="mt-1 text-muted-foreground text-sm">{description}</p>}
       </div>
       {actions && <div className="flex items-center gap-2">{actions}</div>}
@@ -149,6 +174,8 @@ export function Section({
   id,
   title,
   description,
+  info,
+  infoLabel,
   actions,
   children,
   className,
@@ -159,7 +186,12 @@ export function Section({
    */
   id?: string
   title: ReactNode
+  /** A line under the title, for what the section cannot do without; anything else goes in `info`. */
   description?: ReactNode
+  /** What the section is for, behind an info button beside the title. Code goes in backticks (InfoTip). */
+  info?: string
+  /** The info button's name when the title is not plain text; else "About <title>". */
+  infoLabel?: string
   actions?: ReactNode
   children: ReactNode
   className?: string
@@ -170,9 +202,12 @@ export function Section({
     <section id={id} aria-labelledby={titleId} className={cn('mb-10 scroll-mt-16', className)}>
       <div className="mb-3 flex items-end justify-between gap-4">
         <div>
-          <h2 id={titleId} tabIndex={id ? -1 : undefined} className="font-medium text-base outline-none">
-            {title}
-          </h2>
+          <div className="flex items-center gap-1">
+            <h2 id={titleId} tabIndex={id ? -1 : undefined} className="font-medium text-base outline-none">
+              {title}
+            </h2>
+            {info && <HeadingInfo title={title} info={info} label={infoLabel} />}
+          </div>
           {description && <p className="mt-0.5 text-muted-foreground text-sm">{description}</p>}
         </div>
         {actions}

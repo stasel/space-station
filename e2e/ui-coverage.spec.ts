@@ -200,7 +200,7 @@ test('stages and deploys nginx serving a port its image does not expose', async 
   // no port mapping, no HTTP address: the dialog only lists the image's 80
   const sheet = await stageImageService(page, PROJECT, 'nginx:alpine', 'nginx')
   await sheet.getByRole('tab', { name: 'Advanced' }).click()
-  await sheet.getByLabel('Start command').fill(NGINX_COMMAND)
+  await sheet.getByLabel('Start command', { exact: true }).fill(NGINX_COMMAND)
   await sheet.getByRole('button', { name: 'Stage changes' }).click()
   await expect(sheet.getByRole('button', { name: 'Stage changes' })).toBeHidden()
 

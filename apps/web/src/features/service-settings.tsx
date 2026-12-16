@@ -34,7 +34,7 @@ import { Link } from '@tanstack/react-router'
 import { Check, CopyPlus, ExternalLink, Pencil, Trash2 } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, CopyButton } from '@/components/common'
+import { Code, CopyButton, InfoTip } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
@@ -159,6 +159,7 @@ function SectionCard({
   id,
   title,
   description,
+  info,
   staged,
   dirty,
   valid = true,
@@ -174,7 +175,10 @@ function SectionCard({
   /** For links to the section from another one. */
   id?: string
   title: string
+  /** A line under the title, only for what the section cannot do without (UI text rules, docs/development.md). */
   description?: ReactNode
+  /** An explanation behind an info button beside the title. Code goes in backticks (InfoTip). */
+  info?: string
   staged?: boolean
   dirty?: boolean
   valid?: boolean
@@ -196,6 +200,8 @@ function SectionCard({
       <header className="px-5 pt-4">
         <div className="flex items-center gap-2">
           <h3 className="font-medium">{title}</h3>
+          {/* beside the heading, not in it: its name would join the heading's */}
+          {info && <InfoTip label={`About ${title}`} text={info} />}
           {staged && <TonePill tone="staged">Staged</TonePill>}
           {actions && <div className="ml-auto flex items-center gap-2">{actions}</div>}
         </div>

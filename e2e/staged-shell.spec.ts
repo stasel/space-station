@@ -439,7 +439,7 @@ test('an edit not staged yet marks its tab, survives a look at another tab, and 
   const advanced = sheet.getByRole('tab', { name: 'Advanced' })
   await expect(advanced).not.toHaveAccessibleName(/unsaved changes/)
   await advanced.click()
-  await sheet.getByLabel('Start command').fill('redis-server --appendonly yes')
+  await sheet.getByLabel('Start command', { exact: true }).fill('redis-server --appendonly yes')
   await expect(advanced).toHaveAccessibleName('Advanced, unsaved changes')
   await expect(sheet.getByRole('tab', { name: 'General' })).toHaveAccessibleName('General')
 
@@ -447,7 +447,9 @@ test('an edit not staged yet marks its tab, survives a look at another tab, and 
   await expect(sheet.getByRole('button', { name: 'New variable' })).toBeVisible()
   await expect(advanced).toHaveAccessibleName('Advanced, unsaved changes')
   await advanced.click()
-  await expect(sheet.getByLabel('Start command')).toHaveValue('redis-server --appendonly yes')
+  await expect(sheet.getByLabel('Start command', { exact: true })).toHaveValue(
+    'redis-server --appendonly yes',
+  )
 
   // closing would throw the edit away: the sheet asks, naming the section and the tab it is on
   await page.keyboard.press('Escape')
@@ -458,7 +460,7 @@ test('an edit not staged yet marks its tab, survives a look at another tab, and 
   // nothing was staged
   await serviceCard(page, 'cache').click()
   await sheet.getByRole('tab', { name: 'Advanced' }).click()
-  await expect(sheet.getByLabel('Start command')).toHaveValue('')
+  await expect(sheet.getByLabel('Start command', { exact: true })).toHaveValue('')
 })
 
 test('a pasted .env file not staged yet marks the Environment tab and is asked about too', async ({
@@ -504,7 +506,7 @@ test('each settings tab keeps its own scroll position, and a tab not visited yet
       .evaluate((el) =>
         el.parentElement ? el.parentElement.scrollHeight - el.parentElement.clientHeight : 0,
       )
-  await expect(sheet.getByLabel('Start command')).toBeVisible()
+  await expect(sheet.getByLabel('Start command', { exact: true })).toBeVisible()
   const advancedAt = 600
   await sheet.getByRole('tabpanel').evaluate((el, top) => {
     if (el.parentElement) el.parentElement.scrollTop = top
@@ -641,7 +643,7 @@ test('typing ${{ in a value completes a shared variable, then a service and one 
     await sheet.getByRole('button', { name: 'New variable' }).click()
     const dialog = page.getByRole('dialog', { name: 'New variable' })
     await dialog.getByRole('combobox', { name: 'Name' }).fill('DATABASE_URL')
-    const value = dialog.getByLabel('Value')
+    const value = dialog.getByLabel('Value', { exact: true })
     await value.pressSequentially('postgres://${{')
     const refs = page.getByRole('listbox', { name: 'References' })
     const options = refs.getByRole('option')

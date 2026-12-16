@@ -134,6 +134,25 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   `pointer-events-auto-unless-modal` (`styles.css`), not `pointer-events-auto`: that one would keep the element
   clickable under an open menu, whose closing click would then also act on it.
 
+### UI text
+
+The owner prefers a simple, quiet interface: show information when it is needed, not all the time.
+
+- A label names a thing; it does not explain it. A page, a section or a field has no description by default.
+- An explanation that helps only sometimes goes behind an info button: `info` on `PageTitle`, `Section` and the
+  service sheet's `SectionCard`, `LabelInfo` for a field, `InfoTip` elsewhere (`components/common.tsx`). The button
+  is the heading's or the label's sibling, never inside it, so the heading's and the field's names stay their text.
+  `LabelInfo` keeps the text as the field's accessible description too.
+- A control that cannot act and has a reason is `BlockedButton` (or `RowAction` in a table row): `aria-disabled`,
+  not `disabled`, because a disabled button shows no tooltip. It is dimmed, and the reason is in a tooltip a tap
+  opens too and in an sr-only description. A menu item gives its reason as a `title` and a description instead.
+- Warnings and state stay visible (what differs, what is risky, what a delete loses, an exposure past the
+  firewall), in one sentence, only while the state holds.
+- A placeholder shows the format. An empty state is one line and the action (`EmptyHint`). One fact appears once on
+  a screen.
+- Before removing or rewording a string, search `e2e/` and `apps/server/test/unit` for it: tests read the accessible
+  descriptions, so a reason that leaves the screen stays reachable for screen readers.
+
 ## Recipes
 
 - **A new API call**: add a procedure to the router in `apps/server/src/trpc/routers/`, using `protectedProcedure`

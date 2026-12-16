@@ -1,5 +1,14 @@
 import { Check, Copy, Info } from 'lucide-react'
-import { type MouseEvent, type PointerEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import {
+  type ComponentProps,
+  type MouseEvent,
+  type PointerEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react'
 import { toast } from 'sonner'
 import {
   AlertDialog,
@@ -11,6 +20,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -178,6 +188,128 @@ export function InfoTip({ label, text }: { label: string; text: string }) {
         </span>
       </TooltipContent>
     </Tooltip>
+  )
+}
+
+/** An InfoTip's text as a screen reader gets it: without the backticks that mark code. */
+export const plainTip = (text: string) => text.replaceAll('`', '')
+
+/**
+ * A field's label with an info button beside it, for an explanation that helps only sometimes (the UI text rules in
+ * docs/development.md). The button sits outside the label, so the field's name stays the label's text, and comes
+ * after it, so Tab reaches the label's field the way it did. The text is also kept, without the button, in an sr-only
+ * span with `descriptionId`: the field puts that id in its aria-describedby, so a screen reader hears the explanation
+ * with the field, as it did when the text was printed under it.
+ */
+export function LabelInfo({
+  htmlFor,
+  label,
+  info,
+  descriptionId,
+  className,
+}: {
+  htmlFor?: string
+  label: string
+  info: string
+  descriptionId?: string
+  className?: string
+}) {
+  return (
+    <div className={cn('flex items-center gap-1', className)}>
+      <FieldLabel htmlFor={htmlFor}>{label}</FieldLabel>
+      <InfoTip label={`About ${label}`} text={info} />
+      {descriptionId && (
+        <span id={descriptionId} className="sr-only">
+          {plainTip(info)}
+        </span>
+      )}
+    </div>
+  )
+}
+
+/**
+ * A button that cannot act now and says why: it stays focusable and hoverable but does nothing (aria-disabled, not
+ * disabled: a disabled button takes neither focus nor hover, so no tooltip could show), looks dimmed, and gives the
+ * reason in a tooltip, which a tap opens too, and as its accessible description. With `blocked` null it is the plain
+ * button. Takes the Button's props; `onClick` runs only while it is not blocked.
+ */
+export function BlockedButton({
+  blocked,
+  onClick,
+  className,
+  ...props
+}: Omit<ComponentProps<typeof Button>, 'disabled'> & { blocked: string | null }) {
+  const id = useId()
+  const tip = useTapTooltip()
+  if (!blocked) return <Button className={className} onClick={onClick} {...props} />
+  return (
+    <>
+      <Tooltip {...tip.root}>
+        <TooltipTrigger asChild>
+          <Button
+            {...props}
+            aria-disabled
+            aria-describedby={id}
+            className={cn('cursor-not-allowed opacity-50', className)}
+            {...tip.trigger}
+          />
+        </TooltipTrigger>
+        <TooltipContent className="max-w-xs">{blocked}</TooltipContent>
+      </Tooltip>
+      <span id={id} className="sr-only">
+        {blocked}
+      </span>
+    </>
+  )
+}
+
+/**
+ * An icon button of a table row, named after the action and what it acts on (`label`), with that name in a tooltip.
+ * When the action is not possible it is a BlockedButton: the tooltip and the description give the reason instead.
+ * `action` marks the button for a page's focus handling (the Delete of the next row, once a row is deleted).
+ */
+export function RowAction({
+  action,
+  label,
+  blocked,
+  onClick,
+  children,
+}: {
+  action?: string
+  label: string
+  blocked: string | null
+  onClick: () => void
+  children: ReactNode
+}) {
+  if (blocked)
+    return (
+      <BlockedButton size="icon-sm" variant="ghost" aria-label={label} data-action={action} blocked={blocked}>
+        {children}
+      </BlockedButton>
+    )
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button size="icon-sm" variant="ghost" aria-label={label} data-action={action} onClick={onClick}>
+          {children}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+/** The one-line empty state of a list inside a card or form: what is not there yet, and how to add it. */
+export function EmptyHint({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <p
+      className={cn(
+        'rounded-lg border border-dashed px-4 py-4 text-center text-muted-foreground text-sm',
+        className,
+      )}
+    >
+      {children}
+    </p>
   )
 }
 

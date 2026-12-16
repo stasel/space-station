@@ -23,7 +23,7 @@ import {
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Combobox } from '@/components/combobox'
-import { Loading } from '@/components/common'
+import { BlockedButton, Loading } from '@/components/common'
 import { DeploymentStatusPill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
@@ -63,6 +63,9 @@ import { appendLines, LogViewer, type ViewLine } from './log-viewer'
 
 type DeploymentItem = RouterOutputs['deployments']['list'][number]
 type LogKind = NonNullable<RouterInputs['deployments']['log']['kind']>
+
+/** Why a rollback or a commit deploy waits: either would be mixed up with the staged changes. */
+const STAGED_FIRST = 'Discard or deploy the staged changes first'
 
 const TRIGGER: Record<string, string> = {
   apply: 'Deploy',
@@ -133,17 +136,16 @@ function DeploymentList({
             {github.repo} · {github.branch}
             {github.commit && ` @ ${shortSha(github.commit)} (pinned)`}
           </span>
-          <Button
+          <BlockedButton
             size="sm"
             variant="outline"
             className="ml-auto"
-            disabled={hasDraft}
-            title={hasDraft ? 'Discard or deploy the staged changes first' : undefined}
+            blocked={hasDraft ? STAGED_FIRST : null}
             onClick={() => setPickCommit(true)}
           >
             <GitCommitHorizontal />
             Deploy a commit…
-          </Button>
+          </BlockedButton>
         </div>
       )}
       <ul className="divide-y overflow-hidden rounded-lg border">
@@ -615,16 +617,15 @@ function DeploymentDetail({ id, hasDraft, onBack }: { id: string; hasDraft: bool
             </Button>
           )}
           {!dep.active && (status === 'superseded' || status === 'removed') && (
-            <Button
+            <BlockedButton
               size="sm"
               variant="outline"
-              disabled={hasDraft}
-              title={hasDraft ? 'Discard or deploy the staged changes first' : undefined}
+              blocked={hasDraft ? STAGED_FIRST : null}
               onClick={() => setRollback(true)}
             >
               <History />
               Roll back to this
-            </Button>
+            </BlockedButton>
           )}
         </div>
       </div>

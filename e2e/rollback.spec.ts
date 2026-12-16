@@ -11,7 +11,7 @@ test('editing a variable and deploying adds a deployment', async ({ page }) => {
   const row = sheet.getByRole('row').filter({ hasText: 'GREETING' })
   await row.getByRole('button', { name: 'Edit GREETING', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Edit GREETING' })
-  await dialog.getByLabel('Value').fill('bonjour')
+  await dialog.getByLabel('Value', { exact: true }).fill('bonjour')
   await dialog.getByRole('button', { name: 'Stage change' }).click()
   await expect(dialog).toBeHidden()
   await expect(row).toContainText('bonjour')

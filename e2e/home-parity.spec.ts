@@ -69,7 +69,7 @@ test('a LAN host forwards a hostname to a device, over HTTPS when a pasted URL s
   await expect(lan).toContainText('None yet')
   await lan.getByRole('button', { name: 'Add LAN host' }).click()
   const dialog = page.getByRole('dialog', { name: 'Add LAN host' })
-  await dialog.getByLabel('Hostname').fill('unifi')
+  await dialog.getByLabel('Hostname', { exact: true }).fill('unifi')
   await dialog.getByRole('combobox', { name: 'Domain' }).click()
   await page.getByRole('option', { name: DOMAIN, exact: true }).click()
   await expect(dialog).toContainText(`Served as https://unifi.${DOMAIN}`)
@@ -99,7 +99,7 @@ test('a LAN host forwards a hostname to a device, over HTTPS when a pasted URL s
 
   // the same hostname twice is refused, in the dialog
   await lan.getByRole('button', { name: 'Add LAN host' }).click()
-  await dialog.getByLabel('Hostname').fill('unifi')
+  await dialog.getByLabel('Hostname', { exact: true }).fill('unifi')
   await dialog.getByRole('combobox', { name: 'Domain' }).click()
   await page.getByRole('option', { name: DOMAIN, exact: true }).click()
   await dialog.getByLabel('Forward to').fill('10.0.1.21:80')
@@ -173,7 +173,7 @@ test('the command palette opens the server-wide variables', async ({ page }) => 
 test('a service joins supplementary groups on its Advanced tab, each checked as typed', async ({ page }) => {
   const sheet = await openService(page, PROJECT, SERVICE)
   await sheet.getByRole('tab', { name: 'Advanced' }).click()
-  const groups = sheet.getByLabel('Supplementary groups')
+  const groups = sheet.getByLabel('Supplementary groups', { exact: true })
   await groups.fill('dialout\nnot a group')
   await expect(sheet).toContainText('Use a group name or number, not:')
   await expect(sheet.getByRole('button', { name: 'Stage changes' }).first()).toBeDisabled()

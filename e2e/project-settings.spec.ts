@@ -199,7 +199,7 @@ test("edits the shared variables the project page's sheet shows", async ({ page 
   await add.click()
   const dialog = page.getByRole('dialog', { name: 'New variable' })
   await dialog.getByLabel('Name').fill('REGION')
-  await dialog.getByLabel('Value').fill('eu-west')
+  await dialog.getByLabel('Value', { exact: true }).fill('eu-west')
   await dialog.getByRole('button', { name: 'Add variable' }).click()
   await expect(dialog).toBeHidden()
   await expect(section.getByRole('row').filter({ hasText: 'REGION' })).toContainText('eu-west')
