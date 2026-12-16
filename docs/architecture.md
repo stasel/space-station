@@ -74,8 +74,8 @@ throwaway instance and checks `/api/health`. While no user exists, the setup tok
 ### Live updates: the bus
 
 `bus.ts` carries server-side changes to browsers. A `Change` names what changed: `projects`, `project`, `service`,
-`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings` or `system`. It also carries deployment log
-lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and `deploymentDone`.
+`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings`, `variables`, `cleanup` or `system`. It also
+carries deployment log lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and `deploymentDone`.
 
 `trpc/routers/events.ts` turns these into tRPC subscriptions over the WebSocket. In the browser,
 `apps/web/src/lib/live.ts` maps each change kind to the queries to refetch. When code changes data that a page
@@ -93,11 +93,11 @@ shape that changes (specs, drafts, snapshots, settings) gets a transform where i
 
 | Table               | What it holds                                                                                      |
 | ------------------- | -------------------------------------------------------------------------------------------------- |
-| `settings`          | key/value: `serverLanIp`, `panelRoute`, `externalRoutes`, `globalVars`, theme, GitHub, backup      |
+| `settings`          | key/value: `serverLanIp`, `panelRoute`, `globalVars`, routes, theme, GitHub, backup, cleanup       |
 | `users`             | the admin account (one)                                                                            |
 | `sessions`          | sign-ins, by token hash                                                                            |
 | `projects`          | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes      |
-| `services`          | immutable slug, `spec` (last applied), `draft` (staged), `pending_delete`, active deployment       |
+| `services`          | slug (immutable), icon and colour, `spec` (applied), `draft`, `pending_delete`, active deployment  |
 | `deployments`       | one per deploy: status, trigger, strategy, the spec and env snapshot, image, git commit, container |
 | `deployment_steps`  | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)       |
 | `networks`          | shared networks, with their address settings (`settings`)                                          |
@@ -701,9 +701,10 @@ up now" (`system.cleanupPreview`, `system.cleanupRun`, `features/cleanup.tsx`) s
   fetched an image (`pullOrLocal` answers `fetched`), never for an image Docker already had (a pull that found it up
   to date included) or a local image a deploy fell back to. Each pass sets `unused_since` once an image is neither
   protected nor used by any container, clears it when it is again, and drops the rows of images Docker no longer has;
-  a deployment that records its image clears it too (`markImageUsed`), as does a pull that found it up to date. An
-  image unused for more than 7 days is removed, by the tag Space station pulled (a tag someone else added keeps it, and
-  a tag that moved to another image meanwhile is left alone) or by id when untagged.
+  a deployment that records its image clears it too (`markImageUsed`), as does a pull that found it up to date. The
+  automatic run removes an image unused for more than 7 days; the button removes every one that is unused and
+  unprotected now, without that wait. Either removes it by the tag Space station pulled (a tag someone else added
+  keeps it, and a tag that moved to another image meanwhile is left alone) or by id when untagged.
 - **Images deployed before tracking began** (`backfill` rows, from migration 003): they can't be told apart from a
   local image a deploy fell back to, so only the button removes them, once unprotected and unused.
 - **Built images** no deployment uses, **stopped helper containers** older than 10 minutes (`findLeftovers`) and
@@ -713,13 +714,13 @@ up now" (`system.cleanupPreview`, `system.cleanupRun`, `features/cleanup.tsx`) s
 
 Protected, from the database (`protectedImages`): the image of any deployment that has its container, is in progress
 or is active; a rollback's target while the rollback is in flight; per service the previous version (the newest
-superseded or removed deployment whose image differs from the active one's); and any image-source deployment without
-a repo digest, which could not be pulled again. Right before each removal the image is inspected again (same id,
-still tracked and unused, unprotected, no container, and each tag still naming it), inside `engine.exclusive(...)` for the services whose deployments
-name it: a busy service keeps it until the next run. Nothing is forced, and a 409 keeps the object silently. The pass
-skips images while a deploy's source step or a dialog pull runs (`beginImageWork`). When another Space station's
-containers or networks are on the same Docker, pulled, backfill and untagged images are left alone: its rollback
-images would look unused here.
+superseded or removed deployment whose image differs from the active one's); and any image-source deployment without a
+repo digest, which could not be pulled again. Right before each removal the image is inspected again (same id, still
+tracked and unused, unprotected, no container, and each tag still naming it), inside `engine.exclusive(...)` for the
+services whose deployments name it: a busy service keeps it until the next run. Nothing is forced, and a 409 keeps the
+object silently. The pass skips images while a deploy's source step or a dialog pull runs (`beginImageWork`). When
+another Space station's containers or networks are on the same Docker, pulled, backfill and untagged images are left
+alone: its rollback images would look unused here.
 
 The button can also, only when the admin ticks it and confirms, empty the whole Docker host's build cache
 (`POST /build/prune` with `all`, inside the build slot, refused while a build or the proxy's image build runs) and
@@ -728,10 +729,10 @@ two options and the pulled images are the only removals of objects without Space
 with `daemonCleanup: false` (Docker tests, e2e, `npm run smoke`) refuses the two options before any Docker call.
 
 Never: volumes, forced removals, Docker's image, network or volume prune endpoints. One cleanup runs at a time; the
-button answers CONFLICT meanwhile (so does the older `system.cleanup` procedure, which keeps protected images too). The
-button is audited as `system.cleanup` on every run; the automatic run as `system.cleanup_auto` by `Space station`,
-only when it removed something, and its last run (when, how many objects, bytes freed) is stored
-in `settings`. The bus kind `cleanup` refreshes the cleanup queries, `system.diskUsage` and the audit log.
+button answers CONFLICT meanwhile. The button is audited (action `system.cleanup`) on every run; the automatic run as
+`system.cleanup_auto` by `Space station`, only when it removed something, and its last run (when, how many objects,
+bytes freed) is stored in `settings`. The bus kind `cleanup` refreshes the cleanup queries, `system.diskUsage` and the
+audit log.
 
 ### Docker safety
 
@@ -779,47 +780,47 @@ name proved to be this instance's (or there is none).
   deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. A banner is its state as a title and its
   button; why, and what the button does, is behind the title's info button (`BannerTitle`), and an sr-only line of the
   banner, so a screen reader still hears it. General has the controls (stop or start, restart, pull or build and
-  redeploy), the name, icon and icon colour, the source and the Danger zone; Networking the exposed ports, port mappings, HTTP
-  addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources and low-level
-  settings (`features/service-tabs.tsx` puts the sections of `features/service-settings.tsx` on them). A GitHub source
-  shows as a summary until "Change source", so opening General asks GitHub nothing. The settings tabs mount on their
-  first visit and then stay mounted, so edits not staged yet survive a tab switch (each keeps its scroll position too);
-  the sections and the raw variables editor report those edits (`features/unstaged-edits.ts`), their tabs show a dot,
-  and closing the sheet asks first. Tabs also mark staged changes (`stagedTabs`, from the service's `changes`) and risky
-  settings (`warningTab`, from `specWarnings`). General's Duplicate section, above the Danger zone
+  redeploy), the name, icon and icon colour, the source and the Danger zone; Networking the exposed ports, port
+  mappings, HTTP addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources
+  and low-level settings (`features/service-tabs.tsx` puts the sections of `features/service-settings.tsx` on them). A
+  GitHub source shows as a summary until "Change source", so opening General asks GitHub nothing. The settings tabs
+  mount on their first visit and then stay mounted, so edits not staged yet survive a tab switch (each keeps its scroll
+  position too); the sections and the raw variables editor report those edits (`features/unstaged-edits.ts`), their tabs
+  show a dot, and closing the sheet asks first. Tabs also mark staged changes (`stagedTabs`, from the service's
+  `changes`) and risky settings (`warningTab`, from `specWarnings`). General's Duplicate section, above the Danger zone
   (`DuplicateServiceDialog`), stages a copy and opens it; edits not staged yet are left out, as the dialog says.
-- Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A
-  service card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10
-  on the focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or
-  Start, Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private
-  hostname, Duplicate…, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
+- Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A service
+  card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10 on the
+  focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or Start,
+  Restart, Pull or Build and redeploy, Open URL (a link, a submenu for several addresses), Copy private hostname,
+  Duplicate…, Discard staged changes… and Delete… (Keep service while a deletion is staged). `serviceMenu` in
   `lib/service-actions.ts` lists them, by the rule of the sheet's General tab (`serviceActionState`), and the actions
   and dialogs are the sheet's (`features/service-actions.tsx`: `useServiceActions`, `DeleteServiceDialog`,
-  `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu
-  has closed by the time they are done). Each item is one line. An item that cannot run stays, dimmed and
-  `aria-disabled`, with its reason as its description (sr-only) and its title (on hover), and keeps the focus on the
-  arrow keys (Radix's `disabled` would skip it, and a screen reader would never get to the reason). The redeploy says
-  what it does beyond its name the same way, as the sheet's Controls info does (it starts a stopped service; staged changes
-  wait). A control running on a service, started from its card's
-  menu, the sheet's General tab or the sheet's drift banner (Stop to fix, Redeploy to fix), shows on the card (and as
-  a spinner on the sheet's button) while it runs, and holds the controls of all three, each saying what runs as its
-  reason (`CONTROL_RUNNING`; the sheet's are `aria-disabled` with no click, `heldControl`, so the pressed one keeps
-  the focus): each has its own mutations (`useServiceActions`), keyed per service and control, and each reads the one
-  running from the mutation cache (`useRunningControl`), so a second one is not sent from another. The canvas's menu (`features/project-canvas-menu.tsx`) offers a new service from a
-  Docker image or a GitHub repository (`NewServiceDialog`'s `initialKind`) and the project's settings. Its trigger is
-  a layer under the page's content, which is `pointer-events-none` where it shows nothing: it is nobody's ancestor, so
-  the cards' menus, links, text and what the page opens in portals keep their own menus, and a long press on a card
-  never starts the canvas's. What the content shows takes the pointer back with `pointer-events-auto-unless-modal`
-  (`styles.css`), which leaves it off while a modal layer has turned it off on `<body>`, as for the rest of the page:
-  a click that closes a menu does nothing else. A link on a card stops the right click and a touch's pointerdown
-  (the long press), and has its touch callout back, which keeps the browser's own menu for it (a new tab, copy the
-  link), and so do Shift+F10 and the context-menu key pressed on the focused link (`openMenuFromKeyboard` acts only
-  on a key pressed on the card itself); an open menu keeps the browser's off itself (Windows fires the context-menu
-  key's event as the key comes up, at the menu's first item by then). Items run once the menu has closed
-  (`useMenuActions` in `hooks/use-menu-actions.ts`): the focus goes back to the card (to the project's heading from
-  the canvas) first, so the sheet or dialog an item opens gives it back there in turn. A card that goes while it has
-  the focus (a new service deleted) hands it to the project's heading. Duplicate…'s dialog is the General tab's
-  (`DuplicateServiceDialog`), which opens the copy once it is staged.
+  `DiscardStagedDialog`), so they ask, toast and audit the same (Stop, Start and Keep service toast too, as the menu has
+  closed by the time they are done). Each item is one line. An item that cannot run stays, dimmed and `aria-disabled`,
+  with its reason as its description (sr-only) and its title (on hover), and keeps the focus on the arrow keys (Radix's
+  `disabled` would skip it, and a screen reader would never get to the reason). The redeploy says what it does beyond
+  its name the same way, as the sheet's Controls info does (it starts a stopped service; staged changes wait). A control
+  running on a service, started from its card's menu, the sheet's General tab or the sheet's drift banner (Stop to fix,
+  Redeploy to fix), shows on the card (and as a spinner on the sheet's button) while it runs, and holds the controls of
+  all three, each saying what runs as its reason (`CONTROL_RUNNING`; the sheet's are `aria-disabled` with no click,
+  `heldControl`, so the pressed one keeps the focus): each has its own mutations (`useServiceActions`), keyed per
+  service and control, and each reads the one running from the mutation cache (`useRunningControl`), so a second one is
+  not sent from another. The canvas's menu (`features/project-canvas-menu.tsx`) offers a new service from a Docker image
+  or a GitHub repository (`NewServiceDialog`'s `initialKind`) and the project's settings. Its trigger is a layer under
+  the page's content, which is `pointer-events-none` where it shows nothing: it is nobody's ancestor, so the cards'
+  menus, links, text and what the page opens in portals keep their own menus, and a long press on a card never starts
+  the canvas's. What the content shows takes the pointer back with `pointer-events-auto-unless-modal` (`styles.css`),
+  which leaves it off while a modal layer has turned it off on `<body>`, as for the rest of the page: a click that
+  closes a menu does nothing else. A link on a card stops the right click and a touch's pointerdown (the long press),
+  and has its touch callout back, which keeps the browser's own menu for it (a new tab, copy the link), and so do
+  Shift+F10 and the context-menu key pressed on the focused link (`openMenuFromKeyboard` acts only on a key pressed on
+  the card itself); an open menu keeps the browser's off itself (Windows fires the context-menu key's event as the key
+  comes up, at the menu's first item by then). Items run once the menu has closed (`useMenuActions` in
+  `hooks/use-menu-actions.ts`): the focus goes back to the card (to the project's heading from the canvas) first, so the
+  sheet or dialog an item opens gives it back there in turn. A card that goes while it has the focus (a new service
+  deleted) hands it to the project's heading. Duplicate…'s dialog is the General tab's (`DuplicateServiceDialog`), which
+  opens the copy once it is staged.
 - Resource limits (Advanced tab, `ResourcesSection`): the CPU limit, memory limit and memory reservation are each a
   `LimitField` (`features/limit-field.tsx`): a slider (`components/ui/slider.tsx`, shadcn/ui's shape on the
   `radix-ui` package's Slider), a number field kept in step with it, and "No limit" (null, the slider dimmed at its
@@ -1017,8 +1018,8 @@ name proved to be this instance's (or there is none).
   (`packages/shared/src/icon-color.ts`, stored in `services.icon_color`), or Auto (''), which hashes the slug onto the
   same twelve, so a service has one colour on every page (the Projects page gets the slug in `projects.list`'s
   `icons`). The colours are `--icon-<id>` in `styles.css`, a fixed set apart from the chart colours, as `--chart-1`
-  follows the accent colour and an icon should not change with it; `lib/icons.tsx` writes out each colour's classes whole, for Tailwind. A colour a
-  later build drops reads as Auto (`parseIconColor`).
+  follows the accent colour and an icon should not change with it; `lib/icons.tsx` writes out each colour's classes
+  whole, for Tailwind. A colour a later build drops reads as Auto (`parseIconColor`).
 - The icons are a catalogue (`lib/icon-catalog.ts`): line icons from lucide-react and single-colour logos of
   self-hosted apps from simple-icons (`logo-<slug>`, drawn in `currentColor`, so they take the icon colour), each with
   a label, a group and search words, and the guesses `guessIcon` makes from an image or a repository name, logos
@@ -1052,7 +1053,14 @@ name proved to be this instance's (or there is none).
 ## Known limitations and open items
 
 - An image that declares `VOLUME`s with no mount in the spec gets anonymous volumes; the deploy log warns about it.
-  Explicit, labelled mounts for them are an open product decision.
+  Explicit, labelled mounts for them are an open product decision. Not verified: the check (`unkeptImageVolumes` in
+  `engine/engine.ts`) counts an image `VOLUME` as covered by a mount at a parent path, while Docker may still create an
+  anonymous volume there; it needs a Docker test of its own.
+- A volume is one folder, mounted whole. Mounting several folders of one volume (`app-config/data` → `/config/data`)
+  is not built; the idea on record is an optional folder per volume mount through Docker's `VolumeOptions.Subpath`
+  (API 1.45 or newer), with the folder created before the container.
+- Not covered by the cleanup: the proxy's superseded images and Space station's own previous image. Neither is
+  tracked, so they stay until removed by hand.
 - `feedback-1.md` at the repository root holds the owner's first product review. Done: the accent colour, the
   station mark, dropping the certificate email, the service sheet's tabs, the Domains page's empty state with
   the DNS key form inside the domain dialogs, the New service dialog's look (fixed size, tabs, the GitHub
@@ -1066,6 +1074,17 @@ name proved to be this instance's (or there is none).
   Cancel, a fallback to the server's copy), context menus on the service cards and the project canvas, and the
   resource limits as sliders up to the server's CPUs and memory, the capabilities as pickers from a catalog that
   says what each allows, and the environment editor's suggestions (names used elsewhere, `${{…}}` references).
+- The owner's second review (feedback-2, kept out of the repository) asked for a quieter interface. Done: the UI text
+  rules (`docs/development.md`, "UI text"), with explanations behind info buttons (`InfoTip`, `LabelInfo`, `info` on
+  page titles and sections), controls that cannot act saying why in a tooltip (`BlockedButton`, `RowAction`) and
+  one-line empty states (`EmptyHint`), applied to the service sheet, the dialogs, the card menu (one line per item)
+  and every page; sixteen accent colours as dots at the top of Settings, blue by default, a neutral near-black page
+  whatever the colour, and a favicon that follows it; the New service dialog's variables in the same editor as
+  elsewhere (`DraftVariablesEditor`) and Docker Hub pull counts in its image suggestions; an icon colour per service,
+  more icons and single-colour app logos, and an icon picker with search; every network on the Networks page with its
+  addresses and its members' addresses, a service's own addresses on its Networking tab, and a subnet form with
+  Automatic or Custom, a prefix select and "Suggest a block"; and the cleanup, automatic and daily for what Space
+  station pulled, built or created, with "Clean up now" on the System page.
 - Volume sizes are walked in Space station's own process: where it runs as a user rather than root (Linux
   development), folders a container made for another user cannot be read, and their sizes show "at least".
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.

@@ -7,20 +7,9 @@ import type { App } from '#/app.ts'
 import { volumeSizes } from '#/core/volume-sizes.ts'
 import { audit, listAudit } from '#/db/audit.ts'
 import { BackupRunningError, listBackups, manualBackup, NIGHTLY_KEEP } from '#/db/migrate.ts'
-import { dockerErrorMessage, isConflict } from '#/docker/client.ts'
 import { hostResources } from '#/docker/host.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
-import {
-  CleanupRunningError,
-  cleanUpNow,
-  cleanupPreview,
-  DaemonCleanupOffError,
-  findLeftovers,
-  protectedImages,
-  removeLeftoverContainer,
-  removeLeftoverImage,
-  single,
-} from '#/engine/cleanup.ts'
+import { CleanupRunningError, cleanUpNow, cleanupPreview, DaemonCleanupOffError } from '#/engine/cleanup.ts'
 import { run } from '#/security/spawn.ts'
 import { protectedProcedure, router } from '../init.ts'
 
@@ -223,11 +212,11 @@ export const systemRouter = router({
   }),
 
   /**
-   * What "Clean up now" (`cleanupRun`) would remove, with sizes: images Space station pulled that nothing has used for
-   * a week, images deployed before it tracked its pulls that nothing uses or needs, its unused built images, stopped
-   * helper containers and networks whose project or record is gone; and the two options that reach the whole Docker
-   * host (its build cache, its untagged images), each with why it is unavailable when it is. Nothing is removed
-   * (engine/cleanup.ts).
+   * What "Clean up now" (`cleanupRun`) would remove, with sizes: images Space station pulled that nothing uses or needs
+   * now (the button does not wait the week the automatic pass does), images deployed before it tracked its pulls that
+   * nothing uses or needs, its unused built images, stopped helper containers and networks whose project or record is
+   * gone; and the two options that reach the whole Docker host (its build cache, its untagged images), each with why
+   * it is unavailable when it is. Nothing is removed (engine/cleanup.ts).
    */
   cleanupPreview: protectedProcedure.query(({ ctx }) => cleanupPreview(ctx.app)),
 
@@ -255,88 +244,4 @@ export const systemRouter = router({
         throw err
       }
     }),
-
-  /**
-   * A dry run of `cleanup`: this install's leftover images and helper containers, without the images the cleanup
-   * keeps for a rollback (protectedImages). Nothing is removed. The System page uses `cleanupPreview` now.
-   */
-  leftovers: protectedProcedure.query(async ({ ctx }) => {
-    const found = await findLeftovers(ctx.app)
-    const keep = protectedImages(ctx.app).ids
-    return { ...found, images: found.images.filter((i) => !keep.has(i.id)) }
-  }),
-
-  /**
-   * Removes leftovers the admin confirmed from the `leftovers` list. Each one is checked again first: only those that
-   * are still leftovers now, and that no rollback may need (protectedImages), are removed. One cleanup at a time with
-   * `cleanupRun` and the automatic pass (CONFLICT meanwhile). The System page uses `cleanupRun` now.
-   */
-  cleanup: protectedProcedure
-    .input(
-      z.object({
-        images: z.array(z.string().min(1).max(200)).max(1000),
-        containers: z.array(z.string().min(1).max(200)).max(1000),
-      }),
-    )
-    .mutation(({ ctx, input }) =>
-      single(ctx.app, () => removeLeftovers(ctx.app, input, ctx)).catch((err: unknown) => {
-        if (err instanceof CleanupRunningError)
-          throw new TRPCError({ code: 'CONFLICT', message: err.message, cause: err })
-        throw err
-      }),
-    ),
 })
-
-/** The `system.cleanup` procedure's removals, run as the one cleanup of this server (single). */
-async function removeLeftovers(
-  app: App,
-  input: { images: string[]; containers: string[] },
-  ctx: { user: { username: string }; ip?: string },
-) {
-  const now = await findLeftovers(app)
-  const wantImages = new Set(input.images)
-  const wantContainers = new Set(input.containers)
-  const removed: string[] = []
-  const kept: string[] = []
-  let images = 0
-  let containers = 0
-  let freed = 0
-  const attempt = async (label: string, fn: () => Promise<boolean>) => {
-    try {
-      if (await fn()) {
-        removed.push(label)
-        return true
-      }
-      kept.push(`${label}: still in use`)
-    } catch (err) {
-      kept.push(`${label}: ${isConflict(err) ? 'still in use' : dockerErrorMessage(err)}`)
-    }
-    return false
-  }
-  for (const c of now.containers.filter((c) => wantContainers.has(c.id)))
-    if (await attempt(c.name, () => removeLeftoverContainer(app, c))) containers++
-  // the previous version of a service, or a rollback's target, stays (as with cleanupRun)
-  const keep = protectedImages(app).ids
-  for (const img of now.images.filter((i) => wantImages.has(i.id) && !keep.has(i.id)))
-    if (await attempt(img.tags[0] ?? img.id.slice(7, 19), () => removeLeftoverImage(app, img))) {
-      images++
-      freed += img.size
-    }
-  // asked for but no longer leftovers (used meanwhile, or gone): left alone
-  const skipped = wantImages.size + wantContainers.size - removed.length - kept.length
-  if (removed.length || kept.length)
-    audit(app.db, {
-      actor: ctx.user.username,
-      action: 'system.cleanup',
-      detail: [
-        `${images} image${images === 1 ? '' : 's'} (${formatBytes(freed)}), ${containers} container${containers === 1 ? '' : 's'}`,
-        removed.slice(0, 20).join(', '),
-        kept.length ? `kept ${kept.slice(0, 10).join('; ')}` : '',
-      ]
-        .filter(Boolean)
-        .join(' · '),
-      ip: ctx.ip,
-    })
-  app.bus.change({ kind: 'cleanup' })
-  return { images, containers, freed, kept, skipped }
-}

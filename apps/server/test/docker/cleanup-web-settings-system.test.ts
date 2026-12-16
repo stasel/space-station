@@ -58,19 +58,11 @@ function caller() {
   })
 }
 
-describe('cleanup of leftovers', () => {
+describe('built images and helpers', () => {
   it("removes this install's unused built images and stopped helpers, and keeps what is used", async () => {
     const { app } = h.panel
     const { docker } = app.docker.get()
-    const api = appRouter.createCaller({
-      app,
-      user: { userId: 'u1', username: 'admin', tokenHash: 'x' },
-      token: 't',
-      ip: '127.0.0.1',
-      userAgent: 'test',
-      secure: false,
-      reply: {} as never,
-    })
+    const api = caller()
     const repo = builtImageRepo(slug, 'web')
     const unused = `${repo}:1-aaaaaaa`
     const rollback = `${repo}:2-bbbbbbb`
@@ -106,19 +98,22 @@ describe('cleanup of leftovers', () => {
 
     // all of it is new: an hour from now, none of it can belong to a deploy or a download still running
     vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3_600_000 })
-    const found = await api.system.leftovers()
-    expect(found.images.map((i) => i.tags).sort()).toEqual([[unused], [pinned]])
-    expect(found.images.every((i) => i.service === `${slug}/web`)).toBe(true)
-    expect(found.containers.map((c) => c.id)).toEqual([helper.id])
+    try {
+      const preview = await api.system.cleanupPreview()
+      const built = preview.images.filter((i) => i.source === 'built')
+      expect(built.map((i) => i.tags).sort()).toEqual([[unused], [pinned]])
+      expect(built.every((i) => i.service === `${slug}/web`)).toBe(true)
+      expect(preview.containers.map((c) => c.id)).toEqual([helper.id])
 
-    const r = await api.system.cleanup({
-      images: found.images.map((i) => i.id),
-      containers: found.containers.map((c) => c.id),
-    })
-    vi.useRealTimers()
-    expect(r.images).toBe(1)
-    expect(r.containers).toBe(1)
-    expect(r.kept).toEqual([`${pinned}: still in use`])
+      // Docker refuses the image a container uses (409): kept, silently
+      const r = await api.system.cleanupRun({})
+      expect(r.removed).toEqual(expect.arrayContaining([unused]))
+      expect(r.removed).not.toContain(pinned)
+      expect(r.containers).toBe(1)
+      expect(r.kept).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
 
     await expect(docker.getImage(unused).inspect()).rejects.toMatchObject({ statusCode: 404 })
     await expect(helper.inspect()).rejects.toMatchObject({ statusCode: 404 })

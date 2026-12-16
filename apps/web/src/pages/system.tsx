@@ -134,7 +134,7 @@ export function SystemPage() {
             </Section>
             <Section
               title="Clean up"
-              info="Removes what Space station pulled that nothing has used for 7 days, the images it built that no deployment uses, helper containers left behind and networks whose project is gone. Never volumes, and never an image a container or a rollback needs. Automatic runs once a day; Clean up now also offers the build cache and the untagged images of the whole Docker host."
+              info="Removes the images Space station pulled or built that no deployment uses, helper containers left behind and networks whose project is gone. Never volumes, and never an image a container or a rollback needs. Automatic runs once a day and leaves a pulled image for 7 days after its last use; Clean up now removes it at once, and also offers the build cache and the untagged images of the whole Docker host."
             >
               <CleanupRow docker={!!info.data.docker} />
             </Section>

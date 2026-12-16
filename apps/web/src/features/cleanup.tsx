@@ -205,7 +205,7 @@ function CleanupDialog({
                 </p>
               ) : (
                 <>
-                  <ImageGroup title="Pulled images unused for 7 days" images={groups.pulled} />
+                  <ImageGroup title="Pulled images no container uses" images={groups.pulled} />
                   <ImageGroup title="Built images no deployment uses" images={groups.built} />
                   <ImageGroup
                     title="Older images"

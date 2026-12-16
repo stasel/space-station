@@ -540,7 +540,8 @@ export const imagesRouter = router({
    * PULL_PROGRESS_MS, then what the dialog pre-fills from. A failed pull uses the local copy with a warning, and fails
    * ("Cannot pull <ref>: <reason>") only without one. Unsubscribing (Cancel pull, the dialog closes) stops the pull,
    * which then never falls back. A pull that fetched an image is recorded as one Space station made (`tracked_images`),
-   * as a deploy's is: the cleanup removes the image once nothing has used it for a week.
+   * as a deploy's is: the cleanup removes the image once nothing has used it for a week, Clean up now once nothing
+   * uses it.
    */
   pull: protectedProcedure.input(z.object({ ref: imageRefSchema })).subscription(async function* ({
     ctx,

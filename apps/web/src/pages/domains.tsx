@@ -18,7 +18,7 @@ import {
 import { useId, useState } from 'react'
 import { toast } from 'sonner'
 import { StationMark } from '@/components/brand'
-import { ConfirmDialog, LoadError, Loading } from '@/components/common'
+import { ConfirmDialog, EmptyHint, LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
@@ -38,14 +38,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import {
-  Empty,
-  EmptyContent,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from '@/components/ui/empty'
 import { FieldError, FieldGroup } from '@/components/ui/field'
 import { Spinner } from '@/components/ui/spinner'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
@@ -108,7 +100,8 @@ export function DomainsPage() {
           <Loading />
         ) : (
           <>
-            <Section title="Domains">
+            {/* the page title names this list: it has no heading of its own */}
+            <div className="mb-10">
               {!domains.data ? (
                 // failed before it ever loaded (a failed refetch keeps what is on screen): not "No domains yet"
                 <LoadError
@@ -117,24 +110,13 @@ export function DomainsPage() {
                   onRetry={() => void domains.refetch()}
                 />
               ) : !hasDomains ? (
-                <Empty className="border border-dashed">
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon">
-                      <Globe />
-                    </EmptyMedia>
-                    <EmptyTitle>No domains yet</EmptyTitle>
-                    {/* the dialog asks for a DNS key itself when the mode needs one */}
-                    <EmptyDescription>
-                      Add a domain, then give services HTTP addresses on their Networking tab.
-                    </EmptyDescription>
-                  </EmptyHeader>
-                  <EmptyContent>
-                    <Button onClick={() => setAddDomain(true)}>
-                      <Plus />
-                      Add domain
-                    </Button>
-                  </EmptyContent>
-                </Empty>
+                // the dialog asks for a DNS key itself when the mode needs one
+                <EmptyHint>
+                  <span>No domains yet.</span>{' '}
+                  <Button variant="link" className="h-auto p-0" onClick={() => setAddDomain(true)}>
+                    Add domain
+                  </Button>
+                </EmptyHint>
               ) : (
                 <div className="space-y-3">
                   <ProxyStatusCard hasInternalCa={!!domains.data?.some((d) => d.certMode === 'internal')} />
@@ -143,7 +125,7 @@ export function DomainsPage() {
                   ))}
                 </div>
               )}
-            </Section>
+            </div>
 
             {/* the domains it can use are listed above it; with none, it says what it needs */}
             {settings.data && domains.data && (

@@ -275,7 +275,7 @@ test('Clean up shows what it would remove and the two options unticked, and runs
   await section.getByRole('button', { name: 'Clean up now' }).click()
   const dialog = page.getByRole('alertdialog', { name: 'Clean up now' })
   await expect(dialog).toBeVisible()
-  const pulled = dialog.getByRole('region', { name: 'Pulled images unused for 7 days' })
+  const pulled = dialog.getByRole('region', { name: 'Pulled images no container uses' })
   await expect(pulled).toContainText('400.0 MB')
   await expect(pulled.getByRole('listitem')).toHaveCount(1)
   await expect(pulled.getByRole('listitem')).toContainText('postgres:16')

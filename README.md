@@ -5,9 +5,9 @@ Docker image or a GitHub repository with a Dockerfile, edit their variables, por
 staged changes, and deploy. Deploys are health-checked and roll back on their own when the new version fails.
 
 - **Services** from a Docker image or a GitHub repository (a branch, or a pinned commit; private repositories through
-  a token). Typing `owner/` suggests that owner's repositories. Builds run with `docker buildx`, and their logs
-  stream live. Choosing an image pulls it, with its progress and a Cancel button, to list its ports and fill in its
-  volumes.
+  a token). Typing `owner/` suggests that owner's repositories, and typing an image name suggests Docker Hub images
+  with their pull counts. Builds run with `docker buildx`, and their logs stream live. Choosing an image pulls it,
+  with its progress and a Cancel button, to list its ports and fill in its volumes.
   Space station pulls without signing in to the registry, so pulls from Docker Hub fall under its limit for anonymous
   pulls, which is low. When the registry can't be reached, the copy the server already has is used, with a warning,
   and deploys do the same.
@@ -50,9 +50,10 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   a self-signed certificate. Every upstream gets the client's address in `X-Forwarded-For` and `X-Real-IP`.
 - **Networking and storage**: a private network and DNS names per project (`db.myproject.internal`) that lead only
   to each service's active container while it runs, shared networks, volumes and bind mounts. A project or shared
-  network can have its own address block, checked against your LAN IP and every Docker network, and a shared one can
-  be internal; each lists its members with their addresses. A block changed once the network exists is applied by
-  recreating the network, which puts its containers back in place with new addresses, nothing restarted
+  network can have its own address block, checked against your LAN IP and every Docker network (or suggested free),
+  and a shared one can be internal. The Networks page lists every network, shared and per project, with its addresses
+  and its members' addresses, and a service's Networking tab shows its own. A block changed once the network exists is
+  applied by recreating the network, which puts its containers back in place with new addresses, nothing restarted
   ([details](docs/server-setup.md#network-addresses)).
 - **Volumes as folders**: each volume is a folder of the server, `volumes/<name>` in Space station's data folder, that
   services of any project can mount, so you can read, copy and back it up like any folder. A service picks one of
@@ -68,8 +69,15 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   dongle or the render group's number for `/dev/dri`, when its image runs as a user that is not root.
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
-- **Accent colour**: pick one of sixteen colours at the top of Settings; every browser, the sign-in page and the
-  tab's icon follow it. The page itself stays near-black whatever the colour.
+- **Accent colour**: pick one of sixteen colours at the top of Settings (blue by default); every browser, the sign-in
+  page and the tab's icon (favicon) follow it. The page itself stays near-black whatever the colour.
+- **Service icons**: each service has an icon and a colour, guessed from its image or repository, or picked from line
+  icons and single-colour logos of self-hosted apps, with search.
+- **Cleanup**: once a day Space station removes what it pulled, built or created that nothing uses any more: pulled
+  images unused for 7 days, built images, leftover helper containers, and networks whose project or shared network
+  is gone. Never volumes, and never the version a service would roll back to. "Clean up now" on the System page
+  shows what it would remove, with sizes, and removes it without the wait once you confirm
+  ([details](docs/server-setup.md#cleanup)).
 - **Project settings**: each project's own page (the gear on the project page) renames it, edits its shared
   variables, exports it, and deletes it with its services at once, typed to confirm. Its volumes are kept unless you
   tick "Also delete its volumes", and even then one a service of another project mounts stays; the dialog lists which.
@@ -82,12 +90,12 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
   (Project settings → Export).
 
-Space station talks to the Docker Engine API directly. It doesn't use docker compose, and it only touches Docker objects
-it labelled itself, with one exception: images it pulled itself, which a daily clean-up removes once nothing has used
-them for 7 days (never the version a service would roll back to). Docker's build cache, which every build on the host
-shares, is left to Docker's own garbage collection. The System page's "Clean up now" can also empty it, and remove
-untagged images from other Docker work, but only when you tick those options and confirm
-([docs/server-setup.md](docs/server-setup.md#build-cache)).
+Space station talks to the Docker Engine API directly. It doesn't use docker compose, and it only touches Docker
+objects it labelled itself, with one exception: images it pulled itself, which a daily clean-up removes once nothing
+has used them for 7 days, and the System page's "Clean up now" as soon as nothing uses them (never the version a
+service would roll back to). Docker's build cache, which every build on the host shares, is left to Docker's own
+garbage collection. The System page's "Clean up now" can also empty it, and remove untagged images from other Docker
+work, but only when you tick those options and confirm ([docs/server-setup.md](docs/server-setup.md#build-cache)).
 
 ## Install on a server
 

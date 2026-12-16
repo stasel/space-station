@@ -105,7 +105,7 @@ test('lists that do not load say why, instead of "No domains yet"', async ({ pag
   await failQuery(page, 'domains.credentials', 'The keys did not load')
   await page.goto('/domains')
   await expect(page.getByText('The domains did not load', { exact: true })).toBeVisible()
-  await expect(page.getByText('No domains yet', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('No domains yet.', { exact: true })).toHaveCount(0)
   await expect(addDomainButtons(page)).toHaveCount(0)
   // the keys may be there: their section says why it has none to show
   await expect(keysSection(page)).toBeVisible()
@@ -120,7 +120,7 @@ test('with no domain the page offers only "Add domain"; the DNS API keys section
   await page.goto('/domains')
   expect(await query<Domain[]>(page, 'domains.list'), 'no domain is left from another spec').toEqual([])
   expect(await query<unknown[]>(page, 'domains.credentials'), 'no key is left from another spec').toEqual([])
-  await expect(page.getByText('No domains yet', { exact: true })).toBeVisible()
+  await expect(page.getByText('No domains yet.', { exact: true })).toBeVisible()
   // one way in: the empty state's button, not the header's, and nothing about keys
   await expect(addDomainButtons(page)).toHaveCount(1)
   await expect(headerAddDomain(page)).toHaveCount(0)
@@ -342,7 +342,7 @@ test("with no key, the first key saved in the Add domain dialog takes the key fo
   await stubQuery(page, 'domains.credentials', keys)
   const saves = await stubKeySave(page, keys)
   await page.goto('/domains')
-  await expect(page.getByText('No domains yet', { exact: true })).toBeVisible()
+  await expect(page.getByText('No domains yet.', { exact: true })).toBeVisible()
   await expect(keysSection(page)).toHaveCount(0)
   await addDomainButtons(page).click()
   const dialog = page.getByRole('dialog', { name: 'Add a domain' })
@@ -377,12 +377,11 @@ test('with no HTTPS domain, the Space station address section says what it needs
   await page.goto('/domains')
   expect(await query<Domain[]>(page, 'domains.list'), 'no domain is left from another spec').toEqual([])
   const section = addressSection(page)
-  const empty = page.getByText('No domains yet', { exact: true })
+  const empty = page.getByText('No domains yet.', { exact: true })
 
   // with no domain the section is there all the same (this is where people find it), saying what comes first; the
   // empty state's button stays the one "Add domain", the section's is a link in its sentence
   await expect(empty).toBeVisible()
-  await expect(page.getByText(/^Add a domain, then give services HTTP addresses\b/)).toBeVisible()
   await expect(addressHeading(page)).toBeVisible()
   await expect(section).toContainText('It needs a domain with HTTPS.')
   await expect(addDomainButtons(page)).toHaveCount(1)
@@ -713,7 +712,7 @@ test('with its domains removed, the page is back to one "Add domain", and the se
     await expect(confirm).toBeHidden()
     await expect(actions).toHaveCount(0)
   }
-  await expect(page.getByText('No domains yet', { exact: true })).toBeVisible()
+  await expect(page.getByText('No domains yet.', { exact: true })).toBeVisible()
   await expect(headerAddDomain(page)).toHaveCount(0)
   await expect(addDomainButtons(page)).toHaveCount(1)
   await expect(addressSection(page)).toContainText('It needs a domain with HTTPS.')

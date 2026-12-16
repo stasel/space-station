@@ -76,6 +76,7 @@ before changing it.
 | variables, secrets, encryption            | `core/env.ts`, `security/secretbox.ts`, `security/redact.ts`             |
 | environment autocomplete (names, `${{`)   | `apps/server/src/core/variable-names.ts`, `trpc/routers/variables.ts`    |
 | the variable name and value fields        | `features/variable-suggest.tsx`, `lib/variable-suggest.ts` (web)         |
+| a draft's variables (New service dialog)  | `apps/web/src/lib/draft-variables.ts`, `features/variables.tsx`          |
 | GitHub builds                             | `apps/server/src/github/` (`api.ts`, `git.ts`, `build.ts`)               |
 | the New service dialog, its GitHub fields | `apps/web/src/features/new-service-dialog.tsx`, `github-source.tsx`      |
 | service icons: catalogue, logos, guesses  | `apps/web/src/lib/icon-catalog.ts`, `lib/icons.tsx` (`ServiceIcon`)      |
@@ -86,10 +87,11 @@ before changing it.
 | auth, sessions, request checks            | `apps/server/src/auth/`, `trpc/init.ts`, `http/server.ts`                |
 | live updates to browsers                  | `apps/server/src/bus.ts` → `apps/web/src/lib/live.ts`                    |
 | web routes                                | `apps/web/src/router.tsx`, pages in `apps/web/src/pages/`                |
+| the accent colour (theme), the favicon    | `packages/shared/src/theme.ts`, `core/theme.ts`, `lib/theme.ts` (web)    |
 | the command palette, focus after it       | `components/command-palette.tsx`, `hooks/use-return-focus.ts` (web)      |
 | context menus: service card, canvas       | `features/service-card-menu.tsx`, `project-canvas-menu.tsx` (web)        |
 | toasts of several lines                   | `apps/web/src/lib/toast-lines.ts`, `lib/toast-error.ts` (`toastError`)   |
-| UI text rules: info buttons, blocked ones | `docs/development.md` (UI text), `components/common.tsx`, `page.tsx`     |
+| UI text rules, tooltips, blocked buttons  | `docs/development.md` (UI text), `components/common.tsx`, `page.tsx`     |
 | the project settings page                 | `apps/web/src/pages/project-settings.tsx`                                |
 | the service sheet and its tabs            | `apps/web/src/features/service-sheet.tsx`, `lib/service-tabs.ts`         |
 | the tabs' contents, settings sections     | `apps/web/src/features/service-tabs.tsx`, `service-settings.tsx`         |

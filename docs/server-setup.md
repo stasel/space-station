@@ -507,12 +507,14 @@ It never removes volumes, and never anything of another Space station. When anot
 Docker, it leaves pulled and untagged images alone, as the other one's rollback images would look unused; the System
 page says so.
 
-**Clean up now** on the System page shows what the cleanup would remove, with sizes, and removes it when you confirm,
-plus images deployed before the upgrade that added the cleanup (it can't tell whether Space station pulled those). Two
-options there reach the whole Docker host, and are off until you tick them: the build cache (see
+**Clean up now** on the System page shows what the cleanup would remove, with sizes, and removes it when you confirm.
+It doesn't wait the 7 days: it removes every image Space station pulled that no container uses and no deployment would
+roll back to now, plus images deployed before the upgrade that added the cleanup (it can't tell whether Space station
+pulled those). Two options there reach the whole Docker host, and are off until you tick them: the build cache (see
 [Build cache](#build-cache)), and untagged images from other Docker work, which includes images pulled by digest that
 no container uses. The sizes are upper bounds: images share layers. Switch the daily run off with the **Automatic**
-switch beside it. Each run of the button, and each automatic run that removed something, is in the audit log.
+switch beside it; the page shows when the last automatic run was. Each run of the button, and each automatic run that
+removed something, is in the audit log.
 
 ## Upgrades
 

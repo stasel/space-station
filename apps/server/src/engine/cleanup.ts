@@ -16,8 +16,9 @@ import { pairedNetwork } from './networks.ts'
  * The cleanup: one pass, shared by the automatic run (runAutomaticCleanup) and the System page's button
  * (cleanUpNow), and a preview of it (cleanupPreview). What it may remove, and only after checking each again right
  * before the removal:
- * - images Space station pulled itself (`tracked_images`, engine/image-tracking.ts) that nothing has used for a week
- *   and no deployment may still need (protectedImages): by the tag it pulled, by id when untagged, never forced;
+ * - images Space station pulled itself (`tracked_images`, engine/image-tracking.ts) that nothing uses and no
+ *   deployment may still need (protectedImages): by the tag it pulled, by id when untagged, never forced. The
+ *   automatic pass waits until nothing has used one for a week; the button removes it at once (the admin asked);
  * - images it built that no deployment uses, and stopped helper containers left behind (findLeftovers);
  * - project and shared networks of this install whose project or record is gone (orphan networks);
  * and, on the button only, images deployed before tracking began ('backfill'), plus two options the admin ticks,
@@ -31,7 +32,7 @@ import { pairedNetwork } from './networks.ts'
 /** A stopped helper or a built image younger than this may still be in use (a download, a deploy that just built). */
 const LEFTOVER_AGE_MS = 10 * 60_000
 
-/** How long a pulled image must have gone unused before the cleanup removes it. */
+/** How long a pulled image must have gone unused before the automatic pass removes it (the button does not wait). */
 export const PULLED_UNUSED_MS = 7 * 24 * 3_600_000
 
 /** A network younger than this may belong to a project being created or deployed for the first time. */
@@ -40,7 +41,7 @@ const ORPHAN_NETWORK_AGE_MS = 3_600_000
 /** Repository prefix of the images the panel builds: `<prefix>/<project>-<service>`. */
 const BUILT_REPO_PREFIX = builtImageRepo('p', 's').slice(0, -'p-s'.length)
 
-export interface LeftoverImage {
+interface LeftoverImage {
   id: string
   tags: string[]
   size: number
@@ -49,7 +50,7 @@ export interface LeftoverImage {
   service: string | null
 }
 
-export interface LeftoverContainer {
+interface LeftoverContainer {
   id: string
   name: string
   state: string
@@ -72,7 +73,7 @@ interface Listed {
  * labels: the pass below handles those it tracked). `listed` saves asking Docker again; filtered here like Docker's
  * label filter would.
  */
-export async function findLeftovers(
+async function findLeftovers(
   app: App,
   listed?: Listed,
 ): Promise<{ images: LeftoverImage[]; containers: LeftoverContainer[] }> {
@@ -154,7 +155,7 @@ function deployingServices(app: App): Set<string> {
 }
 
 /** Removes one leftover image by its tags (by id when it has none), without force; false when Docker kept it. */
-export async function removeLeftoverImage(app: App, img: LeftoverImage): Promise<boolean> {
+async function removeLeftoverImage(app: App, img: LeftoverImage): Promise<boolean> {
   const { docker } = app.docker.get()
   const info = await inspectImage(docker, img.id)
   if (!info) return true
@@ -188,7 +189,7 @@ async function removeRefOf(docker: Docker, ref: string, id: string): Promise<boo
  * Removes one stopped helper container, after checking again that it is ours and stopped, and, for a download
  * helper, that no download of this process is reading through it (helperInUse). Never forced.
  */
-export async function removeLeftoverContainer(app: App, c: LeftoverContainer): Promise<boolean> {
+async function removeLeftoverContainer(app: App, c: LeftoverContainer): Promise<boolean> {
   const { docker } = app.docker.get()
   const info = await docker
     .getContainer(c.id)
@@ -243,7 +244,7 @@ function labelledBySpaceStation(labels: Record<string, string> | null | undefine
  *   active one's, so a redeploy of the same image does not leave the service without a version to roll back to;
  * - an image-source deployment without a repo digest: its image could not be pulled again.
  */
-export function protectedImages(app: App): { ids: Set<string>; refs: Set<string> } {
+function protectedImages(app: App): { ids: Set<string>; refs: Set<string> } {
   const ids = new Set<string>()
   const refs = new Set<string>()
   for (const d of app.db.all<{ image_id: string | null; image_ref: string | null; status: string }>(
@@ -295,8 +296,8 @@ export interface CleanupImage {
   size: number
   createdAt: number
   /**
-   * How Space station came by it: pulled (removed automatically after a week unused), deployed before tracking began
-   * ('backfill', on the button only), or built.
+   * How Space station came by it: pulled (removed by the button at once, automatically after a week unused),
+   * deployed before tracking began ('backfill', on the button only), or built.
    */
   source: 'pulled' | 'backfill' | 'built'
   /** project/service a built image was built for, null when that service is gone or for other images. */
@@ -312,7 +313,7 @@ export interface OrphanNetwork {
 }
 
 interface Survey {
-  /** Pulled images unused for over a week. */
+  /** Pulled images nothing uses or needs now; the automatic pass takes only those unused for over a week (dueNow). */
   pulled: CleanupImage[]
   /** Images deployed before tracking began, unused and unprotected now. */
   backfill: CleanupImage[]
@@ -383,7 +384,7 @@ async function survey(app: App): Promise<Survey> {
       unusedSince,
     }
     if (row.kind === 'backfill') backfill.push(item)
-    else if (now - unusedSince > PULLED_UNUSED_MS) pulled.push(item)
+    else pulled.push(item)
   }
   const leftovers = await findLeftovers(app, { images, containers })
   return {
@@ -401,6 +402,11 @@ async function survey(app: App): Promise<Survey> {
     used,
     unused,
   }
+}
+
+/** Whether the automatic pass may remove a pulled image yet: nothing has used it for over a week. */
+function dueNow(unusedSince: number | null, now = Date.now()): boolean {
+  return unusedSince !== null && now - unusedSince > PULLED_UNUSED_MS
 }
 
 /** Writes the survey's tracked_images bookkeeping: unused_since is set once, and cleared while the image is used. */
@@ -531,11 +537,11 @@ async function hasContainer(docker: Docker, id: string): Promise<boolean> {
 /**
  * Removes an image tracked_images names, under Engine.exclusive for the services whose deployments used it (a busy one
  * makes it wait for the next run: ServicesBusyError). Checked again first: still the same image, still tracked and
- * unused, not protected, no container, no pull or deploy source step running. Removed by the tags Space station
- * pulled it by (the image goes with its last tag), each only while it still names this image; a tag someone else
- * added keeps it. By id only when untagged.
+ * unused (for over a week, unless `now` says the admin asked for it at once), not protected, no container, no pull or
+ * deploy source step running. Removed by the tags Space station pulled it by (the image goes with its last tag), each
+ * only while it still names this image; a tag someone else added keeps it. By id only when untagged.
  */
-async function removeTrackedImage(app: App, img: CleanupImage): Promise<boolean> {
+async function removeTrackedImage(app: App, img: CleanupImage, now: boolean): Promise<boolean> {
   const { docker } = app.docker.get()
   const services = app.db
     .all<{ service_id: string }>('SELECT DISTINCT service_id FROM deployments WHERE image_id = :id', {
@@ -546,7 +552,7 @@ async function removeTrackedImage(app: App, img: CleanupImage): Promise<boolean>
     if (imageWorkRunning()) return false
     const row = app.db.get<TrackedRow>('SELECT * FROM tracked_images WHERE image_id = :id', { id: img.id })
     if (!row || row.kind !== img.source || row.unused_since === null) return false
-    if (row.kind === 'pulled' && Date.now() - row.unused_since <= PULLED_UNUSED_MS) return false
+    if (row.kind === 'pulled' && !now && !dueNow(row.unused_since)) return false
     const info = await inspectImage(docker, img.id)
     if (!info || info.Id !== img.id) return false
     const tags = cleanTags(info.RepoTags)
@@ -684,8 +690,8 @@ export class DaemonCleanupOffError extends Error {
 const runs = new WeakMap<App, Promise<unknown>>()
 
 /**
- * Runs `fn` as the one cleanup of this server, or answers CleanupRunningError while another runs: the automatic pass,
- * the button, and the older `system.cleanup` procedure never remove side by side.
+ * Runs `fn` as the one cleanup of this server, or answers CleanupRunningError while another runs: the automatic pass
+ * and the button never remove side by side.
  */
 export function single<T>(app: App, fn: () => Promise<T>): Promise<T> {
   if (runs.has(app))
@@ -762,10 +768,11 @@ async function pass(app: App, extras: Extras | null): Promise<CleanupOutcome> {
     await image(img.tags[0] ?? shortId(img.id), img.size, async () =>
       protectedImages(app).ids.has(img.id) ? false : removeLeftoverImage(app, img),
     )
-  // with another Space station on this Docker, an image only it still needs would look unused here
+  // with another Space station on this Docker, an image only it still needs would look unused here. The button (extras
+  // given) takes every pulled image nothing uses now; the automatic pass those unused for over a week
   if (!s.otherInstance)
-    for (const img of [...s.pulled, ...(extras ? s.backfill : [])])
-      await image(img.tags[0] ?? shortId(img.id), img.size, () => removeTrackedImage(app, img))
+    for (const img of extras ? [...s.pulled, ...s.backfill] : s.pulled.filter((i) => dueNow(i.unusedSince)))
+      await image(img.tags[0] ?? shortId(img.id), img.size, () => removeTrackedImage(app, img, !!extras))
   for (const n of s.networks) if (await attempt(n.name, () => removeOrphanNetwork(app, n))) out.networks++
 
   if (extras?.untagged.length && s.otherInstance) out.kept.push(`Untagged images: ${OTHER_INSTANCE}`)
@@ -809,11 +816,11 @@ function changed(app: App, o: CleanupOutcome): void {
 }
 
 /**
- * The button: removes what the automatic pass would, plus images deployed before tracking began that nothing uses or
- * needs, and the options the admin ticked (the untagged images by the ids the preview showed). Refuses those options
- * before asking Docker anything on a server started with daemonCleanup: false, and answers CleanupRunningError while
- * another cleanup runs. Audited on every run, a run that removed nothing included (it is the admin's action), with
- * what was removed and the bytes freed.
+ * The button: removes what the automatic pass would, plus pulled images nothing uses now without the week's wait,
+ * images deployed before tracking began that nothing uses or needs, and the options the admin ticked (the untagged
+ * images by the ids the preview showed). Refuses those options before asking Docker anything on a server started with
+ * daemonCleanup: false, and answers CleanupRunningError while another cleanup runs. Audited on every run, a run that
+ * removed nothing included (it is the admin's action), with what was removed and the bytes freed.
  */
 export async function cleanUpNow(
   app: App,
@@ -912,7 +919,10 @@ export function startCleanupSchedule(app: App): CleanupSchedule {
 // ── the preview ─────────────────────────────────────────────────────────────
 
 export interface CleanupPreview {
-  /** Removed by the button; those with source 'pulled' or 'built' by the automatic pass as well. */
+  /**
+   * Removed by the button; those with source 'built', and 'pulled' ones unused for over a week, by the automatic pass
+   * as well.
+   */
   images: CleanupImage[]
   containers: LeftoverContainer[]
   networks: OrphanNetwork[]
@@ -931,6 +941,7 @@ export interface CleanupPreview {
     size: number
     unavailable: string | null
   }
+  /** The last automatic run (settings `lastCleanup`); the button's runs are in the audit log only. */
   lastRun: { at: number; removed: number; freed: number } | null
   running: boolean
 }

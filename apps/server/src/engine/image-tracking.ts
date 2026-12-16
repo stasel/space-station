@@ -2,8 +2,9 @@ import type { App } from '#/app.ts'
 
 /**
  * Which images Space station pulled itself (`tracked_images`, migration 003), and whether an image is being fetched
- * right now. The cleanup (engine/cleanup.ts) removes a pulled image once nothing has used it for a week, and only
- * images this table names: a local image a deploy fell back to, or one the admin pulled by hand, is never one of them.
+ * right now. The cleanup (engine/cleanup.ts) removes a pulled image once nothing has used it for a week (Clean up now
+ * once nothing uses it), and only images this table names: a local image a deploy fell back to, or one the admin
+ * pulled by hand, is never one of them.
  */
 
 /** Deploys' source steps and dialog pulls running in this process. */
