@@ -184,16 +184,17 @@ function ImageField({
             <span className="block truncate text-muted-foreground text-xs">{r.description}</span>
           )}
         </span>
-        {/* pulls say how much an image is used; stars only when the daemon's search answered, which has none */}
+        {/* pulls say how much an image is used; stars only when the daemon's search answered, which has none. The
+            icon centred on the digits (one line box of the text's size), right next to them */}
         {r.pulls != null ? (
-          <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
-            <Download className="size-3" />
+          <span className="mt-0.5 flex h-4 shrink-0 items-center gap-1 text-muted-foreground text-xs tabular-nums leading-none">
+            <Download className="size-3 shrink-0" />
             {compactCount(r.pulls)}
             <span className="sr-only"> pulls</span>
           </span>
         ) : (
-          <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
-            <Star className="size-3" />
+          <span className="mt-0.5 flex h-4 shrink-0 items-center gap-1 text-muted-foreground text-xs tabular-nums leading-none">
+            <Star className="size-3 shrink-0" />
             {r.stars >= 1000 ? `${Math.round(r.stars / 100) / 10}k` : r.stars}
             <span className="sr-only"> stars</span>
           </span>
