@@ -9,12 +9,17 @@ import { type ExposedPort, type ImageExposedPorts, shortSha } from '@space-stati
 /** A port "Scan the running container" (`ports.detect`) found: listening on 127.0.0.1 only, or reachable. */
 export type ScannedPort = ExposedPort & { loopbackOnly: boolean }
 
-/** The line under the list naming the image its ports were read from; null while none was read. */
+/**
+ * Where the list's ports were read (the image), for the Exposed ports section's info button; null while none was read.
+ * A reference pinned by digest is shortened, as its 64 hex digits would run out of the tooltip.
+ */
 export function exposedPortsOrigin(view: ImageExposedPorts | undefined): string | null {
   const image = view?.image
   if (!image) return null
   // an image id without its sha256: prefix, as `docker images` shows it
-  const name = image.ref ?? image.id.replace(/^sha256:/, '').slice(0, 12)
+  const name = image.ref
+    ? image.ref.replace(/@sha256:([0-9a-f]{12})[0-9a-f]+$/, '@sha256:$1…')
+    : image.id.replace(/^sha256:/, '').slice(0, 12)
   if (image.origin === 'local') return `Read from ${name} on the server.`
   // only a GitHub build has a commit
   return image.commit
@@ -32,37 +37,31 @@ export function scanMatchesImage(view: ImageExposedPorts | undefined): boolean {
   return !view || view.image?.origin === 'deployment'
 }
 
-/** What the list says while it has no port (no single one: ranges are named under it). */
+/**
+ * What the list says while it has no port (no single one: ranges are named under it), in one short line. The Scan
+ * button right under the list offers to find the ports the container listens on, and the Port mappings section says
+ * what host network mode asks for, so neither is repeated here.
+ */
 export function exposedPortsEmpty(o: {
   /** The answer of `ports.exposed`; undefined while it loads or after it failed. */
   view: ImageExposedPorts | undefined
   /** Why `ports.exposed` failed, such as Docker being unavailable. */
   error: string | null
-  hostMode: boolean
-  /**
-   * "Scan the running container" can add ports now: the container runs the image the list reads, and no scan has
-   * answered yet (after one, the scan's own note says what it found).
-   */
-  canScan: boolean
   /** The image reference the settings name; null for a GitHub source. */
   image: string | null
 }): string {
   if (o.error) return `The image's ports can't be read: ${o.error}`
-  if (o.hostMode)
-    return "In host network mode the app's ports are the server's own: list the ones it opens under Port mappings."
   if (!o.view) return 'Reading the image…'
   // Worded for every way to get here: never deployed, a staged change of source, an image or build removed since
   switch (o.view.reason) {
     case 'not-pulled':
-      return `${o.image ?? 'The image'} is not on the server: deploying pulls it, and its exposed ports show here then.`
+      return `${o.image ?? 'The image'} is not on the server yet: its ports show once a deploy pulls it.`
     case 'not-built':
-      return 'No image built from these settings is on the server: deploying builds one, and its exposed ports show here then.'
+      return 'No image is built from these settings yet: its ports show once a deploy builds it.'
     case 'no-image':
-      return 'There is no image to read ports from yet.'
+      return 'No image to read ports from yet.'
   }
-  // many images open ports they don't EXPOSE: a scan of the running container finds them
-  const scan = o.canScan ? ' Scan the running container to list the ones it listens on.' : ''
-  return `${o.view.ranges.length > 0 ? 'The image exposes only port ranges.' : 'The image exposes no ports.'}${scan}`
+  return o.view.ranges.length > 0 ? 'The image exposes only port ranges.' : 'The image exposes no ports.'
 }
 
 /**

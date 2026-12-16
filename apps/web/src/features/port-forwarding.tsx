@@ -9,11 +9,12 @@
  *   specific address) and "Remove port mapping"; in host network mode "Port" instead of the two port fields;
  * - the button "Add port mapping".
  * Above the lines, a heading row shows the same names to sighted users (the fields keep their own accessible names,
- * so it is hidden from screen readers).
+ * so it is hidden from screen readers). What host network mode means is said once, by the section around the list.
  */
 import { MAX_PORTS, type PortProtocol } from '@space-station/shared'
 import { ArrowRight, Plus, Trash2, TriangleAlert } from 'lucide-react'
 import { type Ref, useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
+import { EmptyHint } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -113,11 +114,7 @@ export function PortForwarding({
   return (
     <div ref={listRef} className="space-y-2">
       {mappings.length === 0 ? (
-        <p className="rounded-lg border border-dashed px-4 py-6 text-center text-muted-foreground text-sm">
-          {hostMode
-            ? "Host network mode: the app's ports open on the server itself. List them so that Space station checks no other service uses them."
-            : 'No port mappings. Map a port to reach the service from your LAN, such as a database from a desktop tool. Other containers reach it on its networks without one.'}
-        </p>
+        <EmptyHint>{hostMode ? 'No ports listed.' : 'No port mappings.'}</EmptyHint>
       ) : (
         // the names of the fields, lined up with them (the border and padding of a line, its widths and gaps)
         <div
@@ -248,7 +245,6 @@ function MappingRow({
             onValueChange={setContainerPort}
           />
           {protocol}
-          <span className="text-muted-foreground text-xs">open on the server (host network)</span>
           {remove}
         </div>
       ) : (

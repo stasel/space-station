@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { join } from 'node:path'
 import { expect, type Page, test } from '@playwright/test'
 import { DATA_FILE, DATA_VOLUME, DOCKER_PREFIX, PROJECT } from './fixtures.ts'
-import { openService, serviceSheet } from './helpers.ts'
+import { expectInfo, openService, serviceSheet } from './helpers.ts'
 import { readState } from './instance.ts'
 
 // continues with the project of deploy.spec.ts, where busybox wrote DATA_FILE into its volume
@@ -28,7 +28,11 @@ test("lists busybox's volume: ready, its folder, its size and a link to who uses
 
   const row = volumeRow(page, DATA_VOLUME.name)
   await expect(row).toContainText('ready')
-  await expect(row).toContainText(`Docker volume ${DATA_VOLUME.docker}`)
+  // its Docker volume, for those who look in Docker: behind the volume's info button
+  await expectInfo(
+    row.getByRole('button', { name: `About ${DATA_VOLUME.name}`, exact: true }),
+    `Its Docker volume is ${DATA_VOLUME.docker}.`,
+  )
   await expect(row).toContainText(join(root, DATA_VOLUME.name))
   // measured in Space station's process, exactly: Docker's own disk usage leaves out volumes bound to a folder
   await expect(row.getByRole('cell').nth(3)).toHaveText(/^\d+(\.\d)? (B|KB|MB)$/)
@@ -59,7 +63,7 @@ test('downloads a backup of the busybox volume as a .tar.gz named after the volu
 
   const confirm = page.getByRole('alertdialog', { name: `Download a backup of ${DATA_VOLUME.name}?` })
   await expect(confirm).toContainText('It is read while the services keep running')
-  await expect(confirm).toContainText('The download is recorded in the audit log.')
+  await expect(confirm).toContainText('The file holds every secret stored in the volume')
   const downloading = page.waitForEvent('download')
   await confirm.getByRole('button', { name: 'Download', exact: true }).click()
   const download = await downloading
@@ -88,8 +92,10 @@ test('deletes a volume nothing uses, folder and all', async ({ page }) => {
   await page.goto('/volumes')
   const row = volumeRow(page, 'loose')
   await expect(row).toContainText('folder only')
-  await expect(row).toContainText(
-    `No Docker volume yet: the next deploy that mounts it creates ${DOCKER_PREFIX}_loose`,
+  // no Docker volume yet: the info button names the one the next deploy that mounts it creates
+  await expectInfo(
+    row.getByRole('button', { name: 'About loose', exact: true }),
+    `Its Docker volume will be ${DOCKER_PREFIX}_loose.`,
   )
   await expect(row).toContainText('unused')
 
@@ -117,9 +123,7 @@ test("the sheet's volume field: a service's own volume is no one else's, and ano
   await busybox.getByRole('tab', { name: 'Volumes' }).click()
   const own = busybox.getByRole('combobox', { name: 'Volume name' })
   await expect(own).toHaveValue(DATA_VOLUME.name)
-  await expect(
-    busybox.getByText(new RegExp(`^Existing volume · folder volumes/${DATA_VOLUME.name} in Space station`)),
-  ).toBeVisible()
+  await expect(busybox.getByText(/^Existing volume\b/)).toBeVisible()
   await expect(busybox.getByText(/^Already used by/)).toHaveCount(0)
   await page.keyboard.press('Escape')
   await expect(busybox).toBeHidden()

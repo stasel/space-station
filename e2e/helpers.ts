@@ -143,6 +143,23 @@ export function deploymentRow(sheet: Locator, seq: number): Locator {
 }
 
 /**
+ * Expects the text behind an info button (InfoTip, named "About …"): reaching the button with Tab shows it in a
+ * tooltip, and Enter hides it again, so the tooltip covers nothing the test goes on to click. Only Tab opens it on
+ * focus (useTapTooltip): the button is focused, left with Shift+Tab and reached again with Tab.
+ */
+export async function expectInfo(button: Locator, text: string | RegExp): Promise<void> {
+  // by its text: the tooltip of what Shift+Tab passed through may still be fading out
+  const tip = button.page().getByRole('tooltip').filter({ hasText: text })
+  await button.focus()
+  await button.press('Shift+Tab')
+  await button.page().keyboard.press('Tab')
+  await expect(button).toBeFocused()
+  await expect(tip).toContainText(text)
+  await button.press('Enter')
+  await expect(tip).toBeHidden()
+}
+
+/**
  * Runs `run` with a page of its own, signed in like the tests' pages and on the panel's origin (so `call` and
  * `query` work): for setup and cleanup in beforeAll and afterAll, which have no page.
  */
@@ -159,7 +176,7 @@ export async function withSignedInPage(browser: Browser, run: (page: Page) => Pr
 
 /** The prompt for the server LAN IP above every page while none is set (apps/web/src/components/lan-ip-banner.tsx). */
 export function lanIpBanner(page: Page): Locator {
-  return page.getByRole('region', { name: 'Host ports and the proxy listen on every interface' })
+  return page.getByRole('region', { name: 'Host ports and the proxy listen on every interface, past ufw' })
 }
 
 /**

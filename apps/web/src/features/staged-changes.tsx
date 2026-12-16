@@ -3,7 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { ArrowRight, CircleAlert, Rocket, TriangleAlert, Undo2, Zap } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, Loading } from '@/components/common'
+import { ConfirmDialog, InfoTip, Loading } from '@/components/common'
 import { pageHeading } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -35,17 +35,21 @@ const STRATEGY: Record<
   live: { label: 'Live', hint: 'Applied to the running container without a restart', tone: 'success' },
   'start-first': {
     label: 'Start first',
-    hint:
-      'The new container starts next to the old one. Once it passes its health check, the proxy and the private ' +
-      'names (<service>, <service>.<project>.internal) switch to it and the old one stops',
+    hint: 'The new container starts next to the old one and takes over once it is healthy: no downtime',
     tone: 'info',
   },
   recreate: {
     label: 'Recreate',
-    hint: 'The old container stops before the new one starts (host ports, volumes, bind mounts, devices, privileged mode or host networking rule out running both, or the old one is not running): brief downtime',
+    hint: 'The old container stops before the new one starts: brief downtime. Host ports, mounts, devices, privileged mode or host networking rule out running both, as does an old one that is not running',
     tone: 'warning',
   },
 }
+
+/** Why a service with no change of its own is redeployed. */
+const REDEPLOY_WHY = 'Its resolved variables change because of shared or referenced variables.'
+
+/** Cmd+Enter deploys on a Mac, Ctrl+Enter elsewhere (the dialog takes both). */
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.userAgent)
 
 const KIND_LABEL: Record<Item['kind'], string> = {
   create: 'New service',
@@ -191,7 +195,8 @@ export function ReviewDialog({
       >
         <DialogHeader className="border-b p-5">
           <DialogTitle>Review staged changes</DialogTitle>
-          <DialogDescription>
+          {/* the dialog's accessible description; on screen the list and the Deploy button say it */}
+          <DialogDescription className="sr-only">
             Deploying applies everything below. Services that others reference deploy first; each one rolls
             back on its own if its health check fails.
           </DialogDescription>
@@ -281,26 +286,30 @@ export function ReviewDialog({
             </Alert>
           )}
         </div>
-        <DialogFooter className="m-0 items-center border-t p-4 sm:justify-between">
-          <span className="hidden text-muted-foreground text-xs sm:inline-flex sm:items-center sm:gap-1">
-            <Kbd>⌘</Kbd>
-            <Kbd>Enter</Kbd> to deploy
-          </span>
-          <div className="flex gap-2">
-            <Button variant="outline" onClick={() => onOpenChange(false)}>
-              Close
-            </Button>
-            <Button
-              className="bg-staged hover:bg-staged/85"
-              disabled={!canDeploy}
-              onClick={() => deploy.mutate({ projectId })}
-            >
-              {deploy.isPending ? <Spinner /> : <Rocket />}
-              {problems > 0
-                ? `${plural(problems, 'problem')} to fix`
-                : `Deploy ${data ? plural(data.count, 'change') : ''}`}
-            </Button>
-          </div>
+        <DialogFooter className="m-0 border-t p-4">
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+          {/* the shortcut is the button's hover text, not a line in the footer */}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                className="bg-staged hover:bg-staged/85"
+                disabled={!canDeploy}
+                aria-keyshortcuts={IS_MAC ? 'Meta+Enter' : 'Control+Enter'}
+                onClick={() => deploy.mutate({ projectId })}
+              >
+                {deploy.isPending ? <Spinner /> : <Rocket />}
+                {problems > 0
+                  ? `${plural(problems, 'problem')} to fix`
+                  : `Deploy ${data ? plural(data.count, 'change') : ''}`}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent className="flex items-center gap-1">
+              <Kbd>{IS_MAC ? '⌘' : 'Ctrl'}</Kbd>
+              <Kbd>Enter</Kbd>
+            </TooltipContent>
+          </Tooltip>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -319,9 +328,15 @@ function ReviewItem({ item }: { item: Item }) {
       danger={item.kind === 'delete'}
       badge={
         <>
-          <TonePill tone={item.kind === 'delete' ? 'danger' : item.kind === 'redeploy' ? 'info' : 'staged'}>
-            {KIND_LABEL[item.kind]}
-          </TonePill>
+          {item.kind === 'redeploy' ? (
+            // why it redeploys with no change of its own: on demand, behind an info button a tap or the keyboard opens
+            <>
+              <TonePill tone="info">{KIND_LABEL.redeploy}</TonePill>
+              <InfoTip label="About Redeploy" text={REDEPLOY_WHY} />
+            </>
+          ) : (
+            <TonePill tone={item.kind === 'delete' ? 'danger' : 'staged'}>{KIND_LABEL[item.kind]}</TonePill>
+          )}
           {strategy && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -355,11 +370,9 @@ function ReviewItem({ item }: { item: Item }) {
         )
       }
     >
-      {item.kind === 'redeploy' && (
+      {item.kind === 'redeploy' && item.stopped && (
         <p className="mb-2 text-muted-foreground text-xs">
-          Resolved variables change because of shared or referenced variables.
-          {item.stopped &&
-            ' The service is stopped and stays stopped: it gets a new container with these values, which runs once you start the service.'}
+          The service is stopped and stays stopped: it gets these values when you start it.
         </p>
       )}
       {item.kind === 'update' && item.stopped && (
@@ -435,8 +448,7 @@ function ItemBlock({
 
 /** `impact`: tag each change as live or restart. */
 export function ChangeList({ changes, impact = true }: { changes: SpecChange[]; impact?: boolean }) {
-  if (changes.length === 0)
-    return <p className="text-muted-foreground text-xs">No setting changes (fresh pull or rebuild).</p>
+  if (changes.length === 0) return <p className="text-muted-foreground text-xs">No setting changes.</p>
   return (
     <ul className="divide-y divide-border/60">
       {changes.map((c, i) => (

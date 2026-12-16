@@ -114,7 +114,7 @@ describe('host folder field', () => {
       'warning: Missing: Docker creates it when the service starts, owned by root',
     ])
     expect(caption(listing('/etc/hosts', [], { state: 'not-a-folder', problem: 'x' }))).toEqual([
-      'muted: A file, not a folder: the container sees this one file at its path',
+      'muted: A file: mounted as that one file',
     ])
     expect(
       caption(
@@ -209,22 +209,19 @@ describe('volume field', () => {
   it('says under the row whether the volume is new or existing, its state, and who else mounts it', () => {
     const caption = (volume: string, sizes = {}) =>
       volumeCaption({ volume, volumes, sizes, ctx }).map((l) => `${l.tone}: ${l.text}`)
-    expect(caption('')).toEqual(['muted: Pick a volume, or type a name for a new one'])
+    // an empty field: its list says what to do
+    expect(caption('')).toEqual([])
     expect(caption('my_db')).toEqual([
       'danger: A volume name is 1–32 lowercase letters, digits or dashes; no dash at the start or end',
     ])
-    expect(caption('fresh')).toEqual([
-      "muted: New volume · folder volumes/fresh in Space station's data folder, created on deploy",
-    ])
-    expect(caption('mine')).toEqual([
-      "muted: New volume · folder volumes/mine in Space station's data folder, created on deploy",
-    ])
+    expect(caption('fresh')).toEqual(['muted: New volume, created on deploy'])
+    expect(caption('mine')).toEqual(['muted: New volume, created on deploy'])
     expect(caption('media', { media: exact(1536) })).toEqual([
-      "muted: Existing volume · folder volumes/media in Space station's data folder · 1.5 KB",
+      'muted: Existing volume · 1.5 KB',
       'warning: Already used by jellyfin, sync: both read and write the same files',
     ])
     expect(caption('loose')).toEqual([
-      "muted: Existing volume · folder volumes/loose in Space station's data folder",
+      'muted: Existing volume',
       'muted: folder only: A folder without a Docker volume. The next deploy that mounts it uses the folder with the files in it.',
     ])
     expect(
@@ -232,17 +229,15 @@ describe('volume field', () => {
         (l) => `${l.tone}: ${l.text}`,
       ),
     ).toEqual([
-      "muted: Existing volume · folder volumes/gone in Space station's data folder",
+      'muted: Existing volume',
       'danger: folder missing: Its Docker volume is there, its folder is not.',
     ])
     // another service's settings mount it, and no deploy has created it yet: shared, not existing
     expect(caption('theirs')).toEqual([
-      "muted: Shared volume, not created yet · folder volumes/theirs in Space station's data folder, created by the first deploy that mounts it",
+      'muted: Shared volume, created by the first deploy that mounts it',
       'warning: Already used by shop/web: both read and write the same files',
     ])
-    // the volumes not loaded (yet): neither new nor existing, only the folder
-    expect(volumeCaption({ volume: 'media', volumes: undefined, ctx })).toEqual([
-      { text: "folder volumes/media in Space station's data folder", tone: 'muted' },
-    ])
+    // the volumes not loaded (yet): neither new nor existing is known, so nothing is said
+    expect(volumeCaption({ volume: 'media', volumes: undefined, ctx })).toEqual([])
   })
 })

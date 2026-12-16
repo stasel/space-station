@@ -196,14 +196,12 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
   return (
     <Alert variant="warning" className="mt-6">
       <TriangleAlert />
+      {/* Docker set the address when it created their containers, so only a redeploy moves them */}
       <AlertTitle>
-        {plural(services.length, 'service')} still {services.length === 1 ? 'publishes' : 'publish'} host
-        ports on an earlier address
+        {plural(services.length, 'service')} {services.length === 1 ? 'keeps' : 'keep'} host ports on an
+        earlier address until redeployed
       </AlertTitle>
       <AlertDescription>
-        <p>
-          Docker set the address when it created their containers, so they keep it until they are redeployed.
-        </p>
         <ul className="my-1 space-y-0.5">
           {services.map((s) => (
             <li key={s.id}>
@@ -211,7 +209,7 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
                 {s.projectSlug}/{s.slug}
               </span>{' '}
               on {where(s.boundTo)}
-              {!s.running && ' (stopped: redeploy it when you start it again)'}
+              {!s.running && ' (stopped)'}
             </li>
           ))}
         </ul>
@@ -233,17 +231,11 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
         onOpenChange={setConfirm}
         title={`Redeploy ${plural(running.length, 'service')}?`}
         description={
-          <>
-            <p>
-              Each gets a new container with its host ports on {target}:{' '}
-              {running.map((s) => `${s.projectSlug}/${s.slug}`).join(', ')}.
-            </p>
-            <p>
-              As with Pull and redeploy (Build and redeploy for a GitHub service) on a service's General tab:
-              its applied settings, a fresh pull of its image (or a new build of its branch or pinned commit),
-              and a short restart.
-            </p>
-          </>
+          // as Pull and redeploy (Build and redeploy) on a service's General tab: a fresh pull or build, and a restart
+          <p>
+            Each is pulled or built again and restarts briefly, with its host ports on {target}:{' '}
+            {running.map((s) => `${s.projectSlug}/${s.slug}`).join(', ')}.
+          </p>
         }
         confirmLabel="Redeploy"
         destructive={false}
@@ -260,10 +252,7 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
  */
 function AddressSection() {
   return (
-    <Section
-      title="Space station address"
-      description="Space station's own name through the proxy, with HTTPS, e.g. station.example.com."
-    >
+    <Section title="Space station address">
       <Card>
         <CardContent>
           <AddressSummary />
@@ -367,32 +356,26 @@ function GithubSection() {
         if (token.trim()) connect.mutate({ token: token.trim() })
       }}
     >
-      <ol className="list-decimal space-y-1 pl-5 text-muted-foreground text-sm">
-        <li>
-          On GitHub, create a{' '}
-          <a
-            href={NEW_TOKEN_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-0.5 text-primary hover:underline"
-          >
-            fine-grained personal access token
-            <ExternalLink className="size-3" />
-          </a>
-          .
-        </li>
-        <li>Repository access: all repositories, or only the ones Space station should build.</li>
-        <li>
-          Repository permissions: <span className="text-foreground">Contents: Read-only</span>. GitHub adds
-          Metadata: Read-only by itself. Nothing else is needed.
-        </li>
-        <li>
-          Pick an expiry date. When the token expires, builds of private repositories fail until you paste a
-          new one.
-        </li>
-      </ol>
+      <p className="text-muted-foreground text-sm">
+        Create a{' '}
+        <a
+          href={NEW_TOKEN_URL}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-0.5 text-primary hover:underline"
+        >
+          fine-grained personal access token
+          <ExternalLink className="size-3" />
+        </a>{' '}
+        with <span className="text-foreground">Contents: Read-only</span>.
+      </p>
       <Field data-invalid={!!connect.error}>
-        <FieldLabel htmlFor="gh-token">Token</FieldLabel>
+        <LabelInfo
+          htmlFor="gh-token"
+          label="Token"
+          info="Repository access: all repositories, or only the ones Space station should build. GitHub adds Metadata: Read-only by itself; nothing else is needed. When the token expires, builds of private repositories fail until you connect a new one. It is checked with GitHub, stored encrypted and never shown again."
+          descriptionId="gh-token-about"
+        />
         <div className="flex max-w-xl gap-2">
           <Input
             id="gh-token"
@@ -401,6 +384,7 @@ function GithubSection() {
             spellCheck={false}
             className="font-mono"
             placeholder="github_pat_…"
+            aria-describedby="gh-token-about"
             value={token}
             onChange={(e) => setToken(e.target.value)}
           />
@@ -414,20 +398,14 @@ function GithubSection() {
             </Button>
           )}
         </div>
-        {connect.error ? (
-          <FieldError>{errorMessage(connect.error)}</FieldError>
-        ) : (
-          <FieldDescription>
-            Space station checks the token with GitHub, then stores it encrypted. It is never shown again.
-          </FieldDescription>
-        )}
+        {connect.error && <FieldError>{errorMessage(connect.error)}</FieldError>}
       </Field>
     </form>
   )
   return (
     <Section
       title="GitHub"
-      description="Build services from GitHub repositories. Public repositories work without a token, and typing owner/ suggests that owner's repositories. A token adds private repositories, lists yours as soon as you click the Repository field, and raises GitHub's rate limit."
+      info="Public repositories build without a token, and typing owner/ suggests that owner's repositories. A token adds private repositories, lists yours as soon as you click the Repository field, and raises GitHub's rate limit."
     >
       <Card>
         <CardContent className="space-y-4">
@@ -440,7 +418,6 @@ function GithubSection() {
                 <span>
                   Connected as <span className="font-mono">{status.data?.login ?? 'unknown'}</span>
                 </span>
-                <TonePill tone="success">token stored</TonePill>
                 <div className="ml-auto flex gap-2">
                   {!replacing && (
                     <Button size="sm" variant="outline" onClick={() => setReplacing(true)}>
@@ -463,7 +440,7 @@ function GithubSection() {
         open={confirmDisconnect}
         onOpenChange={setConfirmDisconnect}
         title="Disconnect GitHub?"
-        description="Space station forgets the token. Builds of private repositories fail until you connect again; public repositories keep working. Revoke the token on GitHub too if you no longer need it."
+        description="Builds of private repositories fail until you connect again. Revoke the token on GitHub too if you no longer need it."
         confirmLabel="Disconnect"
         pending={disconnect.isPending}
         onConfirm={() => disconnect.mutate()}
@@ -567,7 +544,6 @@ function SessionsSection() {
   return (
     <Section
       title="Sessions"
-      description="Browsers signed in to Space station."
       actions={
         <Button
           size="sm"

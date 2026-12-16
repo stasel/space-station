@@ -172,7 +172,11 @@ test('renames the project and saves its description; the slug stays', async ({ p
     .getByRole('button', { name: 'Save', exact: true })
   // nothing to save until something changes
   await expect(save).toBeDisabled()
-  await expect(page.getByText(`The slug ${ONE.slug} stays`)).toBeVisible()
+  // that the slug stays is behind the Name field's info button, and is the field's description
+  await expect(page.getByRole('button', { name: 'About Name', exact: true })).toBeVisible()
+  await expect(nameField(page)).toHaveAccessibleDescription(
+    `The slug ${ONE.slug} stays: container, network and DNS names use it.`,
+  )
   await nameField(page).fill(RENAMED)
   await page.getByLabel('Description', { exact: true }).fill('Made by the settings spec')
   await save.click()

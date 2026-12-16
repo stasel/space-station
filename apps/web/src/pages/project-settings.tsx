@@ -10,7 +10,7 @@ import { getRouteApi, Link, useLocation, useNavigate } from '@tanstack/react-rou
 import { ArrowLeft, Download, Save, Trash2, TriangleAlert } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, LoadError, Loading } from '@/components/common'
+import { ConfirmDialog, LabelInfo, LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section, sectionTitleId } from '@/components/page'
 import { ProjectSwitcher } from '@/components/project-switcher'
 import { StagedPill } from '@/components/staged-pill'
@@ -18,7 +18,7 @@ import { Alert, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
@@ -42,7 +42,10 @@ interface SettingsSection {
    */
   id: string
   title: string
+  /** A line under the title, for what the section cannot do without (UI text rules in docs/development.md). */
   description?: ReactNode
+  /** What the section is for, behind an info button beside its title. */
+  info?: string
   render: (project: Project) => ReactNode
 }
 
@@ -50,19 +53,14 @@ const SECTIONS: readonly SettingsSection[] = [
   {
     id: 'general',
     title: 'General',
-    description: 'What the project is called in Space station.',
     render: (p) => <GeneralForm project={p} />,
   },
   {
     id: 'shared-variables',
     title: 'Shared variables',
-    description: (
-      <>
-        Not injected anywhere by themselves. Services use them with{' '}
-        <code className="text-primary">{'${{shared.KEY}}'}</code>; changing one redeploys the services that
-        reference it. The same as Shared variables on the project's page.
-      </>
-    ),
+    // what a change does stays in view; how they are used is on demand
+    description: 'Changing one redeploys the services that reference it.',
+    info: "Not injected anywhere by themselves: services use them with `${{shared.KEY}}`. The same as Shared variables on the project's page.",
     render: (p) => (
       <Card>
         <CardContent>
@@ -86,7 +84,7 @@ const SECTIONS: readonly SettingsSection[] = [
   {
     id: 'export',
     title: 'Export',
-    description: 'The way out, should Space station ever be in the way.',
+    info: 'One docker-compose.yml with what runs in the project: each service\'s running deployment, with its image digest or Git commit, variables, ports exposed on the host, volumes, limits and networks. It runs the same containers without Space station. Services with no running deployment are left out, stopped ones are in a "stopped" profile, and proxied hostnames are listed in its header, for your own proxy. Every export is recorded in the audit log.',
     render: (p) => <ProjectExportForm project={p} />,
   },
   {
@@ -147,7 +145,6 @@ export function ProjectSettingsPage() {
       <PageBody>
         <PageTitle
           title="Project settings"
-          description={p && <>The name, shared variables, network, export and deletion of {p.name}.</>}
           actions={
             <Button size="sm" variant="outline" asChild>
               <Link to="/projects/$projectSlug" params={{ projectSlug }}>
@@ -182,6 +179,7 @@ export function ProjectSettingsPage() {
                 id={section.id}
                 title={section.title}
                 description={section.description}
+                info={section.info}
               >
                 {section.render(p)}
               </Section>
@@ -232,18 +230,20 @@ function GeneralForm({ project }: { project: Project }) {
         >
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="project-name">Name</FieldLabel>
+              <LabelInfo
+                htmlFor="project-name"
+                label="Name"
+                info={`The slug \`${project.slug}\` stays: container, network and DNS names use it.`}
+                descriptionId="project-name-about"
+              />
               <Input
                 id="project-name"
                 className="max-w-md"
+                aria-describedby="project-name-about"
                 value={name}
                 maxLength={64}
                 onChange={(e) => setNameEdit(e.target.value)}
               />
-              <FieldDescription>
-                The slug <span className="font-mono text-foreground">{project.slug}</span> stays: container,
-                network and DNS names use it.
-              </FieldDescription>
             </Field>
             <Field>
               <FieldLabel htmlFor="project-description">Description</FieldLabel>
@@ -275,7 +275,7 @@ function GeneralForm({ project }: { project: Project }) {
  * Downloads what runs in the project as one Compose file. Each export is audited, and one with secret values like a
  * reveal.
  */
-function ProjectExportForm({ project }: { project: Pick<Project, 'id' | 'name'> }) {
+function ProjectExportForm({ project }: { project: Pick<Project, 'id'> }) {
   const [secrets, setSecrets] = useState(false)
   const exportCompose = useMutation(
     trpc.projects.exportCompose.mutationOptions({
@@ -295,21 +295,14 @@ function ProjectExportForm({ project }: { project: Pick<Project, 'id' | 'name'> 
   return (
     <Card>
       <CardContent className="space-y-4">
-        <p className="text-muted-foreground text-sm">
-          One docker-compose.yml with what runs in {project.name}: each service's running deployment, with its
-          image digest or Git commit, variables, ports exposed on the host, volumes, limits and networks. It
-          runs the same containers without Space station. Services with no running deployment are left out,
-          stopped ones are in a "stopped" profile, and proxied hostnames are listed in its header, for your
-          own proxy.
-        </p>
+        {/* off, the file asks for them from a .env file; on, the risk shows while it holds */}
         <label className="flex items-start gap-2.5 text-sm">
           <Checkbox checked={secrets} onCheckedChange={(v) => setSecrets(v === true)} className="mt-0.5" />
           <span>
             Include secret values
-            <span className="block text-muted-foreground text-xs">
-              Off: the file asks for them from a .env file instead. On: they are written in plain text. Every
-              export is recorded in the audit log.
-            </span>
+            {secrets && (
+              <span className="block text-warning text-xs">They are written in the file in plain text.</span>
+            )}
           </span>
         </label>
         {exportCompose.error && (
@@ -338,8 +331,8 @@ function DangerZone({ project }: { project: Project }) {
           <div className="font-medium text-sm">Delete project</div>
           <div className="text-muted-foreground text-xs">
             {count
-              ? `Deletes at once, not staged: its ${plural(count, 'service')} with their containers and HTTP addresses, its shared variables and its networks. Volumes are kept unless you choose otherwise.`
-              : 'It has no services. Its shared variables and its networks go with it.'}
+              ? `Deletes its ${plural(count, 'service')}, shared variables and networks at once, not staged.`
+              : 'Deletes its shared variables and networks at once.'}
           </div>
         </div>
         <Button variant="destructive" size="sm" onClick={() => setOpen(true)}>

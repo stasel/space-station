@@ -5,8 +5,10 @@
  * container listens on. A scan reads the container that runs, so it is not offered while the list reads another image
  * (a staged change of source). The list itself changes nothing: each port offers to forward it to a host port or, for
  * TCP, to give it an HTTP address, which adds a line to those sections (an address through `HttpAddresses`' `addFor`,
- * which asks for a domain first when there is none). Accessible names (screen readers announce them, the e2e specs
- * find controls by them; keep them stable):
+ * which asks for a domain first when there is none). A port's line says whether it listens only after a scan, and
+ * whether it is forwarded or has an HTTP address; why the scan cannot run now is the Scan button's tooltip and
+ * description (BlockedButton), and what a scan found is said beside it. Accessible names (screen readers announce
+ * them, the e2e specs find controls by them; keep them stable):
  * - the list "Exposed ports", one item per port;
  * - per port the buttons "Forward <port>/<protocol>" and "Add an HTTP address for <port>/tcp", e.g. "Forward 80/tcp";
  * - with scanning: the buttons "Scan the running container" and "Hide scan results".
@@ -22,6 +24,7 @@ import {
 import { useMutation, useMutationState } from '@tanstack/react-query'
 import { ArrowRightLeft, Globe, ScanSearch, TriangleAlert, X } from 'lucide-react'
 import { useId, useRef } from 'react'
+import { BlockedButton, EmptyHint } from '@/components/common'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
@@ -62,7 +65,6 @@ export function useScannedPorts(serviceId: string): ScannedPort[] {
 
 export function ExposedPorts({
   exposed,
-  origin,
   scan,
   mappings,
   routes,
@@ -74,8 +76,6 @@ export function ExposedPorts({
 }: {
   /** The ports the image exposes, as far as they are known without a scan: single ports and ranges apart. */
   exposed: { ports: readonly ExposedPort[]; ranges: readonly ExposedRange[] }
-  /** Where the image's ports were read, said under the list. */
-  origin?: string | null
   /**
    * Offers "Scan the running container" for this service, enabled while it has a running container to read.
    * `otherImage`: the list reads another image than the one that container runs (a staged change of source), so a
@@ -89,11 +89,8 @@ export function ExposedPorts({
   /** False once the mappings or the HTTP addresses are at their limit. */
   canForward?: boolean
   canRoute?: boolean
-  /**
-   * What the list says while it has no port; a function is told whether a scan can add ports now (offered, not run
-   * yet), to suggest one only then.
-   */
-  empty: string | ((canScan: boolean) => string)
+  /** What the list says while it has no port, in one line. */
+  empty: string
 }) {
   const id = useId()
   const detection = useMutation(trpc.ports.detect.mutationOptions(UNBATCHED))
@@ -122,28 +119,33 @@ export function ExposedPorts({
           ? found.ports.length === 0
             ? `${found.containerName} listens on no ports`
             : `${found.containerName} listens on ${plural(found.ports.length, 'port')}`
-          : scan.hostNetwork
-            ? "In host network mode the container's sockets are the server's: there is nothing to scan"
-            : !scan.running
-              ? 'Needs a running container'
-              : stale
-                ? 'The container runs the deployed image, not the staged one: deploy to scan it'
-                : ''
-  const canScan = !!scan && scan.running && !scan.hostNetwork && !stale && !found && !scanning
+          : ''
+  // why a scan cannot run now: on the button, in its tooltip and description, rather than in a line beside it
+  const scanBlocked = !scan
+    ? null
+    : scan.hostNetwork
+      ? "In host network mode the container's sockets are the server's: there is nothing to scan"
+      : !scan.running
+        ? 'Needs a running container'
+        : stale
+          ? 'The container runs the deployed image, not the staged one: deploy to scan it'
+          : null
 
   return (
     <div className="space-y-2">
       {refs.length === 0 ? (
         // wrap-anywhere: an image reference with a digest is 64 characters without a break
-        <p className="wrap-anywhere rounded-lg border border-dashed px-4 py-4 text-center text-muted-foreground text-sm">
-          {typeof empty === 'function' ? empty(canScan) : empty}
-        </p>
+        <EmptyHint className="wrap-anywhere">{empty}</EmptyHint>
       ) : (
         <ul aria-label="Exposed ports" className="divide-y rounded-lg border text-sm">
           {refs.map((p) => {
             const label = `${p.port}/${p.protocol}`
             const wellKnown = NON_HTTP_PORTS[p.port]
-            const uses = [p.forwarded && 'forwarded', p.routed && 'has an HTTP address'].filter(Boolean)
+            // whether it listens is known only after a scan; before one, every line would repeat the list's title
+            const status = p.listening ? 'listening' : found ? 'not listening' : null
+            const notes = [status, p.forwarded && 'forwarded', p.routed && 'has an HTTP address'].filter(
+              Boolean,
+            )
             return (
               <li key={label} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
                 <span className="font-mono">{label}</span>
@@ -151,16 +153,9 @@ export function ExposedPorts({
                 {p.protocol === 'tcp' && p.port === httpPort && isLikelyHttpPort(p.port) && (
                   <Badge variant="secondary">likely HTTP</Badge>
                 )}
-                <span className="text-muted-foreground text-xs">
-                  {p.listening
-                    ? p.exposed
-                      ? 'listening · exposed by the image'
-                      : 'listening'
-                    : found
-                      ? 'exposed by the image, not listening now'
-                      : 'exposed by the image'}
-                  {uses.length > 0 && ` · ${uses.join(', ')}`}
-                </span>
+                {notes.length > 0 && (
+                  <span className="text-muted-foreground text-xs">{notes.join(' · ')}</span>
+                )}
                 <span className="ml-auto flex gap-1.5">
                   <Button
                     type="button"
@@ -198,20 +193,19 @@ export function ExposedPorts({
           })}
         </ul>
       )}
-      {(ranges || origin) && (
+      {ranges && (
         <p className="wrap-anywhere text-muted-foreground text-xs">
-          {ranges && `The image ${refs.some((r) => r.exposed) ? 'also exposes' : 'exposes'} ${ranges}. `}
-          {origin}
+          {`The image ${refs.some((r) => r.exposed) ? 'also exposes' : 'exposes'} ${ranges}.`}
         </p>
       )}
       {scan && (
         <div className="flex flex-wrap items-center gap-3">
-          <Button
+          <BlockedButton
             ref={scanRef}
             type="button"
             variant="outline"
             size="sm"
-            disabled={!scan.running || scan.hostNetwork || stale}
+            blocked={scanBlocked}
             // not `disabled` while it runs: that would drop the keyboard focus, which then lands on the sheet
             aria-disabled={scanning || undefined}
             className={cn(scanning && 'opacity-50')}
@@ -220,7 +214,7 @@ export function ExposedPorts({
           >
             {scanning ? <Spinner /> : <ScanSearch />}
             Scan the running container
-          </Button>
+          </BlockedButton>
           <span
             id={`${id}-scan`}
             aria-live="polite"

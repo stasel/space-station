@@ -16,7 +16,7 @@ import { useMutation } from '@tanstack/react-query'
 import { ArrowRight, Ellipsis, ExternalLink, Network, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog } from '@/components/common'
+import { ConfirmDialog, InfoTip, LabelInfo, plainTip } from '@/components/common'
 import { Section } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
@@ -75,7 +75,7 @@ export function LanHostsSection({ domains, proxy }: { domains: readonly Domain[]
   return (
     <Section
       title="LAN hosts"
-      description="Hostnames that the proxy forwards to a device or server outside Docker, e.g. a second Pi-hole or a UniFi controller in a VM. They get the domain's certificate like any service."
+      info="Hostnames that the proxy forwards to a device or server outside Docker, such as `dns2.example.com` → `10.0.1.11:80` for a second Pi-hole, or a UniFi controller in a VM. They get the domain's certificate like any service."
       actions={
         <Button size="sm" variant="outline" onClick={() => setEditing('new')}>
           <Plus />
@@ -84,9 +84,7 @@ export function LanHostsSection({ domains, proxy }: { domains: readonly Domain[]
       }
     >
       {hosts.length === 0 ? (
-        <p className="text-muted-foreground text-sm">
-          None yet. Add one to reach a device by name over HTTPS, such as dns2.example.com → 10.0.1.11:80.
-        </p>
+        <p className="text-muted-foreground text-sm">None yet.</p>
       ) : (
         <Card className="py-0">
           <ul className="divide-y">
@@ -162,6 +160,10 @@ function LanHostRow({ r, proxy, onEdit }: { r: LanHost; proxy: Proxy; onEdit: ()
   )
 }
 
+/** What the HTTPS switch is for, behind its info button. */
+const TLS_INFO =
+  'For a device that serves only HTTPS, often with a self-signed certificate, such as a UniFi controller. The proxy connects over TLS and does not check that certificate.'
+
 /** Adds a LAN host, or edits `existing`. */
 function LanHostDialog({
   domains,
@@ -230,7 +232,8 @@ function LanHostDialog({
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{existing ? `Edit ${existing.hostname}` : 'Add LAN host'}</DialogTitle>
-          <DialogDescription>
+          {/* the dialog's accessible description; on screen the fields say it */}
+          <DialogDescription className="sr-only">
             A hostname on one of your domains that the proxy forwards to an address on your LAN.
           </DialogDescription>
         </DialogHeader>
@@ -242,7 +245,12 @@ function LanHostDialog({
         >
           <FieldGroup>
             <Field data-invalid={!!subProblem}>
-              <FieldLabel htmlFor={`${id}-sub`}>Hostname</FieldLabel>
+              <LabelInfo
+                htmlFor={`${id}-sub`}
+                label="Hostname"
+                info={`A subdomain such as \`dns2\`, or \`@\` for ${domain?.name ?? 'the domain'} itself.`}
+                descriptionId={`${id}-sub-hint`}
+              />
               <div className="flex items-center gap-2">
                 <Input
                   id={`${id}-sub`}
@@ -250,6 +258,9 @@ function LanHostDialog({
                   placeholder="dns2"
                   value={sub}
                   aria-invalid={!!subProblem}
+                  aria-describedby={
+                    subProblem || (domain && subOk) ? `${id}-sub-state ${id}-sub-hint` : `${id}-sub-hint`
+                  }
                   onBlur={() => sub !== '' && setTouched(true)}
                   onChange={(e) => setSub(e.target.value.trim().toLowerCase())}
                 />
@@ -267,48 +278,64 @@ function LanHostDialog({
                   </SelectContent>
                 </Select>
               </div>
+              {/* what the hostname is, or why it cannot be one; nothing before it is typed */}
               {subProblem ? (
-                <FieldError>{subProblem}</FieldError>
+                <FieldError id={`${id}-sub-state`}>{subProblem}</FieldError>
               ) : (
-                <FieldDescription>
-                  {domain && subOk
-                    ? `Served as ${publicUrl(domain.scheme, hostnameFor(sub, domain.name), undefined)}`
-                    : `A subdomain such as dns2, or @ for ${domain?.name ?? 'the domain'} itself.`}
-                </FieldDescription>
+                domain &&
+                subOk && (
+                  <FieldDescription id={`${id}-sub-state`}>
+                    Served as {publicUrl(domain.scheme, hostnameFor(sub, domain.name), undefined)}
+                  </FieldDescription>
+                )
               )}
             </Field>
             <Field data-invalid={!!targetProblem}>
-              <FieldLabel htmlFor={`${id}-target`}>Forward to</FieldLabel>
+              <LabelInfo
+                htmlFor={`${id}-target`}
+                label="Forward to"
+                info="An IP address or LAN hostname and its port. A URL works too: its scheme sets the switch below."
+                descriptionId={`${id}-target-hint`}
+              />
               <Input
                 id={`${id}-target`}
                 className="font-mono"
                 placeholder="10.0.1.11:80"
                 value={target}
                 aria-invalid={!!targetProblem}
+                aria-describedby={
+                  targetProblem ? `${id}-target-problem ${id}-target-hint` : `${id}-target-hint`
+                }
                 onBlur={() => target.trim() !== '' && setTouched(true)}
                 onChange={(e) => onTarget(e.target.value)}
               />
-              {targetProblem ? (
-                <FieldError>{targetProblem}</FieldError>
-              ) : (
-                <FieldDescription>
-                  An IP address or LAN hostname and its port. A URL works too: its scheme sets the switch
-                  below.
-                </FieldDescription>
-              )}
+              {targetProblem && <FieldError id={`${id}-target-problem`}>{targetProblem}</FieldError>}
             </Field>
             <Field orientation="horizontal">
               <FieldContent>
-                <FieldLabel htmlFor={`${id}-tls`}>
-                  <Network className="size-4" />
-                  The device speaks HTTPS
-                </FieldLabel>
-                <FieldDescription>
-                  For devices that serve only HTTPS with a self-signed certificate, such as a UniFi
-                  controller. The proxy connects over TLS and does not check that certificate.
-                </FieldDescription>
+                {/* what it is for is on demand; that the certificate goes unchecked shows while it is on */}
+                <div className="flex items-center gap-1">
+                  <FieldLabel htmlFor={`${id}-tls`}>
+                    <Network className="size-4" />
+                    The device speaks HTTPS
+                  </FieldLabel>
+                  <InfoTip label="About The device speaks HTTPS" text={TLS_INFO} />
+                </div>
+                <span id={`${id}-tls-hint`} className="sr-only">
+                  {plainTip(TLS_INFO)}
+                </span>
+                {tls && (
+                  <FieldDescription className="text-warning">
+                    The proxy does not check the device's certificate.
+                  </FieldDescription>
+                )}
               </FieldContent>
-              <Switch id={`${id}-tls`} checked={tls} onCheckedChange={setTls} />
+              <Switch
+                id={`${id}-tls`}
+                checked={tls}
+                aria-describedby={`${id}-tls-hint`}
+                onCheckedChange={setTls}
+              />
             </Field>
             {save.error && <FieldError>{errorMessage(save.error)}</FieldError>}
           </FieldGroup>

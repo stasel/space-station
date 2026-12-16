@@ -247,7 +247,15 @@ test('the New project dialog labels and describes its fields', async ({ page }) 
   await expect(dialog.getByRole('textbox', { name: 'Description' })).toBeVisible()
   await slug.fill('Not a slug')
   await expect(slug).toHaveAttribute('aria-invalid', 'true')
+  // the rule shows only while the slug breaks it, an empty one included: a disabled Create always has its reason
+  const rule = '1–32 lowercase letters, digits or dashes; no dash at the start or end.'
+  await expect(dialog.getByRole('alert')).toHaveText(rule)
+  await slug.fill('')
+  await expect(slug).toHaveAttribute('aria-invalid', 'true')
+  await expect(dialog.getByRole('alert')).toHaveText(rule)
+  await expect(dialog.getByRole('button', { name: 'Create project' })).toBeDisabled()
   await slug.fill(PROJECT.slug)
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
   await expect(slug).toHaveAttribute('aria-invalid', 'false')
   await dialog.getByRole('button', { name: 'Create project' }).click()
   await expect(page.getByRole('heading', { level: 1, name: PROJECT.name })).toBeVisible()
@@ -685,7 +693,12 @@ test('the port mappings name their controls and flag a host port used twice', as
   await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
   await dialog.getByRole('button', { name: 'Continue' }).click()
   await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('nginx')
-  await expect(dialog.getByText('The image exposes no ports.', { exact: false })).toBeVisible()
+  await expect(
+    dialog.getByText(
+      'The image exposes no ports: map the port your app listens on below, or give it an HTTP address.',
+      { exact: true },
+    ),
+  ).toBeVisible()
   const stage = dialog.getByRole('button', { name: 'Stage service' })
 
   // one line per mapping; the host port follows the container port while they are the same
@@ -1171,7 +1184,6 @@ test('the Repository field suggests the repositories of the owner typed, best fi
   const repo = dialog.getByRole('combobox', { name: 'Repository' })
   const list = page.getByRole('listbox', { name: 'GitHub repositories' })
   const owners = () => asked.filter((p) => p === 'github.ownerRepos')
-  const noAccount = /^Public repositories work as they are/
 
   // before the slash there is no owner to ask about
   await repo.pressSequentially('limited')
@@ -1179,7 +1191,7 @@ test('the Repository field suggests the repositories of the owner typed, best fi
   // a list that fails says why in place of the suggestions, not as an error of the field
   await repo.pressSequentially('/')
   await expectSaid(page, dialog, RATE_LIMITED)
-  await expect(repo).toHaveAccessibleDescription(noAccount)
+  await expect(repo).toHaveAccessibleDescription('')
   await expect(repo).not.toHaveAttribute('aria-invalid', 'true')
   expect(owners()).toHaveLength(1)
   // text that is no repository, with nothing to suggest, is taken as typed when the field is left, and flagged
@@ -1361,11 +1373,7 @@ test("the volume field offers the server's volumes, takes one from the keyboard 
   // the image's data folder gets a new volume, named after the service
   const field = dialog.getByRole('combobox', { name: 'Volume name' })
   await expect(field).toHaveValue('postgres-data')
-  await expect(
-    dialog.getByText(
-      "New volume · folder volumes/postgres-data in Space station's data folder, created on deploy",
-    ),
-  ).toBeVisible()
+  await expect(dialog.getByText('New volume, created on deploy', { exact: true })).toBeVisible()
 
   // on focus, every volume of the server, whatever the field holds, after the new one it names
   await field.focus()
@@ -1378,7 +1386,8 @@ test("the volume field offers the server's volumes, takes one from the keyboard 
   const shopDb = list.getByRole('option', { name: /^shop-db/ })
   await expect(shopDb).toContainText('used by shop/db')
   await expect(shopDb).toContainText('3.0 MB')
-  await expect(list.getByRole('option', { name: /^loose/ })).toContainText('not used by another service')
+  // no other service mounts loose: its option names no one
+  await expect(list.getByRole('option', { name: /^loose/ })).not.toContainText('used by')
 
   // picked from the keyboard: the focus stays in the field, and the row says it is shared
   await page.keyboard.press('ArrowDown')
@@ -1389,9 +1398,7 @@ test("the volume field offers the server's volumes, takes one from the keyboard 
   await expect(field).toHaveValue('shop-db')
   await expect(field).toBeFocused()
   await expect(list).toBeHidden()
-  await expect(
-    dialog.getByText("Existing volume · folder volumes/shop-db in Space station's data folder · 3.0 MB"),
-  ).toBeVisible()
+  await expect(dialog.getByText('Existing volume · 3.0 MB', { exact: true })).toBeVisible()
   await expect(dialog.getByText('Already used by shop/db: both read and write the same files')).toBeVisible()
   // the lines under the row describe the field
   await expect(field).toHaveAccessibleDescription(
@@ -1405,7 +1412,7 @@ test("the volume field offers the server's volumes, takes one from the keyboard 
   await list.getByRole('option', { name: /^Create volume pg-fresh/ }).click()
   await expect(field).toHaveValue('pg-fresh')
   await expect(field).toBeFocused()
-  await expect(dialog.getByText(/^New volume · folder volumes\/pg-fresh/)).toBeVisible()
+  await expect(dialog.getByText('New volume, created on deploy', { exact: true })).toBeVisible()
   await expect(dialog.getByText(/^Already used by/)).toHaveCount(0)
 
   // a name that is no volume name offers nothing to create, and cannot be staged
@@ -1629,10 +1636,16 @@ test('Root directory, Dockerfile and Build target each take a row and say what t
   }
   expect((a?.y ?? 0) < (b?.y ?? 0) && (b?.y ?? 0) < (c?.y ?? 0)).toBe(true)
 
-  // the info button explains Build target on focus, and Enter toggles it
+  // the info button explains Build target when Tab reaches it, and Enter toggles it; a focus the user did not move
+  // there (a script's, as a dialog's autofocus) leaves it closed
   const info = dialog.getByRole('button', { name: 'About Build target' })
   const tip = page.getByRole('tooltip')
   await info.focus()
+  await expect(info).toBeFocused()
+  await expect(tip).toHaveCount(0)
+  await info.press('Shift+Tab')
+  await page.keyboard.press('Tab')
+  await expect(info).toBeFocused()
   await expect(tip).toHaveText(TARGET_TIP)
   await expect(info).toHaveAccessibleDescription(TARGET_TIP)
   await info.press('Enter')

@@ -8,7 +8,7 @@ import { RESERVED_SERVICE_SLUGS, SLUG_HINT, SLUG_RE, slugify } from '@space-stat
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useId, useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog } from '@/components/common'
+import { ConfirmDialog, LabelInfo } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -19,7 +19,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { useOnOpen } from '@/hooks/use-on-open'
@@ -133,9 +133,8 @@ export function DeleteServiceDialog({
     trpc.services.stageDelete.mutationOptions({
       onSuccess: () => {
         onOpenChange(false)
-        toast.success(service.isNew ? 'Service removed' : 'Deletion staged', {
-          description: service.isNew ? undefined : 'Deploy the staged changes to remove it.',
-        })
+        // the staged bar and the card's pill say what is left to do
+        toast.success(service.isNew ? 'Service removed' : 'Deletion staged')
         onDeleted?.()
       },
       onError: (e) => toastError(e),
@@ -157,7 +156,7 @@ export function DeleteServiceDialog({
         service.isNew ? (
           <p>The service was never deployed; it is removed right away.</p>
         ) : (
-          <p>The deletion is staged. Nothing stops until you deploy the staged changes.</p>
+          <p>The deletion is staged: nothing stops until you deploy.</p>
         )
       }
       typeToConfirm={service.slug}
@@ -275,9 +274,8 @@ export function DuplicateServiceDialog({
     trpc.services.duplicate.mutationOptions({
       onSuccess: (r) => {
         onOpenChange(false)
-        toast.success('Duplicate staged', {
-          description: 'Review and deploy it from the bar at the bottom of the project.',
-        })
+        // the copy's sheet opens, and the staged bar is on screen
+        toast.success('Duplicate staged')
         onDuplicated?.(r.slug)
       },
     }),
@@ -298,6 +296,21 @@ export function DuplicateServiceDialog({
   const slugTaken = slugs.has(shownSlug)
   const slugReserved = RESERVED_SERVICE_SLUGS.has(shownSlug)
   const slugOk = SLUG_RE.test(shownSlug) && !slugTaken && !slugReserved
+  /**
+   * Why the slug cannot be used, shown while it holds. An empty slug says the rule once there is a name (a name in a
+   * script slugify drops gives none) or the field was cleared, so a disabled Duplicate has its reason.
+   */
+  const slugProblem = !shownSlug
+    ? shownName.trim() || slug !== null
+      ? `${SLUG_HINT}.`
+      : null
+    : slugTaken
+      ? `This project already has a service called ${shownSlug}.`
+      : slugReserved
+        ? `"${shownSlug}" is reserved for \${{${shownSlug}.KEY}} references.`
+        : !SLUG_RE.test(shownSlug)
+          ? `${SLUG_HINT}.`
+          : null
   const renames = copyVolumes(
     mounted,
     service.slug,
@@ -317,14 +330,6 @@ export function DuplicateServiceDialog({
       volumes: renames,
     })
   }
-  const copies = [
-    'its source',
-    'variables (secret values too)',
-    'port mappings and HTTP addresses',
-    'mounts',
-    'networks',
-    'deploy, resource and advanced settings',
-  ]
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent {...returnFocus}>
@@ -336,8 +341,9 @@ export function DuplicateServiceDialog({
         >
           <DialogHeader>
             <DialogTitle>Duplicate {service.name}</DialogTitle>
+            {/* the secrets and the staged changes that go with it, and edits that do not, stay on screen */}
             <DialogDescription>
-              Stages a new service with the same settings: {copies.join(', ')}.
+              Stages a copy with the same settings, secret values included.
               {detail.data?.staged && !detail.data.isNew && ' Its staged changes are part of the copy.'}
               {unstagedEdits && ' Edits not staged yet are not copied.'} Nothing runs until you deploy.
             </DialogDescription>
@@ -353,42 +359,27 @@ export function DuplicateServiceDialog({
                 onChange={(e) => setName(e.target.value)}
               />
             </Field>
-            <Field data-invalid={!!shownSlug && !slugOk}>
-              <FieldLabel htmlFor={`${id}-slug`}>Slug</FieldLabel>
+            <Field data-invalid={!!slugProblem}>
+              <LabelInfo
+                htmlFor={`${id}-slug`}
+                label="Slug"
+                info={`Other services reach it as \`${shownSlug || '…'}\` or \`${shownSlug || '…'}.${service.projectSlug}.internal\`. It cannot change later.`}
+                descriptionId={`${id}-slug-hint`}
+              />
               <Input
                 id={`${id}-slug`}
                 className="font-mono"
-                aria-invalid={!!shownSlug && !slugOk}
-                aria-describedby={`${id}-slug-hint`}
+                aria-invalid={!!slugProblem}
+                aria-describedby={slugProblem ? `${id}-slug-problem ${id}-slug-hint` : `${id}-slug-hint`}
                 value={shownSlug}
                 onChange={(e) => setSlug(e.target.value)}
               />
-              <FieldDescription id={`${id}-slug-hint`}>
-                {slugTaken ? (
-                  <span className="text-destructive">
-                    This project already has a service called {shownSlug}.
-                  </span>
-                ) : slugReserved ? (
-                  <span className="text-destructive">
-                    "{shownSlug}" is reserved: {`\${{${shownSlug}.KEY}}`} means a{' '}
-                    {shownSlug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.
-                  </span>
-                ) : (
-                  <>
-                    Other services reach it as <span className="font-mono">{shownSlug || '…'}</span> or{' '}
-                    <span className="font-mono">
-                      {shownSlug || '…'}.{service.projectSlug}.internal
-                    </span>
-                    . It cannot change later. {SLUG_HINT}.
-                  </>
-                )}
-              </FieldDescription>
+              {slugProblem && <FieldError id={`${id}-slug-problem`}>{slugProblem}</FieldError>}
             </Field>
             {mounted.length > 0 && (
               <p className="text-muted-foreground text-sm">
                 It gets new empty volumes:{' '}
-                <span className="break-all font-mono text-foreground">{newVolumes.join(', ')}</span>. The
-                original's files are not copied.
+                <span className="break-all font-mono text-foreground">{newVolumes.join(', ')}</span>.
               </p>
             )}
             {duplicate.error && (

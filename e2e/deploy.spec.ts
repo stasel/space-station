@@ -43,12 +43,8 @@ test('stages busybox with a volume and a start command', async ({ page }) => {
     await dialog.getByRole('button', { name: 'Volume', exact: true }).click()
     await dialog.getByLabel('Volume name').fill(DATA_VOLUME.name)
     await dialog.getByLabel('Path in the container').fill('/data')
-    // a new volume: a folder of the server's data folder, not of the project
-    await expect(
-      dialog.getByText(
-        `New volume · folder volumes/${DATA_VOLUME.name} in Space station's data folder, created on deploy`,
-      ),
-    ).toBeVisible()
+    // a new volume (a folder of the server's data folder, not of the project), created on deploy
+    await expect(dialog.getByText('New volume, created on deploy', { exact: true })).toBeVisible()
   })
 
   await sheet.getByRole('tab', { name: 'Advanced' }).click()

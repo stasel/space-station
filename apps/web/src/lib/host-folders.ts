@@ -104,8 +104,7 @@ export function noSuggestions(
 export function folderCaption(folder: FolderListing | null): CaptionLine[] {
   if (folder?.state === 'missing')
     return [{ text: 'Missing: Docker creates it when the service starts, owned by root', tone: 'warning' }]
-  if (folder?.state === 'not-a-folder')
-    return [{ text: 'A file, not a folder: the container sees this one file at its path', tone: 'muted' }]
+  if (folder?.state === 'not-a-folder') return [{ text: 'A file: mounted as that one file', tone: 'muted' }]
   if (folder?.state === 'unavailable' && folder.problem) return [{ text: folder.problem, tone: 'warning' }]
   return []
 }

@@ -18,9 +18,18 @@ import {
   Variable,
   Wrench,
 } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, CopyButton, Loading } from '@/components/common'
+import { BlockedButton, ConfirmDialog, CopyButton, InfoTip, Loading } from '@/components/common'
 import { ServiceStatusBadge } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -426,6 +435,25 @@ function TabMarks({ warning, staged, unsaved }: Marks) {
   )
 }
 
+/**
+ * A banner's title with the sentence that explains it behind an info button beside it (beside, not in it, so the
+ * title stays the text tests and screen readers find), and kept as an sr-only line of the banner, so a screen reader
+ * still hears it when the banner shows. The state is the title; the explanation helps only sometimes.
+ */
+function BannerTitle({ children, about, info }: { children: ReactNode; about: string; info: string | null }) {
+  return (
+    <div className="col-start-2 flex items-center gap-1">
+      <AlertTitle>{children}</AlertTitle>
+      {info && <InfoTip label={`About ${about}`} text={info} />}
+      {info && <span className="sr-only">{info}</span>}
+    </div>
+  )
+}
+
+/**
+ * What the service is waiting for, at the top of the sheet: a staged deletion, a first deploy, a recovery, a failed
+ * deployment, one in progress, or staged changes. A title and its button; why is behind the title's info button.
+ */
 function ServiceBanner({
   service: s,
   onReview,
@@ -441,9 +469,13 @@ function ServiceBanner({
     return (
       <Alert variant="destructive" className="py-2">
         <TriangleAlert />
-        <AlertTitle>Deletion staged</AlertTitle>
+        <BannerTitle
+          about="Deletion staged"
+          info="The service is removed when you deploy the staged changes."
+        >
+          Deletion staged
+        </BannerTitle>
         <AlertDescription className="flex flex-wrap items-center gap-2">
-          The service is removed when you deploy the staged changes.
           <Button size="xs" variant="outline" onClick={onReview}>
             Review
           </Button>
@@ -454,9 +486,13 @@ function ServiceBanner({
     return (
       <Alert variant="info" className="py-2">
         <Rocket />
-        <AlertTitle>Not deployed yet</AlertTitle>
+        <BannerTitle
+          about="Not deployed yet"
+          info="Set its variables and ports, then deploy the staged changes to start it."
+        >
+          Not deployed yet
+        </BannerTitle>
         <AlertDescription className="flex flex-wrap items-center gap-2">
-          Set its variables and ports, then deploy the staged changes to start it.
           <Button size="xs" className="bg-staged hover:bg-staged/85" onClick={onReview}>
             Review &amp; deploy
           </Button>
@@ -467,10 +503,13 @@ function ServiceBanner({
     return (
       <Alert variant="info" className="py-2">
         <Spinner />
-        <AlertTitle>Recovering after a Space station restart</AlertTitle>
+        <BannerTitle
+          about="Recovering"
+          info="A deployment was cut short; Space station is putting the previous container back. Deploys and actions of this service wait until it is done."
+        >
+          Recovering after a Space station restart
+        </BannerTitle>
         <AlertDescription className="flex flex-wrap items-center gap-2">
-          A deployment was cut short; Space station is putting the previous container back. Deploys and
-          actions of this service wait until it is done.
           {latest && (
             <Button size="xs" variant="outline" onClick={() => onDeployment(latest.id)}>
               View logs
@@ -483,11 +522,13 @@ function ServiceBanner({
     return (
       <Alert variant="destructive" className="py-2">
         <TriangleAlert />
-        <AlertTitle>
+        <BannerTitle
+          about="the failed deployment"
+          info="Its settings stay current. Fix them and deploy again, or roll back."
+        >
           Deployment #{latest.seq} failed; #{s.activeDeployment.seq} is still running
-        </AlertTitle>
+        </BannerTitle>
         <AlertDescription className="flex flex-wrap items-center gap-2">
-          Its settings stay current. Fix them and deploy again, or roll back.
           <Button size="xs" variant="outline" onClick={() => onDeployment(latest.id)}>
             View logs
           </Button>
@@ -525,7 +566,7 @@ function ServiceBanner({
 /**
  * How the running container differs from its deployment (the reconciler's drift check), with the fix: a redeploy, or
  * a stop when the container of a stopped service was started outside the panel (a redeploy would start the service).
- * A redeploy always starts the service: for a stopped one the banner says so. Items a redeploy does not fix
+ * A redeploy always starts the service: for a stopped one its button says so. Items a redeploy does not fix
  * (`fixable: false`, their message says what does) offer no redeploy. The stop and the redeploy are the service's
  * controls (useServiceActions), as on the General tab and the card's menu: while one of them runs, wherever it was
  * started (useRunningControl), the fixes wait and say what runs.
@@ -554,10 +595,24 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
   // a deploy always leaves the service running: a stopped one starts
   const stopped = s.desiredState === 'stopped'
   const again = s.sourceType === 'github' ? 'building the branch' : 'pulling the image'
+  // how it came to differ and what the fix does: behind the title's info button, as the fix buttons name the fix
+  const info = startedByHand
+    ? `The service is stopped, but its container was started outside Space station. Stopping it again fixes that.${
+        redeployFixes ? ' Its other differences need a redeploy, which starts the service.' : ''
+      }`
+    : redeployFixes
+      ? `It changed after it was deployed, by hand with docker, say. ${
+          stopped
+            ? `The service is stopped: a redeploy creates a new container from its settings (${again} again) and starts the service.`
+            : `A redeploy creates a new container from the service's settings (${again} again).`
+        }`
+      : null
   return (
     <Alert variant="warning" className="py-2">
       <GitCompareArrows />
-      <AlertTitle>The running container differs from its deployment</AlertTitle>
+      <BannerTitle about="this difference" info={info}>
+        The running container differs from its deployment
+      </BannerTitle>
       <AlertDescription className="gap-2">
         <ul className="max-h-28 list-disc space-y-0.5 overflow-y-auto pl-4 text-xs">
           {drift.items.map((d) => (
@@ -566,41 +621,27 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
         </ul>
         <div className="flex flex-wrap items-center gap-2">
           {startedByHand ? (
-            <>
-              <span className="text-xs">
-                The service is stopped, but its container was started outside Space station. Stopping it again
-                fixes that.
-                {redeployFixes && ' Its other differences need a redeploy, which starts the service.'}
-              </span>
-              <Button
-                size="xs"
-                variant="outline"
-                {...heldControl(held, () => stop.mutate({ id: s.id }))}
-                aria-describedby={held ? `${id}-running` : undefined}
-              >
-                {running === 'stop' ? <Spinner /> : <Square />}
-                Stop to fix
-              </Button>
-            </>
+            <Button
+              size="xs"
+              variant="outline"
+              {...heldControl(held, () => stop.mutate({ id: s.id }))}
+              aria-describedby={held ? `${id}-running` : undefined}
+            >
+              {running === 'stop' ? <Spinner /> : <Square />}
+              Stop to fix
+            </Button>
           ) : redeployFixes ? (
-            <>
-              <span className="text-xs">
-                It changed after it was deployed, by hand with docker, say.{' '}
-                {stopped
-                  ? `The service is stopped: a redeploy creates a new container from its settings (${again} again) and starts the service.`
-                  : `A redeploy creates a new container from the service's settings (${again} again).`}
-              </span>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={s.pendingDelete > 0}
-                {...heldControl(held, () => redeploy.mutate({ id: s.id }))}
-                aria-describedby={held ? `${id}-running` : undefined}
-              >
-                {running === 'redeploy' ? <Spinner /> : <Rocket />}
-                {stopped ? 'Redeploy and start' : 'Redeploy to fix'}
-              </Button>
-            </>
+            // blocked by a staged deletion with its reason (as the card menu gives it), not natively disabled
+            <BlockedButton
+              size="xs"
+              variant="outline"
+              blocked={s.pendingDelete > 0 ? 'Deletion staged: keep the service first' : null}
+              {...heldControl(held, () => redeploy.mutate({ id: s.id }))}
+              aria-describedby={held ? `${id}-running` : undefined}
+            >
+              {running === 'redeploy' ? <Spinner /> : <Rocket />}
+              {stopped ? 'Redeploy and start' : 'Redeploy to fix'}
+            </BlockedButton>
           ) : null}
           {running && (startedByHand || redeployFixes) && (
             <span id={`${id}-running`} className="text-xs">

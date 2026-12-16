@@ -39,7 +39,7 @@ export function GlobalVariablesSection() {
     <Section
       id={GLOBAL_VARIABLES_SECTION_ID}
       title="Server-wide variables"
-      description="Values that are the same for every project, such as TZ, PUID and PGID. A service uses one as ${{global.TZ}}."
+      info="Values that are the same for every project, such as TZ, PUID and PGID. A service uses one as `${{global.TZ}}`."
     >
       <VariablesEditor target={{ kind: 'global' }} />
       <GlobalUses />

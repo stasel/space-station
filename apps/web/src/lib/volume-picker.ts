@@ -115,10 +115,11 @@ export interface CaptionLine {
 }
 
 /**
- * The lines under a volume row: what the name is (nothing yet, an invalid name, a new volume, an existing one with
- * its size, or one another service mounts that no deploy has created yet), its state when that is not ready (in the
- * Volumes page's words), and the other services that mount it. `volumes` is undefined while volumes.list loads or
- * when it failed: then only the folder is named.
+ * The lines under a volume row: what the name is (an invalid name, a new volume, an existing one with its size, or
+ * one another service mounts that no deploy has created yet), its state when that is not ready (in the Volumes page's
+ * words), and the other services that mount it. Short: the folder a volume is (`volumes/<name>`) is in "How volumes
+ * work". Nothing for an empty field (its list offers the volumes and says how to make one), nor while `volumes` is
+ * undefined (volumes.list loads, or failed, which the list says): new or existing is not known then.
  */
 export function volumeCaption(o: {
   volume: string
@@ -127,22 +128,17 @@ export function volumeCaption(o: {
   ctx: PickerContext
 }): CaptionLine[] {
   const name = o.volume
-  if (!name) return [{ text: 'Pick a volume, or type a name for a new one', tone: 'muted' }]
+  if (!name) return []
   if (!SLUG_RE.test(name)) return [{ text: `A volume name is ${SLUG_HINT}`, tone: 'danger' }]
-  const folder = `folder volumes/${name} in Space station's data folder`
-  // the server's volumes not loaded (yet): new or existing is not known
-  if (!o.volumes) return [{ text: folder, tone: 'muted' }]
+  if (!o.volumes) return []
   const v = o.volumes.find((x) => x.volume === name)
-  if (!isExisting(v, o.ctx)) return [{ text: `New volume · ${folder}, created on deploy`, tone: 'muted' }]
+  if (!isExisting(v, o.ctx)) return [{ text: 'New volume, created on deploy', tone: 'muted' }]
   const size = sizeOf(o.sizes, name)
   const lines: CaptionLine[] = [
     // pending and shared: another service's settings name it, and the first deploy that mounts it creates it
     v.state === 'pending'
-      ? {
-          text: `Shared volume, not created yet · ${folder}, created by the first deploy that mounts it`,
-          tone: 'muted',
-        }
-      : { text: `Existing volume · ${folder}${size ? ` · ${size}` : ''}`, tone: 'muted' },
+      ? { text: 'Shared volume, created by the first deploy that mounts it', tone: 'muted' }
+      : { text: `Existing volume${size ? ` · ${size}` : ''}`, tone: 'muted' },
   ]
   if (v.state !== 'ready' && v.state !== 'pending') {
     const s = VOLUME_STATE[v.state]

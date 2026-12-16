@@ -246,7 +246,7 @@ export function SpaceStationAddressSection({
     <Section
       id={ADDRESS_SECTION_ID}
       title="Space station address"
-      description="Space station's own name through the proxy, with HTTPS, e.g. station.example.com: choose the subdomain and the domain. Until then it is reachable on its port only."
+      info="Space station's own name through the proxy, with HTTPS, e.g. station.example.com: choose the subdomain and the domain. Until then it is reachable on its port only."
     >
       <Card>
         <CardContent className="space-y-4">
@@ -315,9 +315,10 @@ export function SpaceStationAddressSection({
                   Use {domain ? hostnameFor(sub || '…', domain.name) : ''}
                 </Button>
               </div>
-              {/* close under the row they are about */}
+              {/* close under the row they are about. What the subdomain takes is the field's description only; what is
+                  wrong with it shows too */}
               <div className="-mt-2 space-y-1.5 text-xs">
-                <p id={`${id}-sub`} className={subProblem ? 'text-destructive' : 'text-muted-foreground'}>
+                <p id={`${id}-sub`} className={subProblem ? 'text-destructive' : 'sr-only'}>
                   {subProblem ??
                     `A subdomain such as station, or @ for ${domain?.name ?? 'the domain'} itself.`}
                 </p>
@@ -329,8 +330,8 @@ export function SpaceStationAddressSection({
                 ))}
                 {plain.length > 0 && (
                   <p className="text-muted-foreground">
-                    Not listed: <Names domains={plain} />, on plain HTTP, where Space station's password and
-                    session would cross the network in the clear.
+                    {/* its password and session would cross the network in the clear */}
+                    Not listed: <Names domains={plain} />, on plain HTTP.
                   </p>
                 )}
               </div>
@@ -355,23 +356,20 @@ export function SpaceStationAddressSection({
                   }}
                 >
                   Add a domain
-                </Button>{' '}
-                with Let's Encrypt or the local CA, then choose it here.
+                </Button>
               </p>
             )
           )}
-          {!lanIp && (https.length > 0 || current) && (
+          {/* With no server LAN IP the proxy answers on every interface: the proxy card above and the banner say so.
+              Browsers share cookies between the ports of one address, so while Space station is on its port only,
+              other services on the same IP could read its session; its own HTTPS hostname keeps the cookie to
+              itself. */}
+          {!current && (
             <p className="flex items-start gap-1.5 text-warning text-xs">
               <TriangleAlert className="mt-px size-3.5 shrink-0" />
-              No server LAN IP is set in Settings, so the proxy, and Space station's address with it, answers
-              on every interface of the server, past ufw.
+              On http://ip:{port}, other services on the same IP could read Space station's session.
             </p>
           )}
-          <p className="text-muted-foreground text-xs">
-            Browsers share cookies between ports of one address, so on http://ip:{port} other services on the
-            same IP could read Space station's session. Space station's own HTTPS hostname keeps its session
-            cookie to itself.
-          </p>
         </CardContent>
       </Card>
       <AddDomainDialog
@@ -384,7 +382,7 @@ export function SpaceStationAddressSection({
         }}
         // a plain HTTP domain added here would not be one it can choose
         disabledModes={{
-          http: "Space station's address needs HTTPS. Add a plain HTTP domain for services with the page's own Add domain.",
+          http: "Space station's address needs HTTPS.",
         }}
         returnFocusTo={afterAdd}
       />

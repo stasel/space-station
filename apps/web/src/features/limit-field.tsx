@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { InfoTip, plainTip } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Field, FieldDescription, FieldError, FieldLabel } from '@/components/ui/field'
@@ -20,7 +21,9 @@ import { cn } from '@/lib/utils'
  * value most values pass through as they are typed (under a minimum: 512 starts with 5), said only once a value typed
  * in the number field is left (useLeftField), and not while one is typed again, so the line under the field does not
  * come and go, and get announced, at the first key; coming back to the field without typing, a screen reader still
- * hears it. The section holds it back from Stage at once all the same.
+ * hears it. The section holds it back from Stage at once all the same. `info`, an explanation that helps only
+ * sometimes, is behind an info button beside the label, and is the number field's description too (as LabelInfo
+ * does; the label keeps its own id, which names the field group).
  */
 export function LimitField({
   id,
@@ -33,7 +36,7 @@ export function LimitField({
   onChange,
   integer = true,
   startAt,
-  hint,
+  info,
   error,
   settledError,
   warning,
@@ -53,7 +56,8 @@ export function LimitField({
   integer?: boolean
   /** The value "No limit" turned off starts at, unless the field had another one before. */
   startAt: number
-  hint: ReactNode
+  /** Behind an info button beside the label. Code goes in backticks (InfoTip). */
+  info?: string
   error?: string | null
   settledError?: string | null
   warning?: string | null
@@ -74,13 +78,18 @@ export function LimitField({
   const [typing, setTyping] = useState(false)
   const typed = useLeftField()
   const problem = error || (!typing || typed.left ? settledError : null) || null
-  const describedBy = [`${id}-hint`, (problem || warning) && `${id}-problem`].filter(Boolean).join(' ')
+  const describedBy =
+    [info && `${id}-hint`, (problem || warning) && `${id}-problem`].filter(Boolean).join(' ') || undefined
   return (
     <Field data-invalid={!!problem} aria-labelledby={`${id}-label`} className={cn('gap-2', className)}>
       <div className="flex items-center justify-between gap-3">
-        <FieldLabel id={`${id}-label`} htmlFor={id}>
-          {label}
-        </FieldLabel>
+        {/* the info button beside the label, not in it: the label names the group and the field */}
+        <div className="flex items-center gap-1">
+          <FieldLabel id={`${id}-label`} htmlFor={id}>
+            {label}
+          </FieldLabel>
+          {info && <InfoTip label={`About ${label}`} text={info} />}
+        </div>
         <div className="flex items-center gap-2">
           <Checkbox
             id={`${id}-none`}
@@ -137,7 +146,11 @@ export function LimitField({
           <span className="w-9 text-muted-foreground text-sm">{unit}</span>
         </div>
       </div>
-      <FieldDescription id={`${id}-hint`}>{hint}</FieldDescription>
+      {info && (
+        <span id={`${id}-hint`} className="sr-only">
+          {plainTip(info)}
+        </span>
+      )}
       {problem ? (
         <FieldError id={`${id}-problem`}>{problem}</FieldError>
       ) : (

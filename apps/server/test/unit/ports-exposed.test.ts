@@ -358,8 +358,6 @@ describe('what the Networking tab says about the image (lib/exposed-ports.ts)', 
     exposedPortsEmpty({
       view: v,
       error: null,
-      hostMode: false,
-      canScan: false,
       image: 'example/app:1',
       ...more,
     })
@@ -377,6 +375,10 @@ describe('what the Networking tab says about the image (lib/exposed-ports.ts)', 
     expect(exposedPortsOrigin(view({ image: { ...read, ref: null } }))).toBe(
       'Read from ffffffffffff on the server.',
     )
+    // a digest's 64 hex digits would run out of the info button's tooltip
+    expect(
+      exposedPortsOrigin(view({ image: { ...read, ref: `example/app@sha256:${'0123'.repeat(16)}` } })),
+    ).toBe('Read from example/app@sha256:012301230123… on the server.')
   })
 
   it('says why the list is empty, in words', () => {
@@ -386,22 +388,16 @@ describe('what the Networking tab says about the image (lib/exposed-ports.ts)', 
     )
     // worded for a service never deployed, a staged change of source and an image or build removed since alike
     expect(empty(view({ reason: 'not-pulled' }))).toBe(
-      'example/app:1 is not on the server: deploying pulls it, and its exposed ports show here then.',
+      'example/app:1 is not on the server yet: its ports show once a deploy pulls it.',
     )
     expect(empty(view({ reason: 'not-built' }), { image: null })).toBe(
-      'No image built from these settings is on the server: deploying builds one, and its exposed ports show here then.',
+      'No image is built from these settings yet: its ports show once a deploy builds it.',
     )
-    expect(empty(view({ reason: 'no-image' }))).toBe('There is no image to read ports from yet.')
+    expect(empty(view({ reason: 'no-image' }))).toBe('No image to read ports from yet.')
+    // the Scan button under the list offers the ports the container listens on: not suggested here too
     expect(empty(view({ image: read }))).toBe('The image exposes no ports.')
-    // a running container may listen on ports its image doesn't expose: a scan is suggested until one answered
-    expect(empty(view({ image: read }), { canScan: true })).toBe(
-      'The image exposes no ports. Scan the running container to list the ones it listens on.',
-    )
     expect(empty(view({ image: read, ranges: [{ start: 9000, end: 9009, protocol: 'udp' }] }))).toBe(
       'The image exposes only port ranges.',
-    )
-    expect(empty(view({ image: read }), { hostMode: true, canScan: true })).toBe(
-      "In host network mode the app's ports are the server's own: list the ones it opens under Port mappings.",
     )
   })
 

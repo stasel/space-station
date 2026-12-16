@@ -1,6 +1,6 @@
 import { expect, type Page, test } from '@playwright/test'
 import { RUN } from './fixtures.ts'
-import { call, endStubs, failQuery, query, stubQuery, withSignedInPage } from './helpers.ts'
+import { call, endStubs, expectInfo, failQuery, query, stubQuery, withSignedInPage } from './helpers.ts'
 
 // The Domains page's cards around the domains themselves: the empty state, which offers only "Add domain", and a
 // list that does not load; the DNS API keys section, which shows once there is a key, with its key dialog; the key
@@ -160,8 +160,18 @@ test('with no domain the page offers only "Add domain"; the DNS API keys section
   const editKey = page.getByRole('dialog', { name: `Edit ${KEY.label}` })
   await expect(editKey.getByRole('textbox', { name: 'Label', exact: true })).toHaveValue(KEY.label)
   await expect(editKey.getByRole('combobox', { name: 'Provider' })).toHaveCount(0)
-  await expect(editKey.getByLabel('New token (leave empty to keep the current one)')).toHaveValue('')
+  // empty keeps the current token: said behind the field's info button, and as the field's description
+  const newToken = editKey.getByLabel('New token', { exact: true })
+  const tokenInfo =
+    'Leave it empty to keep the current token. A new one is checked with the provider before it is saved.'
+  await expect(newToken).toHaveValue('')
+  await expect(newToken).toHaveAccessibleDescription(tokenInfo)
+  await expectInfo(editKey.getByRole('button', { name: 'About New token', exact: true }), tokenInfo)
+  // a plain Save while the token is empty; a typed token is checked first, and the button says so
   await expect(editKey.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
+  await newToken.fill(FAKE_TOKEN)
+  await expect(editKey.getByRole('button', { name: 'Check and save', exact: true })).toBeVisible()
+  await expect(editKey.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
   await editKey.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(editKey).toBeHidden()
   // the server's own list, past the stub: the refused key was not saved
@@ -275,6 +285,8 @@ test('a key saved in the Add domain dialog is chosen once the list has it; the f
   await expect(name).toBeFocused()
   await page.keyboard.type(rest)
   await expect(name).toHaveValue(DOMAIN)
+  // the DNS record the domain needs stays on screen, and follows the name
+  await expect(dialog).toContainText(`Then point *.${DOMAIN} at the server's LAN IP on your LAN DNS.`)
   await expect(keySelect).toContainText(NEW_KEY.label)
   await expect(dialog.getByRole('button', { name: 'Add domain', exact: true })).toBeEnabled()
   expect(saves()).toBe(1)

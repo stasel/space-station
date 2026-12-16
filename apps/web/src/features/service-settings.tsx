@@ -34,7 +34,7 @@ import { Link } from '@tanstack/react-router'
 import { Check, CopyPlus, ExternalLink, Pencil, Trash2 } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, CopyButton, InfoTip } from '@/components/common'
+import { Code, CopyButton, InfoTip, LabelInfo } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
@@ -46,8 +46,8 @@ import {
   FieldError,
   FieldGroup,
   FieldLabel,
-  FieldLegend,
   FieldSet,
+  FieldTitle,
 } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -118,10 +118,8 @@ const fingerprint = (v: unknown) =>
 function useStage(edits: unknown) {
   const stage = useMutation(
     trpc.services.update.mutationOptions({
-      onSuccess: () =>
-        toast.success('Change staged', {
-          description: 'Review and deploy it from the bar at the bottom of the project.',
-        }),
+      // the staged bar at the bottom of the project shows where to review and deploy it
+      onSuccess: () => toast.success('Change staged'),
     }),
   )
   const { reset } = stage
@@ -508,13 +506,24 @@ export function PortsSections({
   )
   return (
     <>
+      {/* where the image's ports were read is provenance, wanted only when the list looks wrong: behind the info.
+          A list read from a staged image differs from the running container, which stays said while it holds. */}
       <SectionCard
         title="Exposed ports"
-        description="The ports of the container, for reference: forward one to a host port, or give it an HTTP address."
+        description={
+          otherImage && isStaged(service, 'source') && image.data?.image
+            ? 'Ports of the staged image, not the running one.'
+            : undefined
+        }
+        info={[
+          'The ports of the container, for reference: forward one to a host port, or give it an HTTP address.',
+          exposedPortsOrigin(image.data),
+        ]
+          .filter(Boolean)
+          .join(' ')}
       >
         <ExposedPorts
           exposed={image.data ?? NO_PORTS}
-          origin={exposedPortsOrigin(image.data)}
           scan={{ serviceId: service.id, running, hostNetwork: hostMode, otherImage }}
           mappings={mappings}
           routes={routes}
@@ -522,24 +531,22 @@ export function PortsSections({
           canRoute={routes.length < MAX_ROUTES}
           onForward={(p) => forwarding.current?.add(newMapping(p.port, p.protocol))}
           onAddAddress={(p) => addresses.current?.addFor(p.port)}
-          empty={(canScan) =>
-            exposedPortsEmpty({
-              view: image.data,
-              error: image.error ? errorMessage(image.error) : null,
-              hostMode,
-              canScan,
-              image: source?.type === 'image' ? source.image : null,
-            })
-          }
+          empty={exposedPortsEmpty({
+            view: image.data,
+            error: image.error ? errorMessage(image.error) : null,
+            image: source?.type === 'image' ? source.image : null,
+          })}
         />
       </SectionCard>
       <SectionCard
         id={PORT_MAPPINGS_ID}
         title="Port mappings"
-        description={
+        // host network mode is a state that changes what the lines mean: said while it holds, once on the tab
+        description={hostMode ? 'Host network mode: list the ports the app opens.' : undefined}
+        info={
           hostMode
-            ? 'In host network mode the app opens its ports on the server itself: list them so that no other service takes them.'
-            : 'Forward a port of the container to a host port, for clients outside Docker such as a database tool on your LAN.'
+            ? 'The app opens its ports on the server itself. Listing them lets Space station check that no other service takes them.'
+            : 'Forwards a port of the container to a host port, for clients outside Docker such as a database tool on your LAN. Other containers reach the service on its networks without one.'
         }
         staged={isStaged(service, 'ports')}
         dirty={differs(service, { ports: stagedMappings(mappings, hostMode) })}
@@ -565,7 +572,6 @@ export function PortsSections({
       </SectionCard>
       <SectionCard
         title="HTTP addresses"
-        description="Hostnames on your domains that the proxy serves and forwards to a port of the container. HTTP runs over TCP, so these are TCP ports."
         staged={isStaged(service, 'routes')}
         dirty={differs(service, { routes: stagedRoutes(routes) })}
         valid={routesOk}
@@ -731,7 +737,12 @@ export function MountsSection({ service, initial }: { service: ServiceDetail; in
   return (
     <SectionCard
       title="Volumes"
-      description="Volumes keep data across deploys. A service with a volume restarts on deploy: its old and new containers never write to the volume at once."
+      // the downtime a mount brings, said only while the service has one
+      description={
+        mounts.length > 0
+          ? 'Deploys restart this service, so its old and new containers never write to a volume at once.'
+          : undefined
+      }
       staged={isStaged(service, 'mounts')}
       dirty={dirty}
       valid={mountsValid(mounts)}
@@ -828,7 +839,6 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
   return (
     <SectionCard
       title="Deploy"
-      description="How the container starts, restarts and proves it is healthy before it takes over."
       staged={isStaged(service, 'deploy')}
       dirty={dirty}
       valid={valid}
@@ -844,17 +854,20 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
     >
       <FieldGroup className="grid gap-4 sm:grid-cols-2">
         <Field className="sm:col-span-2" data-invalid={!!c.error}>
-          <FieldLabel htmlFor="dep-cmd">Start command</FieldLabel>
+          <LabelInfo
+            htmlFor="dep-cmd"
+            label="Start command"
+            info="Split like a shell, without a shell: quotes group words; `$VARS` are not expanded."
+            descriptionId="dep-cmd-info"
+          />
           <Input
             id="dep-cmd"
             className="font-mono"
             placeholder="(image default)"
+            aria-describedby="dep-cmd-info"
             value={cmd}
             onChange={(ev) => setCmd(ev.target.value)}
           />
-          <FieldDescription>
-            Split like a shell, without a shell: quotes group words; $VARS are not expanded.
-          </FieldDescription>
           {c.error && <FieldError>{c.error}</FieldError>}
         </Field>
         <Field data-invalid={!!e.error}>
@@ -917,13 +930,18 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
           </Field>
         )}
         <Field>
-          <FieldLabel htmlFor="dep-stop">Stop timeout (seconds)</FieldLabel>
+          <LabelInfo
+            htmlFor="dep-stop"
+            label="Stop timeout (seconds)"
+            info="Time to shut down cleanly before `SIGKILL`. Databases need it."
+            descriptionId="dep-stop-info"
+          />
           <NumberInput
             id="dep-stop"
+            aria-describedby="dep-stop-info"
             value={d.stopTimeoutSeconds}
             onValueChange={(v) => setD({ ...d, stopTimeoutSeconds: v ?? 0 })}
           />
-          <FieldDescription>Time to shut down cleanly before SIGKILL. Databases need it.</FieldDescription>
         </Field>
         <Field>
           <FieldLabel htmlFor="dep-signal">Stop signal</FieldLabel>
@@ -936,14 +954,19 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
           />
         </Field>
         <Field orientation="horizontal" className="sm:col-span-2">
-          <FieldContent>
-            <FieldLabel htmlFor="dep-init">Init process</FieldLabel>
-            <FieldDescription>
-              Runs a tiny init as PID 1 that forwards signals and reaps zombies, for apps that are not built
-              for PID 1.
-            </FieldDescription>
-          </FieldContent>
-          <Switch id="dep-init" checked={d.init} onCheckedChange={(v) => setD({ ...d, init: v })} />
+          <LabelInfo
+            htmlFor="dep-init"
+            className="flex-1"
+            label="Init process"
+            info="Runs a tiny init as PID 1 that forwards signals and reaps zombies, for apps that are not built for PID 1."
+            descriptionId="dep-init-info"
+          />
+          <Switch
+            id="dep-init"
+            aria-describedby="dep-init-info"
+            checked={d.init}
+            onCheckedChange={(v) => setD({ ...d, init: v })}
+          />
         </Field>
 
         <div className="space-y-3 rounded-lg border p-4 sm:col-span-2">
@@ -994,9 +1017,6 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
               />
               answers 2xx or 3xx.
             </div>
-          )}
-          {hc.type === 'image' && (
-            <p className="text-muted-foreground text-sm">Waits until Docker reports the container healthy.</p>
           )}
           {hc.type === 'command' && (
             <div className="grid gap-2">
@@ -1081,22 +1101,27 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
   // sameSpec sees NaN (invalid text) as null: invalid text in an empty "No limit" field is an edit too. Stored
   // settings that break a rule are not: they show the rule's error, but nothing to stage until edited
   const dirty = differs(service, { resources: r }) || !readable
-  const num = (key: 'pidsLimit' | 'shmSizeMb', label: string, hint: string) => (
+  /** A number field; `placeholder` says what an empty one means, `info` goes behind an info button. */
+  const num = (key: 'pidsLimit' | 'shmSizeMb', label: string, placeholder: string, info?: string) => (
     <Field>
-      <FieldLabel htmlFor={`res-${key}`}>{label}</FieldLabel>
+      {info ? (
+        <LabelInfo htmlFor={`res-${key}`} label={label} info={info} descriptionId={`res-${key}-info`} />
+      ) : (
+        <FieldLabel htmlFor={`res-${key}`}>{label}</FieldLabel>
+      )}
       <NumberInput
         id={`res-${key}`}
-        placeholder="No limit"
+        placeholder={placeholder}
+        aria-describedby={info ? `res-${key}-info` : undefined}
         value={r[key]}
         onValueChange={(v) => setR({ ...r, [key]: v })}
       />
-      <FieldDescription>{hint}</FieldDescription>
     </Field>
   )
   return (
     <SectionCard
       title="Resources"
-      description="CPU, memory and process limits apply live, without a restart. Removing one, and changing /dev/shm or ulimits, needs a restart."
+      info="CPU, memory and process limits apply live, without a restart. Removing one, and changing /dev/shm or ulimits, needs a restart."
       staged={isStaged(service, 'resources')}
       dirty={dirty}
       valid={valid}
@@ -1110,7 +1135,7 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
           <p className="text-muted-foreground text-sm sm:col-span-2">
             {host.isError ? "The server's size could not be read" : 'Docker is not reachable'}, so the sliders
             go up to {formatCpus(FALLBACK_HOST.cpus)} and {formatMemory(FALLBACK_HOST.memoryMb)}, and nothing
-            is checked against the server's size. Type a larger value if it has more.
+            is checked against the server's size: type a larger value if it has more.
           </p>
         )}
         <LimitField
@@ -1125,7 +1150,6 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
           value={r.cpus}
           onChange={(v) => setR({ ...r, cpus: v })}
           startAt={startingValue(cpus, 1)}
-          hint="How many of the server's CPUs the container may keep busy, e.g. 0.5 or 2"
           error={cpuProblem}
         />
         <LimitField
@@ -1139,7 +1163,7 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
           value={r.memoryMb}
           onChange={(v) => setR({ ...r, memoryMb: v })}
           startAt={startingValue(memory, 512)}
-          hint="Killed (out of memory) above this"
+          info="Above this, the container is killed (out of memory)."
           settledError={limitBelow}
           warning={memoryAboveHost(r.memoryMb, hostMb, 'limit')}
         />
@@ -1155,30 +1179,35 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
           onChange={(v) => setR({ ...r, memoryReservationMb: v })}
           // not above the limit, which a larger reservation breaks
           startAt={startingValue(memory, Math.min(256, limitMb ?? 256))}
-          hint="Soft limit under memory pressure"
+          info="A soft limit: when the server runs low on memory, the container is held to it."
           error={issues.find((i) => i.field === 'memoryReservationMb')?.message}
           settledError={reservationBelow}
           warning={memoryAboveHost(r.memoryReservationMb, hostMb, 'reservation')}
         />
-        {num('pidsLimit', 'Process limit', 'Stops fork bombs')}
-        {num('shmSizeMb', '/dev/shm size (MB)', 'Default 64; Postgres and browsers may need more')}
+        {num('pidsLimit', 'Process limit', 'No limit')}
+        {/* Docker's own size when empty */}
+        {num(
+          'shmSizeMb',
+          '/dev/shm size (MB)',
+          '64',
+          'Postgres and browsers may need more than the 64 MB default.',
+        )}
         <Field orientation="horizontal" className="sm:col-span-2">
-          <FieldContent>
-            <FieldLabel htmlFor="res-swap">Allow swap</FieldLabel>
-            <FieldDescription>
-              Off: the memory limit is a hard limit. On: the container may also use swap.
-            </FieldDescription>
-          </FieldContent>
+          <FieldLabel htmlFor="res-swap" className="flex-1">
+            Allow swap
+          </FieldLabel>
           <Switch id="res-swap" checked={r.allowSwap} onCheckedChange={(v) => setR({ ...r, allowSwap: v })} />
         </Field>
-        <FieldSet className="gap-2 sm:col-span-2">
-          <FieldLegend variant="label" className="mb-0">
-            Ulimits
-          </FieldLegend>
-          <FieldDescription>
-            Limits inside the container, as <Code>docker run --ulimit</Code> sets them, such as open files
-            (nofile) or locked memory (memlock).
-          </FieldDescription>
+        {/* named by the title rather than a legend, which must be the group's first child: the info button sits
+            beside the title, not in it, so the group's name stays "Ulimits" */}
+        <FieldSet className="gap-2 sm:col-span-2" aria-labelledby="res-ulimits-title">
+          <div className="flex items-center gap-1">
+            <FieldTitle id="res-ulimits-title">Ulimits</FieldTitle>
+            <InfoTip
+              label="About Ulimits"
+              text="Limits inside the container, as `docker run --ulimit` sets them, such as open files (`nofile`) or locked memory (`memlock`). Without any, Docker's defaults apply (1024 open files on Docker 29)."
+            />
+          </div>
           <UlimitsEditor ulimits={r.ulimits} onChange={(ulimits) => setR({ ...r, ulimits })} />
         </FieldSet>
       </FieldGroup>
@@ -1275,12 +1304,17 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
     label: string,
     value: string,
     set: (v: string) => void,
+    // the placeholder shows the format; `info` is for what it cannot show, behind an info button
     placeholder: string,
-    hint?: string,
+    info?: string,
     error?: string,
   ) => (
     <Field data-invalid={!!error}>
-      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      {info ? (
+        <LabelInfo htmlFor={id} label={label} info={info} descriptionId={`${id}-info`} />
+      ) : (
+        <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      )}
       <Textarea
         id={id}
         rows={2}
@@ -1288,16 +1322,15 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
         placeholder={placeholder}
         value={value}
         aria-invalid={!!error}
+        aria-describedby={info ? `${id}-info` : undefined}
         onChange={(e) => set(e.target.value)}
       />
-      {hint && <FieldDescription>{hint}</FieldDescription>}
       {error && <FieldError className="whitespace-pre-line">{error}</FieldError>}
     </Field>
   )
   return (
     <SectionCard
       title="Advanced"
-      description="Low-level container options. Most services need none of these."
       staged={isStaged(service, 'advanced')}
       dirty={dirty}
       valid={valid}
@@ -1310,11 +1343,17 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
         <Field orientation="horizontal" className="sm:col-span-2">
           <FieldContent>
             <FieldLabel htmlFor="adv-priv">Privileged</FieldLabel>
-            <FieldDescription>
-              Full access to the host's devices and kernel. Avoid unless the image's docs require it.
+            {/* a risk, so it stays in view */}
+            <FieldDescription id="adv-priv-risk">
+              Full access to the host's devices and kernel.
             </FieldDescription>
           </FieldContent>
-          <Switch id="adv-priv" checked={privileged} onCheckedChange={setPrivileged} />
+          <Switch
+            id="adv-priv"
+            aria-describedby="adv-priv-risk"
+            checked={privileged}
+            onCheckedChange={setPrivileged}
+          />
         </Field>
         <CapabilityPicker
           list="add"
@@ -1350,7 +1389,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
           devices,
           setDevices,
           '/dev/dri:/dev/dri:rwm',
-          'One per line: host path[:container path[:permissions]]',
+          'One per line: host path, then optionally the container path and the permissions.',
         )}
         {area(
           'adv-groups',
@@ -1358,24 +1397,17 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
           groups,
           setGroups,
           'dialout',
-          "One per line: a group name from the image, or a number. E.g. dialout for a USB serial device when the service runs as a non-root user, or the host's render group id for /dev/dri.",
+          "One per line: a group name from the image, or a number. E.g. `dialout` for a USB serial device when the service runs as a non-root user, or the host's render group id for `/dev/dri`.",
           badGroups.length ? `Use a group name or number, not:\n${badGroups.join('\n')}` : undefined,
         )}
-        {area(
-          'adv-hosts',
-          'Extra hosts',
-          hosts,
-          setHosts,
-          'host.docker.internal:host-gateway',
-          'One per line: name:ip',
-        )}
+        {area('adv-hosts', 'Extra hosts', hosts, setHosts, 'host.docker.internal:host-gateway')}
         {area(
           'adv-tmpfs',
           'tmpfs mounts',
           tmpfs,
           setTmpfs,
           '/tmp:64',
-          'One per line: path[:size in MB]',
+          'One per line: a path, or path:size in MB.',
           tmpfsLines.invalid.length
             ? `Use path or path:size in whole MB, not:\n${tmpfsLines.invalid.join('\n')}`
             : undefined,
@@ -1387,7 +1419,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
           labels,
           setLabels,
           'com.example.team=home',
-          'Docker labels; space-station.* is reserved',
+          'Docker labels, one per line. `space-station.*` is reserved.',
         )}
       </FieldGroup>
     </SectionCard>
@@ -1448,9 +1480,10 @@ export function DangerZone({ service, onDeleted }: { service: ServiceDetail; onD
       <div className="flex items-center gap-4 px-5 py-4">
         <div className="min-w-0 flex-1">
           <div className="font-medium text-sm">Delete service</div>
-          <div className="text-muted-foreground text-xs">
-            {service.pendingDelete ? 'Deletion is staged.' : 'Volumes are kept unless you choose otherwise.'}
-          </div>
+          {/* a staged deletion is said by the sheet's banner and the lock above, and Keep service names the way back */}
+          {!service.pendingDelete && (
+            <div className="text-muted-foreground text-xs">Volumes are kept unless you choose otherwise.</div>
+          )}
         </div>
         {service.pendingDelete ? (
           <Button

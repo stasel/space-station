@@ -7,6 +7,7 @@ import {
   createProject,
   deploymentRow,
   deployReviewed,
+  expectInfo,
   expectOnline,
   failQuery,
   openProject,
@@ -222,20 +223,22 @@ test('Scan the running container lists the ports nginx listens on, and they forw
   const exposed = settingsSection(sheet, 'Exposed ports')
   const list = exposed.getByRole('list', { name: 'Exposed ports' })
   const items = list.getByRole('listitem')
-  // without a scan: the port the image exposes, read from the image the deployment runs
+  // without a scan: the port the image exposes, read from the image the deployment runs (said behind the section's
+  // info button); whether it listens is not known yet
   await expect(items).toHaveCount(1)
   await expect(items.nth(0)).toContainText('80/tcp')
-  await expect(items.nth(0)).toContainText('exposed by the image')
   await expect(items.nth(0)).not.toContainText('listening')
-  await expect(
-    exposed.getByText('Read from the image of the current deployment (nginx:alpine).'),
-  ).toBeVisible()
+  await expectInfo(
+    exposed.getByRole('button', { name: 'About Exposed ports' }),
+    'Read from the image of the current deployment (nginx:alpine).',
+  )
 
   await exposed.getByRole('button', { name: 'Scan the running container' }).click()
   // 80, which the image exposes, and the port only the command opens
   await expect(items).toHaveCount(2)
   await expect(items.nth(0)).toContainText('80/tcp')
-  await expect(items.nth(0)).toContainText('listening · exposed by the image')
+  await expect(items.nth(0)).toContainText('listening')
+  await expect(items.nth(0)).not.toContainText('not listening')
   await expect(items.nth(1)).toContainText(`${EXTRA_PORT}/tcp`)
   await expect(items.nth(1)).toContainText('listening')
   await expect(exposed.getByText(/ listens on 2 ports$/)).toBeVisible()
@@ -326,10 +329,11 @@ test("the exposed ports show the image's without a scan, and a new HTTP check or
   await expect(items).toHaveCount(2)
   await expect(items.nth(0)).toContainText('3000/tcp')
   await expect(items.nth(0)).toContainText('likely HTTP')
-  await expect(items.nth(0)).toContainText('exposed by the image')
   await expect(items.nth(1)).toContainText('5353/udp')
-  await expect(exposed).toContainText(
-    'The image also exposes 49152-49160/udp. Read from the image of the current deployment (example/app:1).',
+  await expect(exposed).toContainText('The image also exposes 49152-49160/udp.')
+  await expectInfo(
+    exposed.getByRole('button', { name: 'About Exposed ports' }),
+    'Read from the image of the current deployment (example/app:1).',
   )
 
   // nginx has neither port mappings nor HTTP addresses: an HTTP check goes to the port its image exposes, not 80
@@ -413,12 +417,13 @@ test('the exposed ports follow a staged change of image, and a scan waits for it
       change: { section: 'source', value: { type: 'image', image: missing } },
     })
     await expect(exposed).toContainText(
-      `${missing} is not on the server: deploying pulls it, and its exposed ports show here then.`,
+      `${missing} is not on the server yet: its ports show once a deploy pulls it.`,
     )
     await expect(list).toHaveCount(0)
-    // the running container still runs nginx: a scan would describe that image, not the staged one
+    // the running container still runs nginx: a scan would describe that image, not the staged one. The button
+    // says so in its tooltip and description
     await expect(scan).toBeDisabled()
-    await expect(exposed).toContainText(
+    await expect(scan).toHaveAccessibleDescription(
       'The container runs the deployed image, not the staged one: deploy to scan it',
     )
   } finally {
@@ -426,9 +431,10 @@ test('the exposed ports follow a staged change of image, and a scan waits for it
   }
   await expect(list.getByRole('listitem')).toHaveCount(1)
   await expect(list).toContainText('80/tcp')
-  await expect(
-    exposed.getByText('Read from the image of the current deployment (nginx:alpine).'),
-  ).toBeVisible()
+  await expectInfo(
+    exposed.getByRole('button', { name: 'About Exposed ports' }),
+    'Read from the image of the current deployment (nginx:alpine).',
+  )
   await expect(scan).toBeEnabled()
 })
 
@@ -455,10 +461,13 @@ test('Port mappings and HTTP addresses stage on their own, and a host-network ma
         .getByRole('textbox', { name: 'Container port' }),
     ).toBeFocused()
     await page.keyboard.type(String(EXTRA_PORT))
-    await mappings
+    const hostPort = mappings
       .getByRole('group', { name: `Port mapping ${EXTRA_PORT} to ${EXTRA_PORT}/tcp` })
       .getByRole('textbox', { name: 'Host port' })
-      .fill(String(STAGED_HOST_PORT))
+    // the host port follows the container port: once it has, a fill replaces it (a late copy would land after the
+    // fill cleared the field, and the two would run together)
+    await expect(hostPort).toHaveValue(String(EXTRA_PORT))
+    await hostPort.fill(String(STAGED_HOST_PORT))
     await addresses.getByRole('button', { name: 'Add HTTP address' }).click()
     await addresses
       .getByRole('group', { name: 'New HTTP address' })
@@ -503,10 +512,11 @@ test('Port mappings and HTTP addresses stage on their own, and a host-network ma
     // the image's ports stay listed, to add as the ports the app opens; there is nothing to scan
     const exposed = settingsSection(sheet, 'Exposed ports')
     await expect(exposed.getByRole('list', { name: 'Exposed ports' })).toContainText('80/tcp')
-    await expect(exposed).toContainText(
+    const scan = exposed.getByRole('button', { name: 'Scan the running container' })
+    await expect(scan).toHaveAccessibleDescription(
       "In host network mode the container's sockets are the server's: there is nothing to scan",
     )
-    await expect(exposed.getByRole('button', { name: 'Scan the running container' })).toBeDisabled()
+    await expect(scan).toBeDisabled()
     await mappings.getByRole('button', { name: 'Add port mapping' }).click()
     const line = mappings.getByRole('group', { name: 'New port mapping' })
     await expect(line.getByRole('textbox', { name: 'Port', exact: true })).toBeFocused()
@@ -930,10 +940,13 @@ test('capabilities are picked from a catalog that says what each allows, and sto
     })
     await expect(chips(add)).toHaveText(['CAP_NET_ADMIN', 'FUTURE_CAP unknown to Space station'])
     await expect(add).toContainText('FUTURE_CAP is not a capability Space station knows')
-    await chips(add)
-      .getByRole('button', { name: /^FUTURE_CAP/ })
-      .focus()
-    await expect(page.getByRole('tooltip')).toHaveText(
+    // reached with Tab: a focus the user did not move there opens no tooltip (useTapTooltip)
+    const future = chips(add).getByRole('button', { name: /^FUTURE_CAP/ })
+    await future.focus()
+    await future.press('Shift+Tab')
+    await page.keyboard.press('Tab')
+    await expect(future).toBeFocused()
+    await expect(page.getByRole('tooltip').filter({ hasText: 'Unknown to Space station' })).toHaveText(
       'Unknown to Space station: check the name, as Docker refuses a capability it does not know',
     )
     // CAP_NET_ADMIN is NET_ADMIN: ticked in the list; a typed name the catalog lacks can be added

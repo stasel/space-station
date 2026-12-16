@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { Braces, Plus, Settings, TriangleAlert } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { LoadError, Loading } from '@/components/common'
+import { InfoTip, LoadError, Loading } from '@/components/common'
 import { PageHeader } from '@/components/page'
 import { ProjectSwitcher } from '@/components/project-switcher'
 import { StagedPill } from '@/components/staged-pill'
@@ -184,10 +184,7 @@ export function ProjectPage() {
                     <Plus />
                   </EmptyMedia>
                   <EmptyTitle>Add the first service</EmptyTitle>
-                  <EmptyDescription>
-                    Services in this project reach each other by name over a private network. Nothing starts
-                    until you deploy.
-                  </EmptyDescription>
+                  <EmptyDescription>Nothing starts until you deploy.</EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent>
                   <Button className="pointer-events-auto-unless-modal" onClick={() => newService('image')}>
@@ -278,12 +275,15 @@ export function ProjectPage() {
             {/* opened by a plain button, not a trigger of its own: closing it sends the focus back there */}
             <SheetContent className="w-full gap-0 sm:max-w-2xl" {...sharedFocus}>
               <SheetHeader className="border-b">
-                <SheetTitle>Shared variables</SheetTitle>
-                <SheetDescription>
-                  Not injected anywhere by themselves. Services use them with{' '}
-                  <code className="text-primary">{'${{shared.KEY}}'}</code>; changing one redeploys the
-                  services that reference it.
-                </SheetDescription>
+                {/* what a change does stays in view; how they are used is on demand, beside the title, not in it */}
+                <div className="flex items-center gap-1">
+                  <SheetTitle>Shared variables</SheetTitle>
+                  <InfoTip
+                    label="About Shared variables"
+                    text="Not injected anywhere by themselves: services use them with `${{shared.KEY}}`."
+                  />
+                </div>
+                <SheetDescription>Changing one redeploys the services that reference it.</SheetDescription>
               </SheetHeader>
               <div className="min-h-0 flex-1 overflow-y-auto p-4">
                 <VariablesEditor target={{ kind: 'shared', projectId: p.id }} />

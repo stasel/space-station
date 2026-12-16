@@ -509,7 +509,7 @@ test('Duplicate… stages a copy and opens it; a staged copy duplicates from its
     // the name and the slug are suggested, the name has the focus
     await expect(dialog.getByLabel('Name')).toHaveValue('busybox copy')
     await expect(dialog.getByLabel('Name')).toBeFocused()
-    await expect(dialog.getByLabel('Slug')).toHaveValue('busybox-copy')
+    await expect(dialog.getByLabel('Slug', { exact: true })).toHaveValue('busybox-copy')
     // busybox mounts a volume: the copy gets a new empty one, named after it, without being asked
     await expect(dialog).toContainText(`It gets new empty volumes: busybox-copy-${DATA_VOLUME.name}.`)
     await expect(dialog.getByRole('radio')).toHaveCount(0)
@@ -546,13 +546,13 @@ test('Duplicate… stages a copy and opens it; a staged copy duplicates from its
     await section.getByRole('button', { name: 'Duplicate…' }).click()
     dialog = page.getByRole('dialog', { name: 'Duplicate busybox copy' })
     await expect(dialog.getByLabel('Name')).toHaveValue('busybox copy 2')
-    await expect(dialog.getByLabel('Slug')).toHaveValue('busybox-copy-2')
+    await expect(dialog.getByLabel('Slug', { exact: true })).toHaveValue('busybox-copy-2')
     await expect(dialog).toContainText(`It gets new empty volumes: busybox-copy-2-${DATA_VOLUME.name}.`)
     // a slug the project has is refused before it is sent
-    await dialog.getByLabel('Slug').fill('busybox')
+    await dialog.getByLabel('Slug', { exact: true }).fill('busybox')
     await expect(dialog).toContainText('This project already has a service called busybox.')
     await expect(dialog.getByRole('button', { name: 'Stage duplicate' })).toBeDisabled()
-    await dialog.getByLabel('Slug').fill('busybox-copy-2')
+    await dialog.getByLabel('Slug', { exact: true }).fill('busybox-copy-2')
     await dialog.getByRole('button', { name: 'Stage duplicate' }).click()
     await expect(dialog).toBeHidden()
     sheet = serviceSheet(page, 'busybox copy 2')

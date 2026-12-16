@@ -142,7 +142,9 @@ The owner prefers a simple, quiet interface: show information when it is needed,
 - An explanation that helps only sometimes goes behind an info button: `info` on `PageTitle`, `Section` and the
   service sheet's `SectionCard`, `LabelInfo` for a field, `InfoTip` elsewhere (`components/common.tsx`). The button
   is the heading's or the label's sibling, never inside it, so the heading's and the field's names stay their text.
-  `LabelInfo` keeps the text as the field's accessible description too.
+  `LabelInfo` keeps the text as the field's accessible description too. Hover, a tap, Enter, or reaching it with Tab
+  opens the text; a focus the user did not move there (a dialog's autofocus, focus given back after a menu) does not,
+  so a dialog never opens with a tooltip that takes its first Escape (`useTapTooltip`). In e2e, `expectInfo` reads it.
 - A control that cannot act and has a reason is `BlockedButton` (or `RowAction` in a table row): `aria-disabled`,
   not `disabled`, because a disabled button shows no tooltip. It is dimmed, and the reason is in a tooltip a tap
   opens too and in an sr-only description. A menu item gives its reason as a `title` and a description instead.

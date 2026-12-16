@@ -41,12 +41,10 @@ function TabAlerts({ service, tab }: { service: ServiceDetail; tab: ServiceTab }
   return (
     <>
       {locked(service) && (
-        <Alert variant="destructive">
+        // one line: the sheet's banner above has the deletion and its Review button
+        <Alert variant="destructive" className="py-2">
           <Trash2 />
-          <AlertTitle>Staged for deletion</AlertTitle>
-          <AlertDescription>
-            Settings cannot change until the deletion is deployed or discarded.
-          </AlertDescription>
+          <AlertTitle>Settings are locked while the deletion is staged</AlertTitle>
         </Alert>
       )}
       {warnings.length > 0 && (

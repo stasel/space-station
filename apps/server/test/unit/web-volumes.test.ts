@@ -54,13 +54,13 @@ describe('sizes', () => {
     // the same states with a folder: it is measured, and counts
     expect(
       volumesTotal([row('e', { state: 'elsewhere' }), row('f', { state: 'taken' })], { e: exact(10) }),
-    ).toEqual({ missing: 'No total: the size of f is unknown' })
+    ).toEqual({ missing: 'The size of f is unknown.' })
     expect(volumesTotal([], {})).toEqual({ bytes: 0 })
     expect(
       volumesTotal(rows, { a: { bytes: 10, complete: false, incomplete: 'time' }, b: exact(1) }),
-    ).toEqual({ missing: 'No total: a is measured only in part' })
+    ).toEqual({ missing: 'a is measured only in part.' })
     // a ready folder the sizes do not have yet is unknown, not zero
-    expect(volumesTotal(rows, { a: exact(1) })).toEqual({ missing: 'No total: the size of b is unknown' })
+    expect(volumesTotal(rows, { a: exact(1) })).toEqual({ missing: 'The size of b is unknown.' })
     const many = ['p', 'q', 'r', 's', 't'].map((v) => row(v))
     const partial = Object.fromEntries(
       many.map((r) => [r.volume, { bytes: 1, complete: false, incomplete: 'x' }]),
@@ -68,7 +68,7 @@ describe('sizes', () => {
     expect(
       volumesTotal([...many, row('u')], { ...partial, u: { bytes: null, complete: false, incomplete: 'y' } }),
     ).toEqual({
-      missing: 'No total: p, q, r and 2 more are measured only in part, and the size of u is unknown',
+      missing: 'p, q, r and 2 more are measured only in part, and the size of u is unknown.',
     })
   })
 })
@@ -89,17 +89,19 @@ describe('users and actions', () => {
     })
   })
 
-  it('names the Docker volume, and says when a deploy has yet to create it', () => {
-    expect(dockerVolumeText(row('a'))).toBe('Docker volume space-station_a')
+  it('names the Docker volume, and the one a deploy has yet to create', () => {
+    expect(dockerVolumeText(row('a'))).toBe('Its Docker volume is `space-station_a`.')
     expect(dockerVolumeText(row('a', { state: 'pending', hasFolder: false }))).toBe(
-      'Docker volume space-station_a, created on deploy',
+      'Its Docker volume will be `space-station_a`.',
     )
     expect(dockerVolumeText(row('a', { state: 'folder-only' }))).toBe(
-      'No Docker volume yet: the next deploy that mounts it creates space-station_a',
+      'Its Docker volume will be `space-station_a`.',
     )
     expect(dockerVolumeText(row('a', { state: 'missing-folder', hasFolder: false }))).toBe(
-      'Docker volume space-station_a',
+      'Its Docker volume is `space-station_a`.',
     )
+    // someone else's volume: its name, not "its" volume
+    expect(dockerVolumeText(row('a', { state: 'taken' }))).toBe('The name is `space-station_a`.')
   })
 
   it('offers a backup of a folder only, while the storage check passes, saying why not in words', () => {

@@ -15,6 +15,7 @@
 import { hostnameFor, MAX_ROUTES, NON_HTTP_PORTS, subdomainProblem } from '@space-station/shared'
 import { ArrowRight, Plus, Trash2, TriangleAlert } from 'lucide-react'
 import { type Ref, useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
+import { EmptyHint } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -142,11 +143,7 @@ export function HttpAddresses({
   return (
     <div ref={listRef} className="space-y-2">
       {routes.length === 0 && (
-        <p className="rounded-lg border border-dashed px-4 py-6 text-center text-muted-foreground text-sm">
-          {noDomains
-            ? 'No HTTP addresses. Add a domain first: the service then gets hostnames on it, such as app.example.com.'
-            : 'No HTTP addresses. Give the service a hostname on one of your domains, such as app.example.com, to open it in a browser.'}
-        </p>
+        <EmptyHint>{noDomains ? 'No HTTP addresses. Add a domain first.' : 'No HTTP addresses.'}</EmptyHint>
       )}
       {routes.map((r, i) => (
         <RouteRow

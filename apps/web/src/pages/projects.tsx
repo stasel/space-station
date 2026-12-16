@@ -7,16 +7,8 @@ import { PageBody, PageHeader, PageTitle } from '@/components/page'
 import { Dot } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
-import {
-  Empty,
-  EmptyContent,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from '@/components/ui/empty'
+import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { NewProjectDialog } from '@/features/new-project-dialog'
-import { timeAgo } from '@/lib/format'
 import { ServiceIcon } from '@/lib/icons'
 import { trpc } from '@/lib/trpc'
 
@@ -41,7 +33,7 @@ export function ProjectsPage() {
         <PageTitle
           id={PROJECTS_TITLE_ID}
           title="Projects"
-          description="A project groups services that talk to each other over a private network."
+          info="A project groups services that talk to each other over a private network."
         />
         {projects.isPending ? (
           <Loading />
@@ -59,9 +51,6 @@ export function ProjectsPage() {
                 <FolderPlus />
               </EmptyMedia>
               <EmptyTitle>No projects yet</EmptyTitle>
-              <EmptyDescription>
-                Create a project, then add services to it from Docker images or GitHub repositories.
-              </EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
               <Button onClick={() => setCreating(true)}>
@@ -106,7 +95,6 @@ export function ProjectsPage() {
                       {p.online}/{p.services} online
                     </span>
                     {p.failing > 0 && <span className="text-destructive">{p.failing} failing</span>}
-                    <span className="ml-auto">created {timeAgo(p.createdAt)}</span>
                   </div>
                 </Card>
               </Link>

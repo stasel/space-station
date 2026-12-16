@@ -10,6 +10,7 @@ export type CertMode = 'dns01' | 'internal' | 'http'
 export interface CertModeInfo {
   value: CertMode
   label: string
+  /** One line under the mode's label in the mode picker: what it needs or risks. */
   hint: string
   /** Proves the domain through a DNS provider's API, so the domain needs one of the saved DNS keys. */
   needsKey: boolean
@@ -19,16 +20,16 @@ export const CERT_MODES: readonly CertModeInfo[] = [
   {
     value: 'dns01',
     label: "Let's Encrypt via DNS (recommended)",
-    hint: 'One wildcard certificate per domain, proven through your DNS provider. Works on a LAN-only server; subdomains never appear in public certificate logs.',
+    hint: "One wildcard certificate, through your DNS provider's API. Works on a LAN-only server.",
     needsKey: true,
   },
   {
     value: 'internal',
     label: 'Local certificate authority',
-    hint: "Caddy's own CA. Browsers warn until you trust its root certificate. For LAN-only or test domains.",
+    hint: "Caddy's own CA: browsers warn until you trust its root certificate.",
     needsKey: false,
   },
-  { value: 'http', label: 'Plain HTTP', hint: 'No TLS at all. Only for trusted networks.', needsKey: false },
+  { value: 'http', label: 'Plain HTTP', hint: 'No TLS: only for trusted networks.', needsKey: false },
 ]
 
 export function certModeNeedsKey(mode: CertMode): boolean {

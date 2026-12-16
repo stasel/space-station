@@ -3,6 +3,7 @@ import { useMutation } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { LabelInfo } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -12,7 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
@@ -38,6 +39,11 @@ export function NewProjectDialog({
   const [description, setDescription] = useState('')
   const effectiveSlug = slugTouched ? slug : slugify(name)
   const slugOk = SLUG_RE.test(effectiveSlug)
+  /**
+   * The rule the slug breaks, shown while it does. An empty slug breaks it too once there is a name (a name in a
+   * script slugify drops gives none) or the field was cleared, so a disabled Create always has its reason on screen.
+   */
+  const slugProblem = slugOk ? null : effectiveSlug || name.trim() || slugTouched ? `${SLUG_HINT}.` : null
   const create = useMutation(
     trpc.projects.create.mutationOptions({
       onSuccess: async (r) => {
@@ -62,7 +68,8 @@ export function NewProjectDialog({
         >
           <DialogHeader>
             <DialogTitle>New project</DialogTitle>
-            <DialogDescription>
+            {/* the dialog's accessible description; on screen the form speaks for itself */}
+            <DialogDescription className="sr-only">
               Services in a project reach each other by name, like db or api.
             </DialogDescription>
           </DialogHeader>
@@ -77,24 +84,26 @@ export function NewProjectDialog({
                 placeholder="Home automation"
               />
             </Field>
-            <Field data-invalid={!!effectiveSlug && !slugOk}>
-              <FieldLabel htmlFor="p-slug">Slug</FieldLabel>
+            <Field data-invalid={!!slugProblem}>
+              {/* what the slug is used for, on demand; the rule it breaks shows only while it does */}
+              <LabelInfo
+                htmlFor="p-slug"
+                label="Slug"
+                info={`Used in container, network and DNS names (\`service.${effectiveSlug || 'slug'}.internal\`). It cannot change later.`}
+                descriptionId="p-slug-hint"
+              />
               <Input
                 id="p-slug"
                 className="font-mono"
-                aria-invalid={!!effectiveSlug && !slugOk}
-                aria-describedby="p-slug-hint"
+                aria-invalid={!!slugProblem}
+                aria-describedby={slugProblem ? 'p-slug-problem p-slug-hint' : 'p-slug-hint'}
                 value={effectiveSlug}
                 onChange={(e) => {
                   setSlugTouched(true)
                   setSlug(e.target.value)
                 }}
               />
-              <FieldDescription id="p-slug-hint">
-                Used in container, network and DNS names (
-                <span className="font-mono">service.{effectiveSlug || 'slug'}.internal</span>). It cannot
-                change later. {SLUG_HINT}.
-              </FieldDescription>
+              {slugProblem && <FieldError id="p-slug-problem">{slugProblem}</FieldError>}
             </Field>
             <Field>
               <FieldLabel htmlFor="p-desc">Description</FieldLabel>

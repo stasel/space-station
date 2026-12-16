@@ -7,6 +7,7 @@ import {
 } from '@space-station/shared'
 import { Plus, Trash2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
+import { EmptyHint, InfoTip } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -26,7 +27,7 @@ const ADD_ORDER: readonly UlimitName[] = [
   ...new Set<UlimitName>(['nofile', 'nproc', 'memlock', 'core', 'stack', ...ULIMIT_NAMES]),
 ]
 
-/** What each limit counts, in the kernel's unit. */
+/** What each limit counts, in the kernel's unit: behind each row's info button. */
 const HINTS: Readonly<Record<UlimitName, string>> = {
   core: 'Core dump size, in bytes.',
   cpu: 'CPU time, in seconds.',
@@ -52,7 +53,8 @@ const isUnlimited = (u: Ulimit) =>
 
 /**
  * The ulimits of a service: one row per limit with its name, soft and hard limits and, where it may be, an Unlimited
- * switch. A name listed in one row cannot be picked in another.
+ * switch. A name listed in one row cannot be picked in another. What a limit counts is behind an info button beside
+ * its name, and is the description of the row's fields (an sr-only copy), as a line under every row was too busy.
  */
 export function UlimitsEditor({ ulimits, onChange }: { ulimits: Ulimit[]; onChange: (u: Ulimit[]) => void }) {
   const id = useId()
@@ -89,11 +91,7 @@ export function UlimitsEditor({ ulimits, onChange }: { ulimits: Ulimit[]; onChan
 
   return (
     <div className="space-y-2">
-      {ulimits.length === 0 && (
-        <p className="rounded-lg border border-dashed px-4 py-4 text-center text-muted-foreground text-sm">
-          No ulimits: Docker's defaults apply (1024 open files on Docker 29).
-        </p>
-      )}
+      {ulimits.length === 0 && <EmptyHint>No ulimits.</EmptyHint>}
       {ulimits.length > 0 && (
         <div ref={rowsRef} className="space-y-2">
           {ulimits.map((u, i) => {
@@ -134,6 +132,7 @@ export function UlimitsEditor({ ulimits, onChange }: { ulimits: Ulimit[]; onChan
                       ))}
                     </SelectContent>
                   </Select>
+                  <InfoTip label={`About ${u.name}`} text={hint(u.name)} />
                   {(['soft', 'hard'] as const).map((field) => (
                     <div key={field} className="flex items-center gap-1.5">
                       <span aria-hidden className="text-muted-foreground text-xs">
@@ -185,9 +184,9 @@ export function UlimitsEditor({ ulimits, onChange }: { ulimits: Ulimit[]; onChan
                     <Trash2 />
                   </Button>
                 </div>
-                <p id={`${row}-hint`} className="mt-1 text-muted-foreground text-xs">
+                <span id={`${row}-hint`} className="sr-only">
                   {hint(u.name)}
-                </p>
+                </span>
                 {messages.length > 0 && (
                   <p id={`${row}-error`} className="mt-0.5 text-destructive text-xs">
                     {messages.join('. ')}

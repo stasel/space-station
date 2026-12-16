@@ -166,7 +166,8 @@ exists that this Space station did not create, which deploys refuse to use (use 
 Docker volume). Sizes are measured by Space station itself, as `du` counts them, within 10 seconds and kept for a
 minute; a folder it cannot finish, or with parts it may not read, shows _at least_ that much, and the page shows a
 total only when every size is exact. Above the list, "Stored in" names the volumes folder as Docker sees it; when the
-storage check fails, a banner says why and what to change, and backups wait until it passes.
+storage check fails, it names the folder as Space station sees it instead, a banner says why and what to change, and
+backups wait until it passes.
 
 - **Deleting.** Deleting a service keeps its volumes unless you tick "also delete its volumes", and even then keeps any
   volume another service, of any project, still mounts: after the deploy, a message says which were kept and why (the
@@ -524,7 +525,8 @@ Everything Space station knows lives in its data folder, `/srv/space-station` (`
 | `volumes/<name>`                          | The files of each service volume (see [The data folder and volumes](#the-data-folder-and-volumes)).                                        |
 
 The System page lists the copies in `backups/`. It shows Space station's own path to them, `/data/backups`, which is
-`/srv/space-station/backups` on the server. To copy them off the server, use the archive command below.
+`/srv/space-station/backups` on the server (the Backups section's info button says so too). To copy them off the server,
+use the archive command below.
 
 - **Store a copy of `master.key` apart from your backups**, for example in your password manager. The database
   copies contain the secrets encrypted with this key, so a stolen backup without the key reveals no secret values.
@@ -552,14 +554,15 @@ The System page lists the copies in `backups/`. It shows Space station's own pat
 - To take a copy by hand, use the download button of the volume's row on the **Volumes** page: a `.tar.gz` of every
   file in the volume's folder, whoever owns it, with paths relative to the folder, named after the volume
   (`<name>-<date>-<time>.tar.gz`, UTC). It is read while the services keep running, so for a consistent copy of a
-  database, stop the services that use the volume first. Secrets stored in the volume end up in the file, and every
-  download is recorded in the audit log. To restore one, stop those services, then empty the volume and unpack the
-  backup into it. This replaces everything in the volume, files newer than the backup included, so download a fresh
-  backup first if you may want the current state back. Unpacked over the current files instead, the backup would leave
-  every newer file in place, such as a database's newer log or data files, and the mix can be corrupt. The command
-  reads the whole archive before it empties the folder, so a wrong file name or a damaged download leaves the volume
-  as it is. On a new server, unpack it into `volumes/<name>` before the first deploy of the service that mounts it: a
-  deploy uses a folder that is already there as it is. The command creates the folder when there is none yet.
+  database, stop the services that use the volume first (the confirmation names them). Secrets stored in the volume end
+  up in the file, and every download is recorded in the audit log. To restore one, stop those services, then empty the
+  volume and unpack the backup into it. This replaces everything in the volume, files newer than the backup included, so
+  download a fresh backup first if you may want the current state back. Unpacked over the current files instead, the
+  backup would leave every newer file in place, such as a database's newer log or data files, and the mix can be
+  corrupt. The command reads the whole archive before it empties the folder, so a wrong file name or a damaged download
+  leaves the volume as it is. On a new server, unpack it into `volumes/<name>` before the first deploy of the service
+  that mounts it: a deploy uses a folder that is already there as it is. The command creates the folder when there is
+  none yet.
 
   ```bash
   sudo sh -c 'mkdir -p /srv/space-station/volumes/<name> && cd /srv/space-station/volumes/<name> &&

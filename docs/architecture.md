@@ -459,7 +459,10 @@ passed). `volumes.delete` and `volumes.prepareBackup` take the volume's name. A 
 reads the folder, not the Docker volume, so a folder-only volume is backed up too: a helper container, created and
 never started, labelled with the volume's name, bind-mounts the folder read-only by the path Docker sees (the storage
 check must pass) and Docker's archive API streams it, every file whatever its owner; the file is named
-`<volume>-<UTC time>.tar.gz`. On the page, a row's actions are named after its volume; one that is not possible stays
+`<volume>-<UTC time>.tar.gz`. On the page, a row shows the folder as Docker sees it with a copy button (Space station's
+own path, marked so, when Docker's is not known); Space station's own path, when the two differ, is behind the row's
+"About the folder of <volume>" info button, and the Docker volume's name, after the state's explanation, behind
+"About <volume>" (`dockerVolumeText`). A row's actions are named after its volume; one that is not possible stays
 focusable and says why in a tooltip that a tap opens too (`useTapTooltip` in `components/common.tsx`, as `InfoTip`
 does), and a backup waits for the storage check to pass. Every `ConfirmDialog` gives the focus back to what opened it
 (`useReturnFocus`); after a delete, whose row is gone, it goes to the Delete of the row in its place
@@ -475,11 +478,12 @@ stays in the field. The caption under the row (`lib/volume-picker.ts`) says new 
 service's own staged settings mount is still new; one only another service's settings name is shared but not
 created yet), the size, the state when it is not ready in the Volumes page's words (`lib/volumes.ts`), and the other
 services that mount it ("Already used by"; the service itself is left out, other projects' are named
-`project/service`). "How volumes work" is a popover behind a real button: a volume is a folder of the data dir any
-project can mount, kept across deploys until it is deleted on the Volumes page or with its service or its project
+`project/service`). It does not name the folder (`volumes/<name>` is in "How volumes work"), an empty field has none
+(its list offers the volumes and says how to make one), and none shows while `volumes.list` loads or failed, as new or
+existing is not known then. "How volumes work" is a popover behind a real button: a volume is a folder of the data dir
+any project can mount, kept across deploys until it is deleted on the Volumes page or with its service or its project
 ("Also delete its volumes", which keeps a volume another service mounts), filled with the image's files on its first
-mount; a host
-folder is a path on the server, not in Space station's container.
+mount; a host folder is a path on the server, not in Space station's container.
 
 The host folder field (`features/host-folder-input.tsx`, `lib/host-folders.ts`) suggests the sub-folders of the
 folder typed so far, 250 ms after the text stops changing and only for an absolute path, and a pick goes on to the
@@ -700,17 +704,18 @@ name proved to be this instance's (or there is none).
   click counts, and a context menu, a drag, a key or the window losing the focus ends one too (`lib/press-watch.ts`),
   so a field left with the keyboard is always marked at once.
 - The service sheet (`features/service-sheet.tsx`): the header (name, status, source, private hostname, URLs, the
-  deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. General has the controls (stop or
-  start, restart, pull or build and redeploy), the name and icon, the source and the Danger zone; Networking the
-  exposed ports, port mappings, HTTP addresses and networks; Environment the variables; Volumes the mounts; Advanced
-  the deploy, resources and low-level settings (`features/service-tabs.tsx` puts the sections of
-  `features/service-settings.tsx` on them). A GitHub source shows as a summary until "Change source", so opening General asks GitHub nothing. The
-  settings tabs mount on their first visit and then stay mounted, so edits not staged yet survive a tab switch (each
-  keeps its scroll position too); the sections and the raw variables editor report those edits
-  (`features/unstaged-edits.ts`), their tabs show a dot, and closing the sheet asks first.
-  Tabs also mark staged changes (`stagedTabs`, from the service's `changes`) and risky settings (`warningTab`, from
-  `specWarnings`). General's Duplicate section, above the Danger zone (`DuplicateServiceDialog`), stages a copy and
-  opens it; edits not staged yet are left out, as the dialog says.
+  deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. A banner is its state as a title and its
+  button; why, and what the button does, is behind the title's info button (`BannerTitle`), and an sr-only line of the
+  banner, so a screen reader still hears it. General has the controls (stop or start, restart, pull or build and
+  redeploy), the name and icon, the source and the Danger zone; Networking the exposed ports, port mappings, HTTP
+  addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources and low-level
+  settings (`features/service-tabs.tsx` puts the sections of `features/service-settings.tsx` on them). A GitHub source
+  shows as a summary until "Change source", so opening General asks GitHub nothing. The settings tabs mount on their
+  first visit and then stay mounted, so edits not staged yet survive a tab switch (each keeps its scroll position too);
+  the sections and the raw variables editor report those edits (`features/unstaged-edits.ts`), their tabs show a dot,
+  and closing the sheet asks first. Tabs also mark staged changes (`stagedTabs`, from the service's `changes`) and risky
+  settings (`warningTab`, from `specWarnings`). General's Duplicate section, above the Danger zone
+  (`DuplicateServiceDialog`), stages a copy and opens it; edits not staged yet are left out, as the dialog says.
 - Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A
   service card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10
   on the focused card itself, `openMenuFromKeyboard`) has Open, Logs and Deployments (the sheet on that tab), Stop or
@@ -789,8 +794,9 @@ name proved to be this instance's (or there is none).
   after, so one in both is kept), and lists that privileged mode makes pointless. All are warnings, never errors.
 - Ports, in the Networking tab and the New service dialog alike: the exposed ports (`features/exposed-ports.tsx`, the
   ports the image exposes and those "Scan the running container" finds, read-only, each with Forward and, for TCP, Add
-  an HTTP address; the dialog has the pulled image's ports, the Networking tab `ports.exposed`, and
-  `lib/exposed-ports.ts` says where they come from or why there are none), the port mappings
+  an HTTP address; the dialog has the pulled image's ports, the Networking tab `ports.exposed`; an empty list says
+  why there are none in one line, `exposedPortsEmpty` in `lib/exposed-ports.ts`, and in the service sheet where the
+  ports were read, `exposedPortsOrigin`, is behind the Exposed ports section's info button), the port mappings
   (`features/port-forwarding.tsx`, one line each: container port → host port, protocol, address; one port in host
   network mode) and the HTTP addresses (`features/http-addresses.tsx`, subdomain . domain → port, whose Domain list
   opens the Add a domain dialog). With no domain yet, every way to add an address (the button under the list, an
@@ -810,12 +816,13 @@ name proved to be this instance's (or there is none).
   new address leaves out the ports the scan found on 127.0.0.1 only, which the proxy can't reach; the health check
   keeps them, as its probe shares the container's network. A scan reads the running container, so after a staged
   change of source, when the list reads another image, it is not offered and an earlier one is left out until a deploy
-  (`scanMatchesImage`). With host network mode switched on in the Networks section over mappings made for bridge
-  mode, the section says the rule once and lists the mappings the server would refuse it for, each with its fix in a
-  few words (`hostModeProblems` in `lib/port-drafts.ts`, from `portMappingIssues` in `packages/shared/src/spec.ts`,
-  the rule the server applies), in a live region so a screen reader reads it as it appears. Its link goes to the host
-  port of the first such mapping in Port mappings, selected, and the section does not offer to stage until they
-  change.
+  (`scanMatchesImage`): the Scan button is then `aria-disabled` (`BlockedButton`) with the reason as its tooltip and
+  description, as it is in host network mode and without a running container. With host network mode switched on in the
+  Networks section over mappings made for bridge mode, the section says the rule once and lists the mappings the server
+  would refuse it for, each with its fix in a few words (`hostModeProblems` in `lib/port-drafts.ts`, from
+  `portMappingIssues` in `packages/shared/src/spec.ts`, the rule the server applies), in a live region so a screen
+  reader reads it as it appears. Its link goes to the host port of the first such mapping in Port mappings, selected,
+  and the section does not offer to stage until they change.
 - A project's settings page (`pages/project-settings.tsx`), behind the gear button of the project page and the
   command palette's "Project settings": General (name and description; an untouched field follows the stored value),
   Shared variables (the same `VariablesEditor` and queries as the project page's Shared variables sheet, which stays),
@@ -855,8 +862,9 @@ name proved to be this instance's (or there is none).
   (other registries set their own, or none). Closing the dialog or
   choosing the GitHub tab stops the pull too, and an answer that comes after changes nothing (`useImagePull`). A
   fallback warning shows on the next step; a failed pull shows its reason on the first.
-  The GitHub tab is `features/github-source.tsx` (see GitHub builds). Its build fields each take a row, and Build
-  target explains itself in an info tooltip (`InfoTip` in `components/common.tsx`) that a tap or a click shows too.
+  The GitHub tab is `features/github-source.tsx` (see GitHub builds). Its build fields each take a row, and Root
+  directory, Dockerfile and Build target explain themselves behind info buttons (`LabelInfo` in
+  `components/common.tsx`, which a tap or a click opens too, and whose text is the field's description).
   The line an autocomplete field shows in place of suggestions (a hint, "looking up", an error) is also in a status
   region next to the field, so a screen reader says it. The tab panels are no Tab stop of their own: Tab goes from
   the tabs to the panel's field. The source field takes the focus when the dialog opens and after Change, not when
@@ -881,26 +889,30 @@ name proved to be this instance's (or there is none).
   completes only server-wide names in a value, and a Used by list (`variables.globalUses`) linking to each service's
   Environment tab or the project's shared variables. Every other variables editor completes `${{global.…}}`.
 - Space station's own address (`features/space-station-address.tsx`) is a section of the Domains page, under the
-  domains, with the id `space-station-address`: Settings (a short section with the address now) and a pointer card on
-  the Networks page (`AddressSummary`, `AddressPointer`), the Domains page's Routes and the command palette link to
-  `/domains#space-station-address`. Arriving there scrolls to the section and focuses its heading
-  (`showAddressSection`; a `Section` with an `id` gives its heading `tabIndex` -1), as a link to an anchor does. The
-  router scrolls to a hash only as the page renders, while the Domains page may still show its spinner, so the section
-  does it itself once the page above it has loaded, once per navigation: the history keys it was shown for are module
-  state, so Back or Forward to one keeps the scroll the router restores and the focus where it is (`scroll-mt-16` on
-  `Section` keeps it clear of the sticky top bar). The router ignores a link to the URL it is at, so from
+  domains, with the id `space-station-address`. What it is for is behind its info button; while no address is set, one
+  warning says that on `http://ip:<port>` other services on the same IP could read Space station's session (browsers
+  share cookies between the ports of one address). That the proxy answers on every interface while no server LAN IP is
+  set is for the proxy card and the LAN IP banner to say, not the section. Settings (a short section with the address
+  now) and a pointer card on the Networks page (`AddressSummary`, `AddressPointer`), the Domains page's Routes and the
+  command palette link to `/domains#space-station-address`. Arriving there scrolls to the section and focuses its
+  heading (`showAddressSection`; a `Section` with an `id` gives its heading `tabIndex` -1), as a link to an anchor does.
+  The router scrolls to a hash only as the page renders, while the Domains page may still show its spinner, so the
+  section does it itself once the page above it has loaded, once per navigation: the history keys it was shown for are
+  module state, so Back or Forward to one keeps the scroll the router restores and the focus where it is (`scroll-mt-16`
+  on `Section` keeps it clear of the sticky top bar). The router ignores a link to the URL it is at, so from
   `/domains#space-station-address` itself a link (`AddressSectionLink`) shows the section directly, and the command
   palette once it has closed (`choose`'s `then`, after Radix gives the focus back). Its domain select lists the HTTPS
   domains only (`addressDomains` and `pickAddressDomain` in `lib/space-station-address.ts`); with none it says why and
-  opens the Add a domain dialog with Plain HTTP turned off (its `disabledModes`), whose new domain it then chooses,
-  the focus moving on to Use (the link that opened the dialog goes with its sentence; `useReturnFocus`'s fallback when
-  the dialog is still closing). The section is there with no domain too, as a sentence with a link-styled "Add a
-  domain", so the empty state keeps its one "Add domain" button. The subdomain field says what it takes and why it
-  refuses a value (`subdomainProblem` in `packages/shared`, as a service's subdomain fields do), and the reasons the
-  chosen address may not load at once (certificate not issued, the bare domain's own certificate and DNS record, a
-  failed DNS check) show under the choice, before Use. Use stays off only for the route that is set now, not for the
-  same hostname on another domain. Routes lists the address first, as Space station's, and the certificate dialog
-  turns Plain HTTP off, with the reason, for the domain that carries it (`ModePicker`'s `disabled`).
+  opens the Add a domain dialog with Plain HTTP turned off (its `disabledModes`), whose new domain it then chooses, the
+  focus moving on to Use (the link that opened the dialog goes with its sentence; `useReturnFocus`'s fallback when the
+  dialog is still closing). The section is there with no domain too, as a sentence with a link-styled "Add a domain", so
+  the empty state keeps its one "Add domain" button. The subdomain field shows why it refuses a value
+  (`subdomainProblem` in `packages/shared`, as a service's subdomain fields do); what it takes is only its accessible
+  description. The reasons the chosen address may not load at once (certificate not issued, the bare domain's own
+  certificate and DNS record, a failed DNS check) show under the choice, before Use. Use stays off only for the route
+  that is set now, not for the same hostname on another domain. Routes lists the address first, as Space station's, and
+  the certificate dialog turns Plain HTTP off, with the reason, for the domain that carries it (`ModePicker`'s
+  `disabled`).
 - `lib/trpc.ts`: the tRPC client (queries and mutations over HTTP, subscriptions over the WebSocket) and the
   TanStack Query client. `lib/live.ts`: refetches on bus changes.
 - The accent colour is a server setting (`themeColor`, presets in `packages/shared/src/theme.ts`, blue by default;

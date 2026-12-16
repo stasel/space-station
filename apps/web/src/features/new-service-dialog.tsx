@@ -32,7 +32,7 @@ import {
 import { toast } from 'sonner'
 import { AutocompleteInput } from '@/components/autocomplete-input'
 import { Combobox, type ComboItem } from '@/components/combobox'
-import { InfoTip } from '@/components/common'
+import { InfoTip, LabelInfo } from '@/components/common'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -571,6 +571,21 @@ export function NewServiceDialog({
   const effectiveSlug = slugTouched ? slug : slugify(name)
   const slugReserved = RESERVED_SERVICE_SLUGS.has(effectiveSlug)
   const slugOk = SLUG_RE.test(effectiveSlug) && !existingSlugs.includes(effectiveSlug) && !slugReserved
+  /**
+   * Why the slug cannot be used, said under the row while it holds. An empty slug says the rule once there is a name
+   * (a name in a script slugify drops gives none) or the field was cleared, so a disabled Stage has its reason.
+   */
+  const slugProblem = !effectiveSlug
+    ? name.trim() || slugTouched
+      ? `${SLUG_HINT}.`
+      : null
+    : existingSlugs.includes(effectiveSlug)
+      ? `This project already has a service called ${effectiveSlug}.`
+      : slugReserved
+        ? `"${effectiveSlug}" is reserved for \${{${effectiveSlug}.KEY}} references.`
+        : !SLUG_RE.test(effectiveSlug)
+          ? `${SLUG_HINT}.`
+          : null
   // Default volume names follow the slug until the user edits them, and never name a volume that exists or is staged
   // anywhere on the server (volumes are the server's), nor another row's: sharing one is chosen in the volume field.
   const taken = new Set([
@@ -649,7 +664,8 @@ export function NewServiceDialog({
       },
       {
         onSuccess: (r) => {
-          toast.success(`${staged} staged`, { description: 'Deploy the staged changes to start it.' })
+          // the sheet that opens on it says it is not deployed yet
+          toast.success(`${staged} staged`)
           onOpenChange(false)
           onCreated(r.slug)
         },
@@ -663,8 +679,8 @@ export function NewServiceDialog({
       <DialogContent className="flex h-[min(720px,92vh)] flex-col gap-0 p-0 sm:max-w-2xl" {...returnFocus}>
         <DialogHeader className="border-b p-5">
           <DialogTitle>New service</DialogTitle>
-          {/* the same on both tabs, so the tabs below it stay put */}
-          <DialogDescription>
+          {/* the dialog's accessible description; on screen the tabs and the Stage service button say it */}
+          <DialogDescription className="sr-only">
             {step === 'configure'
               ? 'Nothing runs yet: the service is staged until you deploy.'
               : 'Start from a public Docker image, or build a Dockerfile from a GitHub repository.'}
@@ -696,8 +712,8 @@ export function NewServiceDialog({
                 </TabsTrigger>
               </TabsList>
             </div>
-            {/* the panels are no Tab stop of their own (Radix makes them one): each has its field right under a
-                one-line note, so the next Tab from the tabs goes there, and moving through the fields scrolls it */}
+            {/* the panels are no Tab stop of their own (Radix makes them one): each starts with its field, so the
+                next Tab from the tabs goes there, and moving through the fields scrolls it */}
             <TabsContent value="image" tabIndex={-1} className="min-h-0 overflow-y-auto">
               <form
                 className="space-y-4 p-5"
@@ -706,9 +722,6 @@ export function NewServiceDialog({
                   startPull()
                 }}
               >
-                <p className="text-muted-foreground">
-                  The next step lists the image's ports and fills in its volumes.
-                </p>
                 <ImageField
                   value={image}
                   onChange={setImage}
@@ -744,9 +757,6 @@ export function NewServiceDialog({
                   if (ghOk) configureGithub()
                 }}
               >
-                <p className="text-muted-foreground">
-                  Each deploy builds a commit of the branch into an image.
-                </p>
                 <GithubSourceFields
                   value={gh}
                   onChange={setGh}
@@ -802,10 +812,7 @@ export function NewServiceDialog({
                 <AlertTitle>Using this server's copy of {image}</AlertTitle>
                 <AlertDescription>
                   <p className="whitespace-pre-line break-words">The pull failed: {fallback}</p>
-                  <p>
-                    What is filled in below comes from the copy Docker already has, which may be older than
-                    the registry's. Deploys pull again, and use this copy while the registry fails.
-                  </p>
+                  <p>It may be older than the registry's; deploys pull again.</p>
                 </AlertDescription>
               </Alert>
             )}
@@ -816,13 +823,18 @@ export function NewServiceDialog({
                 <FieldLabel htmlFor="ns-name">Name</FieldLabel>
                 <Input id="ns-name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
               </Field>
-              <Field className="w-56" data-invalid={!!effectiveSlug && !slugOk}>
-                <FieldLabel htmlFor="ns-slug">Slug</FieldLabel>
+              <Field className="w-56" data-invalid={!!slugProblem}>
+                <LabelInfo
+                  htmlFor="ns-slug"
+                  label="Slug"
+                  info={`Other services reach it as \`${effectiveSlug || '…'}\` or \`${effectiveSlug || '…'}.${projectSlug}.internal\`.`}
+                  descriptionId="ns-slug-hint"
+                />
                 <Input
                   id="ns-slug"
                   className="font-mono"
-                  aria-invalid={!!effectiveSlug && !slugOk}
-                  aria-describedby="ns-slug-hint"
+                  aria-invalid={!!slugProblem}
+                  aria-describedby={slugProblem ? 'ns-slug-problem ns-slug-hint' : 'ns-slug-hint'}
                   value={effectiveSlug}
                   onChange={(e) => {
                     setSlugTouched(true)
@@ -831,26 +843,12 @@ export function NewServiceDialog({
                 />
               </Field>
             </div>
-            <p id="ns-slug-hint" className="-mt-3 text-muted-foreground text-xs">
-              {existingSlugs.includes(effectiveSlug) ? (
-                <span className="text-destructive">
-                  This project already has a service called {effectiveSlug}.
-                </span>
-              ) : slugReserved ? (
-                <span className="text-destructive">
-                  "{effectiveSlug}" is reserved: {`\${{${effectiveSlug}.KEY}}`} means a{' '}
-                  {effectiveSlug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.
-                </span>
-              ) : (
-                <>
-                  Other services reach it as <span className="font-mono">{effectiveSlug || '…'}</span> or{' '}
-                  <span className="font-mono">
-                    {effectiveSlug || '…'}.{projectSlug}.internal
-                  </span>
-                  . {SLUG_HINT}.
-                </>
-              )}
-            </p>
+            {/* only while the slug cannot be used: under the row, as the fields share it */}
+            {slugProblem && (
+              <p id="ns-slug-problem" className="-mt-3 text-destructive text-xs">
+                {slugProblem}
+              </p>
+            )}
 
             <section className="space-y-2">
               <h3 className="font-medium text-sm">Exposed ports</h3>
@@ -864,8 +862,8 @@ export function NewServiceDialog({
                 onAddAddress={(p) => addresses.current?.addFor(p.port)}
                 empty={
                   kind === 'github'
-                    ? "The image doesn't exist before the first build, so its ports aren't known yet: map the port your app listens on (its EXPOSE line, or the PORT it reads), or give it an HTTP address."
-                    : 'The image exposes no ports. Map the port your app listens on, or give it an HTTP address.'
+                    ? 'Its ports are known after the first build: map the port your app listens on below, or give it an HTTP address.'
+                    : 'The image exposes no ports: map the port your app listens on below, or give it an HTTP address.'
                 }
               />
             </section>
@@ -894,12 +892,6 @@ export function NewServiceDialog({
 
             <section className="space-y-2">
               <h3 className="font-medium text-sm">Volumes</h3>
-              {inspected && inspected.volumes.length > 0 && (
-                <p className="text-muted-foreground text-xs">
-                  The image declares these data folders; each gets a volume, a folder on the server, so data
-                  survives deploys.
-                </p>
-              )}
               <MountsEditor mounts={mounts} onChange={setMounts} projectSlug={projectSlug} />
             </section>
 

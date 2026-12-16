@@ -1,5 +1,6 @@
 /**
- * What the Volumes page says about each volume: its state's pill and explanation, its size ("at least" when it was
+ * What the Volumes page says about each volume: its state's pill and, behind its info button, the state's explanation
+ * and its Docker volume, its size ("at least" when it was
  * measured only in part), the total, and why a backup or a delete is not offered. The server's answers are
  * volumes.list (core/volume-list.ts) and volumes.sizes (core/volume-sizes.ts). Pure, so the unit tests import it (no
  * imports from the web app).
@@ -105,21 +106,25 @@ export function volumesTotal(
     partial.length ? `${list(partial)} ${partial.length === 1 ? 'is' : 'are'} measured only in part` : '',
     unknown.length ? `the size of ${list(unknown)} is unknown` : '',
   ].filter(Boolean)
-  return { missing: `No total: ${parts.join(', and ')}` }
+  // the reason alone: the page shows "No total" beside it
+  const reason = parts.join(', and ')
+  return { missing: `${reason.replace(/^the /, 'The ')}.` }
 }
 
 const list = (names: string[]) =>
   names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} and ${names.length - 3} more`
 
 /**
- * The line under a volume's name about its Docker volume: its name, and for a volume that has none yet, that a deploy
- * creates it.
+ * What a volume's info button says of its Docker volume, after its state's hint: its name, which only matters to those
+ * who look in Docker, and for a volume that has none yet, the name a deploy gives it. The name is in backticks, as
+ * InfoTip shows code.
  */
 export function dockerVolumeText(v: VolumeRowLike): string {
-  if (v.state === 'pending') return `Docker volume ${v.dockerName}, created on deploy`
-  if (v.state === 'folder-only')
-    return `No Docker volume yet: the next deploy that mounts it creates ${v.dockerName}`
-  return `Docker volume ${v.dockerName}`
+  if (v.state === 'pending' || v.state === 'folder-only')
+    return `Its Docker volume will be \`${v.dockerName}\`.`
+  // someone else's: after "not created by this Space station", "its" would claim it
+  if (v.state === 'taken') return `The name is \`${v.dockerName}\`.`
+  return `Its Docker volume is \`${v.dockerName}\`.`
 }
 
 /**

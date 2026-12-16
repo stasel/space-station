@@ -1,13 +1,15 @@
 /**
  * The mounts of a service, in the service sheet's Volumes tab and the New service dialog: volumes (a folder of the
  * server, `volumes/<name>` in Space station's data folder, picked from the server's volumes or new) and host folders
- * (a path on the server itself, with its folders suggested). The captions under a row say what it mounts and what to
- * know about it; "How volumes work" explains both.
+ * (a path on the server itself, with its folders suggested). The short captions under a row say what it mounts and
+ * what to know about it (new or existing, shared, missing); "How volumes work" explains both, and where the folders
+ * are.
  */
 import { absPathProblem, type Mount, SLUG_RE } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
 import { FolderOpen, HardDrive, Info, Plus, Trash2 } from 'lucide-react'
 import { useId, useState } from 'react'
+import { EmptyHint } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -68,10 +70,9 @@ export function MountsEditor({
   return (
     // @container: the editor sits in the service sheet and in the new-service dialog, which differ in width
     <div className="@container space-y-2">
+      {/* a loss to know of, so it is said while there is no mount */}
       {mounts.length === 0 && (
-        <p className="rounded-lg border border-dashed px-4 py-6 text-center text-muted-foreground text-sm">
-          Nothing is mounted. Files written inside the container are lost on the next deploy.
-        </p>
+        <EmptyHint>Nothing is mounted: files the container writes are lost on the next deploy.</EmptyHint>
       )}
       {mounts.length > 0 && (
         // the column headings repeat the rows' accessible names, so screen readers skip them

@@ -15,7 +15,7 @@ import {
   Trash2,
   TriangleAlert,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { toast } from 'sonner'
 import { StationMark } from '@/components/brand'
 import { ConfirmDialog, LoadError, Loading } from '@/components/common'
@@ -54,7 +54,7 @@ import { LanHostsSection, lanHostsOf, lanTargetUrl } from '@/features/lan-hosts'
 import { ProxyStatusCard } from '@/features/proxy-status'
 import { AddressSectionLink, SpaceStationAddressSection } from '@/features/space-station-address'
 import { useOnOpen } from '@/hooks/use-on-open'
-import { CERT_MODES, type CertMode, certModeNeedsKey } from '@/lib/dns-keys'
+import { type CertMode, certModeNeedsKey } from '@/lib/dns-keys'
 import { dateTime, timeAgo } from '@/lib/format'
 import { publicUrl } from '@/lib/public-url'
 import { toastError } from '@/lib/toast-error'
@@ -102,7 +102,7 @@ export function DomainsPage() {
       <PageBody>
         <PageTitle
           title="Domains"
-          description="Your public domains, served on your LAN by Space station's proxy. Point a wildcard record (*.example.com) at the server on your LAN DNS; certificates come from Let's Encrypt through your DNS provider's API."
+          info="Your public domains, served on your LAN by Space station's proxy. Point a wildcard record (`*.example.com`) at the server on your LAN DNS; certificates come from Let's Encrypt through your DNS provider's API."
         />
         {domains.isPending || creds.isPending ? (
           <Loading />
@@ -123,10 +123,9 @@ export function DomainsPage() {
                       <Globe />
                     </EmptyMedia>
                     <EmptyTitle>No domains yet</EmptyTitle>
+                    {/* the dialog asks for a DNS key itself when the mode needs one */}
                     <EmptyDescription>
                       Add a domain, then give services HTTP addresses on their Networking tab.
-                      {creds.data?.length === 0 &&
-                        " For Let's Encrypt certificates, the dialog also asks for your DNS provider's API key (DigitalOcean or Cloudflare)."}
                     </EmptyDescription>
                   </EmptyHeader>
                   <EmptyContent>
@@ -158,10 +157,7 @@ export function DomainsPage() {
             {hasDomains && domains.data && <LanHostsSection domains={domains.data} proxy={caddy.data} />}
 
             {(routes.length > 0 || panel?.panel || lanHosts.length > 0) && (
-              <Section
-                title="Routes"
-                description="Every hostname the proxy serves, and where it sends the traffic."
-              >
+              <Section title="Routes" info="Every hostname the proxy serves, and where it sends the traffic.">
                 <Card className="py-0">
                   <ul className="divide-y">
                     {/* the proxy routes Space station's own hostname first: it wins over a service's */}
@@ -247,7 +243,7 @@ export function DomainsPage() {
             {(!creds.data || creds.data.length > 0) && (
               <Section
                 title="DNS API keys"
-                description="Used to prove you own a domain (ACME DNS-01) by writing a short-lived TXT record. Stored encrypted."
+                info="Used to prove you own a domain (ACME DNS-01) by writing a short-lived TXT record. Stored encrypted."
                 actions={
                   creds.data && (
                     <Button size="sm" variant="outline" onClick={() => setAddKey(true)}>
@@ -299,7 +295,6 @@ function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) 
       onError: (e) => toastError(e),
     }),
   )
-  const mode = CERT_MODES.find((m) => m.value === d.certMode)
   return (
     <Card className="gap-0 py-0">
       <div className="flex flex-wrap items-center gap-3 px-4 py-3">
@@ -309,7 +304,7 @@ function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) 
         <div className="min-w-0 flex-1">
           <div className="font-medium font-mono">{d.name}</div>
           <div className="text-muted-foreground text-xs">
-            {mode?.label}
+            {CERT_MODE_NAME[d.certMode]}
             {d.credentialLabel && ` · key ${d.credentialLabel}`} · {d.routes.length} route
             {d.routes.length === 1 ? '' : 's'}
             {d.external.length > 0 && ` · ${d.external.length} LAN host${d.external.length === 1 ? '' : 's'}`}
@@ -379,13 +374,23 @@ function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) 
         open={deleting}
         onOpenChange={setDeleting}
         title={`Remove ${d.name}?`}
-        description="The proxy stops serving it. Its certificate stays in the proxy's storage until it expires."
+        description="The proxy stops serving it."
         confirmLabel="Remove domain"
         pending={del.isPending}
         onConfirm={() => del.mutate({ id: d.id })}
       />
     </Card>
   )
+}
+
+/**
+ * A domain's certificate mode in its card's line, in short: the radio cards' labels are for choosing one, and
+ * "(recommended)" means nothing on a domain that has its mode.
+ */
+const CERT_MODE_NAME: Record<CertMode, string> = {
+  dns01: "Let's Encrypt",
+  internal: 'Local CA',
+  http: 'Plain HTTP',
 }
 
 /**
@@ -442,7 +447,7 @@ function EditDomainDialog({
   const update = useMutation(
     trpc.domains.update.mutationOptions({
       onSuccess: () => {
-        toast.success('Saved; the proxy reloads')
+        toast.success('Saved')
         onOpenChange(false)
       },
     }),
@@ -476,7 +481,9 @@ function EditDomainDialog({
         <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Certificates for {d.name}</DialogTitle>
-            <DialogDescription>Changing this makes the proxy get a new certificate.</DialogDescription>
+            <DialogDescription className="sr-only">
+              Changing this makes the proxy get a new certificate.
+            </DialogDescription>
           </DialogHeader>
           <FieldGroup>
             <ModePicker
@@ -485,7 +492,7 @@ function EditDomainDialog({
               disabled={
                 keepsHttps
                   ? {
-                      http: `Space station's own address, ${d.panel}, is on this domain and needs HTTPS. To use Plain HTTP, move it to another domain or remove it under Space station address first.`,
+                      http: `Space station's own address, ${d.panel}, is on this domain and needs HTTPS. Move or remove it first.`,
                     }
                   : undefined
               }
@@ -555,6 +562,8 @@ function CredentialCard({ c }: { c: Credential }) {
       onError: (e) => toastError(e),
     }),
   )
+  const id = useId()
+  const inUse = c.domains.length > 0 ? `Used by ${c.domains.join(', ')}` : null
   return (
     <Card className="gap-2 p-4">
       <div className="flex items-start gap-3">
@@ -583,13 +592,25 @@ function CredentialCard({ c }: { c: Credential }) {
               Rename or rotate
             </DropdownMenuItem>
             <DropdownMenuSeparator />
+            {/* in use: aria-disabled, not disabled, so the arrow keys reach it and its reason (title, description) */}
             <DropdownMenuItem
               variant="destructive"
-              disabled={c.domains.length > 0}
-              onSelect={() => setDeleting(true)}
+              textValue="Delete"
+              aria-labelledby={`${id}-label`}
+              aria-disabled={inUse ? true : undefined}
+              aria-describedby={inUse ? `${id}-in-use` : undefined}
+              data-disabled={inUse ? '' : undefined}
+              title={inUse ?? undefined}
+              className="data-disabled:pointer-events-auto"
+              onSelect={(e) => (inUse ? e.preventDefault() : setDeleting(true))}
             >
               <Trash2 />
-              Delete
+              <span id={`${id}-label`}>Delete</span>
+              {inUse && (
+                <span id={`${id}-in-use`} className="sr-only">
+                  {inUse}
+                </span>
+              )}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -607,7 +628,7 @@ function CredentialCard({ c }: { c: Credential }) {
         open={deleting}
         onOpenChange={setDeleting}
         title={`Delete key ${c.label}?`}
-        description="The token is removed from Space station. Revoke it at the provider too if you no longer need it."
+        description="Revoke the token at the provider too if you no longer need it."
         confirmLabel="Delete key"
         pending={del.isPending}
         onConfirm={() => del.mutate({ id: c.id })}

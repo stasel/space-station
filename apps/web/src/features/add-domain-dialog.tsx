@@ -9,6 +9,7 @@ import { domainNameProblem } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { LabelInfo } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -103,7 +104,8 @@ export function AddDomainDialog({
         >
           <DialogHeader>
             <DialogTitle>Add a domain</DialogTitle>
-            <DialogDescription>
+            {/* the dialog's accessible description; on screen the Domain field's info says it */}
+            <DialogDescription className="sr-only">
               Services get subdomains of it (app.example.com). One level deep, covered by one wildcard
               certificate.
             </DialogDescription>
@@ -122,19 +124,32 @@ export function AddDomainDialog({
               hidden={!needsKey}
             />
             <Field data-invalid={showProblem}>
-              <FieldLabel htmlFor="dom-name">Domain</FieldLabel>
+              {/* what a domain is for, on demand; the DNS record it needs stays on screen below, as this dialog is
+                  also opened from a service's HTTP addresses, where nothing else says the record is missing */}
+              <LabelInfo
+                htmlFor="dom-name"
+                label="Domain"
+                info={`Services get subdomains of it, like \`app.${name || 'example.com'}\`. Your LAN DNS is your router, Pi-hole, AdGuard or the like.`}
+                descriptionId="dom-name-hint"
+              />
               <Input
                 id="dom-name"
                 className="font-mono"
                 placeholder="example.com"
                 aria-invalid={showProblem}
-                aria-describedby={showProblem ? 'dom-name-problem dom-name-hint' : 'dom-name-hint'}
+                aria-describedby={
+                  showProblem ? 'dom-name-problem dom-name-dns dom-name-hint' : 'dom-name-dns dom-name-hint'
+                }
                 value={name}
                 onChange={(e) => setName(e.target.value.trim().toLowerCase())}
                 onBlur={nameLeft.onBlur}
                 onKeyDown={(e) => e.key === 'Enter' && nameLeft.mark()}
               />
               {showProblem && <FieldError id="dom-name-problem">{problem}</FieldError>}
+              <FieldDescription id="dom-name-dns">
+                Then point <span className="font-mono">*.{name || 'example.com'}</span> at the server's LAN IP
+                on your LAN DNS.
+              </FieldDescription>
               {keyZones && keyZones.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {keyZones.map((z) => (
@@ -160,10 +175,6 @@ export function AddDomainDialog({
                   {name} is not one of this key's domains or under one, so the key cannot get its certificate.
                 </FieldDescription>
               )}
-              <FieldDescription id="dom-name-hint">
-                Then add *.{name || 'example.com'} → the server's LAN IP on your LAN DNS (router, Pi-hole,
-                AdGuard…).
-              </FieldDescription>
             </Field>
             {create.error && (
               <FieldError className="whitespace-pre-line">{errorMessage(create.error)}</FieldError>

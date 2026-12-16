@@ -8,7 +8,7 @@ import { z } from 'zod'
 import { BrandTile } from '@/components/brand'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { errorMessage, resetRealtime, trpc } from '@/lib/trpc'
@@ -19,7 +19,8 @@ function AuthShell({
   children,
 }: {
   title: string
-  description: ReactNode
+  /** What the form cannot do without (the setup token's whereabouts); none for sign-in. */
+  description?: ReactNode
   children: ReactNode
 }) {
   return (
@@ -32,7 +33,7 @@ function AuthShell({
         <Card>
           <CardHeader>
             <CardTitle>{title}</CardTitle>
-            <CardDescription>{description}</CardDescription>
+            {description && <CardDescription>{description}</CardDescription>}
           </CardHeader>
           <CardContent>{children}</CardContent>
         </Card>
@@ -111,7 +112,6 @@ export function SetupPage() {
             {setup.isPending ? <Spinner /> : <KeyRound />}
             Create account
           </Button>
-          <FieldDescription>There is one admin. Access stays on your LAN.</FieldDescription>
         </FieldGroup>
       </form>
     </AuthShell>
@@ -144,7 +144,7 @@ export function LoginPage() {
   )
   const { errors } = form.formState
   return (
-    <AuthShell title="Sign in" description="Manage your services, deployments and domains.">
+    <AuthShell title="Sign in">
       <form onSubmit={form.handleSubmit((v) => login.mutate(v))}>
         <FieldGroup>
           <Field data-invalid={!!errors.username}>

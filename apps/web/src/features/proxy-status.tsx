@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { ChevronRight, Download, RefreshCw, RotateCw, Server, TriangleAlert } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog } from '@/components/common'
+import { ConfirmDialog, InfoTip } from '@/components/common'
 import { Dot } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -45,9 +45,8 @@ function retryToast(s: CaddyStatus): void {
   if (s.state === 'error') toast.error(s.error ?? 'Failed')
   else if (s.state === 'running') toast.success('Proxy config applied')
   else if (s.state === 'preparing' || s.state === 'starting')
-    toast.info(s.activity ?? STATE[s.state].label, {
-      description: 'The config is applied when this is done. The proxy card shows the progress.',
-    })
+    // the config is applied once it is done; the card shows the progress
+    toast.info(s.activity ?? STATE[s.state].label)
   else toast.info(STATE[s.state].label)
 }
 
@@ -116,7 +115,7 @@ export function ProxyStatusCard({ hasInternalCa }: { hasInternalCa: boolean }) {
         setConfirmRestart(false)
         // 'starting' until it is back: the card polls, since the live connection may drop with the proxy
         qc.setQueryData(trpc.domains.caddy.queryKey(), s)
-        toast.info('Restarting the proxy', { description: 'The proxy card shows when it is back.' })
+        toast.info('Restarting the proxy')
       },
       onError: (e) => toastError(e),
     }),
@@ -140,8 +139,8 @@ export function ProxyStatusCard({ hasInternalCa }: { hasInternalCa: boolean }) {
               {s.activity && ` · ${s.activity}`}
             </span>
           </div>
-          <div className="text-muted-foreground text-xs">
-            Caddy <span className="font-mono">{s.containerName}</span> on{' '}
+          {/* where it listens; its container and when its config was applied are behind the info button */}
+          <div className="flex flex-wrap items-center gap-x-1 text-muted-foreground text-xs">
             {s.hostIp ? (
               <span className="font-mono">{s.hostIp}</span>
             ) : (
@@ -154,10 +153,15 @@ export function ProxyStatusCard({ hasInternalCa }: { hasInternalCa: boolean }) {
                 </Link>
                 )
               </span>
-            )}{' '}
-            ports {s.httpPort} and {s.httpsPort}
-            {s.state === 'running' && ` · ${s.routes} hostname${s.routes === 1 ? '' : 's'}`}
-            {s.appliedAt && ` · config applied ${timeAgo(s.appliedAt)}`}
+            )}
+            <span>
+              · ports {s.httpPort} and {s.httpsPort}
+              {s.state === 'running' && ` · ${s.routes} hostname${s.routes === 1 ? '' : 's'}`}
+            </span>
+            <InfoTip
+              label="About the proxy's container"
+              text={`Caddy, in the container \`${s.containerName}\`.${s.appliedAt ? ` Config applied ${timeAgo(s.appliedAt)}.` : ''}`}
+            />
           </div>
         </div>
         <div className="flex items-center gap-1.5">
@@ -231,8 +235,7 @@ export function ProxyStatusCard({ hasInternalCa }: { hasInternalCa: boolean }) {
         title="Restart the proxy?"
         description={
           <p>
-            Caddy stops for a few seconds. Every hostname it serves, including Space station's own address, is
-            unreachable until it is back.
+            Every hostname it serves, Space station's own address included, is unreachable for a few seconds.
           </p>
         }
         confirmLabel="Restart"

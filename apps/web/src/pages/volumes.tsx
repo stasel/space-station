@@ -1,15 +1,14 @@
 import { formatBytes } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { CircleAlert, Download, HardDrive, Trash2 } from 'lucide-react'
+import { CircleAlert, Download, Trash2 } from 'lucide-react'
 import { type ReactNode, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, CopyButton, InfoTip, Loading, RowAction } from '@/components/common'
+import { Code, ConfirmDialog, CopyButton, EmptyHint, InfoTip, Loading, RowAction } from '@/components/common'
 import { PageBody, PageHeader, PageTitle } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { timeAgo } from '@/lib/format'
@@ -28,10 +27,10 @@ import {
 type Vol = RouterOutputs['volumes']['list'][number]
 type Storage = RouterOutputs['volumes']['storage']
 
-/** How the data folder's path for Docker was found, after "Stored in <folder>". */
+/** How the data folder's path for Docker was found: the info button after "Stored in <folder>". */
 const FOUND: Record<NonNullable<Storage['from']>, string> = {
-  env: 'set by SPACE_STATION_HOST_DATA_DIR',
-  mount: "the folder of the server mounted in Space station's container",
+  env: 'Set by `SPACE_STATION_HOST_DATA_DIR`.',
+  mount: "The folder of the server mounted in Space station's container.",
   local: '',
 }
 
@@ -91,28 +90,22 @@ export function VolumesPage() {
     <>
       <PageHeader crumbs={[{ label: 'Volumes' }]} />
       <PageBody>
+        {/* while the storage check fails, the folder is where Space station sees it (its container's path on a
+            server install), and the note after the copy button says so */}
         <PageTitle
           title="Volumes"
+          info="A volume is a folder on the server, kept across deploys, that services of any project can mount. Deleting a service keeps its volumes unless you choose otherwise; delete them here when you no longer need the data."
           description={
-            <>
-              A volume is a folder on the server, kept across deploys, that services of any project can mount.
-              Deleting a service keeps its volumes unless you choose otherwise; delete them here when you no
-              longer need the data.
-              {folder && (
-                <span className="mt-1 flex flex-wrap items-center gap-1">
-                  Stored in <Code>{folder}</Code>
-                  <CopyButton value={folder} label="Copy the folder's path" />
-                  {storageError ? (
-                    <span className="text-xs">
-                      (as Space station sees it: the storage check below failed)
-                    </span>
-                  ) : (
-                    storage.data?.from &&
-                    FOUND[storage.data.from] && <span className="text-xs">({FOUND[storage.data.from]})</span>
-                  )}
-                </span>
-              )}
-            </>
+            folder && (
+              <span className="flex flex-wrap items-center gap-1">
+                Stored in <Code>{folder}</Code>
+                <CopyButton value={folder} label="Copy the folder's path" />
+                {storageError && <span className="text-xs">(as Space station sees it)</span>}
+                {!storageError && storage.data?.from && FOUND[storage.data.from] && (
+                  <InfoTip label="About the folder" text={FOUND[storage.data.from]} />
+                )}
+              </span>
+            )
           }
           actions={
             total &&
@@ -120,7 +113,10 @@ export function VolumesPage() {
             ('bytes' in total ? (
               <span className="text-muted-foreground text-sm">{formatBytes(total.bytes)} in total</span>
             ) : (
-              <span className="max-w-sm text-right text-muted-foreground text-xs">{total.missing}</span>
+              <span className="inline-flex items-center gap-0.5 text-muted-foreground text-sm">
+                No total
+                <InfoTip label="Why there is no total" text={total.missing} />
+              </span>
             ))
           }
         />
@@ -146,17 +142,8 @@ export function VolumesPage() {
         ) : list.error ? (
           <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
         ) : list.data.length === 0 ? (
-          <Empty className="border border-dashed">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <HardDrive />
-              </EmptyMedia>
-              <EmptyTitle>No volumes</EmptyTitle>
-              <EmptyDescription>
-                Add a volume to a service on its Volumes tab; it is created on deploy.
-              </EmptyDescription>
-            </EmptyHeader>
-          </Empty>
+          // a volume is added on a service's Volumes tab and created on deploy: there is no action here
+          <EmptyHint>No volumes yet. Add one on a service's Volumes tab.</EmptyHint>
         ) : (
           <div className="overflow-hidden rounded-lg border">
             <Table>
@@ -247,27 +234,29 @@ function VolumeRow({
   return (
     <TableRow>
       <TableCell className="align-top">
-        {/* named as mounts name it; the Docker volume is for those who look in Docker */}
+        {/* named as mounts name it; the Docker volume is for those who look in Docker, so it is behind the info
+            button with what the state means */}
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="font-medium font-mono">{v.volume}</span>
           <TonePill tone={state.tone}>{state.label}</TonePill>
-          <InfoTip label={`What "${state.label}" means`} text={state.hint} />
+          <InfoTip label={`About ${v.volume}`} text={`${state.hint} ${dockerVolumeText(v)}`} />
         </div>
-        <div className="text-muted-foreground text-xs">{dockerVolumeText(v)}</div>
         {v.problem && <p className="mt-1 max-w-md whitespace-normal text-destructive text-xs">{v.problem}</p>}
       </TableCell>
       <TableCell className="max-w-xs align-top">
+        {/* the path Docker sees; where Space station's container has the folder, when that differs, is on demand */}
         {where && (
           <div className="flex items-center gap-1">
             <span className="truncate font-mono text-xs" title={where}>
               {where}
             </span>
             <CopyButton value={where} label={`Copy the path of ${v.volume}'s folder`} />
-          </div>
-        )}
-        {v.folder && v.ownFolder && (
-          <div className="truncate text-muted-foreground text-xs" title={v.ownFolder}>
-            in Space station's container: <span className="font-mono">{v.ownFolder}</span>
+            {v.folder && v.ownFolder && v.ownFolder !== v.folder && (
+              <InfoTip
+                label={`About the folder of ${v.volume}`}
+                text={`In Space station's container: \`${v.ownFolder}\``}
+              />
+            )}
           </div>
         )}
         {!v.folder && <div className="text-muted-foreground text-xs">in Space station's container</div>}
@@ -386,23 +375,22 @@ function DeleteNotes({ volume }: { volume: Vol }) {
 function BackupNotes({ volume }: { volume: Vol }) {
   return (
     <>
-      <p>
-        A .tar.gz of every file in its folder.{' '}
-        {volume.users.length
-          ? 'It is read while the services keep running: for a consistent copy of a database, stop the services that use it first.'
-          : 'No service uses it right now.'}
-      </p>
+      {/* a .tar.gz of every file in its folder, recorded in the audit log */}
       {volume.users.length > 0 && (
-        <div className="flex flex-wrap gap-1">
-          {volume.users.map((u) => (
-            <Code key={u.serviceId}>{u.label}</Code>
-          ))}
-        </div>
+        <>
+          <p>
+            It is read while the services keep running: for a consistent copy of a database, stop them first.
+          </p>
+          <div className="flex flex-wrap gap-1">
+            {volume.users.map((u) => (
+              <Code key={u.serviceId}>{u.label}</Code>
+            ))}
+          </div>
+        </>
       )}
       <p>
-        Secrets stored in the volume, such as keys or a database's data, end up in the file. Keep it safe.
+        The file holds every secret stored in the volume, such as keys or a database's data: keep it safe.
       </p>
-      <p>The download is recorded in the audit log.</p>
     </>
   )
 }

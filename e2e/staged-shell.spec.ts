@@ -264,7 +264,8 @@ test('opening and closing the sheets and the review keeps the page where it was 
   await expect(card).toBeFocused()
   expect(await scrollY()).toBe(y)
 
-  const shared = page.getByRole('button', { name: 'Shared variables' })
+  // by its start: the sheet's "About Shared variables" is a button too
+  const shared = page.getByRole('button', { name: /^Shared variables/ })
   await shared.focus()
   await page.keyboard.press('Enter')
   const sharedSheet = page.getByRole('dialog', { name: 'Shared variables' })

@@ -1,12 +1,11 @@
 import { type GithubSource, githubSourceSchema, parseGithubRepo, shortSha } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
 import { GitBranch, Globe, Lock } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import type { z } from 'zod'
 import { AutocompleteInput, type AutocompleteOption } from '@/components/autocomplete-input'
 import { Combobox, type ComboItem } from '@/components/combobox'
-import { InfoTip } from '@/components/common'
+import { LabelInfo } from '@/components/common'
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
@@ -221,7 +220,8 @@ export function GithubSourceFields({
   }))
   const pinnedCommit = commits.data?.find((c) => c.sha === value.commit)
 
-  // what the field says about the repository under it, also read out with the field
+  // what the field says about the repository under it, also read out with the field. Nothing before a lookup: a
+  // private repository without a token answers NOT_FOUND, and its message says to connect one in Settings
   const repoHintId = `${idPrefix}-repo-hint`
   const repoInvalid = !!value.repo && (!repoOk || errorCode(repo.error) === 'NOT_FOUND')
   const repoHint =
@@ -239,14 +239,6 @@ export function GithubSourceFields({
         {repo.data.private ? <Lock className="size-3" /> : <Globe className="size-3" />}
         {repo.data.private ? 'Private' : 'Public'}
         {repo.data.description && <span className="truncate">· {repo.data.description}</span>}
-      </FieldDescription>
-    ) : !connected ? (
-      <FieldDescription id={repoHintId}>
-        Public repositories work as they are. For private ones,{' '}
-        <Link to="/settings" className="text-primary hover:underline">
-          connect GitHub in Settings
-        </Link>
-        .
       </FieldDescription>
     ) : null
 
@@ -376,7 +368,13 @@ export function GithubSourceFields({
 
       {/* one per row, full width: paths can be long */}
       <Field data-invalid={!!rootDirError}>
-        <FieldLabel htmlFor={`${idPrefix}-root`}>Root directory</FieldLabel>
+        {/* the explanations are on demand, and stay the fields' descriptions (LabelInfo) */}
+        <LabelInfo
+          htmlFor={`${idPrefix}-root`}
+          label="Root directory"
+          info="The folder to build, which is also the build context. Leave it empty for the whole repository."
+          descriptionId={`${idPrefix}-root-hint`}
+        />
         <Input
           id={`${idPrefix}-root`}
           className="font-mono"
@@ -386,13 +384,15 @@ export function GithubSourceFields({
           value={value.rootDir}
           onChange={(e) => onChange({ ...value, rootDir: e.target.value.trim() })}
         />
-        <FieldDescription id={`${idPrefix}-root-hint`}>
-          The folder to build, which is also the build context. Empty for the whole repository.
-        </FieldDescription>
         {rootDirError && <FieldError>{rootDirError}</FieldError>}
       </Field>
       <Field data-invalid={!!dockerfileError}>
-        <FieldLabel htmlFor={`${idPrefix}-dockerfile`}>Dockerfile</FieldLabel>
+        <LabelInfo
+          htmlFor={`${idPrefix}-dockerfile`}
+          label="Dockerfile"
+          info="The path of the Dockerfile, relative to the root directory."
+          descriptionId={`${idPrefix}-dockerfile-hint`}
+        />
         <Input
           id={`${idPrefix}-dockerfile`}
           className="font-mono"
@@ -401,19 +401,15 @@ export function GithubSourceFields({
           value={value.dockerfile}
           onChange={(e) => onChange({ ...value, dockerfile: e.target.value.trim() })}
         />
-        <FieldDescription id={`${idPrefix}-dockerfile-hint`}>
-          The path of the Dockerfile, relative to the root directory.
-        </FieldDescription>
         {dockerfileError && <FieldError>{dockerfileError}</FieldError>}
       </Field>
       <Field data-invalid={!!targetError}>
-        <div className="flex items-center gap-1">
-          <FieldLabel htmlFor={`${idPrefix}-target`}>Build target</FieldLabel>
-          <InfoTip
-            label="About Build target"
-            text="Only for a Dockerfile with several stages (`FROM … AS name`): the stage to build, as with `docker build --target`. Leave it empty to build the last stage."
-          />
-        </div>
+        <LabelInfo
+          htmlFor={`${idPrefix}-target`}
+          label="Build target"
+          info="Only for a Dockerfile with several stages (`FROM … AS name`): the stage to build, as with `docker build --target`. Leave it empty to build the last stage."
+          descriptionId={`${idPrefix}-target-hint`}
+        />
         <Input
           id={`${idPrefix}-target`}
           className="font-mono"
@@ -423,9 +419,6 @@ export function GithubSourceFields({
           value={value.target}
           onChange={(e) => onChange({ ...value, target: e.target.value.trim() })}
         />
-        <FieldDescription id={`${idPrefix}-target-hint`}>
-          The stage of a multi-stage Dockerfile to build. Empty for the last stage.
-        </FieldDescription>
         {targetError && <FieldError>Letters, digits, dots, dashes and underscores</FieldError>}
       </Field>
     </FieldGroup>

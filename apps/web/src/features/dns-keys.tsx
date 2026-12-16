@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Plus } from 'lucide-react'
 import { type KeyboardEvent, type Ref, useEffect, useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { LabelInfo } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -176,13 +177,22 @@ export function KeyFields({ form, firstRef }: { form: KeyForm; firstRef?: Ref<HT
         />
       </Field>
       <Field>
-        <FieldLabel htmlFor={`${id}-token`}>
-          {form.existing ? 'New token (leave empty to keep the current one)' : 'API token'}
-        </FieldLabel>
+        {/* that an empty token keeps the current one is on demand: the placeholder is left for the format */}
+        {form.existing ? (
+          <LabelInfo
+            htmlFor={`${id}-token`}
+            label="New token"
+            info="Leave it empty to keep the current token. A new one is checked with the provider before it is saved."
+            descriptionId={`${id}-token-hint`}
+          />
+        ) : (
+          <FieldLabel htmlFor={`${id}-token`}>API token</FieldLabel>
+        )}
         <Input
           id={`${id}-token`}
           type="password"
           autoComplete="off"
+          aria-describedby={form.existing ? `${id}-token-hint` : undefined}
           className="font-mono"
           value={form.token}
           onChange={(e) => form.setToken(e.target.value)}
@@ -234,7 +244,9 @@ export function KeyDialog({
         >
           <DialogHeader>
             <DialogTitle>{existing ? `Edit ${existing.label}` : 'Add a DNS API key'}</DialogTitle>
-            <DialogDescription>
+            {/* the dialog's accessible description; on screen the button says the token is checked whenever one is
+                sent (a new key, or a key given a new token), and a plain Save renames */}
+            <DialogDescription className="sr-only">
               The token is checked with the provider before it is saved, and stored encrypted.
             </DialogDescription>
           </DialogHeader>
@@ -247,7 +259,7 @@ export function KeyDialog({
             </Button>
             <Button type="submit" disabled={!form.ready || form.pending}>
               {form.pending && <Spinner />}
-              {existing ? 'Save' : 'Check and save'}
+              {existing && !form.token.trim() ? 'Save' : 'Check and save'}
             </Button>
           </DialogFooter>
         </form>
@@ -388,10 +400,8 @@ export function DnsKeyField({
             <div id={`${id}-title`} className="font-medium text-sm">
               New DNS key
             </div>
-            <p className="text-muted-foreground text-xs">
-              {empty && "No DNS keys yet: add the API token of the provider that runs this domain's DNS. "}
-              The token is checked with the provider before it is saved, and stored encrypted.
-            </p>
+            {/* why the form shows by itself; its button says the token is checked */}
+            {empty && <p className="text-muted-foreground text-xs">No DNS keys yet.</p>}
           </div>
           <KeyFields form={form} firstRef={firstField} />
           {saved && listFailed && (

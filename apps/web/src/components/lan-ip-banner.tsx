@@ -5,6 +5,7 @@ import { LocateFixed, Save, TriangleAlert } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { z } from 'zod'
+import { InfoTip } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -12,6 +13,9 @@ import { Spinner } from '@/components/ui/spinner'
 import { plural } from '@/lib/format'
 import { errorMessage, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
+
+const DETAILS =
+  "No server LAN IP is set, so the proxy's ports 80 and 443, and the host ports of services that name no address, are open on every network interface of the server, past ufw. Enter the address your LAN reaches the server on."
 
 /** What settings.update accepts for the LAN IP, less the empty value and the unspecified addresses. */
 const ipSchema = z.union([z.ipv4(), z.ipv6()])
@@ -104,16 +108,19 @@ function LanIpPrompt({ onLater }: { onLater: () => void }) {
       <div className="flex gap-2.5">
         <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
         <div className="min-w-0 flex-1">
-          <p id={`${id}-title`} className="font-medium text-sm text-warning leading-snug">
-            Host ports and the proxy listen on every interface
-          </p>
-          <p id={`${id}-text`} className="mt-0.5 max-w-4xl text-sm text-warning/85 leading-relaxed">
-            No server LAN IP is set, so the proxy's ports 80 and 443, and the host ports of services that name
-            no address, are open on every network interface of the server, past ufw. Enter the address your
-            LAN reaches the server on.
+          {/* the warning is the title, in one sentence; why and what to do are behind the info button, and stay the
+              banner's description for screen readers */}
+          <div className="flex items-center gap-1">
+            <p id={`${id}-title`} className="font-medium text-sm text-warning leading-snug">
+              Host ports and the proxy listen on every interface, past ufw
+            </p>
+            <InfoTip label="About this warning" text={DETAILS} />
+          </div>
+          <p id={`${id}-text`} className="sr-only">
+            {DETAILS}
           </p>
           <form
-            className="mt-2.5 flex flex-wrap items-center gap-2"
+            className="mt-2 flex flex-wrap items-center gap-2"
             onSubmit={(e) => {
               e.preventDefault()
               if (!busy) save()

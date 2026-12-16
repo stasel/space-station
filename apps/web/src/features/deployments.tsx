@@ -23,7 +23,7 @@ import {
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Combobox } from '@/components/combobox'
-import { BlockedButton, Loading } from '@/components/common'
+import { BlockedButton, EmptyHint, Loading } from '@/components/common'
 import { DeploymentStatusPill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
@@ -122,11 +122,8 @@ function DeploymentList({
   if (list.isPending) return <Loading />
   if (list.error) return <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
   if (list.data.length === 0)
-    return (
-      <div className="rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
-        No deployments yet. Deploy the staged changes to start this service.
-      </div>
-    )
+    // the sheet's banner says how to get the first one
+    return <EmptyHint>No deployments yet.</EmptyHint>
   return (
     <>
       {github && (
@@ -235,8 +232,7 @@ function DeployCommitDialog({
         <DialogHeader>
           <DialogTitle>Deploy a commit</DialogTitle>
           <DialogDescription>
-            Builds one commit of <span className="font-mono">{source.repo}</span> and deploys it. The
-            service's settings stay as they are: the next redeploy builds{' '}
+            The settings stay as they are: the next redeploy builds{' '}
             {source.commit ? 'the pinned commit' : `the newest commit of ${source.branch}`} again.
           </DialogDescription>
         </DialogHeader>
@@ -363,7 +359,6 @@ function DeploymentRow({
         <div className="flex items-center gap-2 text-sm">
           <span className="font-medium">#{d.seq}</span>
           <span className="text-muted-foreground">{TRIGGER[d.trigger ?? ''] ?? d.trigger}</span>
-          {d.rollbackOf && <span className="text-muted-foreground text-xs">of an earlier deployment</span>}
           {d.strategy === 'live' && (
             <span className="inline-flex items-center gap-0.5 text-success text-xs">
               <Zap className="size-3" />
@@ -460,8 +455,8 @@ function RollbackDialog({
           <AlertDialogDescription asChild>
             <div className="space-y-2">
               <p>
-                A new deployment runs the exact image and settings of #{target?.seq}, and those settings
-                become the service's current settings. Compared with now:
+                Deploys the image and settings of #{target?.seq} again; they become the service's current
+                settings. Compared with now:
               </p>
             </div>
           </AlertDialogDescription>
@@ -479,7 +474,7 @@ function RollbackDialog({
             </p>
           ) : (
             <div className="space-y-2">
-              {/* no live/restart tags: a rollback always starts a new container (the line below says how) */}
+              {/* no live/restart tags: a rollback always starts a new container (a line below warns of downtime) */}
               {preview.data.changes.length > 0 && (
                 <ChangeList changes={preview.data.changes} impact={false} />
               )}
@@ -505,10 +500,18 @@ function RollbackDialog({
             {w}
           </p>
         ))}
-        {preview.data && <p className="text-sm">{rollbackStrategyText(preview.data)}</p>}
+        {preview.data && rollbackDowntime(preview.data) && (
+          <p className="text-sm">Brief downtime: the current container stops before the new one starts.</p>
+        )}
+        {/* a rollback is not a redeploy that keeps a stopped service stopped: it starts it, as the review says for updates */}
+        {preview.data && !preview.data.running && (
+          <p className="text-sm text-warning">The service is not running: the rollback starts it.</p>
+        )}
         <p className="text-muted-foreground text-sm">
-          Volume data is not rolled back: an app that migrated its database may not start on older code. The
-          restored values of shared and referenced variables stay until the service is deployed again.
+          Volume data is not rolled back: an app that migrated its database may not start on older code.
+          {/* only when the rollback brings back values of shared or referenced variables */}
+          {!!preview.data?.env.length &&
+            ' The restored values of shared and referenced variables stay until the service is deployed again.'}
         </p>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={rollback.isPending}>Cancel</AlertDialogCancel>
@@ -525,16 +528,17 @@ function RollbackDialog({
   )
 }
 
-/** How a rollback replaces the container, as the engine will choose it: never an update in place. */
-function rollbackStrategyText({
+/**
+ * Whether the rollback stops a running container before its new one starts, as the engine will choose it (a rollback
+ * never updates in place), which means downtime. Start-first switches over once the new container is healthy. A
+ * service that is not running has nothing to stop, but the rollback starts it: the dialog says that on a line of its
+ * own.
+ */
+function rollbackDowntime({
   strategy,
   running,
-}: Pick<RouterOutputs['deployments']['rollbackPreview'], 'strategy' | 'running'>): string {
-  if (strategy === 'start-first')
-    return 'The rollback starts a new container next to the current one and switches over once it is healthy.'
-  if (running)
-    return 'The rollback stops the current container first, then starts a new one: a brief downtime, as the two cannot run side by side (host ports or mounted data, say).'
-  return 'The current container is not running: the rollback starts a new one.'
+}: Pick<RouterOutputs['deployments']['rollbackPreview'], 'strategy' | 'running'>): boolean {
+  return strategy !== 'start-first' && running
 }
 
 const ENV_DIFFERENCE: Record<'added' | 'removed' | 'changed', string> = {

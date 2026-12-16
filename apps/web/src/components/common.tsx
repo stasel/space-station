@@ -1,6 +1,7 @@
 import { Check, Copy, Info } from 'lucide-react'
 import {
   type ComponentProps,
+  type FocusEvent,
   type MouseEvent,
   type PointerEvent,
   type ReactNode,
@@ -124,11 +125,27 @@ export function CopyButton({
 }
 
 /**
+ * Whether the last key pressed was Tab (or Shift+Tab): the focus that follows is the user's own move through the
+ * page. A dialog's autofocus, or the focus a dialog or menu gives back when it closes, comes after another key or a
+ * click.
+ */
+let tabbing = false
+if (typeof document !== 'undefined') {
+  document.addEventListener('keydown', (e) => (tabbing = e.key === 'Tab'), true)
+  document.addEventListener('pointerdown', () => (tabbing = false), true)
+}
+
+/**
  * A Radix tooltip that a tap toggles too: spread `root` on the Tooltip and `trigger` on its trigger, a button that does
  * nothing else on a click. Tooltips open on hover and keyboard focus, which a touch screen has neither of. What a click
  * does is decided when the press begins (the tooltip's own pointerdown handler hides the text): a mouse shows it
  * (hovering showed it already, a click must not hide it), a tap toggles it, and Enter or Space (detail 0) toggles it,
  * as focus showed it.
+ *
+ * Focus opens it only when Tab brought it there. Radix opens a tooltip on any focus, so a dialog that opens with its
+ * focus on an info button (the first thing in its header) would open with a tooltip, and its first Escape would only
+ * close that; so would a dialog opened from a menu, when the menu's closing gives the focus back to the dialog's
+ * button a moment later. A focus that was not the user's leaves the text to Enter, a tap or the mouse.
  */
 export function useTapTooltip() {
   const [open, setOpen] = useState(false)
@@ -136,6 +153,10 @@ export function useTapTooltip() {
   return {
     root: { open, onOpenChange: setOpen },
     trigger: {
+      // Radix's own focus handler runs only if this one leaves the event alone
+      onFocus: (e: FocusEvent<HTMLElement>) => {
+        if (!tabbing) e.preventDefault()
+      },
       onPointerDown: (e: PointerEvent<HTMLElement>) => {
         clickShows.current = e.pointerType === 'mouse' || !open
       },

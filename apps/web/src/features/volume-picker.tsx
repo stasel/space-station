@@ -18,13 +18,8 @@ function ChoiceContent({ choice }: { choice: VolumeChoice }) {
     return (
       <>
         <Plus className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-        <span className="min-w-0">
-          <span className="block text-sm">
-            Create volume <span className="font-mono">{choice.volume}</span>
-          </span>
-          <span className="block text-muted-foreground text-xs">
-            A new folder, volumes/{choice.volume}, created on deploy
-          </span>
+        <span className="min-w-0 text-sm">
+          Create volume <span className="font-mono">{choice.volume}</span>
         </span>
       </>
     )
@@ -40,9 +35,12 @@ function ChoiceContent({ choice }: { choice: VolumeChoice }) {
             <span className="ml-auto shrink-0 text-muted-foreground text-xs tabular-nums">{choice.size}</span>
           )}
         </span>
-        <span className="block truncate text-muted-foreground text-xs">
-          {choice.users.length ? `used by ${choice.users.join(', ')}` : 'not used by another service'}
-        </span>
+        {/* only who else mounts it: a volume of no other service needs no line */}
+        {choice.users.length > 0 && (
+          <span className="block truncate text-muted-foreground text-xs">
+            used by {choice.users.join(', ')}
+          </span>
+        )}
       </span>
     </>
   )
@@ -89,7 +87,7 @@ export function VolumePicker({
     content: <ChoiceContent choice={c} />,
   }))
   const empty = loading
-    ? "Loading the server's volumes…"
+    ? 'Loading volumes…'
     : invalid
       ? `Not a volume name: ${SLUG_HINT}`
       : loadError

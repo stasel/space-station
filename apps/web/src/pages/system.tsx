@@ -3,7 +3,7 @@ import { type QueryKey, useInfiniteQuery, useMutation, useQuery, useQueryClient 
 import { CircleAlert, DatabaseBackup, Search, Trash2, TriangleAlert } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, Loading } from '@/components/common'
+import { Code, ConfirmDialog, InfoTip, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -26,7 +26,7 @@ export function SystemPage() {
     <>
       <PageHeader crumbs={[{ label: 'System' }]} />
       <PageBody>
-        <PageTitle title="System" description="The Docker host and Space station itself." />
+        <PageTitle title="System" />
         {info.isPending ? (
           <Loading />
         ) : info.error ? (
@@ -44,8 +44,11 @@ export function SystemPage() {
               <InfoCard title="Docker">
                 {d ? (
                   <>
-                    <Row label="Engine">
-                      {d.version} · API {d.apiVersion} (panel uses {d.pinnedApiVersion})
+                    <Row
+                      label="Engine"
+                      info={`Space station calls the Docker API as version ${d.pinnedApiVersion}.`}
+                    >
+                      {d.version} · API {d.apiVersion}
                     </Row>
                     <Row label="Host">
                       {d.name} · {d.operatingSystem}
@@ -93,13 +96,13 @@ export function SystemPage() {
             </div>
             <Section
               title="Proxy"
-              description="The managed Caddy that serves your domains. Domains and certificates are on the Domains page."
+              info="The managed Caddy that serves your domains. Domains and certificates are on the Domains page."
             >
               <ProxyStatusCard hasInternalCa={false} />
             </Section>
             <Section
               title="Disk usage"
-              description="Space used on the Docker host, by everything (not only Space station's objects)."
+              info="Space used on the Docker host by everything, not only by Space station's objects."
             >
               <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
                 <Stat
@@ -195,7 +198,7 @@ function BackupsSection() {
   return (
     <Section
       title="Database backups"
-      description={`A copy of Space station's database every day and with each Back up now (the newest ${b?.keep ?? 7} of each kind are kept), plus one before each migration. Secrets in them stay encrypted with the master key, which is not part of a copy: keep a copy of the key elsewhere.`}
+      info={`A copy of Space station's database every day and with each Back up now (the newest ${b?.keep ?? 7} of each kind are kept), plus one before each migration. Secrets in them stay encrypted with the master key. On a server install they are in the backups folder of the data folder on the server (\`SPACE_STATION_HOST_DATA_DIR\`, \`/srv/space-station\` by default). Copy them off the server now and then: Backups in docs/server-setup.md shows how.`}
       actions={
         <Button
           size="sm"
@@ -229,9 +232,8 @@ function BackupsSection() {
               <Alert variant="warning" className="mb-4">
                 <TriangleAlert />
                 <AlertTitle>
-                  {b.lastBackupAt ? `No copy since ${dateTime(b.lastBackupAt)}` : 'No copy yet'}
+                  {`${b.lastBackupAt ? `No copy since ${dateTime(b.lastBackupAt)}` : 'No copy yet'}: Space station's log says why`}
                 </AlertTitle>
-                <AlertDescription>Space station's log says why.</AlertDescription>
               </Alert>
             )
           )}
@@ -261,11 +263,10 @@ function BackupsSection() {
               </Table>
             </div>
           )}
+          {/* where Space station sees them; the folder on the server is in the section's info */}
           <p className="mt-2 text-muted-foreground text-xs">
-            In <Code>{b.dir}</Code> as Space station sees it: on a server install, the <Code>backups</Code>{' '}
-            folder of the data folder on the server (<Code>SPACE_STATION_HOST_DATA_DIR</Code>,{' '}
-            <Code>/srv/space-station</Code> by default). Copy them off the server now and then: Backups in
-            docs/server-setup.md shows how.
+            In <Code>{b.dir}</Code> as Space station sees it. The master key is not in a copy: keep a copy of
+            it elsewhere.
           </p>
         </>
       )}
@@ -415,11 +416,19 @@ function InfoCard({ title, children }: { title: string; children: ReactNode }) {
   )
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+/** A row of an info card; `info` goes behind an info button after the value, for what is rarely needed. */
+function Row({ label, info, children }: { label: string; info?: string; children: ReactNode }) {
   return (
     <div className="grid grid-cols-[7rem_1fr] gap-3">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 break-words">{children}</dd>
+      <dd className="min-w-0 break-words">
+        {children}
+        {info && (
+          <span className="ml-1 inline-flex align-middle">
+            <InfoTip label={`About ${label}`} text={info} />
+          </span>
+        )}
+      </dd>
     </div>
   )
 }
@@ -443,7 +452,7 @@ function AuditLog() {
   })
   const rows = log.data?.pages.flat() ?? []
   return (
-    <Section title="Audit log" description="Sign-ins, deploys, reveals of secrets and deletions.">
+    <Section title="Audit log" info="Sign-ins, deploys, reveals of secrets and deletions.">
       <div className="overflow-hidden rounded-lg border">
         <Table>
           <TableHeader>
