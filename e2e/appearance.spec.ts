@@ -2,9 +2,9 @@ import { expect, test } from '@playwright/test'
 import { BASE_URL } from './fixtures.ts'
 import { call, query, withSignedInPage } from './helpers.ts'
 
-// Settings → Appearance: the accent colour is one setting for the whole server. A pick applies at once, survives a
-// reload (the server writes it into index.html) and shows on the sign-in page of a browser that never signed in.
-// The colour the spec found is put back at the end.
+// Settings → Accent colour (a row of dots at the top): one setting for the whole server. A pick applies at once, to
+// the page and the tab's icon, survives a reload (the server writes it into index.html) and shows on the sign-in page
+// of a browser that never signed in. The colour the spec found is put back at the end.
 
 test.describe.configure({ mode: 'serial' })
 
@@ -28,18 +28,24 @@ test('the accent colour applies at once, after a reload, and on the sign-in page
 }) => {
   await page.goto('/settings')
   const colours = page.getByRole('radiogroup', { name: 'Accent colour' })
-  await expect(colours.getByRole('radio')).toHaveCount(8)
-  await expect(colours.getByRole('radio', { name: 'Violet' })).toBeChecked()
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'violet')
+  await expect(colours.getByRole('radio')).toHaveCount(16)
+  // the default on an install that never picked one
+  await expect(colours.getByRole('radio', { name: 'Blue' })).toBeChecked()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'blue')
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/api/favicon.svg?theme=blue')
 
   await colours.getByRole('radio', { name: 'Teal' }).click()
   await expect(colours.getByRole('radio', { name: 'Teal' })).toBeChecked()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'teal')
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/api/favicon.svg?theme=teal')
   await expect.poll(async () => (await query<{ theme: string }>(page, 'auth.state')).theme).toBe('teal')
 
   // straight from the server: index.html carries it before any script runs
   const html = await (await page.request.get('/settings')).text()
   expect(html).toContain('<html data-theme="teal"')
+  expect(html).toContain('href="/api/favicon.svg?theme=teal"')
+  const icon = await page.request.get('/api/favicon.svg?theme=teal')
+  expect(icon.headers()['content-type']).toBe('image/svg+xml')
   await page.reload()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'teal')
   await expect(
@@ -53,10 +59,11 @@ test('the accent colour applies at once, after a reload, and on the sign-in page
     await signIn.goto('/login')
     await expect(signIn.getByRole('button', { name: /sign in/i })).toBeVisible()
     await expect(signIn.locator('html')).toHaveAttribute('data-theme', 'teal')
+    await expect(signIn.locator('link[rel="icon"]')).toHaveAttribute('href', '/api/favicon.svg?theme=teal')
   } finally {
     await stranger.close()
   }
 
-  await page.getByRole('radiogroup', { name: 'Accent colour' }).getByRole('radio', { name: 'Violet' }).click()
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'violet')
+  await page.getByRole('radiogroup', { name: 'Accent colour' }).getByRole('radio', { name: 'Blue' }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'blue')
 })

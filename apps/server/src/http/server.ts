@@ -5,6 +5,7 @@ import fastifyCookie from '@fastify/cookie'
 import fastifyHelmet from '@fastify/helmet'
 import fastifyStatic from '@fastify/static'
 import fastifyWebsocket from '@fastify/websocket'
+import { faviconSvg, parseThemeColor } from '@space-station/shared'
 import { type FastifyTRPCPluginOptions, fastifyTRPCPlugin } from '@trpc/server/adapters/fastify'
 import Fastify, { type FastifyInstance, LogController } from 'fastify'
 import type { App } from '#/app.ts'
@@ -141,6 +142,15 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
   })
 
   fastify.get('/api/health', async () => ({ ok: true, docker: app.docker.conn !== null }))
+  // The favicon in the accent colour; public like index.html, which links it. ?theme= names the preset (index.html and
+  // the web app ask for the current one by name, so a browser's favicon cache never shows an old colour); a value
+  // that is no preset reads as the default, and only the preset's own hex values reach the SVG.
+  fastify.get<{ Querystring: { theme?: string } }>('/api/favicon.svg', async (req, reply) =>
+    reply
+      .header('cache-control', 'no-cache')
+      .type('image/svg+xml')
+      .send(faviconSvg(req.query.theme === undefined ? themeColor(app) : parseThemeColor(req.query.theme))),
+  )
   registerBackupDownload(fastify, app)
 
   if (cfg.webDist && existsSync(join(cfg.webDist, 'index.html'))) {

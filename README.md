@@ -68,8 +68,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   dongle or the render group's number for `/dev/dri`, when its image runs as a user that is not root.
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
-- **Accent colour**: pick one of eight gentle colours in Settings → Appearance; every browser and the sign-in page
-  follow it.
+- **Accent colour**: pick one of sixteen colours at the top of Settings; every browser, the sign-in page and the
+  tab's icon follow it. The page itself stays near-black whatever the colour.
 - **Project settings**: each project's own page (the gear on the project page) renames it, edits its shared
   variables, exports it, and deletes it with its services at once, typed to confirm. Its volumes are kept unless you
   tick "Also delete its volumes", and even then one a service of another project mounts stays; the dialog lists which.

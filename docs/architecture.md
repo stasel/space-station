@@ -901,11 +901,13 @@ name proved to be this instance's (or there is none).
   turns Plain HTTP off, with the reason, for the domain that carries it (`ModePicker`'s `disabled`).
 - `lib/trpc.ts`: the tRPC client (queries and mutations over HTTP, subscriptions over the WebSocket) and the
   TanStack Query client. `lib/live.ts`: refetches on bus changes.
-- The accent colour is a server setting (`themeColor`, presets in `packages/shared/src/theme.ts`). The server writes
-  it on `<html data-theme>` when it serves `index.html` (`http/server.ts`, `core/theme.ts`), so the first paint has
-  it and the CSP needs no inline script; `auth.state` (public) carries it for the sign-in page and other tabs, and
-  `components/theme-sync.tsx` applies it. `styles.css` has one `[data-theme]` block per preset; the neutrals take a
-  faint tint of the accent through `--tint-h` and `--tint`.
+- The accent colour is a server setting (`themeColor`, presets in `packages/shared/src/theme.ts`, blue by default;
+  a stored choice is kept). The server writes it on `<html data-theme>` when it serves `index.html` (`http/server.ts`,
+  `core/theme.ts`), so the first paint has it and the CSP needs no inline script; `auth.state` (public) carries it
+  for the sign-in page and other tabs, and `components/theme-sync.tsx` applies it. `styles.css` has one
+  `[data-theme]` block per preset; the neutrals are grey with no hue, so the page stays near-black. The favicon
+  follows the colour: `GET /api/favicon.svg?theme=<id>` draws it from the preset's hex values (`faviconSvg`), the
+  served `index.html` links it, and `lib/theme.ts` repoints the link when the colour changes.
 - `pages/`: one file per page. `features/`: the larger parts (service sheet, its tabs and settings sections, staged
   changes, variables, deployments, logs, metrics, dialogs). `components/`: the layout and small shared parts.
   `components/ui/` is shadcn/ui, kept as generated and excluded from Biome; a component added there without the

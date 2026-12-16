@@ -1,14 +1,23 @@
 /**
- * Puts the accent colour on `<html data-theme>`. In production the server already wrote it into index.html, so the
- * first paint is right; on the Vite dev server (which serves index.html itself) the last colour this browser saw
- * comes from localStorage until auth.state answers. ThemeSync (router.tsx) keeps it in step with the server.
+ * Puts the accent colour on `<html data-theme>`, and the favicon in that colour on the tab. In production the server
+ * already wrote both into index.html, so the first paint is right; on the Vite dev server (which serves index.html
+ * itself) the last colour this browser saw comes from localStorage until auth.state answers. ThemeSync (router.tsx)
+ * keeps it in step with the server.
  */
-import { DEFAULT_THEME_COLOR, parseThemeColor, type ThemeColor } from '@space-station/shared'
+import { DEFAULT_THEME_COLOR, faviconHref, parseThemeColor, type ThemeColor } from '@space-station/shared'
 
 const KEY = 'space-station.theme'
 
+/** Points the tab's icon at the favicon in this colour (a new address per colour, so it never shows a cached one). */
+function applyFavicon(color: ThemeColor): void {
+  const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+  const href = faviconHref(color)
+  if (link && link.getAttribute('href') !== href) link.setAttribute('href', href)
+}
+
 export function applyTheme(color: ThemeColor): void {
   document.documentElement.dataset.theme = color
+  applyFavicon(color)
   try {
     localStorage.setItem(KEY, color)
   } catch {
@@ -23,5 +32,7 @@ export function applyCachedTheme(): void {
   try {
     cached = localStorage.getItem(KEY)
   } catch {}
-  document.documentElement.dataset.theme = cached ? parseThemeColor(cached) : DEFAULT_THEME_COLOR
+  const color = cached ? parseThemeColor(cached) : DEFAULT_THEME_COLOR
+  document.documentElement.dataset.theme = color
+  applyFavicon(color)
 }

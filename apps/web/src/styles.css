@@ -55,25 +55,24 @@
 }
 
 /*
- * The panel is dark-only; :root mirrors .dark so nothing renders light by accident. The neutrals take a faint tint of
- * the accent colour: --tint-h is its hue, --tint scales how much of it they get (a softer accent, a greyer page).
+ * The panel is dark-only; :root mirrors .dark so nothing renders light by accident. The neutrals are grey with no hue
+ * of their own (the owner wants a near-black page whatever the accent colour): the accent shows on buttons, rings,
+ * links, active states and the CPU chart, never on the page.
  */
 :root,
 .dark {
-  --tint-h: 295;
-  --tint: 1;
-  --background: oklch(0.175 calc(0.016 * var(--tint)) var(--tint-h));
-  --foreground: oklch(0.96 calc(0.006 * var(--tint)) var(--tint-h));
-  --card: oklch(0.205 calc(0.02 * var(--tint)) var(--tint-h));
-  --card-foreground: oklch(0.96 calc(0.006 * var(--tint)) var(--tint-h));
-  --popover: oklch(0.215 calc(0.022 * var(--tint)) var(--tint-h));
-  --popover-foreground: oklch(0.96 calc(0.006 * var(--tint)) var(--tint-h));
-  --secondary: oklch(0.255 calc(0.022 * var(--tint)) var(--tint-h));
-  --secondary-foreground: oklch(0.96 calc(0.006 * var(--tint)) var(--tint-h));
-  --muted: oklch(0.24 calc(0.02 * var(--tint)) var(--tint-h));
-  --muted-foreground: oklch(0.71 calc(0.02 * var(--tint)) var(--tint-h));
-  --accent: oklch(0.27 calc(0.03 * var(--tint)) calc(var(--tint-h) + 3));
-  --accent-foreground: oklch(0.97 calc(0.006 * var(--tint)) var(--tint-h));
+  --background: oklch(0.175 0 0);
+  --foreground: oklch(0.96 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.96 0 0);
+  --popover: oklch(0.215 0 0);
+  --popover-foreground: oklch(0.96 0 0);
+  --secondary: oklch(0.255 0 0);
+  --secondary-foreground: oklch(0.96 0 0);
+  --muted: oklch(0.24 0 0);
+  --muted-foreground: oklch(0.71 0 0);
+  --accent: oklch(0.27 0 0);
+  --accent-foreground: oklch(0.97 0 0);
   --destructive: oklch(0.66 0.2 24);
   --border: oklch(1 0 0 / 9%);
   --input: oklch(1 0 0 / 13%);
@@ -82,19 +81,19 @@
   --chart-4: oklch(0.72 0.13 230);
   --chart-5: oklch(0.7 0.18 350);
   --radius: 0.625rem;
-  --sidebar: oklch(0.155 calc(0.014 * var(--tint)) var(--tint-h));
-  --sidebar-foreground: oklch(0.93 calc(0.008 * var(--tint)) var(--tint-h));
-  --sidebar-accent: oklch(0.23 calc(0.022 * var(--tint)) var(--tint-h));
-  --sidebar-accent-foreground: oklch(0.97 calc(0.006 * var(--tint)) var(--tint-h));
+  --sidebar: oklch(0.155 0 0);
+  --sidebar-foreground: oklch(0.93 0 0);
+  --sidebar-accent: oklch(0.23 0 0);
+  --sidebar-accent-foreground: oklch(0.97 0 0);
   --sidebar-border: oklch(1 0 0 / 8%);
   --success: oklch(0.74 0.16 155);
   --warning: oklch(0.8 0.15 80);
   /* the log viewer's background, a shade under the page */
-  --log: oklch(0.14 calc(0.012 * var(--tint)) var(--tint-h));
+  --log: oklch(0.14 0 0);
   color-scheme: dark;
 }
 
-/* Follow the preset on the root, and on any element that sets its own data-theme (the Appearance swatches). */
+/* Follow the preset on the root, and on any element that sets its own data-theme (the colour dots in Settings). */
 :root,
 [data-theme] {
   --ring: var(--primary);
@@ -104,11 +103,61 @@
 }
 
 /*
- * The accent colour presets (packages/shared/src/theme.ts names them; the server sets data-theme on <html>). Violet
- * is the original colour. The others are soft pastels with a dark foreground. --staged marks staged changes and must
- * never look like --primary: violet everywhere, orchid next to periwinkle. test/unit/theme.test.ts checks contrast.
+ * The accent colour presets (packages/shared/src/theme.ts names them and keeps their hex values for the favicon; the
+ * server sets data-theme on <html>). Blue is the default and its block comes first: the :root in front of it applies
+ * it to a page without data-theme, and every later block overrides it at equal specificity. The vivid colours come
+ * first, then the gentle ones of the first palette. --staged marks staged changes and must never look like
+ * --primary: violet everywhere, orchid next to periwinkle. test/unit/theme.test.ts checks contrast and hues.
  */
 :root,
+[data-theme="blue"] {
+  --primary: oklch(0.72 0.14 255);
+  --primary-foreground: oklch(0.18 0.03 255);
+  --chart-1: oklch(0.72 0.14 255);
+  --staged: oklch(0.62 0.22 302);
+}
+[data-theme="cyan"] {
+  --primary: oklch(0.8 0.13 215);
+  --primary-foreground: oklch(0.18 0.03 215);
+  --chart-1: oklch(0.8 0.13 215);
+  --staged: oklch(0.62 0.22 302);
+}
+[data-theme="green"] {
+  --primary: oklch(0.8 0.19 150);
+  --primary-foreground: oklch(0.18 0.03 150);
+  --chart-1: oklch(0.8 0.19 150);
+  --staged: oklch(0.62 0.22 302);
+}
+[data-theme="lime"] {
+  --primary: oklch(0.86 0.19 128);
+  --primary-foreground: oklch(0.18 0.03 128);
+  --chart-1: oklch(0.86 0.19 128);
+  --staged: oklch(0.62 0.22 302);
+}
+[data-theme="amber"] {
+  --primary: oklch(0.83 0.16 82);
+  --primary-foreground: oklch(0.18 0.03 82);
+  --chart-1: oklch(0.83 0.16 82);
+  --staged: oklch(0.62 0.22 302);
+}
+[data-theme="orange"] {
+  --primary: oklch(0.76 0.16 52);
+  --primary-foreground: oklch(0.18 0.03 52);
+  --chart-1: oklch(0.76 0.16 52);
+  --staged: oklch(0.62 0.22 302);
+}
+[data-theme="coral"] {
+  --primary: oklch(0.74 0.16 12);
+  --primary-foreground: oklch(0.18 0.03 12);
+  --chart-1: oklch(0.74 0.16 12);
+  --staged: oklch(0.62 0.22 302);
+}
+[data-theme="pink"] {
+  --primary: oklch(0.74 0.17 345);
+  --primary-foreground: oklch(0.18 0.03 345);
+  --chart-1: oklch(0.74 0.17 345);
+  --staged: oklch(0.62 0.22 302);
+}
 [data-theme="violet"] {
   --primary: oklch(0.58 0.2 302);
   --primary-foreground: oklch(0.985 0 0);
@@ -116,56 +165,42 @@
   --staged: oklch(0.62 0.22 302);
 }
 [data-theme="periwinkle"] {
-  --tint-h: 275;
-  --tint: 1;
   --primary: oklch(0.74 0.1 275);
   --primary-foreground: oklch(0.21 0.04 275);
   --chart-1: oklch(0.72 0.12 275);
   --staged: oklch(0.72 0.15 330);
 }
 [data-theme="sky"] {
-  --tint-h: 240;
-  --tint: 0.9;
   --primary: oklch(0.77 0.09 235);
   --primary-foreground: oklch(0.21 0.035 235);
   --chart-1: oklch(0.74 0.11 235);
   --staged: oklch(0.62 0.22 302);
 }
 [data-theme="teal"] {
-  --tint-h: 200;
-  --tint: 0.8;
   --primary: oklch(0.77 0.085 190);
   --primary-foreground: oklch(0.21 0.03 190);
   --chart-1: oklch(0.75 0.1 190);
   --staged: oklch(0.62 0.22 302);
 }
 [data-theme="sage"] {
-  --tint-h: 160;
-  --tint: 0.6;
   --primary: oklch(0.79 0.07 150);
   --primary-foreground: oklch(0.22 0.03 150);
   --chart-1: oklch(0.76 0.09 150);
   --staged: oklch(0.62 0.22 302);
 }
 [data-theme="sand"] {
-  --tint-h: 70;
-  --tint: 0.5;
   --primary: oklch(0.81 0.075 70);
   --primary-foreground: oklch(0.23 0.03 70);
   --chart-1: oklch(0.78 0.1 70);
   --staged: oklch(0.62 0.22 302);
 }
 [data-theme="rose"] {
-  --tint-h: 350;
-  --tint: 0.6;
   --primary: oklch(0.77 0.085 10);
   --primary-foreground: oklch(0.22 0.035 10);
   --chart-1: oklch(0.74 0.11 10);
   --staged: oklch(0.62 0.22 302);
 }
 [data-theme="slate"] {
-  --tint-h: 255;
-  --tint: 0.7;
   --primary: oklch(0.8 0.025 255);
   --primary-foreground: oklch(0.2 0.015 255);
   --chart-1: oklch(0.72 0.06 255);

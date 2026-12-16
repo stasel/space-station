@@ -28,6 +28,7 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Spinner } from '@/components/ui/spinner'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { GlobalVariablesSection } from '@/features/global-variables'
 import { AddressSummary } from '@/features/space-station-address'
 import { dateTime, plural, timeAgo } from '@/lib/format'
@@ -50,10 +51,10 @@ export function SettingsPage() {
           <p className="text-destructive text-sm">{errorMessage(settings.error)}</p>
         ) : (
           <>
+            <AppearanceSection />
             <ServerSection lanIp={settings.data.serverLanIp} />
             <AddressSection />
             <GlobalVariablesSection />
-            <AppearanceSection />
             <GithubSection />
             <PasswordSection />
             <SessionsSection />
@@ -275,8 +276,8 @@ function AddressSection() {
 const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new'
 
 /**
- * The accent colour, for the whole server (the sign-in page included). Applied at once; a failed save puts the
- * previous one back.
+ * The accent colour, for the whole server (the sign-in page included): one row of colour dots, named by their
+ * tooltips and accessible names, no labels. Applied at once; a failed save puts the previous one back.
  */
 function AppearanceSection() {
   const qc = useQueryClient()
@@ -300,33 +301,30 @@ function AppearanceSection() {
     }),
   )
   return (
-    <Section
-      title="Appearance"
-      description="The accent colour of Space station, the same in every browser and on the sign-in page."
-    >
-      <Card>
-        <CardContent>
-          <RadioGroup
-            aria-label="Accent colour"
-            className="grid grid-cols-2 gap-2 sm:grid-cols-4"
-            value={state.data?.theme}
-            onValueChange={(v) => setTheme.mutate({ color: parseThemeColor(v) })}
-          >
-            {THEME_COLORS.map((c) => (
-              // data-theme on the card: its own --primary paints the dot and the checked border
-              <label
-                key={c}
+    <Section title="Accent colour" info="The same in every browser and on the sign-in page.">
+      <RadioGroup
+        aria-label="Accent colour"
+        className="flex w-auto flex-wrap gap-2.5"
+        value={state.data?.theme}
+        onValueChange={(v) => setTheme.mutate({ color: parseThemeColor(v) })}
+      >
+        {THEME_COLORS.map((c) => (
+          <Tooltip key={c}>
+            <TooltipTrigger asChild>
+              {/* data-theme on the dot: its own --primary paints it and its ring. The tooltip trigger sets its own
+                  data-state on the dot, so the checked ring keys on aria-checked, which the radio keeps. after:inset-0
+                  shrinks the generated radio's wider click area, which would reach into the next dot. */}
+              <RadioGroupItem
+                value={c}
                 data-theme={c}
-                className="flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2.5 has-[[data-state=checked]]:border-primary has-[[data-state=checked]]:bg-primary/10"
-              >
-                <RadioGroupItem value={c} />
-                <span aria-hidden="true" className="size-3.5 shrink-0 rounded-full bg-primary" />
-                <span className="text-sm">{THEME_LABELS[c]}</span>
-              </label>
-            ))}
-          </RadioGroup>
-        </CardContent>
-      </Card>
+                aria-label={THEME_LABELS[c]}
+                className="size-7 cursor-pointer border-0 bg-primary after:inset-0 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-foreground focus-visible:outline-offset-[5px] aria-checked:ring-2 aria-checked:ring-primary aria-checked:ring-offset-2 aria-checked:ring-offset-background dark:bg-primary"
+              />
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{THEME_LABELS[c]}</TooltipContent>
+          </Tooltip>
+        ))}
+      </RadioGroup>
     </Section>
   )
 }

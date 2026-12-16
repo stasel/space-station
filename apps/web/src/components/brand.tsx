@@ -1,7 +1,8 @@
 /**
  * Space station's mark: two solar wings on a truss around a module, with a mast. Drawn like a lucide icon (24×24,
- * stroke 2, round caps) so it sits well next to them. apps/web/public/favicon.svg draws the same shapes on a violet
- * tile; keep the two in step.
+ * stroke 2, round caps) so it sits well next to them. The favicon draws the same shapes on a tile of the accent
+ * colour (`faviconSvg` in packages/shared/src/theme.ts, and apps/web/public/favicon.svg, its copy for the default
+ * colour); keep them in step.
  */
 import { cn } from '@/lib/utils'
 
