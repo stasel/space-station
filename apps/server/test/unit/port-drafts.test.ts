@@ -115,6 +115,15 @@ describe('HTTP addresses while they are edited', () => {
     }
   })
 
+  it('stage a new address with the default proxy options, and keep the ones an address has', () => {
+    expect(stagedRoutes([route('app', 3000)])).toEqual([
+      { domainId: DOMAIN_ID, subdomain: 'app', containerPort: 3000, bufferRequests: false, http3: true },
+    ])
+    const tuned = { ...route('speed', 3000), bufferRequests: true, http3: false }
+    expect(stagedRoutes([tuned])).toEqual([{ ...tuned }])
+    expect(accepted([], [tuned])).toBe(true)
+  })
+
   it('say when a hostname is listed twice, and where it already goes', () => {
     expect(routeProblem([route('app', 3000), route('app', 3000)], 1)).toBe('This hostname is listed twice')
     expect(routeProblem([route('app', 3000), route('app', 8080)], 1)).toBe(

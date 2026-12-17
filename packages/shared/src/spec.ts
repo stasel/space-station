@@ -309,7 +309,28 @@ export const httpRouteSchema = z.object({
   domainId: idSchema,
   subdomain: subdomainSchema,
   containerPort: portNumberSchema,
+  /**
+   * The proxy reads each request body in full (up to REQUEST_BUFFER_MB) before it passes the request on, as nginx does
+   * by default; otherwise it streams the body. For apps that answer before they have read an upload: once the answer
+   * is out the proxy ends the request, so the browser stops sending and takes the upload as done (a speed test then
+   * measures far more than the network can carry). It holds the bodies in memory, so it is off unless asked for.
+   */
+  bufferRequests: z.boolean().default(false),
+  /**
+   * Browsers are offered HTTP/3 (QUIC) for this hostname. Turned off, the proxy tells them to forget it (`Alt-Svc:
+   * clear`), and they stay on HTTP/2 over TCP: browsers report upload progress over HTTP/3 too early for a speed test
+   * to measure. Only HTTPS domains offer HTTP/3.
+   */
+  http3: z.boolean().default(true),
 })
+
+/** How much of each request body the proxy holds before it passes the request on, for `bufferRequests`. */
+export const REQUEST_BUFFER_MB = 64
+
+/** An HTTP address's proxy options that differ from the defaults, in words: "buffers uploads, no HTTP/3", or ''. */
+export function routeOptionsText(r: Pick<HttpRoute, 'bufferRequests' | 'http3'>): string {
+  return [r.bufferRequests && 'buffers uploads', r.http3 === false && 'no HTTP/3'].filter(Boolean).join(', ')
+}
 
 /** Most port mappings one service can list; checked on input (services.create, services.update), not when loading. */
 export const MAX_PORTS = 64

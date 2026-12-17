@@ -152,6 +152,49 @@ describe('Caddy config', () => {
     expect(routes).toHaveLength(3)
   })
 
+  it('buffers request bodies and turns HTTP/3 off per hostname, apart from routes to the same upstream without', () => {
+    const r = renderCaddyConfig({
+      ...base,
+      routes: [
+        {
+          hostname: 'speed.example.com',
+          domainId: 'd1',
+          upstream: 'net-speed-1:3000',
+          bufferRequests: true,
+          http3: false,
+        },
+        { hostname: 'speed2.example.com', domainId: 'd1', upstream: 'net-speed-1:3000' },
+        { hostname: 'up.example.com', domainId: 'd1', upstream: 'net-speed-1:3000', bufferRequests: true },
+        { hostname: 'speed.plain.lan', domainId: 'd3', upstream: 'net-speed-1:3000', http3: false },
+      ],
+    })
+    const servers = (r.config.apps as Json).http.servers
+    const routes = servers.https.routes as Json[]
+    const byHost = (list: Json[], h: string) => list.find((x) => x.match?.[0].host.includes(h))?.handle
+    // Alt-Svc: clear before the proxy, so error pages carry it too; the upstream's own would add to it
+    expect(byHost(routes, 'speed.example.com')).toEqual([
+      { handler: 'headers', response: { set: { 'Alt-Svc': ['clear'] } } },
+      expect.objectContaining({
+        handler: 'reverse_proxy',
+        request_buffers: 64 * 1024 * 1024,
+        headers: {
+          request: { set: { 'X-Real-IP': ['{http.request.remote.host}'] } },
+          response: { delete: ['Alt-Svc'] },
+        },
+      }),
+    ])
+    const [upload] = byHost(routes, 'up.example.com')
+    expect(upload).toMatchObject({ handler: 'reverse_proxy', request_buffers: 64 * 1024 * 1024 })
+    expect(upload.headers.response).toBeUndefined()
+    const [plain] = byHost(routes, 'speed2.example.com')
+    expect(plain.request_buffers).toBeUndefined()
+    expect(routes).toHaveLength(4)
+    // plain HTTP offers no HTTP/3, so there is nothing to clear
+    const http = byHost(servers.http.routes as Json[], 'speed.plain.lan')
+    expect(http).toHaveLength(1)
+    expect(JSON.stringify(servers.http)).not.toContain('Alt-Svc')
+  })
+
   it('keeps the first route for a hostname and warns about the rest', () => {
     const r = renderCaddyConfig({
       ...base,

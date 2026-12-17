@@ -2,6 +2,7 @@ import { posix } from 'node:path'
 import {
   ENV_KEY_RE,
   hostnameFor,
+  routeOptionsText,
   type ServiceSpec,
   sameSpec,
   shortSha,
@@ -376,8 +377,12 @@ export function exportCompose(
     for (const n of spec.networking.shared) shared.add(n)
     for (const route of spec.routes) {
       const domain = domains.get(route.domainId)
+      // its proxy options too ("buffers uploads"), which the other proxy needs as much
+      const options = routeOptionsText(route)
       if (domain)
-        routes.push(`https://${hostnameFor(route.subdomain, domain)} → ${key}:${route.containerPort}`)
+        routes.push(
+          `https://${hostnameFor(route.subdomain, domain)} → ${key}:${route.containerPort}${options ? ` (${options})` : ''}`,
+        )
     }
     if (spec.deploy.healthcheck.type === 'http')
       httpChecks.push(`${svc.slug} (GET :${spec.deploy.healthcheck.port}${spec.deploy.healthcheck.path})`)

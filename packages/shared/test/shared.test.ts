@@ -272,7 +272,15 @@ describe('spec diff and strategy', () => {
         { type: 'bind', source: '/var/run/docker.sock', target: '/var/run/docker.sock', readOnly: false },
       ],
       ports: [{ containerPort: 5432, protocol: 'tcp', hostPort: 5432, hostIp: '0.0.0.0' }],
-      routes: [{ domainId: 'dom_12345678', subdomain: 'db', containerPort: 5432 }],
+      routes: [
+        {
+          domainId: 'dom_12345678',
+          subdomain: 'db',
+          containerPort: 5432,
+          bufferRequests: false,
+          http3: true,
+        },
+      ],
     }
     const w = specWarnings(risky).map((x) => x.message)
     expect(w.some((m) => m.includes('Docker socket'))).toBe(true)

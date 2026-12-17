@@ -28,7 +28,15 @@ describe('spec → container', () => {
       { containerPort: 5432, protocol: 'tcp', hostPort: 15432, hostIp: '' },
       { containerPort: 5432, protocol: 'tcp', hostPort: 25432, hostIp: '127.0.0.1' },
     ],
-    routes: [{ domainId: 'dom_1234567890', subdomain: 'admin', containerPort: 8080 }],
+    routes: [
+      {
+        domainId: 'dom_1234567890',
+        subdomain: 'admin',
+        containerPort: 8080,
+        bufferRequests: false,
+        http3: true,
+      },
+    ],
     mounts: [{ type: 'volume', volume: 'data', target: '/var/lib/postgresql/data', readOnly: false }],
     networking: { mode: 'bridge', shared: ['monitoring'] },
     resources: {

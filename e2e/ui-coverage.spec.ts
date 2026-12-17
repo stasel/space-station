@@ -731,6 +731,98 @@ test('a mapping or an address staged in another tab shows up, and the focus stay
   }
 })
 
+test("an HTTP address's proxy options are switches in a popover, pills while not the default, staged and reviewed", async ({
+  page,
+}) => {
+  const sheet = await openService(page, PROJECT, 'nginx')
+  const project = await query<{ services: { id: string; slug: string }[] }>(page, 'projects.get', {
+    slug: PROJECT.slug,
+  })
+  const id = project.services.find((s) => s.slug === 'nginx')?.id
+  if (!id) throw new Error(`nginx is not in ${PROJECT.slug}`)
+  // a real plain HTTP domain to stage on (the server checks a staged address against its own), and an HTTPS one the
+  // list only shows, for HTTP/3
+  const domain = `proxy-${RUN}.localhost`
+  const { id: domainId } = await call<{ id: string }>(page, 'domains.create', {
+    name: domain,
+    certMode: 'http',
+    credentialId: null,
+  })
+  const secure = 'tls.localhost'
+  await stubQuery(page, 'domains.list', [
+    { ...STUB_DOMAIN_ROW, id: domainId, name: domain },
+    { ...STUB_DOMAIN_ROW, id: 'uidomain02', name: secure, certMode: 'internal', scheme: 'https' },
+  ])
+  try {
+    try {
+      await sheet.getByRole('tab', { name: 'Networking' }).click()
+      const addresses = settingsSection(sheet, 'HTTP addresses')
+      await addresses.getByRole('button', { name: 'Add HTTP address' }).click()
+      // the domain first: with a subdomain the line is named after its hostname
+      const line = addresses.getByRole('group', { name: 'New HTTP address' })
+      await line.getByRole('combobox', { name: 'Domain' }).click()
+      await page.getByRole('option', { name: secure }).click()
+      await line.getByRole('textbox', { name: 'Subdomain' }).fill('speed')
+      const address = addresses.getByRole('group', { name: `HTTP address speed.${secure}` })
+      await address.getByRole('textbox', { name: 'Container port' }).fill('80')
+
+      // the defaults: no buffering, HTTP/3 on, and no pill for either; what each is for is behind its info button
+      await address.getByRole('button', { name: 'Proxy options' }).click()
+      const options = page.getByRole('dialog', { name: 'Proxy options' })
+      const buffer = options.getByRole('switch', { name: 'Buffer uploads' })
+      const http3 = options.getByRole('switch', { name: 'HTTP/3' })
+      await expect(buffer).not.toBeChecked()
+      await expect(http3).toBeChecked()
+      const bufferInfo = /The proxy reads each upload in full \(up to 64 MB\)/
+      await expect(buffer).toHaveAccessibleDescription(bufferInfo)
+      await expectInfo(options.getByRole('button', { name: 'About Buffer uploads' }), bufferInfo)
+      await expect(address.getByText('buffers uploads')).toHaveCount(0)
+
+      // each shows as a pill while it holds
+      await buffer.click()
+      await expect(buffer).toBeChecked()
+      await http3.click()
+      await expect(http3).not.toBeChecked()
+      await page.keyboard.press('Escape')
+      await expect(options).toBeHidden()
+      await expect(address.getByText('buffers uploads', { exact: true })).toBeVisible()
+      await expect(address.getByText('no HTTP/3', { exact: true })).toBeVisible()
+
+      // on a plain HTTP domain there is no HTTP/3 to turn off: its pill goes, and the option is off limits
+      await address.getByRole('combobox', { name: 'Domain' }).click()
+      await page.getByRole('option', { name: domain }).click()
+      const plain = addresses.getByRole('group', { name: `HTTP address speed.${domain}` })
+      await expect(plain.getByText('buffers uploads', { exact: true })).toBeVisible()
+      await expect(plain.getByText('no HTTP/3', { exact: true })).toHaveCount(0)
+      await plain.getByRole('button', { name: 'Proxy options' }).click()
+      await expect(http3).toBeDisabled()
+      await expect(http3).not.toBeChecked()
+      await expect(http3).toHaveAccessibleDescription('Only HTTPS domains offer HTTP/3.')
+      await page.keyboard.press('Escape')
+      await expect(options).toBeHidden()
+
+      // staged with the address, and a live change in the review
+      await addresses.getByRole('button', { name: 'Stage changes' }).click()
+      await expect(addresses.getByText('Staged', { exact: true })).toBeVisible()
+      const staged = await query<{ draft: { routes: unknown[] } | null }>(page, 'services.get', { id })
+      expect(staged.draft?.routes).toEqual([
+        { domainId, subdomain: 'speed', containerPort: 80, bufferRequests: true, http3: false },
+      ])
+      const review = await openReview(sheet.getByRole('button', { name: 'Review & deploy' }))
+      // as stored: plain HTTP has no HTTP/3 either way
+      await expect(
+        review.getByRole('listitem').filter({ has: page.getByText(`HTTP speed.${domain}`, { exact: true }) }),
+      ).toContainText('port 80, buffers uploads, no HTTP/3')
+      await page.keyboard.press('Escape')
+      await expect(review).toBeHidden()
+    } finally {
+      await call(page, 'services.discard', { id })
+    }
+  } finally {
+    await call(page, 'domains.delete', { id: domainId })
+  }
+})
+
 test('host network mode says which port mappings the server would refuse it for, and links to them', async ({
   page,
 }) => {

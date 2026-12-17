@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { defaultSpec, diffSpecs, type Mount, type ServiceSpec, sameSpec } from '../src/index.ts'
-import { mapping, route } from './fixtures/ports.ts'
+import {
+  defaultSpec,
+  diffSpecs,
+  type Mount,
+  type ServiceSpec,
+  sameSpec,
+  serviceSpecObject,
+} from '../src/index.ts'
+import { DOMAIN_ID, mapping, route } from './fixtures/ports.ts'
 
 // A staged edit that only reorders lists whose order has no effect is no change; one that changes which hostname
 // comes first (SPACE_STATION_PUBLIC_DOMAIN, the health check's Host header) is, and the diff says so.
@@ -109,6 +116,29 @@ describe('sameSpec', () => {
     expect(diffSpecs(a, spec({ routes: routes(80, 'web', 'app') }), ctx).map((c) => c.label)).toEqual([
       'HTTP web.example.com',
     ])
+  })
+
+  it("lists an HTTP address's proxy options as a live change of it, and loads an address stored without them", () => {
+    const a = spec({ routes: routes(3000, 'speed') })
+    const tuned = spec({ routes: [{ ...route('speed', 3000), bufferRequests: true, http3: false }] })
+    expect(sameSpec(a, tuned)).toBe(false)
+    expect(diffSpecs(a, tuned, ctx)).toEqual([
+      {
+        section: 'routes',
+        label: 'HTTP speed.example.com',
+        kind: 'changed',
+        before: 'port 3000',
+        after: 'port 3000, buffers uploads, no HTTP/3',
+        impact: 'live',
+      },
+    ])
+    // what a build before the options stored: the defaults, so no change
+    const stored = serviceSpecObject.parse({
+      ...a,
+      routes: [{ domainId: DOMAIN_ID, subdomain: 'speed', containerPort: 3000 }],
+    })
+    expect(stored.routes).toEqual([route('speed', 3000)])
+    expect(sameSpec(a, stored)).toBe(true)
   })
 
   it('keeps the order of commands, entrypoints and health check commands', () => {

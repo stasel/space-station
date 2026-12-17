@@ -32,11 +32,16 @@ export interface DraftMapping {
   ipMode?: IpMode
 }
 
-/** An HTTP address being edited: no domain chosen yet is '', a port still being typed null or NaN. */
+/**
+ * An HTTP address being edited: no domain chosen yet is '', a port still being typed null or NaN. A new address has
+ * no proxy options yet: stagedRoutes() gives it the defaults.
+ */
 export interface DraftRoute {
   domainId: string
   subdomain: string
   containerPort: number | null
+  bufferRequests?: boolean
+  http3?: boolean
 }
 
 export const isPortNumber = (n: number | null | undefined): n is number =>
@@ -205,5 +210,7 @@ export function stagedRoutes(routes: readonly DraftRoute[]): HttpRoute[] {
     domainId: r.domainId,
     subdomain: r.subdomain,
     containerPort: r.containerPort as number,
+    bufferRequests: r.bufferRequests ?? false,
+    http3: r.http3 ?? true,
   }))
 }

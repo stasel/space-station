@@ -47,8 +47,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   names your other services use, and completes a reference as you type `${{` (names only, never a value).
 - **Ports**: other containers on a service's networks reach all its ports. Port mappings forward a host port to a
   container port (TCP/UDP, e.g. Postgres for LAN clients); HTTP addresses are hostnames on your domains (HTTPS) that
-  the proxy forwards to a TCP port. The ports the image exposes, and those a scan of the running container finds, are
-  listed next to them for reference.
+  the proxy forwards to a TCP port. An address can have the proxy read uploads in full before passing them on, and
+  turn HTTP/3 off, which a speed test needs to measure uploads right. The ports the image exposes, and those a scan of
+  the running container finds, are listed next to them for reference.
 - **Domains**: Space station runs its own Caddy, with one wildcard certificate per domain through DNS-01 (DigitalOcean
   or Cloudflare). This works on a LAN-only server, and service names stay out of certificate logs. Space station
   itself can have a name there too, such as `station.example.com`, over HTTPS only

@@ -68,8 +68,8 @@ db.run(
 const spec: ServiceSpec = {
   ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
   routes: [
-    { domainId: 'dom_card00001', subdomain: 'app', containerPort: 80 },
-    { domainId: 'dom_card00002', subdomain: 'app', containerPort: 80 },
+    { domainId: 'dom_card00001', subdomain: 'app', containerPort: 80, bufferRequests: false, http3: true },
+    { domainId: 'dom_card00002', subdomain: 'app', containerPort: 80, bufferRequests: false, http3: true },
   ],
   // one host port on the LAN IP and on loopback, and the same number for UDP
   ports: [

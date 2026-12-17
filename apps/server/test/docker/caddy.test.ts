@@ -18,6 +18,7 @@ interface Reply {
   status: number
   body: string
   location?: string
+  altSvc?: string
 }
 
 /**
@@ -51,12 +52,68 @@ async function viaCaddy(host: string, path = '/'): Promise<Reply> {
         res.on('data', (c) => {
           body += c
         })
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body, altSvc: res.headers['alt-svc'] }))
       },
     )
     req.on('timeout', () => req.destroy(new Error('timeout')))
     req.on('error', reject)
     req.end()
+  })
+}
+
+interface Upload {
+  status: number
+  /** Bytes the client had handed to the connection when the answer came. */
+  sentAtAnswer: number
+  altSvc?: string
+}
+
+/**
+ * POSTs `bytes` to `/` through Caddy over HTTP/1.1 and notes how much of the body the client had sent when the answer
+ * came. Caddy ends the request with the answer, so an error writing the rest after it is expected.
+ */
+async function uploadViaCaddy(host: string, bytes: number): Promise<Upload> {
+  const ca = await caddyRoot()
+  const chunk = Buffer.alloc(64 * 1024, 7)
+  return new Promise((resolve, reject) => {
+    let sent = 0
+    let answered = false
+    const req = httpsRequest(
+      {
+        host: '127.0.0.1',
+        port: httpsPort,
+        method: 'POST',
+        path: '/',
+        servername: host,
+        headers: { host, 'content-type': 'application/octet-stream', 'content-length': bytes },
+        ca,
+        timeout: 60_000,
+      },
+      (res) => {
+        answered = true
+        const sentAtAnswer = sent
+        res.resume()
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, sentAtAnswer, altSvc: res.headers['alt-svc'] }),
+        )
+      },
+    )
+    req.on('timeout', () => req.destroy(new Error('timeout')))
+    req.on('error', (err) => {
+      if (!answered) reject(err)
+    })
+    const pump = () => {
+      while (sent < bytes && !answered) {
+        const n = Math.min(chunk.length, bytes - sent)
+        sent += n
+        if (!req.write(chunk.subarray(0, n))) {
+          req.once('drain', pump)
+          return
+        }
+      }
+      req.end()
+    }
+    pump()
   })
 }
 
@@ -274,6 +331,46 @@ describe('managed Caddy', () => {
     await h.api.domains.deleteExternalRoute.mutate({ id: secure.id })
     await until('the LAN host to go away', async () => (await viaCaddy(`lan.${domain}`)).status === 404)
     await device.remove({ force: true })
+  })
+
+  it('reads a whole upload before passing it on, and has browsers forget HTTP/3, when the address asks', async () => {
+    // nginx refuses a body over its 1 MB limit (413) on the headers, before it reads any of it, as a speed test's
+    // upload endpoint answers before it reads the upload
+    const size = 32 * 1024 * 1024
+    const streamed = await uploadViaCaddy(`web.${domain}`, size)
+    expect(streamed.status).toBe(413)
+    // Caddy streams the body and ends the request with the answer: most of the upload was never sent
+    expect(streamed.sentAtAnswer).toBeLessThan(size)
+    expect(streamed.altSvc).toMatch(/h3=/)
+
+    await h.api.services.update.mutate({
+      id: serviceId,
+      change: {
+        section: 'routes',
+        value: [{ domainId, subdomain: 'web', containerPort: 80, bufferRequests: true, http3: false }],
+      },
+    })
+    const { deploymentIds } = await h.api.changes.deploy.mutate({ projectId })
+    const [d] = await Promise.all(deploymentIds.map((id) => waitForDeployment(h, id)))
+    expect(d?.status, d?.error ?? '').toBe('active')
+    expect(d?.strategy).toBe('live')
+
+    const buffered = await until('the buffered route', async () => {
+      const r = await uploadViaCaddy(`web.${domain}`, size)
+      return r.altSvc === 'clear' ? r : null
+    })
+    expect(buffered.status).toBe(413)
+    expect(buffered.sentAtAnswer).toBe(size)
+    // so do Caddy's own error pages, while nothing answers there
+    await h.api.services.stop.mutate({ id: serviceId })
+    const down = await until('the error page', async () => {
+      const r = await viaCaddy(`web.${domain}`)
+      return r.status === 502 ? r : null
+    })
+    expect(down.body).toContain('Nothing is answering')
+    expect(down.altSvc).toBe('clear')
+    await h.api.services.start.mutate({ id: serviceId })
+    await until('the route to answer again', async () => (await viaCaddy(`web.${domain}`)).status === 200)
   })
 
   it('removes the route live when the HTTP address is removed', async () => {

@@ -11,6 +11,7 @@
  * - Error pages never echo the request (no Host header in the body), so they can't be used to inject markup.
  */
 
+import { REQUEST_BUFFER_MB } from '@space-station/shared'
 import { storageName } from './certs.ts'
 
 export type CertMode = 'dns01' | 'internal' | 'http'
@@ -33,6 +34,13 @@ export interface RenderRoute {
    * it over TLS without checking the certificate: on the LAN there is nothing to check it against.
    */
   upstreamTls?: boolean
+  /**
+   * Read each request body in full (up to REQUEST_BUFFER_MB) before passing the request on, for an upstream that
+   * answers before it has read an upload (`bufferRequests` of an HTTP address).
+   */
+  bufferRequests?: boolean
+  /** false: tell browsers to forget HTTP/3 for this hostname (`http3` of an HTTP address). HTTPS only. */
+  http3?: boolean
 }
 
 export interface RenderInput {
@@ -87,29 +95,47 @@ const notFoundRoute = () => ({
 })
 
 /**
- * One reverse_proxy route per upstream (and scheme), matching every hostname that leads there. Each sets X-Real-IP,
- * as nginx setups commonly do: apps such as Vaultwarden read the client's address from it by default, and Caddy
- * itself sends only X-Forwarded-For.
+ * One reverse_proxy route per upstream (and scheme, and proxy options), matching every hostname that leads there. Each
+ * sets X-Real-IP, as nginx setups commonly do: apps such as Vaultwarden read the client's address from it by default,
+ * and Caddy itself sends only X-Forwarded-For.
+ *
+ * The proxy options of an HTTP address:
+ * - `bufferRequests`: `request_buffers` reads the body before the request goes on. Caddy otherwise streams it, and
+ *   when the upstream answers first (a speed test's upload endpoint does), Caddy ends the request with the answer, so
+ *   the browser stops sending and counts the whole upload as sent. Bodies past the limit stream on after it.
+ * - `http3: false` (HTTPS only): Caddy offers HTTP/3 server-wide, with an `Alt-Svc` header on every response; this
+ *   route replaces it with `clear`, which also makes browsers that learnt it before forget it. Set before the proxy
+ *   runs, so Caddy's own error pages carry it too, and an `Alt-Svc` of the upstream is dropped, as it would add to it.
  */
-function proxyRoutes(routes: RenderRoute[]): Record<string, unknown>[] {
-  const byUpstream = new Map<string, { upstream: string; tls: boolean; hosts: Set<string> }>()
+function proxyRoutes(routes: RenderRoute[], https: boolean): Record<string, unknown>[] {
+  const byUpstream = new Map<
+    string,
+    { upstream: string; tls: boolean; buffer: boolean; noH3: boolean; hosts: Set<string> }
+  >()
   for (const r of routes) {
     const tls = r.upstreamTls === true
-    const key = `${tls ? 'https' : 'http'}://${r.upstream}`
-    const entry = byUpstream.get(key) ?? { upstream: r.upstream, tls, hosts: new Set<string>() }
+    const buffer = r.bufferRequests === true
+    const noH3 = https && r.http3 === false
+    const key = `${tls ? 'https' : 'http'}://${r.upstream}${buffer ? ' buffer' : ''}${noH3 ? ' no-h3' : ''}`
+    const entry = byUpstream.get(key) ?? { upstream: r.upstream, tls, buffer, noH3, hosts: new Set<string>() }
     entry.hosts.add(r.hostname)
     byUpstream.set(key, entry)
   }
   return [...byUpstream]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([, { upstream, tls, hosts }]) => ({
+    .map(([, { upstream, tls, buffer, noH3, hosts }]) => ({
       match: [{ host: [...hosts].sort() }],
       handle: [
+        ...(noH3 ? [{ handler: 'headers', response: { set: { 'Alt-Svc': ['clear'] } } }] : []),
         {
           handler: 'reverse_proxy',
           upstreams: [{ dial: upstream }],
-          headers: { request: { set: { 'X-Real-IP': ['{http.request.remote.host}'] } } },
+          headers: {
+            request: { set: { 'X-Real-IP': ['{http.request.remote.host}'] } },
+            ...(noH3 ? { response: { delete: ['Alt-Svc'] } } : {}),
+          },
           ...(tls ? { transport: { protocol: 'http', tls: { insecure_skip_verify: true } } } : {}),
+          ...(buffer ? { request_buffers: REQUEST_BUFFER_MB * 1024 * 1024 } : {}),
           // a config reload (every deploy) would otherwise cut every open WebSocket at once
           stream_close_delay: '5m',
         },
@@ -191,7 +217,7 @@ export function renderCaddyConfig(input: RenderInput): RenderResult {
   if (tlsDomains.length) {
     servers.https = {
       listen: [':443'],
-      routes: [...proxyRoutes(tlsRoutes), notFoundRoute()],
+      routes: [...proxyRoutes(tlsRoutes, true), notFoundRoute()],
       errors: { routes: errorRoutes() },
       tls_connection_policies: [{}],
       automatic_https: { disable: true },
@@ -216,7 +242,7 @@ export function renderCaddyConfig(input: RenderInput): RenderResult {
       : []
     servers.http = {
       listen: [':80'],
-      routes: [...proxyRoutes(httpRoutes), ...redirect, notFoundRoute()],
+      routes: [...proxyRoutes(httpRoutes, false), ...redirect, notFoundRoute()],
       errors: { routes: errorRoutes() },
       automatic_https: { disable: true },
     }

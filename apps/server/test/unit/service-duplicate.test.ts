@@ -136,7 +136,7 @@ const full = (over: Partial<ServiceSpec> = {}): ServiceSpec => ({
     URL: { value: 'postgres://${{POSTGRES_DB}}', secret: false, buildArg: false },
   },
   ports: [{ containerPort: 5432, protocol: 'tcp', hostPort: 15432, hostIp: '127.0.0.1' }],
-  routes: [{ domainId: DOMAIN, subdomain: 'db', containerPort: 8080 }],
+  routes: [{ domainId: DOMAIN, subdomain: 'db', containerPort: 8080, bufferRequests: false, http3: true }],
   mounts: [
     { type: 'volume', volume: 'db-data', target: '/var/lib/postgresql/data', readOnly: false },
     { type: 'volume', volume: 'shared-config', target: '/etc/conf', readOnly: true },

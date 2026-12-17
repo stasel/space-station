@@ -8,6 +8,7 @@ import {
   type PortMapping,
   primaryRoute,
   type Resources,
+  routeOptionsText,
   type ServiceSpec,
   type Source,
   ULIMIT_NAMES,
@@ -125,6 +126,10 @@ function fmt(v: unknown, unit = ''): string {
 
 const routeHost = (r: Pick<HttpRoute, 'domainId' | 'subdomain'>, ctx: DiffContext) =>
   hostnameFor(r.subdomain, ctx.domainName?.(r.domainId) ?? r.domainId)
+
+/** Where an HTTP address goes, with its proxy options: "port 3000", "port 3000, buffers uploads". */
+const routeText = (r: HttpRoute) =>
+  [`port ${r.containerPort}`, routeOptionsText(r)].filter(Boolean).join(', ')
 
 /** The host side of a port mapping: "15432/tcp", or "127.0.0.1:15432/tcp" when it names an address. */
 export function describeHostPort(m: Pick<PortMapping, 'hostIp' | 'hostPort' | 'protocol'>): string {
@@ -403,20 +408,22 @@ export function diffSpecs(
     })
   }
 
-  // HTTP addresses only change the proxy's routes (and whether the container is on the edge network, which it joins
-  // and leaves in place): never a new container
+  // HTTP addresses, their proxy options included, only change the proxy's routes (and whether the container is on the
+  // edge network, which it joins and leaves in place): never a new container
   const bRoutes = new Map(before.routes.map((r) => [routeKey(r), r]))
   const aRoutes = new Map(after.routes.map((r) => [routeKey(r), r]))
   for (const key of [...new Set([...bRoutes.keys(), ...aRoutes.keys()])]) {
     const b = bRoutes.get(key)
     const a = aRoutes.get(key)
-    if (b?.containerPort === a?.containerPort) continue
+    const bText = b ? routeText(b) : null
+    const aText = a ? routeText(a) : null
+    if (bText === aText) continue
     out.push({
       section: 'routes',
       label: `HTTP ${routeHost((a ?? b) as HttpRoute, ctx)}`,
       kind: !b ? 'added' : !a ? 'removed' : 'changed',
-      before: b ? `port ${b.containerPort}` : null,
-      after: a ? `port ${a.containerPort}` : null,
+      before: bText,
+      after: aText,
       impact: 'live',
     })
   }

@@ -17,5 +17,5 @@ export function mapping(
 }
 
 export function route(subdomain: string, containerPort: number, domainId = DOMAIN_ID): HttpRoute {
-  return { domainId, subdomain, containerPort }
+  return { domainId, subdomain, containerPort, bufferRequests: false, http3: true }
 }

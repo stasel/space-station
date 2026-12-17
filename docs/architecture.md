@@ -580,8 +580,25 @@ uses (however the name is split between subdomain and domain), `setPanelRoute` r
 refuses a service address on one (`crossServiceProblems`), and `domains.delete` keeps a domain while a LAN host is on
 it. They are kept in the settings rather than a table so adding them needed no schema change.
 
-`proxyRoutes` groups the routes by upstream (and scheme), and every `reverse_proxy` sets `X-Real-IP` to the client's
-address next to Caddy's own `X-Forwarded-For`: some apps (Vaultwarden) read only that one for logins and IP logging.
+`proxyRoutes` groups the routes by upstream (and scheme, and proxy options), and every `reverse_proxy` sets
+`X-Real-IP` to the client's address next to Caddy's own `X-Forwarded-For`: some apps (Vaultwarden) read only that one
+for logins and IP logging.
+
+An HTTP address has two proxy options (`bufferRequests`, `http3` in `httpRouteSchema`), set with the switches of its Proxy options popover
+and applied live like the rest of the address:
+
+- **Buffer uploads** (`request_buffers`, `REQUEST_BUFFER_MB` of each body, in memory). Caddy streams request bodies,
+  while nginx reads them in full first. An app that answers before it has read an upload (a speed test's upload
+  endpoint, OpenSpeedTest among them) then has Caddy end the request with its answer: the browser stops sending and
+  counts the whole upload as sent, so the test reports far more than the network carries. Buffered, the browser sends
+  every byte before the answer comes. Off by default, for the memory it takes.
+- **HTTP/3** (on by default). Caddy offers HTTP/3 on the whole HTTPS server (an `Alt-Svc` header on every response);
+  turned off, the address's route sets `Alt-Svc: clear` before the proxy runs, so its error pages say it too, and
+  drops the upstream's own. Browsers then stay on HTTP/2 over TCP, and forget HTTP/3 if they had learnt it. Browsers
+  report upload progress over HTTP/3 too early for a speed test. Plain HTTP domains offer no HTTP/3, so it does
+  nothing there.
+
+The compose export lists the options next to each hostname, for the proxy that replaces Caddy.
 
 ### Variables and secrets
 
@@ -969,7 +986,8 @@ name proved to be this instance's (or there is none).
   ports were read, `exposedPortsOrigin`, is behind the Exposed ports section's info button), the port mappings
   (`features/port-forwarding.tsx`, one line each: container port → host port, protocol, address; one port in host
   network mode) and the HTTP addresses (`features/http-addresses.tsx`, subdomain . domain → port, whose Domain list
-  opens the Add a domain dialog). With no domain yet, every way to add an address (the button under the list, an
+  opens the Add a domain dialog, and whose Proxy options popover holds the Buffer uploads and HTTP/3 switches (what each is
+  for behind its info button), each a pill under the address while it is not the default). With no domain yet, every way to add an address (the button under the list, an
   exposed port's "Add an HTTP address", through the list's `addFor`) opens the Add a domain dialog first, and the
   address goes on the domain it adds; cancelled, none is added. A line added through either list (its button, an
   exposed port's Forward through the port mappings' `add`, or its Add an HTTP address through `addFor`) takes the

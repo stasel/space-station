@@ -5,20 +5,33 @@
  * e2e specs find them by (keep them stable):
  * - each address is a group named "HTTP address <hostname>", e.g. "HTTP address app.example.com" ("New HTTP address"
  *   until it has a valid subdomain and a domain the server lists);
- * - in it: "Subdomain", "Domain" (its list ends with "Add a domain…"), "Container port" and "Remove HTTP address";
+ * - in it: "Subdomain", "Domain" (its list ends with "Add a domain…"), "Container port", "Proxy options" and
+ *   "Remove HTTP address";
+ * - "Proxy options" opens a popover of the same name with two switches, "Buffer uploads" and "HTTP/3" (HTTPS domains
+ *   only), the address's `bufferRequests` and `http3`, each with its "About …" info button; an option that is not the
+ *   default shows as a pill under the address while it holds.
  * - the button "Add HTTP address", or "Add a domain" while there is no domain to choose.
  * With no domain yet, every way to add an address (that button, and `addFor` for the exposed ports' "Add an HTTP
  * address for 80/tcp") opens the Add a domain dialog first, and the address goes on the domain it adds.
  * What keeps an address from being staged is said under it and marks its field: a subdomain, a domain (none chosen
  * while the list loaded, or one removed since: routeDomainProblem) or a container port missing.
  */
-import { hostnameFor, MAX_ROUTES, NON_HTTP_PORTS, subdomainProblem } from '@space-station/shared'
-import { ArrowRight, Plus, Trash2, TriangleAlert } from 'lucide-react'
+import {
+  hostnameFor,
+  MAX_ROUTES,
+  NON_HTTP_PORTS,
+  REQUEST_BUFFER_MB,
+  subdomainProblem,
+} from '@space-station/shared'
+import { ArrowRight, Plus, SlidersHorizontal, Trash2, TriangleAlert } from 'lucide-react'
 import { type Ref, useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
-import { EmptyHint } from '@/components/common'
+import { EmptyHint, InfoTip, plainTip } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
+import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import {
   Select,
   SelectContent,
@@ -27,6 +40,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
 import { useLeftField } from '@/hooks/use-left-field'
 import { type DraftRoute, isPortNumber, routeDomainProblem, routeProblem } from '@/lib/port-drafts'
@@ -262,6 +276,10 @@ function RouteRow({
   const host = d && sub && subdomainProblem(sub, true) === null ? hostnameFor(sub, d.name) : null
   // an empty port is missing once the field was left, or once the rest of the address is filled in
   const portMissing = port === null && (portLeft.left || host !== null)
+  // HTTP/3 needs TLS: a plain HTTP domain has none to turn off (while the domain is unknown, its option still shows)
+  const https = d?.scheme !== 'http'
+  const buffer = route.bufferRequests ?? false
+  const noHttp3 = https && route.http3 === false
   return (
     <fieldset
       data-route
@@ -316,11 +334,12 @@ function RouteRow({
           onBlur={portLeft.onBlur}
           onValueChange={(v) => onChange({ ...route, containerPort: v })}
         />
+        <ProxyOptions route={route} https={https} onChange={onChange} />
         <Button
           type="button"
           size="icon-sm"
           variant="ghost"
-          className="ml-auto text-muted-foreground"
+          className="text-muted-foreground"
           title="Remove HTTP address"
           aria-label="Remove HTTP address"
           onClick={onRemove}
@@ -338,16 +357,21 @@ function RouteRow({
           Enter the container port
         </p>
       )}
-      {error ? (
+      {error && (
         <p id={`${id}-error`} className="mt-1.5 text-destructive text-xs">
           {error}
         </p>
-      ) : (
-        host && (
-          <p id={`${id}-url`} className="mt-1.5 font-mono text-muted-foreground text-xs">
-            {d?.scheme}://{host} → :{isPortNumber(port) ? port : '…'}
-          </p>
-        )
+      )}
+      {((!error && host) || buffer || noHttp3) && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+          {!error && host && (
+            <p id={`${id}-url`} className="font-mono text-muted-foreground text-xs">
+              {d?.scheme}://{host} → :{isPortNumber(port) ? port : '…'}
+            </p>
+          )}
+          {buffer && <TonePill tone="muted">buffers uploads</TonePill>}
+          {noHttp3 && <TonePill tone="muted">no HTTP/3</TonePill>}
+        </div>
       )}
       {nonHttp && (
         <p className="mt-1.5 flex items-center gap-1.5 text-warning text-xs">
@@ -357,5 +381,97 @@ function RouteRow({
         </p>
       )}
     </fieldset>
+  )
+}
+
+const BUFFER_INFO = `The proxy reads each upload in full (up to ${REQUEST_BUFFER_MB} MB) before it passes it on. For apps that answer before they have read an upload, such as speed tests.`
+const HTTP3_INFO =
+  'Browsers may use HTTP/3. Turn it off for speed tests: browsers report uploads over it wrongly.'
+const HTTP3_PLAIN = 'Only HTTPS domains offer HTTP/3.'
+
+/**
+ * The address's proxy options: a popover of switches, one row each: the label and its info button, the switch at the
+ * right end. What each is for is behind its info button, and also its switch's description for screen readers.
+ */
+function ProxyOptions({
+  route,
+  https,
+  onChange,
+}: {
+  route: DraftRoute
+  /** The address is on an HTTPS domain, the only kind that offers HTTP/3. */
+  https: boolean
+  onChange: (r: DraftRoute) => void
+}) {
+  const id = useId()
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          className="ml-auto text-muted-foreground"
+          title="Proxy options"
+          aria-label="Proxy options"
+        >
+          <SlidersHorizontal />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-60" aria-labelledby={`${id}-title`}>
+        <h4 id={`${id}-title`} className="font-medium">
+          Proxy options
+        </h4>
+        <ProxySwitch
+          id={`${id}-buffer`}
+          label="Buffer uploads"
+          info={BUFFER_INFO}
+          checked={route.bufferRequests ?? false}
+          onCheckedChange={(v) => onChange({ ...route, bufferRequests: v })}
+        />
+        <ProxySwitch
+          id={`${id}-http3`}
+          label="HTTP/3"
+          info={https ? HTTP3_INFO : HTTP3_PLAIN}
+          checked={https && route.http3 !== false}
+          disabled={!https}
+          onCheckedChange={(v) => onChange({ ...route, http3: v })}
+        />
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+function ProxySwitch({
+  id,
+  label,
+  info,
+  checked,
+  disabled,
+  onCheckedChange,
+}: {
+  id: string
+  label: string
+  info: string
+  checked: boolean
+  disabled?: boolean
+  onCheckedChange: (checked: boolean) => void
+}) {
+  return (
+    <div className="flex items-center gap-1">
+      <Label htmlFor={id}>{label}</Label>
+      <InfoTip label={`About ${label}`} text={info} />
+      <span id={`${id}-info`} className="sr-only">
+        {plainTip(info)}
+      </span>
+      <Switch
+        id={id}
+        className="ml-auto"
+        checked={checked}
+        disabled={disabled}
+        aria-describedby={`${id}-info`}
+        onCheckedChange={onCheckedChange}
+      />
+    </div>
   )
 }

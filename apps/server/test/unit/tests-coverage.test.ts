@@ -50,7 +50,15 @@ const spec = (over: Partial<ServiceSpec> = {}): ServiceSpec => ({
 })
 /** HTTP addresses on these subdomains of example.com, to port 80. */
 const web = (...subdomains: string[]): ServiceSpec =>
-  spec({ routes: subdomains.map((subdomain) => ({ domainId: DOMAIN, subdomain, containerPort: 80 })) })
+  spec({
+    routes: subdomains.map((subdomain) => ({
+      domainId: DOMAIN,
+      subdomain,
+      containerPort: 80,
+      bufferRequests: false,
+      http3: true,
+    })),
+  })
 /** One port published on the host: `hostIp` '' is the server LAN IP (every interface while none is set). */
 const published = (hostPort: number, hostIp: string, protocol: 'tcp' | 'udp' = 'tcp'): ServiceSpec =>
   spec({ ports: [{ containerPort: 53, protocol, hostPort, hostIp }] })

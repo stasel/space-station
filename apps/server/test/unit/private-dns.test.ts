@@ -30,7 +30,17 @@ const base = defaultSpec({ type: 'image', image: 'nginx:alpine' })
 const spec = (shared: string[] = [], proxied = false): ServiceSpec => ({
   ...base,
   networking: { mode: 'bridge', shared },
-  routes: proxied ? [{ domainId: 'dom_1234567890', subdomain: 'www', containerPort: 80 }] : [],
+  routes: proxied
+    ? [
+        {
+          domainId: 'dom_1234567890',
+          subdomain: 'www',
+          containerPort: 80,
+          bufferRequests: false,
+          http3: true,
+        },
+      ]
+    : [],
 })
 const hostMode: ServiceSpec = { ...base, networking: { mode: 'host', shared: [] } }
 

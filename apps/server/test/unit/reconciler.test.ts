@@ -47,7 +47,9 @@ function webSpec(patch: Partial<ServiceSpec> = {}): ServiceSpec {
     ...base,
     variables: { SECRET: { value: 'hunter2', secret: true, buildArg: false } },
     ports: [{ containerPort: 5432, protocol: 'tcp', hostPort: 15432, hostIp: '' }],
-    routes: [{ domainId: 'dom_example', subdomain: 'www', containerPort: 80 }],
+    routes: [
+      { domainId: 'dom_example', subdomain: 'www', containerPort: 80, bufferRequests: false, http3: true },
+    ],
     mounts: [
       { type: 'volume', volume: 'data', target: '/data', readOnly: false },
       { type: 'bind', source: '/srv/conf', target: '/etc/conf', readOnly: true },

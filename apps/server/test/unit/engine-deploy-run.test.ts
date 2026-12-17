@@ -307,7 +307,7 @@ const hostPort: Partial<ServiceSpec> = {
 }
 const proxied = (host: boolean): Partial<ServiceSpec> => ({
   ports: host ? [{ containerPort: 80, protocol: 'tcp', hostPort: 18080, hostIp: '' }] : [],
-  routes: [{ domainId: DOMAIN, subdomain: 'web', containerPort: 80 }],
+  routes: [{ domainId: DOMAIN, subdomain: 'web', containerPort: 80, bufferRequests: false, http3: true }],
 })
 
 /**

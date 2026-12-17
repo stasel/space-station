@@ -112,7 +112,7 @@ describe('creating a service', () => {
 
     const r = await api.services.create({ projectId, name: 'Web', source, routes: routes(1) })
     expect(getService(app, r.id)?.draft?.routes).toEqual([
-      { domainId: DOMAIN, subdomain: 'app0', containerPort: 80 },
+      { domainId: DOMAIN, subdomain: 'app0', containerPort: 80, bufferRequests: false, http3: true },
     ])
     // the routes section of an edit is checked the same way
     await expect(

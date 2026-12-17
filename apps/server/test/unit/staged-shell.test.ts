@@ -98,7 +98,7 @@ const summaryOf = (projectId: string) => stagedSummary(app, must(getProject(app,
 const postgres: ServiceSpec = {
   ...base,
   ports: [{ containerPort: 9187, protocol: 'tcp', hostPort: 19187, hostIp: '127.0.0.1' }],
-  routes: [{ domainId: DOMAIN, subdomain: 'db', containerPort: 8080 }],
+  routes: [{ domainId: DOMAIN, subdomain: 'db', containerPort: 8080, bufferRequests: false, http3: true }],
   mounts: [
     { type: 'volume', volume: 'pgdata', target: '/var/lib/postgresql', readOnly: false },
     { type: 'bind', source: '/srv/initdb', target: '/docker-entrypoint-initdb.d', readOnly: true },

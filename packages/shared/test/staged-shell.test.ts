@@ -51,8 +51,8 @@ describe('describeNewService', () => {
         { containerPort: 9000, protocol: 'udp', hostPort: 9000, hostIp: '127.0.0.1' },
       ],
       routes: [
-        { domainId: DOMAIN, subdomain: 'app', containerPort: 3000 },
-        { domainId: DOMAIN, subdomain: '@', containerPort: 3000 },
+        { domainId: DOMAIN, subdomain: 'app', containerPort: 3000, bufferRequests: false, http3: true },
+        { domainId: DOMAIN, subdomain: '@', containerPort: 3000, bufferRequests: false, http3: true },
       ],
     })
     expect(rows(s)).toEqual([

@@ -737,3 +737,36 @@ describe('compose export: volumes', () => {
     )
   })
 })
+
+describe('compose export: HTTP addresses', () => {
+  it('lists the hostnames for your own proxy, each with the proxy options it needs', () => {
+    const domainId = newId('dom')
+    db.run(
+      `INSERT INTO domains (id, name, cert_mode, created_at, updated_at) VALUES (:id, 'proxy.example', 'internal', 1, 1)`,
+      { id: domainId },
+    )
+    const p = addProject('proxied')
+    const route = (subdomain: string, over: { bufferRequests?: boolean; http3?: boolean } = {}) => ({
+      domainId,
+      subdomain,
+      containerPort: 3000,
+      bufferRequests: false,
+      http3: true,
+      ...over,
+    })
+    addService(p, 'speed', {
+      deployed: specOf(
+        image('openspeedtest/latest'),
+        {},
+        {
+          routes: [route('speed', { bufferRequests: true, http3: false }), route('www')],
+        },
+      ),
+    })
+    const { yaml } = exported(p)
+    expect(yaml).toContain(
+      '#   https://speed.proxy.example → speed.proxied.internal:3000 (buffers uploads, no HTTP/3)\n',
+    )
+    expect(yaml).toContain('#   https://www.proxy.example → speed.proxied.internal:3000\n')
+  })
+})

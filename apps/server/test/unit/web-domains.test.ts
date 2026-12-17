@@ -342,6 +342,8 @@ describe('live routes', () => {
     domainId,
     subdomain,
     containerPort: 80,
+    bufferRequests: false,
+    http3: true,
   })
   const spec = (routes: HttpRoute[]): ServiceSpec => ({
     ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
@@ -494,7 +496,7 @@ describe('LAN hosts', () => {
         p: projectId,
         spec: storeSpec(box, {
           ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
-          routes: [{ domainId, subdomain, containerPort: 80 }],
+          routes: [{ domainId, subdomain, containerPort: 80, bufferRequests: false, http3: true }],
         }),
       },
     )

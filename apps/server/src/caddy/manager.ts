@@ -553,6 +553,8 @@ export class CaddyManager {
             spec.networking.mode === 'host'
               ? `host.docker.internal:${r.containerPort}`
               : `${dep.container_name}:${r.containerPort}`,
+          bufferRequests: r.bufferRequests,
+          http3: r.http3,
         })
       }
     }

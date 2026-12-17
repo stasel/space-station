@@ -150,7 +150,7 @@ describe('warningTab', () => {
     const bridge: ServiceSpec = {
       ...base,
       ports: [{ containerPort: 22, protocol: 'tcp', hostPort: 2222, hostIp: '0.0.0.0' }],
-      routes: [{ domainId: 'd1', subdomain: 'ssh', containerPort: 22 }],
+      routes: [{ domainId: 'd1', subdomain: 'ssh', containerPort: 22, bufferRequests: false, http3: true }],
     }
     const spec: ServiceSpec = {
       ...base,
