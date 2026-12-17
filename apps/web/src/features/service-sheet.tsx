@@ -41,6 +41,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DeploymentsTab, RuntimeLog } from '@/features/deployments'
 import { MetricsTab } from '@/features/metrics'
+import { ShownSource } from '@/features/reference-text'
 import { heldControl, useRunningControl, useServiceActions } from '@/features/service-actions'
 import { ServiceControls } from '@/features/service-controls'
 import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } from '@/features/service-tabs'
@@ -261,7 +262,11 @@ export function ServiceSheet({
                   </div>
                   <SheetDescription asChild>
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                      <span className="truncate font-mono">{s.source}</span>
+                      <ShownSource
+                        source={s.source}
+                        template={s.sourceTemplate}
+                        className="truncate font-mono"
+                      />
                       <span className="inline-flex items-center font-mono">
                         {s.privateDomain}
                         <CopyButton value={s.privateDomain} label="Copy private hostname" />

@@ -4,7 +4,7 @@
  * (features/service-card-menu.tsx): the mutations with their toasts, and the dialogs that ask first. serviceActionState
  * and serviceMenu (lib/service-actions.ts) say which of them apply.
  */
-import { RESERVED_SERVICE_SLUGS, SLUG_HINT, SLUG_RE, slugify } from '@space-station/shared'
+import { hasReferences, RESERVED_SERVICE_SLUGS, SLUG_HINT, SLUG_RE, slugify } from '@space-station/shared'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useId, useState } from 'react'
 import { toast } from 'sonner'
@@ -22,6 +22,7 @@ import {
 import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
+import { useResolvedTexts } from '@/features/reference-text'
 import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { copyName, copySlug, copyVolumes } from '@/lib/duplicate-service'
@@ -153,9 +154,15 @@ export function DeleteServiceDialog({
   )
   // Deleting the service removes the volumes its applied settings mount, not a staged edit's: a volume only staged
   // never held data, and one a staged edit unmounts still does
-  const appliedVolumes = [
+  const writtenVolumes = [
     ...new Set((detail.data?.spec?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : []))),
   ]
+  // a name with references by the volume it names, once known
+  const volumeViews = useResolvedTexts(
+    open ? { kind: 'service', serviceId: service.id } : null,
+    writtenVolumes,
+  )
+  const appliedVolumes = [...new Set(writtenVolumes.map((v, i) => volumeViews[i]?.value ?? v))]
   // the dialog offers to delete the volumes only for these; a choice made earlier is never sent unseen
   const offerVolumes = !service.isNew && appliedVolumes.length > 0
   return (
@@ -247,7 +254,8 @@ export function DiscardStagedDialog({
  * (lib/duplicate-service.ts); the slug follows the name once the name is edited, until it is edited itself. The
  * copy never shares the original's volumes, whose files a second service would read and write too: it gets new empty
  * ones, named after its slug and never a volume the server has, which the dialog lists. Host folders are mounted as
- * they are. Edits in the sheet that are not staged yet are not copied (`unstagedEdits`): it says so. The page then
+ * they are, and so is a volume whose name has references, which cannot be renamed: the dialog says the copy shares it.
+ * Edits in the sheet that are not staged yet are not copied (`unstagedEdits`): it says so. The page then
  * opens the copy (`onDuplicated`).
  */
 export function DuplicateServiceDialog({
@@ -272,11 +280,13 @@ export function DuplicateServiceDialog({
     ...trpc.projects.get.queryOptions({ slug: service.projectSlug }),
     enabled: open,
   })
-  const mounted = [
+  const volumeNames = [
     ...new Set(
       (detail.data?.effective?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : [])),
     ),
   ]
+  const mounted = volumeNames.filter((v) => !hasReferences(v))
+  const sharedTemplates = volumeNames.filter(hasReferences)
   const volumes = useQuery({ ...trpc.volumes.list.queryOptions(), enabled: open && mounted.length > 0 })
   // null: the suggestion, which follows the project's services as they load
   const [name, setName] = useState<string | null>(null)
@@ -391,6 +401,13 @@ export function DuplicateServiceDialog({
               <p className="text-muted-foreground text-sm">
                 It gets new empty volumes:{' '}
                 <span className="break-all font-mono text-foreground">{newVolumes.join(', ')}</span>.
+              </p>
+            )}
+            {sharedTemplates.length > 0 && (
+              <p className="text-sm text-warning">
+                It mounts the same <span className="break-all font-mono">{sharedTemplates.join(', ')}</span>:
+                a volume name with references is copied as written. Change it in the copy's settings to give
+                the copy its own.
               </p>
             )}
             {duplicate.error && (

@@ -6,6 +6,7 @@ import {
   type DeployStrategy,
   hostnameFor,
   IN_PROGRESS_DEPLOYMENT,
+  mountHasTemplates,
   normalizeImageRef,
   primaryRoute,
   type ServiceSpec,
@@ -14,7 +15,7 @@ import {
 } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { deploymentSecrets, domainNames, resolveEnv } from '#/core/env.ts'
+import { deploymentSecrets, domainNames, resolvedImageRef, resolveEnv } from '#/core/env.ts'
 import { builtImageRepo, EDGE_NETWORK, isNamesNetwork, volumeName } from '#/core/naming.ts'
 import {
   type DeploymentRow,
@@ -30,7 +31,7 @@ import {
   updateDeployment,
 } from '#/core/records.ts'
 import {
-  mountedVolumes,
+  deployedVolumes,
   type ResourceUse,
   UsageUnknownError,
   usage,
@@ -468,6 +469,8 @@ export class Engine {
     /** The env with SPACE_STATION_GIT_SHA still pending: a branch-head build fills in the commit it picks. */
     let pending: Record<string, string> | undefined
     let error: string | null = null
+    /** The image name and mounts as resolved (their `${{…}}` references): what image_ref and mounts record. */
+    let resolved: { image: string | null; mounts: string | null } | null = null
     if (opts.from) {
       spec = deploymentSpec(app, opts.from)
       env = deploymentEnv(app, opts.from)
@@ -484,6 +487,11 @@ export class Engine {
         env = withCommit(env, '')
       }
       if (r.errors.length) error = r.errors.map((e) => `${e.key}: ${e.message}`).join('\n')
+      resolved = {
+        image: r.templates.image,
+        // only when a mount has references, so a deployment without keeps reading its spec's own
+        mounts: spec.mounts.some(mountHasTemplates) ? JSON.stringify(r.templates.mounts) : null,
+      }
     }
     const id = newId()
     const t = Date.now()
@@ -493,8 +501,8 @@ export class Engine {
           ?.next_seq ?? 1
       app.db.run('UPDATE services SET next_seq = next_seq + 1 WHERE id = :id', { id: serviceId })
       app.db.run(
-        `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, image_ref, rollback_of, error, created_at, finished_at)
-         VALUES (:id, :s, :seq, :status, :trigger, :spec, :env, :ref, :rb, :error, :t, :fin)`,
+        `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, image_ref, mounts, rollback_of, error, created_at, finished_at)
+         VALUES (:id, :s, :seq, :status, :trigger, :spec, :env, :ref, :mounts, :rb, :error, :t, :fin)`,
         {
           id,
           s: serviceId,
@@ -507,9 +515,9 @@ export class Engine {
               ?.spec ??
             '',
           env: app.box.seal(JSON.stringify(env)),
-          ref:
-            opts.from?.image_ref ??
-            (spec.source.type === 'image' ? normalizeImageRef(spec.source.image) : null),
+          // a rollback deploys what its deployment resolved to, never what the references say today
+          ref: opts.from ? opts.from.image_ref : resolvedImageRef(resolved?.image ?? null),
+          mounts: opts.from ? opts.from.mounts : (resolved?.mounts ?? null),
           rb: opts.from?.id ?? null,
           error,
           t,
@@ -1695,6 +1703,8 @@ export class Engine {
       if (!svc) return
       const project = getProject(app, svc.projectId)
       const { docker } = app.docker.get()
+      // read while its deployments are still there: the names its references resolved to when deployed count
+      const volumesToRemove = withVolumes ? deployedVolumes(app, svc) : []
       // Only the containers the panel created for it (role service). A container started by hand from an image the
       // panel built carries that image's labels (managed, instance, service id, role image) and is not the panel's.
       const containers = await docker.listContainers({
@@ -1748,7 +1758,7 @@ export class Engine {
       // only volumes it was deployed with: a mount that was only staged never held its data. The service's row is
       // gone, so it no longer counts as a user of them.
       const { kept, failed } = reportVolumes(
-        withVolumes ? await this.removeUnusedVolumes(mountedVolumes(svc.spec)) : [],
+        withVolumes ? await this.removeUnusedVolumes(volumesToRemove) : [],
       )
       audit(app.db, {
         actor,

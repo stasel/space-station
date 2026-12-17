@@ -1,12 +1,14 @@
 import {
   type DeploymentStatus,
   type DeployStrategy,
+  hasReferences,
   type IconColor,
+  mountSchema,
   parseIconColor,
   type ServiceSpec,
   type Variables,
 } from '@space-station/shared'
-import { ZodError } from 'zod'
+import { ZodError, z } from 'zod'
 import type { App } from '#/app.ts'
 import { loadSpec, loadVars, storeSpec, storeVars } from './specs.ts'
 
@@ -268,6 +270,8 @@ export interface DeploymentRow {
   spec: string
   env: string | null
   image_ref: string | null
+  /** The mounts as resolved when queued (JSON), when some had references; see deploymentSpec. */
+  mounts: string | null
   image_id: string | null
   repo_digest: string | null
   git_sha: string | null
@@ -286,10 +290,33 @@ export function getDeployment(app: App, id: string): DeploymentRow | null {
   return app.db.get<DeploymentRow>('SELECT * FROM deployments WHERE id = :id', { id }) ?? null
 }
 
-export function deploymentSpec(app: App, d: DeploymentRow): ServiceSpec {
+/**
+ * A deployment's settings as they were written: its image name and mounts with their `${{…}}` references, as a
+ * rollback restores them and the deployment pages compare them. What it runs is deploymentSpec.
+ */
+export function deploymentSettings(app: App, d: DeploymentRow): ServiceSpec {
   const spec = loadSpec(app.box, d.spec)
   if (!spec) throw new Error('Deployment has no spec')
   return spec
+}
+
+/**
+ * The spec a deployment runs: its settings with the image name and mounts its references resolved to when it was
+ * queued (packages/shared/src/templates.ts), `image_ref` and `mounts`. Without references, or for a deployment queued
+ * before they were allowed there (mounts NULL), its settings as written.
+ */
+export function deploymentSpec(app: App, d: DeploymentRow): ServiceSpec {
+  const spec = deploymentSettings(app, d)
+  const source =
+    spec.source.type === 'image' && d.image_ref && hasReferences(spec.source.image)
+      ? { ...spec.source, image: d.image_ref }
+      : spec.source
+  let mounts = spec.mounts
+  if (d.mounts) {
+    const parsed = z.array(mountSchema).safeParse(JSON.parse(d.mounts))
+    if (parsed.success) mounts = parsed.data
+  }
+  return source === spec.source && mounts === spec.mounts ? spec : { ...spec, source, mounts }
 }
 
 export function deploymentEnv(app: App, d: DeploymentRow): Record<string, string> {

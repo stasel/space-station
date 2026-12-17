@@ -93,23 +93,23 @@ an install keeps its data across upgrades only when each change gets a new file,
 repository (`apps/server/test/unit/migrations-frozen.test.ts` holds each file's hash and fails on an edit). A stored
 shape that changes (specs, drafts, snapshots, settings) gets a transform where it is read.
 
-| Table               | What it holds                                                                                      |
-| ------------------- | -------------------------------------------------------------------------------------------------- |
-| `settings`          | key/value: `serverLanIp`, `panelRoute`, `globalVars`, routes, theme, GitHub, backup, cleanup       |
-| `users`             | the admin account (one)                                                                            |
-| `sessions`          | sign-ins, by token hash                                                                            |
-| `projects`          | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes      |
-| `services`          | slug (immutable), icon and colour, `spec` (applied), `draft`, `pending_delete`, active deployment  |
-| `deployments`       | one per deploy: status, trigger, strategy, the spec and env snapshot, image, git commit, container |
-| `deployment_steps`  | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)       |
-| `networks`          | shared networks, with their address settings (`settings`)                                          |
-| `network_recreates` | a network recreate in progress: old and new networks, the containers to put back (see Recovery)    |
-| `tracked_images`    | images Space station pulled (or deployed before it tracked pulls), since when unused               |
-| `service_updates`   | per service: what the last update check found, for which deployment, and the auto-update switch    |
-| `dns_credentials`   | DNS provider tokens (encrypted)                                                                    |
-| `domains`           | public domains: certificate mode and status, DNS check                                             |
-| `audit_log`         | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes     |
-| `metrics_1m`        | one-minute averages per service, kept 7 days                                                       |
+| Table               | What it holds                                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `settings`          | key/value: `serverLanIp`, `panelRoute`, `globalVars`, routes, theme, GitHub, backup, cleanup           |
+| `users`             | the admin account (one)                                                                                |
+| `sessions`          | sign-ins, by token hash                                                                                |
+| `projects`          | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes          |
+| `services`          | slug (immutable), icon and colour, `spec` (applied), `draft`, `pending_delete`, active deployment      |
+| `deployments`       | one per deploy: status, trigger, strategy, the spec and env snapshot, image, mounts, commit, container |
+| `deployment_steps`  | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)           |
+| `networks`          | shared networks, with their address settings (`settings`)                                              |
+| `network_recreates` | a network recreate in progress: old and new networks, the containers to put back (see Recovery)        |
+| `tracked_images`    | images Space station pulled (or deployed before it tracked pulls), since when unused                   |
+| `service_updates`   | per service: what the last update check found, for which deployment, and the auto-update switch        |
+| `dns_credentials`   | DNS provider tokens (encrypted)                                                                        |
+| `domains`           | public domains: certificate mode and status, DNS check                                                 |
+| `audit_log`         | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes         |
+| `metrics_1m`        | one-minute averages per service, kept 7 days                                                           |
 
 Specs are JSON (`ServiceSpec` in `packages/shared/src/spec.ts`). Variable values inside them are encrypted before
 they are stored (`core/specs.ts`), and so are the deployment env snapshot and the tokens. `core/records.ts` reads and
@@ -612,9 +612,46 @@ The compose export lists the options next to each hostname, for the proxy that r
   those scopes. Their secrets are redacted from every deployment's output (`globalSecrets`).
 - References (`packages/shared/src/variables.ts`): `${{shared.KEY}}`, `${{global.KEY}}`, `${{service.KEY}}`, `${{KEY}}`. Built-ins:
   `SPACE_STATION_PROJECT`, `SPACE_STATION_SERVICE`, `SPACE_STATION_PRIVATE_DOMAIN`, `SPACE_STATION_PUBLIC_DOMAIN` (reference only),
-  `SPACE_STATION_GIT_SHA`. `core/env.ts` resolves them at deploy time.
+  `SPACE_STATION_GIT_SHA`. `core/env.ts` resolves them at deploy time. One resolver (`createResolver`) serves
+  `resolveServiceEnv` (a service's variables) and `resolveText` (any text, as a value of a service, the shared
+  variables or the server-wide ones), which also lists every variable it read, through other values too.
+- References in the image name and in mounts (the volume name, the host folder, the path in the container): the
+  spec keeps the text as written (a template); `spec.ts` checks what is written around the references
+  (`imageTemplateSchema`, `absPathTemplate`, `volumeTemplateProblem`), so every spec stored before still loads.
+  `packages/shared/src/templates.ts` (`resolveSpecTemplates`) resolves them as values of the service and checks what
+  they resolve to with the strict rules (an image Docker can pull, a volume name, an absolute path, no container path
+  twice). `resolveEnv` (`core/env.ts`) runs it with the variables, so its errors block the apply and its
+  dependencies order the deploys like the variables'. A deployment stores what it resolved to: the image in
+  `image_ref`, the mounts as JSON in `mounts` (migration 006; NULL for a spec without references, and for every
+  deployment before it). `deploymentSpec` (`core/records.ts`) gives that run spec, which the engine, drift, the compose
+  export, the update check, the port scan and volume usage read, so a rollback or a drift check never resolves again
+  with today's values; `deploymentSettings` gives the spec as written, for diffs and the rollback preview. Once a
+  variable an image name or mount reaches changes, `derivedRedeploys` (`engine/apply.ts`, `templateChanges`) lists the
+  service with an Image or mount change from the deployed value to the new one. `mountResolver` resolves the mounts of
+  many services for volume usage, the delete paths and the shared-volume warning, skipping one that does not resolve;
+  `globalUses` and the canvas's arrows count these references too.
 - Values are encrypted with AES-256-GCM (`security/secretbox.ts`) under `master.key`. The API returns secret values
-  masked (`viewSpec`, `viewVariables` in `core/specs.ts`); revealing one is an audited call.
+  masked (`viewSpec`, `viewVariables` in `core/specs.ts`); revealing one is an audited call (`variables.reveal`, its
+  purpose in the audit detail: `reveal`, `copy` or `edit`). A secret row copies its value without showing it
+  (`CopyLaterButton`, `components/common.tsx`: a `ClipboardItem` given the reveal's promise keeps the click's user
+  gesture; a browser that refuses holds the value for 30 s for a second click). Editing a secret loads its value into
+  the dialog masked (`-webkit-text-security`, a row of dots where the browser has none), with an eye to show it; a
+  value left untouched is not sent, so a newer one saved elsewhere is kept.
+- What a reference resolves to (`variables.resolve`, `resolveTexts` in `core/env.ts`): each text resolved with
+  everything staged, as the next deploy gets it, for a service, the shared or the server-wide variables, or the New
+  service dialog's draft (`draftResolveTarget`: its plain values that the texts reach, and its secrets by name only,
+  since a query's input is in its URL). A text that reaches a secret, directly or through other values, comes back
+  without a value. The rule of the UI: a setting shown and not edited shows what it resolves to, and the text as
+  written is the field's that edits it. A row of a variables table shows its value resolved, each reference's value
+  underlined with the reference on hover and focus, a secret as a lock (`ReferenceText`,
+  `features/reference-text.tsx`), one query per table for every reference in it; its Copy copies the value as written.
+  The card and the sheet's header name the image resolved (`serviceCard` in `trpc/views.ts`, `ShownSource`; as
+  written when it reaches a secret or does not resolve). A field with references (`ReferenceInput`,
+  `features/variable-suggest.tsx`: an `AutocompleteInput` that completes `${{` like the value textarea) has a line
+  under it with what it resolves to (`ResolvedLine`, each reference put in place by `resolvedTextView`,
+  `lib/resolved-references.ts`), and the mounts' captions (new or existing volume, missing folder) go by the resolved
+  names. The review of staged changes keeps the text as written, since the text is the edit, with each reference a
+  chip that shows its value on hover (`WrittenText`).
 - `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log.
 - `packages/shared/src/dotenv.ts` parses the raw .env editor without interpolation, so `$`, `#`, quotes and newlines
   stay as written. Env values go into the container's `Env` array as they are.

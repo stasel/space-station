@@ -80,13 +80,44 @@ function displayId(id: string): string {
   return id.startsWith(`${SHARED_SCOPE}.`) || id.startsWith(`${GLOBAL_SCOPE}.`) ? id.slice(1) : id
 }
 
-export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): ResolvedEnv {
+/** Whether a text has a `${{…}}` reference in it. */
+export function hasReferences(text: string): boolean {
+  return findReferences(text).length > 0
+}
+
+/**
+ * Where a text is resolved, which decides what a plain `${{KEY}}` names, as inside a value there: a variable of the
+ * service, a shared variable, or a server-wide one.
+ */
+export type ResolveScopeRef = { kind: 'service'; slug: string } | { kind: 'shared' } | { kind: 'global' }
+
+/** A variable a resolution read, through any number of references. */
+export interface ReachedVariable {
+  scope: 'service' | 'shared' | 'global'
+  /** The service, for scope 'service'. */
+  slug?: string
+  key: string
+}
+
+export interface ResolvedText {
+  value: string
+  errors: ResolveError[]
+  dependsOn: ResolvedEnv['dependsOn']
+  /** Every variable whose value went into `value` (a built-in counts as its service's), for telling secrets. */
+  reached: ReachedVariable[]
+}
+
+/**
+ * The resolver behind resolveServiceEnv and resolveText. `serviceSlug`: the service resolved for, whose own values'
+ * references to shared variables and to other services are its dependencies; null for a text of the shared or
+ * server-wide scope.
+ */
+function createResolver(serviceSlug: string | null, input: ResolveInput) {
   const errors: ResolveError[] = []
   const memo = new Map<string, string>()
   const dependsOn = { shared: new Set<string>(), global: new Set<string>(), services: new Set<string>() }
+  const reached = new Map<string, ReachedVariable>()
   const global = input.global ?? {}
-  const self = input.services.get(serviceSlug)
-  if (!self) throw new Error(`Unknown service ${serviceSlug}`)
 
   const lookup = (owner: string, key: string): string | undefined => {
     if (owner === SHARED_SCOPE) return ownString(input.shared, key)
@@ -95,6 +126,41 @@ export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): Res
     if (!s) return undefined
     return ownString(s.vars, key) ?? ownString(s.builtins, key)
   }
+
+  /**
+   * The references of a text of `owner`'s scope, replaced by their values. `id`: the variable whose value the text
+   * is, null for a text of no variable (resolveText).
+   */
+  const expand = (owner: string, text: string, stack: string[], forKey: string, id: string | null): string =>
+    text.replace(REFERENCE_RE, (_m, expr: string) => {
+      const dot = expr.indexOf('.')
+      const head = dot === -1 ? '' : expr.slice(0, dot)
+      const rest = dot === -1 ? expr : expr.slice(dot + 1)
+      const inner = id === null ? stack : [...stack, id]
+      if (head === 'global') return resolve(GLOBAL_SCOPE, rest, inner, forKey)
+      // Server-wide values are the same in every project, so inside them a reference never looks at the project: a
+      // dotted name is a server-wide one (names may have dots), whatever services the project has, and one that is
+      // not there names something of a project, which they can't.
+      if (owner === GLOBAL_SCOPE) {
+        if (head !== 'shared' && (!head || ownString(global, expr) !== undefined))
+          return resolve(GLOBAL_SCOPE, expr, inner, forKey)
+        errors.push({
+          key: forKey,
+          message: `\${{${expr}}}${id === null ? '' : ` in ${displayId(id)}`}: a server-wide variable can only reference other server-wide variables`,
+        })
+        return ''
+      }
+      if (head === 'shared') {
+        if (owner === serviceSlug) dependsOn.shared.add(rest)
+        return resolve(SHARED_SCOPE, rest, inner, forKey)
+      }
+      if (head && input.services.has(head)) {
+        if (head !== serviceSlug) dependsOn.services.add(head)
+        return resolve(head, rest, inner, forKey)
+      }
+      // a plain key (which may itself contain dots) in the same scope; when there is none, a head names a service
+      return resolve(owner, expr, inner, forKey, head || undefined)
+    })
 
   /** unknownService: the head of a dotted key that named no service, so the key was looked up as a plain one. */
   const resolve = (
@@ -138,45 +204,51 @@ export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): Res
       })
       return ''
     }
-    const value = raw.replace(REFERENCE_RE, (_m, expr: string) => {
-      const dot = expr.indexOf('.')
-      const head = dot === -1 ? '' : expr.slice(0, dot)
-      const rest = dot === -1 ? expr : expr.slice(dot + 1)
-      if (head === 'global') return resolve(GLOBAL_SCOPE, rest, [...stack, id], forKey)
-      // Server-wide values are the same in every project, so inside them a reference never looks at the project: a
-      // dotted name is a server-wide one (names may have dots), whatever services the project has, and one that is
-      // not there names something of a project, which they can't.
-      if (owner === GLOBAL_SCOPE) {
-        if (head !== 'shared' && (!head || ownString(global, expr) !== undefined))
-          return resolve(GLOBAL_SCOPE, expr, [...stack, id], forKey)
-        errors.push({
-          key: forKey,
-          message: `\${{${expr}}} in ${displayId(id)}: a server-wide variable can only reference other server-wide variables`,
-        })
-        return ''
-      }
-      if (head === 'shared') {
-        if (owner === serviceSlug) dependsOn.shared.add(rest)
-        return resolve(SHARED_SCOPE, rest, [...stack, id], forKey)
-      }
-      if (head && input.services.has(head)) {
-        if (head !== serviceSlug) dependsOn.services.add(head)
-        return resolve(head, rest, [...stack, id], forKey)
-      }
-      // a plain key (which may itself contain dots) in the same scope; when there is none, a head names a service
-      return resolve(owner, expr, [...stack, id], forKey, head || undefined)
-    })
+    reached.set(
+      id,
+      owner === SHARED_SCOPE
+        ? { scope: 'shared', key }
+        : owner === GLOBAL_SCOPE
+          ? { scope: 'global', key }
+          : { scope: 'service', slug: owner, key },
+    )
+    const value = expand(owner, raw, stack, forKey, id)
     memo.set(id, value)
     return value
   }
 
+  return { resolve, expand, errors, dependsOn, reached }
+}
+
+export function resolveServiceEnv(serviceSlug: string, input: ResolveInput): ResolvedEnv {
+  const self = input.services.get(serviceSlug)
+  if (!self) throw new Error(`Unknown service ${serviceSlug}`)
+  const r = createResolver(serviceSlug, input)
   const env: Record<string, string> = {}
   for (const name of INJECTED_BUILTINS) {
     const v = self.builtins[name]
     if (v !== undefined && v !== '') env[name] = v
   }
-  for (const key of Object.keys(self.vars)) env[key] = resolve(serviceSlug, key, [], key)
-  return { env, errors, dependsOn }
+  for (const key of Object.keys(self.vars)) env[key] = r.resolve(serviceSlug, key, [], key)
+  return { env, errors: r.errors, dependsOn: r.dependsOn }
+}
+
+/**
+ * Resolves the references in any text (an image name, a path, a reference hovered in the editor) as they would
+ * resolve inside a value of `scope`. Errors carry `forKey` as their key.
+ */
+export function resolveText(
+  text: string,
+  scope: ResolveScopeRef,
+  input: ResolveInput,
+  forKey = '',
+): ResolvedText {
+  if (scope.kind === 'service' && !input.services.has(scope.slug))
+    throw new Error(`Unknown service ${scope.slug}`)
+  const r = createResolver(scope.kind === 'service' ? scope.slug : null, input)
+  const owner = scope.kind === 'service' ? scope.slug : scope.kind === 'shared' ? SHARED_SCOPE : GLOBAL_SCOPE
+  const value = r.expand(owner, text, [], forKey, null)
+  return { value, errors: r.errors, dependsOn: r.dependsOn, reached: [...r.reached.values()] }
 }
 
 /**

@@ -244,13 +244,17 @@ describe('variable names like Object.prototype members', () => {
 })
 
 describe('turning a secret into a plain variable', () => {
-  it('needs the value typed in again', async () => {
+  it('keeps the stored value when none is sent, and takes a new one', async () => {
     const f = fixture({ DB_PASSWORD: { value: 'old-secret', secret: true } })
     const upsert = (value: string | undefined) =>
       api.variables.upsert({ target: f.target, key: 'DB_PASSWORD', value, secret: false })
-    await expect(upsert(undefined)).rejects.toThrow('Enter the value to turn a secret into a plain variable')
-    await expect(upsert('')).rejects.toThrow('Enter the value to turn a secret into a plain variable')
-    expect(getService(app, f.serviceId)?.draft).toBeNull()
+    // the edit dialog prefills the value, so an untouched one is left out and kept
+    await upsert(undefined)
+    expect(getService(app, f.serviceId)?.draft?.variables.DB_PASSWORD).toEqual({
+      value: 'old-secret',
+      secret: false,
+      buildArg: false,
+    })
     await upsert('now-visible')
     expect(getService(app, f.serviceId)?.draft?.variables.DB_PASSWORD).toEqual({
       value: 'now-visible',
@@ -363,6 +367,55 @@ describe('a reference to a service staged for deletion', () => {
     const summary = await api.changes.summary({ projectId: f.projectId })
     expect(summary.items.find((i) => i.serviceId === f.serviceId)?.errors).toEqual([
       'DATABASE_URL: ${{db.SPACE_STATION_PRIVATE_DOMAIN}}: there is no service named db (it may be deleted or staged for deletion)',
+    ])
+  })
+})
+
+describe('resolving references for the editor', () => {
+  it('resolves as the next deploy would, and never sends what reaches a secret', async () => {
+    const f = fixture({ PORT: { value: '8080' }, PASS: { value: 'pw', secret: true } })
+    const shared = { kind: 'shared' as const, projectId: f.projectId }
+    await api.variables.upsert({ target: shared, key: 'HOST', value: 'db.internal' })
+    await api.variables.upsert({ target: shared, key: 'DSN', value: 'postgres://u:${{api.PASS}}@${{HOST}}' })
+    // staged, not applied: what the next deploy gets
+    await api.variables.upsert({ target: f.target, key: 'PORT', value: '9090' })
+    const r = await api.variables.resolve({
+      target: f.target,
+      texts: ['${{PORT}}', '${{PASS}}', '${{shared.DSN}}', '${{shared.HOST}}', '${{NOPE}}', 'plain'],
+    })
+    expect(r).toEqual([
+      { value: '9090', secret: false, errors: [] },
+      { value: null, secret: true, errors: [] },
+      // a plain shared value that embeds a secret, through another reference
+      { value: null, secret: true, errors: [] },
+      { value: 'db.internal', secret: false, errors: [] },
+      { value: '', secret: false, errors: ['${{NOPE}} is not defined in this service'] },
+      { value: 'plain', secret: false, errors: [] },
+    ])
+    // in the shared scope a plain name is a shared variable
+    expect(await api.variables.resolve({ target: shared, texts: ['${{HOST}}:${{api.PORT}}'] })).toEqual([
+      { value: 'db.internal:9090', secret: false, errors: [] },
+    ])
+  })
+
+  it('resolves for a service the New service dialog has not staged yet, with its secrets by name', async () => {
+    const f = fixture({ PORT: { value: '8080' } })
+    const draft = {
+      kind: 'draft' as const,
+      projectId: f.projectId,
+      slug: 'web',
+      values: { UPSTREAM: 'http://api:${{api.PORT}}' },
+      secrets: ['TOKEN'],
+    }
+    expect(
+      await api.variables.resolve({
+        target: draft,
+        texts: ['${{UPSTREAM}}', '${{TOKEN}}', '${{SPACE_STATION_SERVICE}}'],
+      }),
+    ).toEqual([
+      { value: 'http://api:8080', secret: false, errors: [] },
+      { value: null, secret: true, errors: [] },
+      { value: 'web', secret: false, errors: [] },
     ])
   })
 })

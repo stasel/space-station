@@ -16,6 +16,7 @@ import { privateDomain, sharedNetwork, volumeName } from '#/core/naming.ts'
 import {
   type DeploymentRow,
   deploymentEnv,
+  deploymentSettings,
   deploymentSpec,
   getDeployment,
   listServices,
@@ -372,7 +373,9 @@ export function exportCompose(
     out[key] = svc.desiredState === 'stopped' ? { profiles: ['stopped'], ...body } : body
     // as the review compares them (sameSpec): settings that only list the same ports or capabilities in another
     // order run the same, so they are not behind
-    if (svc.spec && !sameSpec(svc.spec, spec)) behind.push(`${svc.slug} (#${dep.seq})`)
+    // (as written: `spec` has what references in the image name and mounts resolved to when deployed)
+    if (svc.spec && !sameSpec(svc.spec, deploymentSettings(app, dep)))
+      behind.push(`${svc.slug} (#${dep.seq})`)
     for (const m of spec.mounts) if (m.type === 'volume') volumes.add(m.volume)
     for (const n of spec.networking.shared) shared.add(n)
     for (const route of spec.routes) {

@@ -54,8 +54,11 @@ export function ServiceUpdates({
   const source = s.spec?.source
   if (!hasUpdates(s) || !u || !source) return null
 
+  // an image name with references by the one it resolves to, which is what the registry is asked about
   const tag =
-    source.type === 'image' ? (splitImageRef(normalizeImageRef(source.image)).tag ?? 'latest') : source.branch
+    source.type === 'image'
+      ? (splitImageRef(u.ref ?? normalizeImageRef(source.image)).tag ?? 'latest')
+      : source.branch
   const state = updateState(u, tag)
   const newer = newerText(u)
   const hours = settings.data?.checkHours

@@ -6,7 +6,7 @@ import { defaultSpec, type ServiceSpec } from '@space-station/shared'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import { getProject, getService } from '#/core/records.ts'
-import { storeSpec } from '#/core/specs.ts'
+import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
 import { SecretBox } from '#/security/secretbox.ts'
@@ -20,8 +20,8 @@ import {
 } from '../../../web/src/lib/service-actions.ts'
 
 // The service card the project page and the service sheet show: its links carry the proxy's port when Caddy does
-// not publish 80/443, its host ports are listed once each, and it says whether there is an active deployment to
-// start, stop or restart. Also the web app's rule for which service actions apply, and the items of a card's context
+// not publish 80/443, its host ports are listed once each, it says whether there is an active deployment to
+// start, stop or restart, and it names an image with references as it resolves (never with a secret's value). Also the web app's rule for which service actions apply, and the items of a card's context
 // menu with why one cannot run (apps/web/src/lib/service-actions.ts). A throwaway database; no Docker.
 
 const quiet = {
@@ -46,6 +46,7 @@ const appWith = (caddyHttpPort: number, caddyHttpsPort: number) =>
     log: quiet,
     db,
     box,
+    settings: { get: () => undefined },
     engine: { status: () => ({ status: 'online', active, container: null, drift: null }) },
   }) as unknown as App
 
@@ -115,6 +116,38 @@ describe('service card', () => {
     active = { id: 'dep_card00001' }
     expect(card(appWith(80, 443)).hasActiveDeployment).toBe(true)
     active = null
+  })
+
+  it('names an image with references as it resolves, and keeps the name as written for a hover', () => {
+    const app = appWith(80, 443)
+    const image = (written: string) =>
+      db.run('UPDATE services SET spec = :spec WHERE id = :id', {
+        id: 'svc_card00001',
+        spec: storeSpec(box, { ...spec, source: { type: 'image', image: written } }),
+      })
+    db.run('UPDATE projects SET shared_vars = :v WHERE id = :id', {
+      id: 'prj_card00001',
+      v: storeVars(box, {
+        TAG: { value: '1.27', secret: false, buildArg: false },
+        TOKEN: { value: 'hunter2', secret: true, buildArg: false },
+      }),
+    })
+    try {
+      image('nginx:${{shared.TAG}}-alpine')
+      expect(card(app)).toMatchObject({
+        source: 'nginx:1.27-alpine',
+        sourceTemplate: 'nginx:${{shared.TAG}}-alpine',
+      })
+      // a secret's value never reaches the browser here, nor does a name that does not resolve change
+      for (const written of ['nginx:${{shared.TOKEN}}', 'nginx:${{shared.MISSING}}']) {
+        image(written)
+        expect(card(app)).toMatchObject({ source: written, sourceTemplate: null })
+      }
+      image('nginx:alpine')
+      expect(card(app)).toMatchObject({ source: 'nginx:alpine', sourceTemplate: null })
+    } finally {
+      image('nginx:alpine')
+    }
   })
 })
 

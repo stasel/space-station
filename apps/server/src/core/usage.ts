@@ -17,6 +17,7 @@
 import { cleanAbsPath, isInFolder, type ServiceSpec } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { liveDeployment } from './domains.ts'
+import { type MountResolver, mountResolver } from './env.ts'
 import { listAllServices, type Service } from './records.ts'
 
 /**
@@ -86,6 +87,21 @@ const networksOf = (spec: ServiceSpec | null): string[] => spec?.networking.shar
 /** The project network is a bridge-mode service's: networksFor puts it on `p-<project>`. */
 const onProjectNetwork = (spec: ServiceSpec | null): boolean => spec?.networking.mode === 'bridge'
 
+/**
+ * The volumes a service was deployed with, by the names Docker has: those of its applied settings (their references
+ * resolved with what is applied) and of its current deployment (as resolved when it was queued). A mount only staged
+ * never held data.
+ */
+export function deployedVolumes(app: App, s: Service, resolve: MountResolver = mountResolver(app)): string[] {
+  let live: ServiceSpec | null = null
+  try {
+    live = liveDeployment(app, s)?.spec ?? null
+  } catch {
+    // an unreadable deployment: its applied settings say what it mounts
+  }
+  return [...new Set([...mountedVolumes(resolve(s, s.spec, false)), ...mountedVolumes(live)])]
+}
+
 /** The volumes a spec mounts, by name. */
 export const mountedVolumes = (spec: ServiceSpec | null): string[] =>
   (spec?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : []))
@@ -111,6 +127,8 @@ export function usage(app: App, opts: { strict?: boolean } = {}): Usage {
   } catch (err) {
     throw new UsageUnknownError(err instanceof Error ? err.message : String(err), { cause: err })
   }
+  // mounts whose volume names or paths have references are told by what they resolve to (projects are read then)
+  const resolve = mountResolver(app)
   // slugs only: reading the whole project would open its shared variables, which nothing here needs
   const projectSlugs = new Map(
     app.db.all<{ id: string; slug: string }>('SELECT id, slug FROM projects').map((p) => [p.id, p.slug]),
@@ -135,7 +153,10 @@ export function usage(app: App, opts: { strict?: boolean } = {}): Usage {
         )
     }
     // what runs once the staged changes are applied: nothing after a staged delete, whose apply drops the draft
-    const next = s.pendingDelete ? null : (s.draft ?? s.spec)
+    const next = s.pendingDelete ? null : resolve(s, s.draft ?? s.spec, true)
+    // the live deployment's are as it resolved them when queued (deploymentSpec)
+    const appliedSpec = resolve(s, s.spec, false)
+    const draftSpec = resolve(s, s.draft, true)
     const kinds: [Map<string, ResourceUse[]>, (spec: ServiceSpec | null) => string[]][] = [
       [found.networks, networksOf],
       [found.projectNetworks, (spec) => (onProjectNetwork(spec) ? [s.projectId] : [])],
@@ -143,8 +164,8 @@ export function usage(app: App, opts: { strict?: boolean } = {}): Usage {
       [found.hostFolders, hostFoldersOf],
     ]
     for (const [map, of] of kinds) {
-      const applied = new Set(of(s.spec))
-      const staged = new Set(of(s.draft))
+      const applied = new Set(of(appliedSpec))
+      const staged = new Set(of(draftSpec))
       const current = new Set(of(live))
       const after = new Set(of(next))
       for (const key of new Set([...applied, ...staged, ...current])) {

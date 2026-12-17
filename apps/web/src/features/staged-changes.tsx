@@ -19,6 +19,7 @@ import {
 import { Kbd } from '@/components/ui/kbd'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { type ResolveTarget, useResolvedReferences, WrittenText } from '@/features/reference-text'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { plural } from '@/lib/format'
 import { toastError } from '@/lib/toast-error'
@@ -46,7 +47,8 @@ const STRATEGY: Record<
 }
 
 /** Why a service with no change of its own is redeployed. */
-const REDEPLOY_WHY = 'Its resolved variables change because of shared or referenced variables.'
+const REDEPLOY_WHY =
+  "A variable it references changed (a shared, server-wide or another service's one), so what its variables, image name or mounts resolve to changes."
 
 /** Cmd+Enter deploys on a Mac, Ctrl+Enter elsewhere (the dialog takes both). */
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.userAgent)
@@ -265,7 +267,7 @@ export function ReviewDialog({
                     </Button>
                   }
                 >
-                  <ChangeList changes={data.shared} />
+                  <ChangeList changes={data.shared} target={{ kind: 'shared', projectId }} />
                   <p className="mt-2 text-muted-foreground text-xs">
                     Services that reference these variables are redeployed.
                   </p>
@@ -381,7 +383,11 @@ function ReviewItem({ item }: { item: Item }) {
         </p>
       )}
       {/* a new service lists what it is created with, all of it needing the new container; a deleted one goes */}
-      <ChangeList changes={item.changes} impact={item.kind !== 'create' && item.kind !== 'delete'} />
+      <ChangeList
+        changes={item.changes}
+        impact={item.kind !== 'create' && item.kind !== 'delete'}
+        target={item.kind === 'delete' ? null : { kind: 'service', serviceId: item.serviceId }}
+      />
       {item.withVolumes && (
         <p className="mt-2 text-destructive text-xs">
           Its volumes and their folders are deleted too, except any that another service still mounts. Their
@@ -447,7 +453,25 @@ function ItemBlock({
 }
 
 /** `impact`: tag each change as live or restart. */
-export function ChangeList({ changes, impact = true }: { changes: SpecChange[]; impact?: boolean }) {
+/**
+ * A list of setting changes, each as written: the text is the edit (a value that resolves the same before and after
+ * would read as no change). References show as chips; with `target`, those of the new values show what they resolve
+ * to on hover, as the next deploy gets them.
+ */
+export function ChangeList({
+  changes,
+  impact = true,
+  target = null,
+}: {
+  changes: SpecChange[]
+  impact?: boolean
+  /** Where the new values resolve: the service, or the project's shared variables. */
+  target?: ResolveTarget | null
+}) {
+  const resolved = useResolvedReferences(
+    target,
+    changes.map((c) => (c.kind === 'removed' ? null : c.after)),
+  )
   if (changes.length === 0) return <p className="text-muted-foreground text-xs">No setting changes.</p>
   return (
     <ul className="divide-y divide-border/60">
@@ -471,14 +495,16 @@ export function ChangeList({ changes, impact = true }: { changes: SpecChange[]; 
                     : 'text-muted-foreground line-through decoration-muted-foreground/40',
                 )}
               >
-                {c.before || '""'}
+                {c.before ? <WrittenText value={c.before} /> : '""'}
               </span>
             )}
             {c.kind === 'changed' && c.before !== null && (
               <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
             )}
             {c.after !== null && c.kind !== 'removed' && (
-              <span className="break-all text-success">{c.after || '""'}</span>
+              <span className="break-all text-success">
+                {c.after ? <WrittenText value={c.after} resolved={resolved} /> : '""'}
+              </span>
             )}
           </span>
           {impact && (

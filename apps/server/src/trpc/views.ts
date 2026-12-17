@@ -1,19 +1,22 @@
 import {
   describeSource,
   diffSpecs,
+  hasReferences,
   hostnameFor,
   publicUrl,
+  type ServiceSpec,
   type SpecChange,
   specWarnings,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
-import { domainNames } from '#/core/env.ts'
+import { domainNames, resolveTexts } from '#/core/env.ts'
 import { privateDomain } from '#/core/naming.ts'
 import {
   type DeploymentRow,
   getDeployment,
   getProject,
   getService,
+  listServices,
   type Project,
   type Service,
 } from '#/core/records.ts'
@@ -101,16 +104,47 @@ export interface DeploymentSummary {
   finishedAt: number | null
 }
 
-/** `redeployStaged`: a deploy of the project redeploys it for its resolved variables alone (no edit of its own). */
+/**
+ * The source as the card and the sheet's header show it. An image name with references is resolved with everything
+ * staged, as the image field of its settings resolves it, so `nginx:${{shared.TAG}}` reads `nginx:1.27`; the name as
+ * written comes too (`template`), for a hover. A name that reaches a secret or does not resolve stays as written: no
+ * secret's value reaches the browser here, and the settings field says what fails.
+ */
+function shownSource(
+  app: App,
+  svc: Service,
+  project: Project,
+  spec: ServiceSpec | null,
+  services: readonly Service[] | undefined,
+): { source: string; template: string | null } {
+  if (!spec) return { source: '', template: null }
+  const written = describeSource(spec.source)
+  if (spec.source.type !== 'image' || !hasReferences(spec.source.image))
+    return { source: written, template: null }
+  const [r] = resolveTexts(
+    app,
+    { kind: 'service', project, services: services ?? listServices(app, project.id), slug: svc.slug },
+    [spec.source.image],
+  )
+  return r?.value && r.errors.length === 0
+    ? { source: r.value, template: written }
+    : { source: written, template: null }
+}
+
+/**
+ * `redeployStaged`: a deploy of the project redeploys it for its resolved variables alone (no edit of its own).
+ * `services`: the project's services, when the caller has them (a list of cards), to resolve the image name with.
+ */
 export function serviceCard(
   app: App,
   svc: Service,
   project: Project,
-  opts: { redeployStaged?: boolean } = {},
+  opts: { redeployStaged?: boolean; services?: readonly Service[] } = {},
 ) {
   const domains = domainSchemes(app)
   const applied = svc.spec
   const effective = svc.draft ?? svc.spec
+  const shown = shownSource(app, svc, project, effective, opts.services)
   const { status, active, container, drift } = app.engine.status(svc)
   const latest = app.db.get<DeploymentRow>(
     'SELECT * FROM deployments WHERE service_id = :s ORDER BY seq DESC LIMIT 1',
@@ -133,7 +167,10 @@ export function serviceCard(
     status,
     desiredState: svc.desiredState,
     sourceType: (effective?.source.type ?? 'image') as 'image' | 'github',
-    source: effective ? describeSource(effective.source) : '',
+    /** What its source reads as: an image name with its references resolved (see shownSource). */
+    source: shown.source,
+    /** The image name as written, when `source` is it resolved; null otherwise. */
+    sourceTemplate: shown.template,
     imageRef: active?.image_ref ?? null,
     gitSha: active?.git_sha ?? null,
     deployedAt: active?.finished_at ?? null,

@@ -10,6 +10,7 @@ import { pageHeading } from '@/components/page'
 import { DriftBadge, ServiceStatusBadge } from '@/components/status'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { ShownSource } from '@/features/reference-text'
 import { useRunningControl, useServiceActions } from '@/features/service-actions'
 import { ServiceCardMenu } from '@/features/service-card-menu'
 import { UpdateArrows } from '@/features/update-arrows'
@@ -108,8 +109,8 @@ export function ServiceCard({
               </span>
             </TooltipTrigger>
             <TooltipContent>
-              Its resolved variables change (shared or referenced variables): the next deploy of the project
-              redeploys it
+              What its variables, image name or mounts resolve to changes (a shared or referenced variable):
+              the next deploy of the project redeploys it
             </TooltipContent>
           </Tooltip>
         )}
@@ -117,7 +118,11 @@ export function ServiceCard({
           <ServiceIcon icon={s.icon} seed={s.slug} color={s.iconColor} />
           <div className="min-w-0 flex-1">
             <div className={cn('truncate font-medium', s.pendingDelete && 'line-through')}>{s.name}</div>
-            <div className="truncate font-mono text-muted-foreground text-xs">{s.source}</div>
+            <ShownSource
+              source={s.source}
+              template={s.sourceTemplate}
+              className="block truncate font-mono text-muted-foreground text-xs"
+            />
           </div>
         </div>
 

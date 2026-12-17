@@ -5,6 +5,10 @@
  * variable of the same service. Only names: the server sends no value, so none can be suggested or shown.
  * lib/variable-suggest.ts decides what is offered.
  *
+ * A one-line setting that may hold references (an image name, a mount's paths and volume name) uses `ReferenceInput`:
+ * an AutocompleteInput whose list offers the references while the caret is in a `${{`, and its own suggestions (the
+ * server's volumes, its folders) otherwise.
+ *
  * The reference list belongs to a textarea, so it is not the combobox AutocompleteInput builds on an input: it uses
  * `useAutocomplete` for its state and keys, and keeps the textarea a textbox (a textarea cannot be a combobox) that
  * points at the list with aria-controls and aria-activedescendant. The list opens under the `${{` being typed, found
@@ -12,11 +16,13 @@
  */
 import { useQuery } from '@tanstack/react-query'
 import { Box, Layers, Sparkles, Variable } from 'lucide-react'
-import { type ComponentProps, useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { type ComponentProps, type Ref, useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { AutocompleteInput, type AutocompleteOption, useAutocomplete } from '@/components/autocomplete-input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { Textarea } from '@/components/ui/textarea'
+import type { VariablesDraft } from '@/lib/draft-variables'
 import { plural } from '@/lib/format'
+import { draftResolveTarget } from '@/lib/resolved-references'
 import { type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 import {
@@ -28,6 +34,7 @@ import {
   referenceAt,
   referenceOptions,
 } from '@/lib/variable-suggest'
+import type { ResolveTarget } from './reference-text.tsx'
 
 export type VariableSuggestions = RouterOutputs['variables']['suggestions']
 
@@ -169,6 +176,53 @@ function textPosition(el: HTMLTextAreaElement, index: number): { left: number; t
   return position
 }
 
+/** A text with a reference in it, or one being typed. */
+const typingReference = (text: string) => text.includes('${{')
+
+/** What a one-line setting with references needs: what to suggest after `${{`, and where its references resolve. */
+export interface FieldReferences {
+  /** null while variables.suggestions loads or failed: nothing is suggested then. */
+  sources: ReferenceSources | null
+  /** null: nothing is resolved (no line under the field). */
+  target: ResolveTarget | null
+}
+
+/**
+ * For the settings of a service: references resolve as in its variables' values, with everything staged. The
+ * suggestions load once `texts` has a `${{` (one is typed): only then are they of use.
+ */
+export function useServiceFieldReferences(
+  service: { id: string; projectId: string; slug: string },
+  texts: readonly string[],
+): FieldReferences {
+  const suggestions = useVariableSuggestions(service.projectId, texts.some(typingReference))
+  const own = suggestions.data?.services.find((s) => s.slug === service.slug)?.variables ?? []
+  return {
+    sources: referenceSources(suggestions.data, { own, self: service.slug }),
+    target: { kind: 'service', serviceId: service.id },
+  }
+}
+
+/**
+ * For the New service dialog: references resolve as in a value of its variables (the draft's, sent with the query as
+ * draftResolveTarget does), `texts` being the fields' texts. The suggestions load once one has a `${{`.
+ */
+export function useDraftFieldReferences(
+  projectId: string,
+  slug: string,
+  variables: VariablesDraft,
+  texts: readonly string[],
+): FieldReferences {
+  const suggestions = useVariableSuggestions(projectId, texts.some(typingReference))
+  return {
+    sources: referenceSources(suggestions.data, {
+      own: variables.variables.map((v) => v.key),
+      self: slug || undefined,
+    }),
+    target: draftResolveTarget(projectId, slug, variables.variables, texts),
+  }
+}
+
 function ReferenceIcon({ option }: { option: ReferenceOption }) {
   const Icon =
     option.kind === 'builtin'
@@ -179,6 +233,118 @@ function ReferenceIcon({ option }: { option: ReferenceOption }) {
           ? Layers
           : Box
   return <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+}
+
+/** A reference in a list: its icon, its name, and what it is. */
+function ReferenceOptionContent({ option: o }: { option: ReferenceOption }) {
+  return (
+    <>
+      <ReferenceIcon option={o} />
+      <span className="min-w-0 flex-1">
+        <span title={o.label} className="block truncate font-mono text-sm">
+          {o.label}
+        </span>
+        {/* wrapped, not cut: a built-in's description says what matters at its end */}
+        {o.detail && (
+          <span className="wrap-break-word block text-pretty text-muted-foreground text-xs">{o.detail}</span>
+        )}
+      </span>
+    </>
+  )
+}
+
+/** Marks a reference among an AutocompleteInput's options, which are otherwise the field's own suggestions. */
+const REFERENCE_OPTION = '\u0000ref:'
+
+/**
+ * A one-line field that completes `${{…}}` references as ReferenceTextarea does, and otherwise suggests what the
+ * AutocompleteInput it wraps is given (none, the server's volumes, its folders). `references` null: nothing is
+ * suggested after `${{` (the suggestions load, or the field takes no references).
+ */
+export function ReferenceInput({
+  references,
+  value,
+  onValueChange,
+  options = [],
+  onPick,
+  continues,
+  autoHighlight,
+  empty,
+  listLabel = 'Suggestions',
+  inputProps,
+  ...props
+}: Omit<ComponentProps<typeof AutocompleteInput>, 'options' | 'onPick' | 'listLabel'> & {
+  options?: AutocompleteOption[]
+  onPick?: (value: string) => void
+  listLabel?: string
+  references: ReferenceSources | null
+}) {
+  const input = useRef<HTMLInputElement | null>(null)
+  const [caret, setCaret] = useState<number | null>(null)
+  /** Where the caret goes once a picked reference is in the field (setting the value puts it at the end). */
+  const pendingCaret = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    const p = pendingCaret.current
+    if (p === null || !input.current) return
+    pendingCaret.current = null
+    input.current.setSelectionRange(p, p)
+  })
+  const at = caret === null || !references ? null : referenceAt(value, caret)
+  const refs = at && references ? referenceOptions(at.query, references) : null
+  const setInput = useCallback(
+    (el: HTMLInputElement | null) => {
+      input.current = el
+      const outer = inputProps?.ref as Ref<HTMLInputElement> | undefined
+      if (typeof outer === 'function') outer(el)
+      else if (outer) outer.current = el
+    },
+    [inputProps?.ref],
+  )
+  return (
+    <AutocompleteInput
+      {...props}
+      value={value}
+      onValueChange={(v) => {
+        // the input has the new text and its caret already: the list follows both in the same render
+        setCaret(input.current?.selectionStart ?? null)
+        onValueChange(v)
+      }}
+      options={
+        refs
+          ? refs.map((o) => ({
+              value: REFERENCE_OPTION + o.value,
+              content: <ReferenceOptionContent option={o} />,
+            }))
+          : options
+      }
+      onPick={(v) => {
+        if (!v.startsWith(REFERENCE_OPTION)) {
+          onPick?.(v)
+          return
+        }
+        const o = refs?.find((r) => REFERENCE_OPTION + r.value === v)
+        if (!o || !at) return
+        const next = applyReference(value, at, o)
+        pendingCaret.current = next.caret
+        setCaret(next.caret)
+        onValueChange(next.text)
+      }}
+      // a scope goes on to its names
+      continues={(v) => (v.startsWith(REFERENCE_OPTION) ? v.endsWith('.') : (continues?.(v) ?? false))}
+      // the first reference is the likeliest: Enter takes it
+      autoHighlight={refs ? true : autoHighlight}
+      empty={refs ? null : empty}
+      listLabel={refs ? 'References' : listLabel}
+      inputProps={{
+        ...inputProps,
+        ref: setInput,
+        onSelect: (e) => {
+          inputProps?.onSelect?.(e)
+          setCaret(e.currentTarget.selectionStart)
+        },
+      }}
+    />
+  )
 }
 
 /**
@@ -326,18 +492,7 @@ export function ReferenceTextarea({
                 i === ac.highlight && 'bg-accent',
               )}
             >
-              <ReferenceIcon option={o} />
-              <span className="min-w-0 flex-1">
-                <span title={o.label} className="block truncate font-mono text-sm">
-                  {o.label}
-                </span>
-                {/* wrapped, not cut: a built-in's description says what matters at its end */}
-                {o.detail && (
-                  <span className="wrap-break-word block text-pretty text-muted-foreground text-xs">
-                    {o.detail}
-                  </span>
-                )}
-              </span>
+              <ReferenceOptionContent option={o} />
             </div>
           ))}
         </div>

@@ -3,21 +3,24 @@
  * server, `volumes/<name>` in Space station's data folder, picked from the server's volumes or new) and host folders
  * (a path on the server itself, with its folders suggested). The short captions under a row say what it mounts and
  * what to know about it (new or existing, shared, missing); "How volumes work" explains both, and where the folders
- * are.
+ * are. Each field may hold `${{…}}` references, resolved when deploying: completed as typed, with what they resolve
+ * to under the row, and the captions say what the resolved name or folder is.
  */
-import { absPathProblem, type Mount, SLUG_RE } from '@space-station/shared'
+import { hasReferences, type Mount, pathTemplateProblem, volumeTemplateProblem } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
 import { FolderOpen, HardDrive, Info, Plus, Trash2 } from 'lucide-react'
 import { useId, useState } from 'react'
 import { EmptyHint } from '@/components/common'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Switch } from '@/components/ui/switch'
 import { HostFolderInput, useHostFolderCheck } from '@/features/host-folder-input'
+import { ResolvedLine, useResolvedTexts } from '@/features/reference-text'
+import { type FieldReferences, ReferenceInput } from '@/features/variable-suggest'
 import { VolumePicker } from '@/features/volume-picker'
 import { folderCaption } from '@/lib/host-folders'
+import type { ResolvedTextView } from '@/lib/resolved-references'
 import { errorMessage, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 import { type CaptionLine, type PickerContext, type PickerVolume, volumeCaption } from '@/lib/volume-picker'
@@ -37,26 +40,36 @@ const TONE: Record<CaptionLine['tone'], string> = {
   danger: 'text-destructive',
 }
 
-/** The rules of the spec (spec.ts absPath): absolute, no NUL, no `..`, not too long. */
-const absolute = (path: string) => absPathProblem(path) === null
+/**
+ * The rules of the spec (spec.ts absPathTemplate): absolute, no NUL, no `..`, not too long, for what is written
+ * around any references. What they resolve to is checked when staged and deployed.
+ */
+const absolute = (path: string) => pathTemplateProblem(path) === null
+const volumeName = (name: string) => volumeTemplateProblem(name) === null
 
 export function mountsValid(mounts: Mount[]): boolean {
   return mounts.every(
-    (m) => absolute(m.target) && (m.type === 'volume' ? SLUG_RE.test(m.volume) : absolute(m.source)),
+    (m) => absolute(m.target) && (m.type === 'volume' ? volumeName(m.volume) : absolute(m.source)),
   )
 }
+
+/** A mount's source text: the volume's name or the host folder. */
+const sourceText = (m: Mount) => (m.type === 'volume' ? m.volume : m.source)
 
 export function MountsEditor({
   mounts,
   onChange,
   projectSlug,
   serviceId,
+  references,
 }: {
   mounts: Mount[]
   onChange: (m: Mount[]) => void
   projectSlug: string
   /** The service whose mounts these are; none in the New service dialog. Its own use of a volume is not "used by". */
   serviceId?: string
+  /** What references in the fields can name, and where they resolve; none: no completion, no resolved line. */
+  references?: FieldReferences
 }) {
   // per editor: the new-service dialog's editor can be open over a service sheet's, and a label finds the first id
   const id = useId()
@@ -67,6 +80,11 @@ export function MountsEditor({
   const [sizesWanted, setSizesWanted] = useState(false)
   const sizes = useQuery({ ...trpc.volumes.sizes.queryOptions(undefined, UNBATCHED), enabled: sizesWanted })
   const ctx: PickerContext = { serviceId, projectSlug }
+  // every row's references in one query: each row's source, then its container path
+  const views = useResolvedTexts(
+    references?.target ?? null,
+    mounts.flatMap((m) => [sourceText(m), m.target]),
+  )
   return (
     // @container: the editor sits in the service sheet and in the new-service dialog, which differ in width
     <div className="@container space-y-2">
@@ -96,6 +114,9 @@ export function MountsEditor({
           sizes={sizes.data}
           onVolumeList={() => setSizesWanted(true)}
           ctx={ctx}
+          references={references?.sources ?? null}
+          sourceView={views[2 * i]}
+          targetView={views[2 * i + 1]}
         />
       ))}
       <div className="flex flex-wrap items-center gap-2">
@@ -134,6 +155,9 @@ function MountRow({
   sizes,
   onVolumeList,
   ctx,
+  references,
+  sourceView,
+  targetView,
 }: {
   id: string
   mount: Mount
@@ -145,16 +169,28 @@ function MountRow({
   sizes: Readonly<Record<string, VolumeSize>> | undefined
   onVolumeList: () => void
   ctx: PickerContext
+  references: FieldReferences['sources']
+  sourceView: ResolvedTextView | undefined
+  targetView: ResolvedTextView | undefined
 }) {
   // while the field has the focus, a name that is still the start of a suggestion is not called missing
   const [typing, setTyping] = useState(false)
-  const folder = useHostFolderCheck(m.type === 'bind' ? m.source : '', typing)
+  const text = sourceText(m)
+  // a source with references is checked as it resolves; while that is not known (or it does not resolve), nothing
+  const resolvedSource = hasReferences(text) ? (sourceView?.value ?? '') : text
+  const folder = useHostFolderCheck(m.type === 'bind' ? resolvedSource : '', typing)
   const captions: CaptionLine[] =
-    m.type === 'volume' ? volumeCaption({ volume: m.volume, volumes, sizes, ctx }) : folderCaption(folder)
+    m.type === 'volume'
+      ? volumeCaption({ volume: resolvedSource, volumes, sizes, ctx })
+      : folderCaption(folder)
   const source = 'col-start-2 row-start-1 w-full'
   // the lines under the row describe its source field to a screen reader too
   const captionId = (n: number) => `${id}-caption-${n}`
-  const describedBy = captions.map((_, n) => captionId(n)).join(' ') || undefined
+  const sourceLine = `${id}-source-resolved`
+  const targetLine = `${id}-target-resolved`
+  const describedBy =
+    [...(hasReferences(text) ? [sourceLine] : []), ...captions.map((_, n) => captionId(n))].join(' ') ||
+    undefined
   return (
     <div className={`${ROW_GRID} grid rounded-lg border bg-card/40 px-3 py-2.5`}>
       {m.type === 'volume' ? (
@@ -173,9 +209,10 @@ function MountRow({
           ctx={ctx}
           loading={volumesLoading}
           loadError={volumesError}
-          invalid={m.volume !== '' && !SLUG_RE.test(m.volume)}
+          invalid={m.volume !== '' && !volumeName(m.volume)}
           describedBy={describedBy}
           onListOpen={onVolumeList}
+          references={references}
         />
       ) : (
         <HostFolderInput
@@ -186,18 +223,25 @@ function MountRow({
           invalid={m.source !== '' && !absolute(m.source)}
           describedBy={describedBy}
           onFocusChange={setTyping}
+          references={references}
         />
       )}
       <span className="hidden text-center text-muted-foreground @xl:col-start-3 @xl:row-start-1 @xl:block">
         →
       </span>
-      <Input
-        className="col-[2/-1] row-start-2 h-8 w-full font-mono @xl:col-[4/5] @xl:row-start-1"
-        aria-label="Path in the container"
-        placeholder="/var/lib/app"
+      <ReferenceInput
+        id={`${id}-target`}
+        className="col-[2/-1] row-start-2 w-full @xl:col-[4/5] @xl:row-start-1"
+        references={references}
         value={m.target}
-        aria-invalid={m.target !== '' && !absolute(m.target)}
-        onChange={(e) => onChange({ ...m, target: e.target.value.trim() })}
+        onValueChange={(target) => onChange({ ...m, target: target.trim() })}
+        inputProps={{
+          className: 'font-mono',
+          'aria-label': 'Path in the container',
+          placeholder: '/var/lib/app',
+          'aria-invalid': m.target !== '' && !absolute(m.target),
+          'aria-describedby': hasReferences(m.target) ? targetLine : undefined,
+        }}
       />
       <div className="col-start-3 row-start-1 flex items-center gap-1.5 @xl:col-start-5">
         <Switch
@@ -219,6 +263,16 @@ function MountRow({
       >
         <Trash2 />
       </Button>
+      {sourceView && <ResolvedLine id={sourceLine} className="col-[2/-1]" text={text} view={sourceView} />}
+      {targetView && (
+        <ResolvedLine
+          id={targetLine}
+          className="col-[2/-1]"
+          text={m.target}
+          view={targetView}
+          label="The path in the container resolves to"
+        />
+      )}
       {captions.map((c, n) => (
         <span key={c.text} id={captionId(n)} className={cn('col-[2/-1] text-[11px]', TONE[c.tone])}>
           {c.text}

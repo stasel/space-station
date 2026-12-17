@@ -157,6 +157,9 @@ The owner prefers a simple, quiet interface: show information when it is needed,
   firewall), in one sentence, only while the state holds.
 - A placeholder shows the format. An empty state is one line and the action (`EmptyHint`). One fact appears once on
   a screen.
+- A setting with `${{…}}` references shows, where it is shown and not edited (a card, a header, a table row), what it
+  resolves to, with the reference on hover (`features/reference-text.tsx`). The text as written is the field's that
+  edits it, and the review's, whose edit is the text.
 - Before removing or rewording a string, search `e2e/` and `apps/server/test/unit` for it: tests read the accessible
   descriptions, so a reason that leaves the screen stays reachable for screen readers.
 

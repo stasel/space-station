@@ -5,12 +5,20 @@
  * components/combobox.tsx): a name is typed as often as it is picked, the image's default names are edited in place,
  * and the focus never leaves the field. lib/volume-picker.ts decides what is offered.
  */
-import { SLUG_HINT } from '@space-station/shared'
+import { hasReferences, SLUG_HINT } from '@space-station/shared'
 import { HardDrive, Plus } from 'lucide-react'
 import { useState } from 'react'
-import { AutocompleteInput, type AutocompleteOption } from '@/components/autocomplete-input'
+import type { AutocompleteOption } from '@/components/autocomplete-input'
 import { TonePill } from '@/components/status'
-import { type PickerContext, type PickerVolume, type VolumeChoice, volumeChoices } from '@/lib/volume-picker'
+import { ReferenceInput } from '@/features/variable-suggest'
+import type { ReferenceSources } from '@/lib/variable-suggest'
+import {
+  lowerVolumeName,
+  type PickerContext,
+  type PickerVolume,
+  type VolumeChoice,
+  volumeChoices,
+} from '@/lib/volume-picker'
 import { VOLUME_STATE, type VolumeSize } from '@/lib/volumes'
 
 function ChoiceContent({ choice }: { choice: VolumeChoice }) {
@@ -59,6 +67,7 @@ export function VolumePicker({
   describedBy,
   className,
   onListOpen,
+  references = null,
 }: {
   id: string
   value: string
@@ -76,6 +85,8 @@ export function VolumePicker({
   className?: string
   /** The list opened: e.g. to measure the volumes' sizes only once they are wanted. */
   onListOpen?: () => void
+  /** What a `${{…}}` reference in the name can name; null: none is suggested. */
+  references?: ReferenceSources | null
 }) {
   // every volume is offered right after the field takes the focus; typing narrows them
   const [filter, setFilter] = useState(false)
@@ -86,23 +97,28 @@ export function VolumePicker({
     value: c.volume,
     content: <ChoiceContent choice={c} />,
   }))
+  // a name with references is the one it resolves to, said under the row: no volume is new or picked by it
+  const templated = hasReferences(value)
   const empty = loading
     ? 'Loading volumes…'
     : invalid
       ? `Not a volume name: ${SLUG_HINT}`
-      : loadError
-        ? `The server's volumes could not be loaded: ${loadError}`
-        : value
-          ? null
-          : 'No volumes yet: type a name for a new one'
+      : templated
+        ? null
+        : loadError
+          ? `The server's volumes could not be loaded: ${loadError}`
+          : value
+            ? null
+            : 'No volumes yet: type a name for a new one'
   return (
-    <AutocompleteInput
+    <ReferenceInput
       id={id}
       className={className}
+      references={references}
       value={value}
       onValueChange={(v) => {
         setFilter(true)
-        onValueChange(v.trim().toLowerCase())
+        onValueChange(lowerVolumeName(v.trim()))
       }}
       options={options}
       onPick={onValueChange}

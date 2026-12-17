@@ -81,6 +81,9 @@ before changing it.
 | Space station's own address               | `apps/web/src/features/space-station-address.tsx`                        |
 | variables, secrets, encryption            | `core/env.ts`, `security/secretbox.ts`, `security/redact.ts`             |
 | environment autocomplete (names, `${{`)   | `apps/server/src/core/variable-names.ts`, `trpc/routers/variables.ts`    |
+| references in the image name and mounts   | `packages/shared/src/templates.ts`, `core/env.ts`, `core/records.ts`     |
+| a deployment's run spec vs its settings   | `core/records.ts` (`deploymentSpec`, `deploymentSettings`)               |
+| what a reference resolves to, shown       | `variables.resolve`, `features/reference-text.tsx` (web)                 |
 | the variable name and value fields        | `features/variable-suggest.tsx`, `lib/variable-suggest.ts` (web)         |
 | a draft's variables (New service dialog)  | `apps/web/src/lib/draft-variables.ts`, `features/variables.tsx`          |
 | GitHub builds                             | `apps/server/src/github/` (`api.ts`, `git.ts`, `build.ts`)               |

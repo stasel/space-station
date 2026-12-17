@@ -19,8 +19,9 @@
  * An automatic update tries each new version once: one that fails its health check (and rolls back) is not tried again
  * every night, nor is one a rollback undid; the Update button still installs it.
  */
-import { normalizeImageRef, type ServiceSpec } from '@space-station/shared'
+import { hasReferences, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
 import type { App } from '#/app.ts'
+import { resolveAppliedImage } from '#/core/env.ts'
 import {
   type DeploymentRow,
   deploymentSpec,
@@ -90,6 +91,21 @@ export function sourceKey(spec: ServiceSpec): string {
   return s.type === 'image' ? normalizeImageRef(s.image) : `${s.repo.toLowerCase()}@${s.branch}`
 }
 
+/**
+ * A service's applied settings as a check reads them: an image name with `${{…}}` references as a deploy of them
+ * resolves it (core/env.ts), so the check and its key follow what a variable says now. `error`: why it does not
+ * resolve (the settings as written then).
+ */
+function checkedSpec(app: App, svc: Service): { spec: ServiceSpec; error: string | null } | null {
+  const spec = svc.spec
+  if (!spec) return null
+  if (spec.source.type !== 'image' || !hasReferences(spec.source.image)) return { spec, error: null }
+  const r = resolveAppliedImage(app, svc)
+  return r.image === null
+    ? { spec, error: r.error }
+    : { spec: { ...spec, source: { ...spec.source, image: r.image } }, error: null }
+}
+
 /** Pinned to a digest or a commit: it never changes, so there is nothing to check. */
 export function isPinned(spec: ServiceSpec): boolean {
   return spec.source.type === 'image' ? spec.source.image.includes('@') : spec.source.commit !== null
@@ -115,6 +131,8 @@ export interface ServiceUpdate {
   newer: string[]
   /** Why the last check failed; null when it did not. */
   error: string | null
+  /** The image reference checked, its references resolved; null for a service built from GitHub. */
+  ref: string | null
 }
 
 /**
@@ -123,7 +141,7 @@ export interface ServiceUpdate {
  * (deployed or rolled back since), whether an update is available.
  */
 export function serviceUpdate(app: App, svc: Service, active: DeploymentRow | null): ServiceUpdate | null {
-  const spec = svc.spec
+  const spec = checkedSpec(app, svc)?.spec
   if (!spec) return null
   const row = readRow(app, svc.id)
   const pinned = isPinned(spec)
@@ -142,6 +160,7 @@ export function serviceUpdate(app: App, svc: Service, active: DeploymentRow | nu
     running: current ? d.running : null,
     newer: pinned ? [] : d.newer,
     error: same ? row.error : null,
+    ref: spec.source.type === 'image' ? normalizeImageRef(spec.source.image) : null,
   }
 }
 
@@ -350,7 +369,8 @@ export async function checkService(
   pass = new CheckPass(),
 ): Promise<CheckOutcome> {
   const svc = getService(app, serviceId)
-  const spec = svc?.spec
+  const checked = svc ? checkedSpec(app, svc) : null
+  const spec = checked?.spec
   if (!svc || !spec || svc.pendingDelete) return 'skipped'
   const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
   if (!active) return 'skipped'
@@ -366,6 +386,7 @@ export async function checkService(
   let found: Found
   let error: string | null = null
   try {
+    if (checked?.error) throw new Error(checked.error)
     if (isPinned(spec)) found = { remote: null, installable: false, detail: NO_DETAIL }
     else if (spec.source.type === 'image')
       found = await checkImage(app, spec.source.image, active, deployedSame, pass, prev)

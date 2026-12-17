@@ -175,7 +175,7 @@ function diffUlimits(before: Resources, after: Resources): SpecChange[] {
   return out
 }
 
-function describeMount(m: Mount): string {
+export function describeMount(m: Mount): string {
   const src = m.type === 'volume' ? `volume ${m.volume}` : m.source
   return `${src} → ${m.target}${m.readOnly ? ' (read-only)' : ''}`
 }

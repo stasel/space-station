@@ -43,8 +43,12 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   Recovering, and its deploys and actions wait until it is done.
 - **Variables**: per service, shared per project and server-wide (Settings → Variables, for values such as `TZ`,
   `PUID` and `PGID`), with references (`${{shared.KEY}}`, `${{db.PASSWORD}}`, `${{global.TZ}}`). They
-  are encrypted at rest, and secrets never come back to the browser or show up in logs. The editor suggests the
-  names your other services use, and completes a reference as you type `${{` (names only, never a value).
+  are encrypted at rest, and a secret comes back to the browser only when you reveal, copy or edit it, which is
+  audited; it never shows up in logs. The editor suggests the names your other services use, completes a reference
+  as you type `${{` (names only, never a value), and shows what a reference resolves to when you hover it (a secret
+  stays hidden). The image name and mounts take references too (`nginx:${{global.NGINX_VERSION}}`,
+  `${{global.STORAGE_ROOT}}/media`): a change of the variable redeploys the services that use it, and a deployment
+  keeps what it resolved to, so a rollback runs the same image and folders.
 - **Ports**: other containers on a service's networks reach all its ports. Port mappings forward a host port to a
   container port (TCP/UDP, e.g. Postgres for LAN clients); HTTP addresses are hostnames on your domains (HTTPS) that
   the proxy forwards to a TCP port. An address can have the proxy read uploads in full before passing them on, and

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   deepEqual,
+  ENV_KEY_MAX,
   ENV_KEY_RE,
   envKeySchema,
   findReferences,
@@ -14,8 +15,9 @@ import {
 } from '@space-station/shared'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
+import { resolveTexts } from '#/core/env.ts'
 import { globalUses, loadGlobalVars, markGlobalsChanged, saveGlobalVars } from '#/core/global-vars.ts'
-import { saveDraft, saveSharedDraft } from '#/core/records.ts'
+import { listServices, saveDraft, saveSharedDraft } from '#/core/records.ts'
 import { variableSuggestions } from '#/core/variable-names.ts'
 import { audit } from '#/db/audit.ts'
 import { fail, notFound, protectedProcedure, router } from '../init.ts'
@@ -28,6 +30,24 @@ const targetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('global') }),
 ])
 type Target = z.infer<typeof targetSchema>
+
+/**
+ * Where variables.resolve resolves: a target, or a service of the New service dialog, not staged yet (`draft`): its
+ * slug to be, its plain values, and only the names of its secrets (a query's input is in its URL, and a value that
+ * reaches a secret is never sent back anyway).
+ */
+const resolveTargetSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('service'), serviceId: idSchema }),
+  z.object({ kind: z.literal('shared'), projectId: idSchema }),
+  z.object({ kind: z.literal('global') }),
+  z.object({
+    kind: z.literal('draft'),
+    projectId: idSchema,
+    slug: z.string().max(64),
+    values: z.record(z.string().max(ENV_KEY_MAX), z.string().max(VARIABLE_VALUE_MAX)),
+    secrets: z.array(z.string().max(ENV_KEY_MAX)).max(1000),
+  }),
+])
 
 /** Who is saving, for the audit log of the server-wide variables, which a save changes at once. */
 interface Caller {
@@ -229,9 +249,8 @@ export const variablesRouter = router({
       if (input.previousKey && input.previousKey !== input.key && own(next, input.key))
         fail(`${input.key} already exists`)
       if (!existing && input.value === undefined) fail('Enter a value')
-      // a secret's value is never sent to the browser, so an empty value here means "not entered"
-      if (existing?.secret && !input.secret && !input.value)
-        fail('Enter the value to turn a secret into a plain variable')
+      // A value left out keeps the stored one, a secret's too when it turns plain: the edit dialog prefills a secret's
+      // value (revealed for it, and audited), so whoever turns it plain has seen what it becomes.
       delete next[fromKey]
       next[input.key] = {
         value: input.value ?? existing?.value ?? '',
@@ -286,6 +305,30 @@ export const variablesRouter = router({
    */
   globalUses: protectedProcedure.query(({ ctx }) => Object.fromEntries(globalUses(ctx.app))),
 
+  /**
+   * What each text's `${{…}}` references resolve to, as in a value of the target, with everything staged (what the next
+   * deploy gets): for the editor's references, shown on hover, and for an image name or a mount that has some. A text
+   * that reaches a secret variable, through any number of references, comes back without a value (`secret`).
+   */
+  resolve: protectedProcedure
+    .input(z.object({ target: resolveTargetSchema, texts: z.array(z.string().max(4096)).max(200) }))
+    .query(({ ctx, input }) => {
+      const { app } = ctx
+      const t = input.target
+      if (t.kind === 'global') return resolveTexts(app, { kind: 'global' }, input.texts)
+      if (t.kind === 'service') {
+        const svc = requireService(app, t.serviceId)
+        const project = requireProject(app, svc.projectId)
+        const services = listServices(app, project.id)
+        return resolveTexts(app, { kind: 'service', project, services, slug: svc.slug }, input.texts)
+      }
+      const project = requireProject(app, t.projectId)
+      const services = listServices(app, project.id)
+      if (t.kind === 'shared') return resolveTexts(app, { kind: 'shared', project, services }, input.texts)
+      const { slug, values, secrets } = t
+      return resolveTexts(app, { kind: 'draft', project, services, slug, values, secrets }, input.texts)
+    }),
+
   /** The non-secret variables as a .env text (secrets are never sent to the browser). */
   raw: protectedProcedure
     .input(z.object({ target: targetSchema }))
@@ -317,8 +360,18 @@ export const variablesRouter = router({
       return { count: parsed.entries.length }
     }),
 
+  /**
+   * A variable's value as stored, secrets included: every call is recorded in the audit log, with what the value was
+   * fetched for (`purpose`): shown in the table, copied without being shown, or prefilled in the edit dialog.
+   */
   reveal: protectedProcedure
-    .input(z.object({ target: targetSchema, key: z.string() }))
+    .input(
+      z.object({
+        target: targetSchema,
+        key: z.string(),
+        purpose: z.enum(['reveal', 'copy', 'edit']).default('reveal'),
+      }),
+    )
     .mutation(({ ctx, input }) => {
       const set = load(ctx, input.target)
       const v = own(set.current, input.key) ?? own(set.applied, input.key)
@@ -327,6 +380,7 @@ export const variablesRouter = router({
         actor: ctx.user.username,
         action: 'variables.reveal',
         target: `${set.label}:${input.key}`,
+        detail: input.purpose,
         ip: ctx.ip,
       })
       return { value: v.value }

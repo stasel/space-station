@@ -85,6 +85,118 @@ function copyWithCommand(text: string, from?: Element): boolean {
   }
 }
 
+/**
+ * What `copyLater` did: copied; or the browser refused to copy once the value came (the click that asked is over),
+ * so `held` is the value to copy on the next click; or the value never came (`held` null; its caller says why).
+ */
+export type CopyLaterResult = { ok: true } | { ok: false; held: string | null }
+
+/**
+ * Copies a value that is still on its way (a secret fetched from the server) without ever showing it. Call it in the
+ * click handler itself, before anything is awaited: in a secure context the clipboard is written there and then with
+ * the value to come, as Safari allows only during the click. Over http:// (a LAN IP) the async clipboard is missing,
+ * and the copy command after the wait works only while the browser still counts the click: when it doesn't, the
+ * value is handed back to copy on the next click.
+ */
+export async function copyLater(
+  value: Promise<string>,
+  what = 'Copied',
+  from?: Element,
+): Promise<CopyLaterResult> {
+  if (window.isSecureContext && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    const blob = value.then((t) => new Blob([t], { type: 'text/plain' }))
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])
+      toast.success(what)
+      return { ok: true }
+    } catch {
+      // the value did not come (below), or the browser takes no promise: copied as below
+    }
+  }
+  let text: string
+  try {
+    text = await value
+  } catch {
+    return { ok: false, held: null }
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    if (!copyWithCommand(text, from)) return { ok: false, held: text }
+  }
+  toast.success(what)
+  return { ok: true }
+}
+
+/**
+ * A copy button for a value fetched when clicked (`load`), never shown. When the browser refuses the copy after the
+ * fetch, the value is held (unseen) for a short while and the next click copies it. `resetKey`: a change drops what
+ * is held, e.g. a new list whose value may differ.
+ */
+export function CopyLaterButton({
+  load,
+  label = 'Copy',
+  className,
+  resetKey,
+}: {
+  load: () => Promise<string>
+  label?: string
+  className?: string
+  resetKey?: unknown
+}) {
+  const [done, setDone] = useState(false)
+  const [pending, setPending] = useState(false)
+  const [held, setHeld] = useState<string | null>(null)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: resetKey is the trigger, not a value read here
+  useEffect(() => setHeld(null), [resetKey])
+  useEffect(() => {
+    if (held === null) return
+    const t = setTimeout(() => setHeld(null), 30_000)
+    return () => clearTimeout(t)
+  }, [held])
+  useEffect(() => {
+    if (!done) return
+    const t = setTimeout(() => setDone(false), 1500)
+    return () => clearTimeout(t)
+  }, [done])
+  const tip = held === null ? label : 'Click again to copy'
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className={cn('text-muted-foreground', held !== null && 'text-primary opacity-100', className)}
+          disabled={pending}
+          onClick={(e) => {
+            e.stopPropagation()
+            if (held !== null) {
+              const text = held
+              setHeld(null)
+              void copyText(text, undefined, e.currentTarget).then((ok) => ok && setDone(true))
+              return
+            }
+            setPending(true)
+            void copyLater(load(), undefined, e.currentTarget).then((r) => {
+              setPending(false)
+              if (r.ok) setDone(true)
+              else if (r.held !== null) {
+                setHeld(r.held)
+                toast.info('Click Copy again to copy the value')
+              }
+            })
+          }}
+        >
+          {done ? <Check /> : <Copy />}
+          <span className="sr-only">{tip}</span>
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{tip}</TooltipContent>
+    </Tooltip>
+  )
+}
+
 export function CopyButton({
   value,
   label = 'Copy',

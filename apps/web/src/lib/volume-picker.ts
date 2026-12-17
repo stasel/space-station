@@ -5,7 +5,7 @@
  * service of another project is named with its project. Pure, so the unit tests import it (no imports from the web
  * app).
  */
-import { SLUG_HINT, SLUG_RE } from '@space-station/shared'
+import { REFERENCE_RE, SLUG_HINT, SLUG_RE } from '@space-station/shared'
 import { sizeText, VOLUME_STATE, type VolumeSize, type VolumeState } from './volumes.ts'
 
 /** A service that uses a volume, as volumes.list gives it. */
@@ -151,4 +151,19 @@ export function volumeCaption(o: {
       tone: 'warning',
     })
   return lines
+}
+
+/**
+ * A typed volume name in lower case, as volume names are, but for its `${{…}}` references: a variable's name keeps
+ * its case (`${{global.MEDIA_VOLUME}}`).
+ */
+export function lowerVolumeName(text: string): string {
+  let out = ''
+  let at = 0
+  for (const m of text.matchAll(REFERENCE_RE)) {
+    const start = m.index ?? 0
+    out += text.slice(at, start).toLowerCase() + m[0]
+    at = start + m[0].length
+  }
+  return out + text.slice(at).toLowerCase()
 }

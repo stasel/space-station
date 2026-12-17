@@ -237,47 +237,64 @@ test("finds Space station's address, a section of the Domains page, by its words
 }) => {
   await page.goto('/projects')
   await expect(page.getByRole('heading', { level: 1, name: 'Projects' })).toBeVisible()
-  await page.keyboard.press('ControlOrMeta+K')
-  const dialog = palette(page)
-  const search = dialog.getByRole('combobox', { name: SEARCH })
-  const option = dialog.getByRole('option', { name: 'Space station address', exact: true })
-  // its own name, and the words people look for it by
-  for (const words of ['address', 'hostname', 'own name', 'dns name', 'subdomain']) {
-    await search.fill(words)
+  // Domains of its own, HTTP only, removed again: their cards and the proxy's sit above the section, so that on a
+  // short window it is below the fold. With no domain, one line of hint is all there is above it.
+  const domains: string[] = []
+  try {
+    for (const name of [`palette-${RUN}.localhost`, `palette2-${RUN}.localhost`]) {
+      const { id } = await call<{ id: string }>(page, 'domains.create', {
+        name,
+        certMode: 'http',
+        credentialId: null,
+      })
+      domains.push(id)
+    }
+
+    await page.keyboard.press('ControlOrMeta+K')
+    const dialog = palette(page)
+    const search = dialog.getByRole('combobox', { name: SEARCH })
+    const option = dialog.getByRole('option', { name: 'Space station address', exact: true })
+    // its own name, and the words people look for it by
+    for (const words of ['address', 'hostname', 'own name', 'dns name', 'subdomain']) {
+      await search.fill(words)
+      await expect(option).toHaveAttribute('aria-selected', 'true')
+    }
+    // the Domains page itself still comes first for its name
+    await search.fill('domain')
+    await expect(dialog.getByRole('option').first()).toHaveAccessibleName('Domains')
+    await expect(option).toBeVisible()
+
+    // short, so the section is below the fold until something scrolls to it
+    await page.setViewportSize({ width: 1280, height: 360 })
+    await search.fill('address')
+    await page.keyboard.press('Enter')
+    await expect(dialog).toBeHidden()
+    await expect(page).toHaveURL(/\/domains#space-station-address$/)
+    const heading = page.getByRole('heading', { level: 2, name: 'Space station address' })
+    await expect(heading).toBeInViewport()
+    // the focus lands there, as it does for a link to it
+    await expect(heading).toBeFocused()
+
+    // chosen again at that same URL, which the router leaves alone: it shows the section all the same, focus and all
+    // (the document scrolls, not the app's main; at its top the domains above the section are on screen, and nothing
+    // has the focus)
+    await page.locator('html').evaluate((html) => {
+      html.scrollTop = 0
+    })
+    await heading.blur()
+    await expect(heading).not.toBeInViewport()
+    await expect(heading).not.toBeFocused()
+    await page.keyboard.press('ControlOrMeta+K')
+    await expect(dialog).toBeVisible()
+    await search.fill('address')
     await expect(option).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('Enter')
+    await expect(dialog).toBeHidden()
+    await expect(heading).toBeInViewport()
+    await expect(heading).toBeFocused()
+  } finally {
+    for (const id of domains) await call(page, 'domains.delete', { id })
   }
-  // the Domains page itself still comes first for its name
-  await search.fill('domain')
-  await expect(dialog.getByRole('option').first()).toHaveAccessibleName('Domains')
-  await expect(option).toBeVisible()
-
-  // short, so the section is below the fold until something scrolls to it
-  await page.setViewportSize({ width: 1280, height: 360 })
-  await search.fill('address')
-  await page.keyboard.press('Enter')
-  await expect(dialog).toBeHidden()
-  await expect(page).toHaveURL(/\/domains#space-station-address$/)
-  const heading = page.getByRole('heading', { level: 2, name: 'Space station address' })
-  await expect(heading).toBeInViewport()
-  // the focus lands there, as it does for a link to it
-  await expect(heading).toBeFocused()
-
-  // chosen again at that same URL, which the router leaves alone: it shows the section all the same, focus and all
-  // (the domains above it are on screen now, and nothing has the focus)
-  await page.locator('html').evaluate((html) => {
-    html.scrollTop = 0
-  })
-  await heading.blur()
-  await expect(heading).not.toBeInViewport()
-  await expect(heading).not.toBeFocused()
-  await page.keyboard.press('ControlOrMeta+K')
-  await expect(dialog).toBeVisible()
-  await search.fill('address')
-  await expect(option).toHaveAttribute('aria-selected', 'true')
-  await page.keyboard.press('Enter')
-  await expect(dialog).toBeHidden()
-  await expect(heading).toBeInViewport()
-  await expect(heading).toBeFocused()
 })
 
 test('finds every service of every project, not only the first few of each', async ({ page }) => {

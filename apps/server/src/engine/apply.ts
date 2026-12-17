@@ -1,11 +1,15 @@
 import {
   chooseStrategy,
   type DeployStrategy,
+  describeMount,
   describeNewService,
   diffSpecs,
   diffVariables,
+  hasReferences,
   hostnameFor,
-  type ResolvedEnv,
+  mountHasTemplates,
+  mountLabel,
+  type ResolvedTemplates,
   type ServiceSpec,
   type SpecChange,
   type SpecWarning,
@@ -15,12 +19,13 @@ import {
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { liveDeployment } from '#/core/domains.ts'
-import { domainNames, resolveEnv } from '#/core/env.ts'
+import { domainNames, mountResolver, type ResolvedService, resolvedImageRef, resolveEnv } from '#/core/env.ts'
 import { externalHostnames } from '#/core/external-routes.ts'
 import { globalsChangedSince } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
   deploymentEnv,
+  deploymentSettings,
   deploymentSpec,
   getDeployment,
   getProject,
@@ -107,8 +112,70 @@ function resolvedChange(key: string): SpecChange {
   }
 }
 
+/**
+ * What changes in a service's image name and mounts through their `${{…}}` references, against what deployment `dep`
+ * resolved them to: an entry for the image, and one per mount, whose text as written is the deployment's but whose
+ * resolved value differs (an edit of the text itself is the settings diff's). `written`: the settings, as written;
+ * `templates`: what they resolve to now. What does not resolve is no entry: the service's errors say it.
+ */
+function templateChanges(
+  app: App,
+  dep: DeploymentRow,
+  written: ServiceSpec,
+  templates: ResolvedTemplates,
+): SpecChange[] {
+  let thenWritten: ServiceSpec
+  let then: ServiceSpec
+  try {
+    thenWritten = deploymentSettings(app, dep)
+    then = deploymentSpec(app, dep)
+  } catch {
+    return []
+  }
+  const out: SpecChange[] = []
+  if (
+    written.source.type === 'image' &&
+    thenWritten.source.type === 'image' &&
+    written.source.image === thenWritten.source.image &&
+    hasReferences(written.source.image) &&
+    templates.image !== null &&
+    !hasReferences(templates.image)
+  ) {
+    const next = resolvedImageRef(templates.image)
+    if (next !== dep.image_ref)
+      out.push({
+        section: 'source',
+        label: 'Image',
+        kind: 'changed',
+        before: dep.image_ref,
+        after: next,
+        impact: 'restart',
+      })
+  }
+  const deployed = new Map(thenWritten.mounts.map((m, i) => [JSON.stringify(m), then.mounts[i]]))
+  written.mounts.forEach((m, i) => {
+    const now = templates.mounts[i]
+    if (!mountHasTemplates(m) || !now || mountHasTemplates(now)) return
+    const was = deployed.get(JSON.stringify(m))
+    if (!was || JSON.stringify(was) === JSON.stringify(now)) return
+    out.push({
+      section: 'mounts',
+      label: mountLabel(m),
+      kind: 'changed',
+      before: describeMount(was),
+      after: describeMount(now),
+      impact: 'restart',
+    })
+  })
+  return out
+}
+
 const volumesOf = (spec: ServiceSpec | null): Set<string> =>
   new Set((spec?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : [])))
+
+/** The resolved image names and mounts of two resolutions are the same. */
+const sameTemplates = (a: ResolvedTemplates, b: ResolvedTemplates): boolean =>
+  a.image === b.image && JSON.stringify(a.mounts) === JSON.stringify(b.mounts)
 
 /**
  * The strategy of a deploy of `next`, predicted the way the engine picks it, from the cached state of the running
@@ -136,10 +203,11 @@ function predictStrategy(
 }
 
 /**
- * The services a deploy of the project redeploys although they have no staged edit of their own, with the variables
- * whose resolved value changes: their env, resolved with everything staged, differs from the one their latest
- * deployment got, because of staged edits elsewhere (shared variables, a referenced service) or a rollback of a
- * service they reference. No Docker calls: the projects list counts them too.
+ * The services a deploy of the project redeploys although they have no staged edit of their own, with what changes:
+ * the variables whose resolved value changes (their env, resolved with everything staged, differs from the one their
+ * latest deployment got), and the image name or mounts whose references resolve to something else than it deployed,
+ * because of staged edits elsewhere (shared variables, a referenced service), a server-wide variable saved since, or a
+ * rollback of a service they reference. No Docker calls: the projects list counts them too.
  * - The latest deployment, not the running one: a deploy of the applied spec that failed or is still running is not
  *   re-run by every unrelated apply. Its commit is the one SPACE_STATION_GIT_SHA resolves to (references to it
  *   included), so a GitHub build of a newer commit, or one whose commit is not known yet, is no difference either.
@@ -153,8 +221,8 @@ export function derivedRedeploys(
   project: Project,
   services: readonly Service[],
   domains: ReadonlyMap<string, string> = domainNames(app),
-): Map<string, string[]> {
-  const out = new Map<string, string[]>()
+): Map<string, SpecChange[]> {
+  const out = new Map<string, SpecChange[]>()
   for (const s of services) {
     if (s.pendingDelete || s.draft || !s.spec || !s.activeDeploymentId) continue
     const latest = app.db.get<DeploymentRow>(
@@ -167,22 +235,27 @@ export function derivedRedeploys(
     const gitSha = s.spec.source.type === 'github' ? (deployed.SPACE_STATION_GIT_SHA ?? '') : undefined
     const resolve = (staged: boolean) =>
       resolveEnv(app, project, services, s.slug, { staged, domains, gitSha })
-    let keys: string[]
+    let changes: SpecChange[]
     try {
       const staged = resolve(true)
+      const applied = latest.trigger === 'rollback' ? resolve(false) : null
       // server-wide variables are not staged, so the staged and applied resolutions share them: a rollback is
       // redeployed after one it reaches changed since it ran, as a staged edit there would
-      keys =
-        latest.trigger === 'rollback' &&
-        changedEnvKeys(resolve(false).env, staged.env).length === 0 &&
+      changes =
+        applied &&
+        changedEnvKeys(applied.env, staged.env).length === 0 &&
+        sameTemplates(applied.templates, staged.templates) &&
         !globalsChangedSince(app, staged.dependsOn.global, latest.created_at)
           ? []
-          : changedEnvKeys(deployed, staged.env)
+          : [
+              ...changedEnvKeys(deployed, staged.env).map(resolvedChange),
+              ...templateChanges(app, latest, s.spec, staged.templates),
+            ]
     } catch {
       // stagedSummary reports what does not resolve
       continue
     }
-    if (keys.length) out.set(s.id, keys)
+    if (changes.length) out.set(s.id, changes)
   }
   return out
 }
@@ -361,6 +434,7 @@ async function summarize(
   }
 
   const after = (s: Service): ServiceSpec | null => (s.pendingDelete ? null : (s.draft ?? s.spec))
+  const warnedMounts = mountResolver(app)
   /** Deployed, then stopped by the user. */
   const stopped = (s: Service): boolean => !!s.activeDeploymentId && s.desiredState === 'stopped'
 
@@ -395,7 +469,10 @@ async function summarize(
         ? diffSpecs(s.spec, s.draft, { domainName })
         : describeNewService(s.draft, { domainName })
       // warnings the applied spec already had are not repeated; those that depend on the settings always are
-      const before = new Set(s.spec ? specWarnings(s.spec).map((w) => w.message) : [])
+      // a host folder with references is warned about as it resolves (the Docker socket, a system folder)
+      const before = new Set(
+        s.spec ? specWarnings(warnedMounts(s, s.spec, false) ?? s.spec).map((w) => w.message) : [],
+      )
       items.push({
         kind: s.spec ? 'update' : 'create',
         serviceId: s.id,
@@ -410,7 +487,9 @@ async function summarize(
               s.draft,
             )
           : null,
-        warnings: specWarnings(s.draft, lan).filter((w) => !before.has(w.message)),
+        warnings: specWarnings(warnedMounts(s, s.draft, true) ?? s.draft, lan).filter(
+          (w) => !before.has(w.message),
+        ),
         errors: [],
         ...(stopped(s) ? { stopped: true } : {}),
       })
@@ -428,14 +507,14 @@ async function summarize(
     const spec = after(s)
     if (!spec) continue
     let item = items.find((i) => i.serviceId === s.id)
-    const keys = item ? undefined : redeploys.get(s.id)
-    if (keys) {
+    const derivedChanges = item ? undefined : redeploys.get(s.id)
+    if (derivedChanges) {
       item = {
         kind: 'redeploy',
         serviceId: s.id,
         slug: s.slug,
         name: s.name,
-        changes: keys.map(resolvedChange),
+        changes: derivedChanges,
         // a stopped service stays stopped: its old container is not running to start next to
         strategy: stopped(s) ? 'recreate' : predictStrategy(app, s, true, spec),
         warnings: settingsWarnings(spec),
@@ -445,7 +524,7 @@ async function summarize(
       items.push(item)
     }
     /** What does not resolve: with everything staged, or (`staged` false) with what is applied. */
-    const resolution = (staged: boolean): { r?: ResolvedEnv; problems: string[] } => {
+    const resolution = (staged: boolean): { r?: ResolvedService; problems: string[] } => {
       try {
         const r = resolveEnv(app, project, services, s.slug, { staged, domains })
         return { r, problems: r.errors.map((e) => `${e.key}: ${e.message}`) }
@@ -485,7 +564,13 @@ async function summarize(
         derived.add(c)
         item.changes.push(c)
       }
-    if (changed.length) item.strategy = predictStrategy(app, s, true, spec)
+    // and an image name or a mount the edits leave as written, whose references resolve to something else
+    const resolvedElsewhere = templateChanges(app, active, spec, r.templates)
+    for (const c of resolvedElsewhere) {
+      derived.add(c)
+      item.changes.push(c)
+    }
+    if (changed.length || resolvedElsewhere.length) item.strategy = predictStrategy(app, s, true, spec)
   }
 
   // Volumes are server-wide: a staged service that mounts a volume another service mounts, of this project or
@@ -493,16 +578,18 @@ async function summarize(
   // project it is said when either side starts mounting it; services of other projects, whose changes are not part of
   // this apply, are named when this service starts mounting it.
   let elsewhere: Map<string, ResourceUse[]> | null = null
+  // by the names Docker sees: a volume name with references as it resolves, applied or with everything staged
+  const resolveMounts = warnedMounts
+  const appliedVolumes = (o: Service) => volumesOf(resolveMounts(o, o.spec, false))
+  const stagedVolumes = (o: Service) => volumesOf(resolveMounts(o, after(o), true))
   for (const item of items) {
     if (item.kind !== 'create' && item.kind !== 'update') continue
     const s = services.find((x) => x.id === item.serviceId)
     if (!s) continue
-    const had = volumesOf(s.spec)
-    for (const v of volumesOf(after(s))) {
+    const had = appliedVolumes(s)
+    for (const v of stagedVolumes(s)) {
       const users = services
-        .filter(
-          (o) => o.id !== s.id && volumesOf(after(o)).has(v) && !(had.has(v) && volumesOf(o.spec).has(v)),
-        )
+        .filter((o) => o.id !== s.id && stagedVolumes(o).has(v) && !(had.has(v) && appliedVolumes(o).has(v)))
         .map((o) => o.slug)
       if (!had.has(v)) {
         // a service whose settings cannot be read is left out: this is a warning, never a reason to stop
@@ -796,7 +883,7 @@ export async function rollbackTo(app: App, from: DeploymentRow, actor: string): 
     const svc = unstaged(getService(app, from.service_id))
     const project = getProject(app, projectId)
     if (!project) throw new Error('Service not found')
-    const { problems } = await rollbackProblems(app, project, svc, deploymentSpec(app, from), {
+    const { problems } = await rollbackProblems(app, project, svc, deploymentSettings(app, from), {
       strict: true,
     })
     if (problems.length) throw new ApplyError(problems)

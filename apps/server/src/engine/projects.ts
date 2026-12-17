@@ -14,10 +14,11 @@
  * longer know of otherwise. The last look comes before the row goes, so the record never goes before it.
  */
 import { type App, DockerUnavailableError } from '#/app.ts'
+import { mountResolver } from '#/core/env.ts'
 import { projectNamesNetwork, projectNetwork } from '#/core/naming.ts'
 import { getProject, listServices, type Project, readServices, type Service } from '#/core/records.ts'
 import {
-  mountedVolumes,
+  deployedVolumes,
   type ResourceUse,
   type Usage,
   UsageUnknownError,
@@ -69,10 +70,14 @@ export interface ProjectDeleteOptions {
   ip?: string
 }
 
-/** The volumes services were deployed with (their applied settings), in order: a mount only staged never held data. */
-const deployedVolumes = (services: readonly Service[]): string[] => [
-  ...new Set(services.flatMap((s) => mountedVolumes(s.spec))),
-]
+/**
+ * The volumes services were deployed with (their applied settings and current deployments, by the names their
+ * references resolved to), in order: a mount only staged never held data.
+ */
+const volumesDeployed = (app: App, services: readonly Service[]): string[] => {
+  const resolve = mountResolver(app)
+  return [...new Set(services.flatMap((s) => deployedVolumes(app, s, resolve)))]
+}
 
 /** The volumes a delete with volumes that did not finish recorded (`projects.delete_volumes`); none when unreadable. */
 function recordedVolumes(app: App, projectId: string): string[] {
@@ -146,7 +151,8 @@ export async function deleteProject(
     if (services.length) app.docker.get()
     // The volumes each was deployed with. Its applied settings change only under this lock (an apply, a rollback);
     // a service staged meanwhile was never deployed, so it has none.
-    const deployed = new Map(services.map((s) => [s.id, mountedVolumes(s.spec)]))
+    const resolve = mountResolver(app)
+    const deployed = new Map(services.map((s) => [s.id, deployedVolumes(app, s, resolve)]))
     /** What became of each volume looked at, the latest word on it: one a later service uses is looked at again. */
     const volumes = new Map<string, VolumeOutcome>()
     const removeUnused = async (candidates: readonly string[]) => {
@@ -330,7 +336,7 @@ export async function projectDeletePreview(app: App, project: Project): Promise<
   const read = readServices(app, project.id)
   const services = read.flatMap((r) => (r.service ? [r.service] : []))
   // those a delete cut short recorded too: the next one looks at them (deleteProject)
-  const candidates = [...new Set([...recordedVolumes(app, project.id), ...deployedVolumes(services)])]
+  const candidates = [...new Set([...recordedVolumes(app, project.id), ...volumesDeployed(app, services)])]
   // what the delete would find once the project's own services are gone
   let found: Usage | null = null
   if (candidates.length)

@@ -10,14 +10,13 @@
  * - `DraftVariablesEditor`, for the New service dialog: nothing is stored until the service is staged, so every value
  *   is in the browser and the raw view is live (lib/draft-variables.ts has its rules).
  */
-import { BUILTIN_VARIABLES, type DotenvError, parseDotenv } from '@space-station/shared'
+import { BUILTIN_VARIABLES, type DotenvError, hasReferences, parseDotenv } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Eye,
   EyeOff,
   FileCode,
   Hammer,
-  KeyRound,
   Lock,
   Pencil,
   Plus,
@@ -32,6 +31,7 @@ import {
   BlockedButton,
   ConfirmDialog,
   CopyButton,
+  CopyLaterButton,
   EmptyHint,
   InfoTip,
   LabelInfo,
@@ -52,6 +52,7 @@ import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { ReferenceText, type Resolutions, useResolvedReferences } from '@/features/reference-text'
 import { useReportUnstaged } from '@/features/unstaged-edits'
 import {
   ReferenceTextarea,
@@ -72,6 +73,7 @@ import {
   variableKeyProblem,
 } from '@/lib/draft-variables'
 import { plural } from '@/lib/format'
+import { draftResolveTarget, referenceNames, referenceText } from '@/lib/resolved-references'
 import { toastError } from '@/lib/toast-error'
 import { errorCode, errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
@@ -220,6 +222,9 @@ export function VariableRowView({
   row,
   shown,
   onToggleShown,
+  copySecret,
+  copyResetKey,
+  resolved,
   revealTitle,
   revealPending = false,
   busy = false,
@@ -232,6 +237,12 @@ export function VariableRowView({
   /** A secret's value while it is shown; null while hidden. */
   shown: string | null
   onToggleShown?: () => void
+  /** Fetches a hidden secret's value for its Copy button, which copies it without showing it. */
+  copySecret?: () => Promise<string>
+  /** A change drops a value the Copy button holds for a second click (the list it came from was fetched again). */
+  copyResetKey?: unknown
+  /** What the references in the value resolve to, shown on hover. */
+  resolved?: Resolutions
   /** The reveal button's tooltip: what revealing does besides showing. */
   revealTitle: string
   revealPending?: boolean
@@ -301,7 +312,7 @@ export function VariableRowView({
             ) : value === '' ? (
               <span className="italic opacity-60">empty</span>
             ) : (
-              <ValueText value={value ?? ''} />
+              <ReferenceText value={value ?? ''} resolved={resolved} />
             )}
           </span>
           {row.secret && !removed && onToggleShown && (
@@ -317,12 +328,25 @@ export function VariableRowView({
               {revealed === null ? <Eye /> : <EyeOff />}
             </Button>
           )}
-          {value !== null && value !== undefined && (
+          {value !== null && value !== undefined ? (
+            // a value with references shows resolved, and copies as written: pasted in another value, it reads
+            // the same variables
             <CopyButton
               value={value}
-              label={`Copy the value of ${row.key}`}
+              label={`Copy the value of ${row.key}${hasReferences(value) ? ' as written' : ''}`}
               className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
             />
+          ) : (
+            row.secret &&
+            !removed &&
+            copySecret && (
+              <CopyLaterButton
+                load={copySecret}
+                resetKey={copyResetKey}
+                label={`Copy the value of ${row.key}`}
+                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              />
+            )
           )}
         </div>
       </td>
@@ -367,29 +391,17 @@ export function VariableRowView({
   )
 }
 
-/** Highlights ${{ references }} inside a value. */
-function ValueText({ value }: { value: string }) {
-  const parts = value.split(/(\$\{\{\s*[A-Za-z0-9_.-]+\s*\}\})/g)
-  return (
-    <>
-      {parts.map((p, i) =>
-        p.startsWith('${{') ? (
-          // biome-ignore lint/suspicious/noArrayIndexKey: static split of one value
-          <span key={i} className="rounded bg-primary/15 px-0.5 text-primary">
-            {p}
-          </span>
-        ) : (
-          p
-        ),
-      )}
-    </>
-  )
-}
+/**
+ * Whether the browser can mask a textarea's text (`-webkit-text-security`, as a password field's). Where it can't, a
+ * masked value is a row of dots that the eye button turns into the textarea.
+ */
+const CAN_MASK_TEXT = typeof CSS !== 'undefined' && CSS.supports('-webkit-text-security', 'disc')
 
 /**
  * Adds or edits one variable (`row` null: a new one). `onSubmit` saves it; the dialog closes when it resolves and
- * shows its error when it rejects. A secret the browser has no value of (`row.value` null) keeps its value unless
- * one is typed or generated, and turning it plain needs the value typed in again.
+ * shows its error when it rejects. An existing secret opens masked, with an eye button to show it; one the browser
+ * has no value of (`row.value` null) is fetched with `loadSecret` (an audited reveal) and prefilled. Its value is
+ * kept unless one is typed or generated: an untouched value is not sent.
  */
 export function VariableDialog({
   row,
@@ -403,6 +415,7 @@ export function VariableDialog({
   secretInfo,
   submitLabel,
   onSubmit,
+  loadSecret,
   returnFocusTo,
 }: {
   row: VariableRowData | null
@@ -419,6 +432,8 @@ export function VariableDialog({
   secretInfo: string
   submitLabel: string
   onSubmit: (v: VariableSubmit) => Promise<unknown>
+  /** Fetches the value of a secret the browser does not have, to prefill it. */
+  loadSecret?: (key: string) => Promise<string>
   /** Where the focus goes back to after saving `key` when the button that opened the dialog is gone. */
   returnFocusTo?: (key: string) => HTMLElement | null
 }) {
@@ -426,9 +441,16 @@ export function VariableDialog({
   const [value, setValue] = useState('')
   const [secret, setSecret] = useState(false)
   const [buildArg, setBuildArg] = useState(false)
-  const [keepSecret, setKeepSecret] = useState(false)
+  // a secret's value is masked until the eye button shows it
+  const [masked, setMasked] = useState(false)
+  // the value of a secret the browser did not have, while it is fetched or when that failed
+  const [secretLoad, setSecretLoad] = useState<{ error: unknown } | 'loading' | null>(null)
   // an existing variable keeps its value unless the user types (or generates) a new one
   const [valueTouched, setValueTouched] = useState(false)
+  // read when a fetched secret arrives: what the user typed or generated meanwhile is not overwritten
+  const touched = useRef(false)
+  const load = useRef(loadSecret)
+  load.current = loadSecret
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<unknown>(null)
   // the name last saved, for returnFocusTo
@@ -445,21 +467,44 @@ export function VariableDialog({
     setValue(row?.value ?? '')
     setSecret(row?.secret ?? false)
     setBuildArg(row?.buildArg ?? false)
-    // only a value the browser does not have is kept: a draft's secret shows its value like any other
-    setKeepSecret(!!row?.secret && row.value === null)
+    setMasked(!!row?.secret)
     setValueTouched(false)
+    touched.current = false
     setPending(false)
     setError(null)
+    const fetchValue = row?.secret && row.value === null ? load.current : undefined
+    setSecretLoad(fetchValue ? 'loading' : null)
+    if (!row || !fetchValue) return
+    let current = true
+    fetchValue(row.key).then(
+      (v) => {
+        if (!current) return
+        if (!touched.current) setValue(v)
+        setSecretLoad(null)
+      },
+      (e: unknown) => {
+        if (!current) return
+        // nothing to mask: the box is empty, and the value is kept unless one is typed
+        setMasked(false)
+        setSecretLoad({ error: e })
+      },
+    )
+    return () => {
+      current = false
+    }
   }, [open, row])
 
+  const touch = () => {
+    touched.current = true
+    setValueTouched(true)
+  }
   const keyProblem = variableKeyProblem(key)
   const keyOk = keyProblem === null
   // only while open: once saved, the list has the key, and the closing dialog would flash "already exists"
   const duplicate = open && key !== row?.key && existing.includes(key)
-  // a secret's value never reaches the browser: making it plain needs the value typed in again
-  const needsValue = !!row?.secret && row.value === null && !secret && value === ''
+  const loading = secretLoad === 'loading'
   const submit = () => {
-    if (!keyOk || duplicate || needsValue || pending) return
+    if (!keyOk || duplicate || pending) return
     setPending(true)
     setError(null)
     onSubmit({
@@ -521,38 +566,61 @@ export function VariableDialog({
                   info="Any characters work, including $, #, quotes and newlines. Nothing is interpolated except `${{ }}` references."
                   descriptionId="var-value-info"
                 />
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => {
-                    setValue(randomSecret())
-                    setValueTouched(true)
-                    setKeepSecret(false)
-                    setSecret(true)
-                  }}
-                >
-                  <WandSparkles />
-                  Generate secret
-                </Button>
-              </div>
-              {keepSecret ? (
-                <div className="flex items-center justify-between rounded-lg border border-dashed px-3 py-2 text-muted-foreground text-sm">
-                  <span className="inline-flex items-center gap-1.5">
-                    <KeyRound className="size-3.5" />
-                    The current secret value is kept
-                  </span>
-                  <Button type="button" size="xs" variant="outline" onClick={() => setKeepSecret(false)}>
-                    Replace
+                <span className="inline-flex items-center gap-1">
+                  {secret && !loading && (
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      className="text-muted-foreground"
+                      title={masked ? 'Show the value' : 'Hide the value'}
+                      aria-label={masked ? 'Show the value' : 'Hide the value'}
+                      aria-pressed={!masked}
+                      onClick={() => setMasked((m) => !m)}
+                    >
+                      {masked ? <Eye /> : <EyeOff />}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setValue(randomSecret())
+                      touch()
+                      setSecretLoad(null)
+                      setMasked(false)
+                      setSecret(true)
+                    }}
+                  >
+                    <WandSparkles />
+                    Generate secret
                   </Button>
+                </span>
+              </div>
+              {loading ? (
+                <div className="flex items-center gap-2 rounded-lg border border-dashed px-3 py-2 text-muted-foreground text-sm">
+                  <Spinner />
+                  Loading the value…
                 </div>
+              ) : masked && !CAN_MASK_TEXT ? (
+                <button
+                  type="button"
+                  className="rounded-lg border px-3 py-2 text-left font-mono text-[13px] text-muted-foreground"
+                  aria-label="Show the value"
+                  onClick={() => setMasked(false)}
+                >
+                  ••••••••••••
+                </button>
               ) : (
                 <ReferenceTextarea
                   id="var-value"
                   aria-describedby="var-value-info"
                   autoFocus={!!row}
                   rows={value.includes('\n') ? 6 : 2}
-                  className="font-mono text-[13px]"
+                  // masked like a password field, still typed and pasted into
+                  className={cn('font-mono text-[13px]', masked && '[-webkit-text-security:disc]')}
+                  spellCheck={masked ? false : undefined}
                   value={value}
                   placeholder={'postgres://${{db.USER}}@${{db.SPACE_STATION_PRIVATE_DOMAIN}}/app'}
                   // `${{KEY}}` names another variable of the same ones; never the one edited, which would be circular
@@ -564,14 +632,18 @@ export function VariableDialog({
                   })}
                   onValueChange={(v) => {
                     setValue(v)
-                    setValueTouched(true)
+                    touch()
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
                   }}
                 />
               )}
-              {needsValue && <FieldError>Enter the value to turn a secret into a plain variable</FieldError>}
+              {secretLoad !== null && secretLoad !== 'loading' && (
+                <FieldError className="whitespace-pre-line">
+                  {`The value could not be loaded: ${errorMessage(secretLoad.error)}\nIt is kept unless you type a new one.`}
+                </FieldError>
+              )}
             </Field>
             <Field orientation="horizontal">
               <LabelInfo
@@ -587,7 +659,8 @@ export function VariableDialog({
                 checked={secret}
                 onCheckedChange={(v) => {
                   setSecret(v)
-                  if (!v && keepSecret) setKeepSecret(false)
+                  // a plain variable's value is shown
+                  if (!v) setMasked(false)
                 }}
               />
             </Field>
@@ -614,7 +687,7 @@ export function VariableDialog({
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!keyOk || duplicate || needsValue || pending}>
+            <Button type="submit" disabled={!keyOk || duplicate || pending}>
               {pending && <Spinner />}
               {submitLabel}
             </Button>
@@ -704,6 +777,13 @@ export function VariablesEditor({
 }) {
   const list = useQuery({ ...trpc.variables.list.queryOptions({ target }), enabled: !disabled })
   const upsert = useMutation(trpc.variables.upsert.mutationOptions())
+  // a secret's value for the edit dialog to prefill: an audited reveal
+  const reveal = useMutation(trpc.variables.reveal.mutationOptions())
+  // what the references in the shown values resolve to: a row shows its value resolved
+  const resolved = useResolvedReferences(
+    disabled ? null : target,
+    (list.data ?? []).map((r) => r.value),
+  )
   const [raw, setRaw] = useState(false)
   // the row stays set while the dialog closes, so its exit animation keeps the title and fields it had
   const [editing, setEditing] = useState<Row | 'new' | null>(null)
@@ -747,6 +827,7 @@ export function VariablesEditor({
               key={r.key}
               row={r}
               target={target}
+              resolved={resolved}
               loadedAt={list.dataUpdatedAt}
               onEdit={() => edit(r)}
             />
@@ -770,6 +851,7 @@ export function VariablesEditor({
         secretInfo="Hidden in the UI and redacted from logs. Revealing it is recorded."
         submitLabel={global ? (row ? 'Save' : 'Add variable') : row ? 'Stage change' : 'Add variable'}
         returnFocusTo={(key) => editButton(panel.current, key)}
+        loadSecret={async (key) => (await reveal.mutateAsync({ target, key, purpose: 'edit' })).value}
         onSubmit={async (v) => {
           await upsert.mutateAsync({ target, ...v })
           toast.success(global ? 'Variable saved' : row ? 'Variable staged' : 'Variable added (staged)')
@@ -782,11 +864,13 @@ export function VariablesEditor({
 function ServerVariableRow({
   row,
   target,
+  resolved,
   loadedAt,
   onEdit,
 }: {
   row: Row
   target: VariableTarget
+  resolved: Resolutions | undefined
   /** When the list was last fetched: a revealed value only belongs to the list it was revealed in. */
   loadedAt: number
   onEdit: () => void
@@ -795,6 +879,8 @@ function ServerVariableRow({
   // is dropped as soon as the list is fetched again rather than showing and copying an old value
   const [shown, setShown] = useState<{ value: string; at: number } | null>(null)
   const reveal = useMutation(trpc.variables.reveal.mutationOptions({ onError: (e) => toastError(e) }))
+  // copied without being shown: its own call, so the reveal button does not wait for it
+  const copy = useMutation(trpc.variables.reveal.mutationOptions({ onError: (e) => toastError(e) }))
   const qc = useQueryClient()
   // a server-wide variable is removed at once, with no staged state to undo: asked first
   const [confirming, setConfirming] = useState(false)
@@ -826,6 +912,9 @@ function ServerVariableRow({
       shown={revealed}
       revealTitle="Reveal (recorded in the audit log)"
       revealPending={reveal.isPending}
+      resolved={resolved}
+      copySecret={async () => (await copy.mutateAsync({ target, key: row.key, purpose: 'copy' })).value}
+      copyResetKey={loadedAt}
       onToggleShown={() => {
         if (revealed !== null) setShown(null)
         else {
@@ -1012,6 +1101,14 @@ export function DraftVariablesEditor({
   }))
   const existing = value.variables.map((v) => v.key)
   const suggest = { projectId, self: self || undefined, inGlobal: false }
+  // what the references in the values resolve to: the draft's own variables are sent with the query, secrets by name
+  const shownValues = value.variables.map((v) => v.value)
+  const resolved = useResolvedReferences(
+    value.raw === null
+      ? draftResolveTarget(projectId, self, value.variables, referenceNames(shownValues).map(referenceText))
+      : null,
+    shownValues,
+  )
   const errors = rawErrors(value)
   const row = editing === 'new' ? null : editing
   return (
@@ -1040,6 +1137,9 @@ export function DraftVariablesEditor({
               row={r}
               shown={shown.has(r.key) ? r.value : null}
               revealTitle="Reveal"
+              resolved={resolved}
+              // nothing is stored yet: the value is here, copied without being shown
+              copySecret={async () => r.value ?? ''}
               onToggleShown={() =>
                 setShown((s) => {
                   const next = new Set(s)

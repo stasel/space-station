@@ -749,7 +749,10 @@ test('typing ${{ in a value completes a shared variable, then a service and one 
     await expect(value).toHaveValue(url)
     await dialog.getByRole('button', { name: 'Add variable' }).click()
     await expect(dialog).toBeHidden()
-    await expect(sheet.getByRole('row').filter({ hasText: 'DATABASE_URL' })).toContainText(url)
+    // the row shows it resolved; the text as written is the edit dialog's
+    await expect(sheet.getByRole('row').filter({ hasText: 'DATABASE_URL' })).toContainText(
+      'postgres://eu-west@shop/eu-west',
+    )
 
     // the raw editor completes references the same way
     await sheet.getByRole('button', { name: 'Raw editor' }).click()
@@ -788,6 +791,134 @@ test('typing ${{ in a value completes a shared variable, then a service and one 
       target: { kind: 'service', serviceId: cache },
       key: 'DATABASE_URL',
     })
+    await call(page, 'changes.discardShared', { projectId: one })
+  }
+})
+
+test('a secret copies and edits without showing its value, a reference shows its value and itself on hover, and the image name takes references', async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const [one] = made.projects
+  const [db] = made.services
+  await openProject(page, ONE)
+  const shared = { kind: 'shared', projectId: one }
+  const dbVars = { kind: 'service', serviceId: db }
+  await call(page, 'variables.upsert', { target: shared, key: 'REGION', value: 'eu-west' })
+  await call(page, 'variables.upsert', { target: shared, key: 'API_TOKEN', value: SECRET, secret: true })
+  await call(page, 'variables.upsert', {
+    target: dbVars,
+    key: 'GREETING',
+    value: 'hi from ${{shared.REGION}}',
+  })
+  await call(page, 'variables.upsert', { target: dbVars, key: 'AUTH', value: 'Bearer ${{shared.API_TOKEN}}' })
+  try {
+    await page.goto(`/projects/${ONE.slug}?service=db&tab=environment`)
+    const sheet = serviceSheet(page, 'db')
+    const tooltip = (text: string) => page.getByRole('tooltip').filter({ hasText: text })
+
+    // a row shows a value as it resolves with everything staged, and a reference as written on hover; one that
+    // reaches a secret shows as one, with no value
+    const row = (key: string) => sheet.getByRole('row').filter({ hasText: key })
+    await expect(row('GREETING')).toContainText('hi from eu-west')
+    await expect(row('GREETING')).not.toContainText('${{')
+    await expect(row('AUTH')).toContainText('Bearer secret')
+    // through the row's name: a tooltip stays open while the pointer could be on its way to it (Radix's grace
+    // area) and takes no other one meanwhile, which a move after leaving it ends. hover() waits for the layout to
+    // settle, as the sheet's parts load around the table.
+    const hover = async (key: string, text: string) => {
+      const name = row(key).getByText(key, { exact: true })
+      await name.hover()
+      await name.hover({ position: { x: 1, y: 1 } })
+      await row(key).getByText(text, { exact: true }).hover()
+    }
+    // top row first: a tooltip opens above its reference, over the row before it
+    await hover('AUTH', 'secret')
+    await expect(tooltip('From ${{shared.API_TOKEN}}')).toContainText('Secret')
+    await hover('GREETING', 'eu-west')
+    await expect(tooltip('From ${{shared.REGION}}')).toBeVisible()
+    await expect(tooltip('API_TOKEN')).toHaveCount(0)
+
+    // a secret copies without being shown: on the clipboard, nowhere on the page
+    const password = sheet.getByRole('row').filter({ hasText: 'POSTGRES_PASSWORD' })
+    await password.hover()
+    await password.getByRole('button', { name: 'Copy the value of POSTGRES_PASSWORD' }).click()
+    const clipboard = () =>
+      page.evaluate(() =>
+        (
+          globalThis as unknown as { navigator: { clipboard: { readText(): Promise<string> } } }
+        ).navigator.clipboard.readText(),
+      )
+    await expect.poll(clipboard).toBe(SECRET)
+    expect(await page.content()).not.toContain(SECRET)
+
+    // editing a secret starts from its value, masked, with an eye to show it
+    await password.getByRole('button', { name: 'Edit POSTGRES_PASSWORD' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Edit POSTGRES_PASSWORD' })
+    const value = dialog.getByLabel('Value', { exact: true })
+    await expect(value).toHaveValue(SECRET)
+    const security = () =>
+      value.evaluate((el) =>
+        (
+          globalThis as unknown as {
+            getComputedStyle(e: unknown): { getPropertyValue(p: string): string }
+          }
+        )
+          .getComputedStyle(el)
+          .getPropertyValue('-webkit-text-security'),
+      )
+    expect(await security()).toBe('disc')
+    await dialog.getByRole('button', { name: 'Show the value' }).click()
+    await expect(dialog.getByRole('button', { name: 'Hide the value' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(await security()).toBe('none')
+    // saved untouched, the value stays what it was
+    await dialog.getByRole('button', { name: 'Stage change' }).click()
+    await expect(dialog).toBeHidden()
+    const revealed = await call<{ value: string }>(page, 'variables.reveal', {
+      target: dbVars,
+      key: 'POSTGRES_PASSWORD',
+    })
+    expect(revealed.value).toBe(SECRET)
+
+    // the image name completes references, and says what it resolves to under the field
+    await page.goto(`/projects/${ONE.slug}?service=cache&tab=general`)
+    const cache = serviceSheet(page, 'cache')
+    const image = cache.getByRole('combobox', { name: 'Image' })
+    await image.fill('redis:')
+    await image.pressSequentially('${{sh')
+    const refs = page.getByRole('listbox', { name: 'References' })
+    await expect(refs.getByRole('option').first()).toContainText('shared.')
+    await page.keyboard.press('Enter')
+    await expect(image).toHaveValue('redis:${{shared.')
+    await refs.getByRole('option').filter({ hasText: 'REGION' }).click()
+    await expect(image).toHaveValue('redis:${{shared.REGION}}')
+    await expect(image).toBeFocused()
+    await expect(cache.getByText('Resolves to redis:eu-west')).toBeVisible()
+    // staged, the sheet's header and the card show the name resolved; the field alone shows it as written
+    await cache.getByRole('button', { name: 'Stage changes' }).click()
+    // under the name: the field's own line says the same
+    const header = cache.locator('[data-slot=sheet-description]').getByText('redis:eu-west', { exact: true })
+    await expect(header).toBeVisible()
+    await header.hover()
+    await expect(tooltip('Written as redis:${{shared.REGION}}')).toBeVisible()
+    await expect(image).toHaveValue('redis:${{shared.REGION}}')
+    // the first Escape closes the tooltip, the second the sheet
+    await page.keyboard.press('Escape')
+    await expect(tooltip('Written as')).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(cache).toBeHidden()
+    await expect(serviceCard(page, 'cache').getByText('redis:eu-west', { exact: true })).toBeVisible()
+  } finally {
+    const [, cacheId] = made.services
+    await call(page, 'services.update', {
+      id: cacheId,
+      change: { section: 'source', value: { type: 'image', image: 'redis:8-alpine' } },
+    })
+    for (const key of ['GREETING', 'AUTH']) await call(page, 'variables.remove', { target: dbVars, key })
     await call(page, 'changes.discardShared', { projectId: one })
   }
 })

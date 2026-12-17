@@ -1543,7 +1543,7 @@ test("the host folder field suggests the server's folders as you type, and says 
   await expect(list.getByRole('option')).toHaveText(['movies', 'music'])
 
   // leaving the field drops the last /; the folder is there, so nothing is said under the row
-  const target = dialog.getByRole('textbox', { name: 'Path in the container' })
+  const target = dialog.getByRole('combobox', { name: 'Path in the container' })
   await target.focus()
   await expect(field).toHaveValue('/srv/media')
   await target.fill('/media')
@@ -1598,7 +1598,7 @@ test('leaving the host folder field keeps what was typed, and leaving a stored p
   await dialog.getByRole('button', { name: 'Host folder', exact: true }).click()
   const field = dialog.getByRole('combobox', { name: 'Host folder' })
   const list = page.getByRole('listbox', { name: 'Folders on the server' })
-  const target = dialog.getByRole('textbox', { name: 'Path in the container' })
+  const target = dialog.getByRole('combobox', { name: 'Path in the container' })
 
   // the start of a suggestion, left with Tab or a click elsewhere: what was typed stays, nothing is completed
   await field.fill('/srv/me')
@@ -1630,7 +1630,7 @@ test('leaving the host folder field keeps what was typed, and leaving a stored p
     await stored.focus()
     await stored.press('Tab')
     await stored.click()
-    await sheet.getByRole('textbox', { name: 'Path in the container' }).click()
+    await sheet.getByRole('combobox', { name: 'Path in the container' }).click()
     await expect(stored).toHaveValue('/srv/media/')
     await expect(sheet.getByText('Not staged yet')).toHaveCount(0)
     await expect(sheet.getByRole('button', { name: 'Reset' })).toHaveCount(0)

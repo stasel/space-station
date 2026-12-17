@@ -2,13 +2,20 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec } from '@space-station/shared'
+import { defaultSpec, type Mount } from '@space-station/shared'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import type { Change } from '#/bus.ts'
 import { deploymentSecrets } from '#/core/env.ts'
 import { globalSecrets, loadGlobalVars } from '#/core/global-vars.ts'
-import { getProject, listServices } from '#/core/records.ts'
+import {
+  type DeploymentRow,
+  deploymentSettings,
+  deploymentSpec,
+  getProject,
+  getService,
+  listServices,
+} from '#/core/records.ts'
 import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
@@ -86,6 +93,10 @@ function fixture(
     deployedAt?: number
     shared?: Record<string, string>
     draft?: Record<string, string>
+    /** The image name and mounts as written, and what the deployment resolved them to. */
+    image?: string
+    mounts?: Mount[]
+    deployed?: { imageRef: string; mounts: Mount[] }
   } = {},
 ) {
   n++
@@ -95,7 +106,11 @@ function fixture(
     'INSERT INTO projects (id, slug, name, shared_vars, created_at, updated_at) VALUES (:id, :s, :s, :v, 1, 1)',
     { id: projectId, s: `gv${n}`, v: storeVars(box, plain(opts.shared ?? {})) },
   )
-  const spec = { ...defaultSpec({ type: 'image', image: 'nginx:1' }), variables: plain(variables) }
+  const spec = {
+    ...defaultSpec({ type: 'image', image: opts.image ?? 'nginx:1' }),
+    variables: plain(variables),
+    mounts: opts.mounts ?? [],
+  }
   db.run(
     `INSERT INTO services (id, project_id, slug, name, spec, draft, created_at, updated_at)
      VALUES (:id, :p, 'api', 'api', :spec, :draft, 1, 1)`,
@@ -109,10 +124,12 @@ function fixture(
   if (opts.deployedEnv) {
     const deploymentId = `dep_gv_${String(n).padStart(6, '0')}`
     db.run(
-      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, container_name, created_at)
-       VALUES (:id, :s, 1, 'active', :trigger, :spec, :env, 'c', :at)`,
+      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, image_ref, mounts, container_name, created_at)
+       VALUES (:id, :s, 1, 'active', :trigger, :spec, :env, :ref, :mounts, 'c', :at)`,
       {
         id: deploymentId,
+        ref: opts.deployed?.imageRef ?? 'nginx:1',
+        mounts: opts.deployed ? JSON.stringify(opts.deployed.mounts) : null,
         s: serviceId,
         trigger: opts.trigger ?? 'apply',
         at: opts.deployedAt ?? 1,
@@ -142,13 +159,23 @@ describe('the server-wide variables editor', () => {
     expect(changes).toContainEqual({ kind: 'variables' })
 
     expect(await api.variables.reveal({ target: GLOBAL, key: 'TOKEN' })).toEqual({ value: 's3cret-value' })
-    const audit = db.all<{ action: string; target: string }>(
-      "SELECT action, target FROM audit_log WHERE action LIKE 'variables.%' ORDER BY id",
+    // hovering a reference shows a plain value, never a secret one
+    expect(await api.variables.resolve({ target: GLOBAL, texts: ['${{TZ}}', '${{global.TOKEN}}'] })).toEqual([
+      { value: 'Europe/Amsterdam', secret: false, errors: [] },
+      { value: null, secret: true, errors: [] },
+    ])
+    // copied without being shown, and prefilled in the edit dialog: recorded with what it was fetched for
+    await api.variables.reveal({ target: GLOBAL, key: 'TOKEN', purpose: 'copy' })
+    await api.variables.reveal({ target: GLOBAL, key: 'TOKEN', purpose: 'edit' })
+    const audit = db.all<{ action: string; target: string; detail: string }>(
+      "SELECT action, target, detail FROM audit_log WHERE action LIKE 'variables.%' ORDER BY id",
     )
-    expect(audit.map((a) => [a.action, a.target])).toEqual([
-      ['variables.global.save', 'TZ'],
-      ['variables.global.save', 'TOKEN'],
-      ['variables.reveal', 'server-wide:TOKEN'],
+    expect(audit.map((a) => [a.action, a.target, a.detail])).toEqual([
+      ['variables.global.save', 'TZ', ''],
+      ['variables.global.save', 'TOKEN', ''],
+      ['variables.reveal', 'server-wide:TOKEN', 'reveal'],
+      ['variables.reveal', 'server-wide:TOKEN', 'copy'],
+      ['variables.reveal', 'server-wide:TOKEN', 'edit'],
     ])
     expect(JSON.stringify(db.all('SELECT * FROM audit_log'))).not.toContain('s3cret-value')
 
@@ -231,10 +258,91 @@ describe('server-wide variables in use', () => {
     if (!project) throw new Error('no project')
     const redeploys = () => derivedRedeploys(app, project, listServices(app, projectId))
     // the built-ins differ from the fixture's, so compare only what the server-wide value changes
-    const tz = () => redeploys().get(serviceId)?.includes('TZ') ?? false
+    const tz = () =>
+      redeploys()
+        .get(serviceId)
+        ?.some((c) => c.label === 'TZ') ?? false
     expect(tz()).toBe(false)
     await api.variables.upsert({ target: GLOBAL, key: 'TZ', value: 'UTC' })
     expect(tz()).toBe(true)
+  })
+
+  it('marks a service for a redeploy once a server-wide value its image name or a mount uses changes', async () => {
+    await api.variables.upsert({ target: GLOBAL, key: 'NGINX_VERSION', value: '1.27' })
+    await api.variables.upsert({ target: GLOBAL, key: 'STORAGE_ROOT', value: '/storage' })
+    const mounts: Mount[] = [
+      { type: 'bind', source: '${{global.STORAGE_ROOT}}/media', target: '/media', readOnly: false },
+    ]
+    const { projectId, serviceId } = fixture(
+      {},
+      {
+        deployedEnv: {},
+        image: 'nginx:${{global.NGINX_VERSION}}',
+        mounts,
+        deployed: {
+          imageRef: 'nginx:1.27',
+          mounts: [{ type: 'bind', source: '/storage/media', target: '/media', readOnly: false }],
+        },
+      },
+    )
+    const project = getProject(app, projectId)
+    if (!project) throw new Error('no project')
+    const changes = () =>
+      (derivedRedeploys(app, project, listServices(app, projectId)).get(serviceId) ?? []).filter(
+        (c) => c.section !== 'variables',
+      )
+    expect(changes()).toEqual([])
+    await api.variables.upsert({ target: GLOBAL, key: 'NGINX_VERSION', value: '1.28' })
+    await api.variables.upsert({ target: GLOBAL, key: 'STORAGE_ROOT', value: '/mnt/big' })
+    expect(changes()).toEqual([
+      {
+        section: 'source',
+        label: 'Image',
+        kind: 'changed',
+        before: 'nginx:1.27',
+        after: 'nginx:1.28',
+        impact: 'restart',
+      },
+      {
+        section: 'mounts',
+        label: 'Host folder at /media',
+        kind: 'changed',
+        before: '/storage/media → /media',
+        after: '/mnt/big/media → /media',
+        impact: 'restart',
+      },
+    ])
+    // used there, it counts as used: it cannot be removed while the settings name it
+    const uses = await api.variables.globalUses()
+    expect(uses.NGINX_VERSION?.map((u) => u.keys)).toEqual([['Image']])
+    expect(uses.STORAGE_ROOT?.map((u) => u.keys)).toEqual([['Host folder at /media']])
+
+    // the deployment runs what it resolved to, whatever the variables say now; its settings stay as written
+    const svc = getService(app, serviceId)
+    const dep = db.get<DeploymentRow>('SELECT * FROM deployments WHERE id = :id', {
+      id: svc?.activeDeploymentId ?? '',
+    })
+    if (!dep) throw new Error('no deployment')
+    expect(deploymentSpec(app, dep)).toMatchObject({
+      source: { type: 'image', image: 'nginx:1.27' },
+      mounts: [{ type: 'bind', source: '/storage/media', target: '/media' }],
+    })
+    expect(deploymentSettings(app, dep)).toMatchObject({
+      source: { type: 'image', image: 'nginx:${{global.NGINX_VERSION}}' },
+      mounts,
+    })
+  })
+
+  it("runs a deployment of an earlier build with its spec's image and mounts: it stored no resolved ones", () => {
+    const mounts: Mount[] = [{ type: 'volume', volume: 'data', target: '/data', readOnly: false }]
+    const { serviceId } = fixture({}, { deployedEnv: {}, image: 'nginx:1', mounts })
+    const svc = getService(app, serviceId)
+    const dep = db.get<DeploymentRow>('SELECT * FROM deployments WHERE id = :id', {
+      id: svc?.activeDeploymentId ?? '',
+    })
+    if (!dep) throw new Error('no deployment')
+    expect(dep.mounts).toBeNull()
+    expect(deploymentSpec(app, dep)).toMatchObject({ source: { image: 'nginx:1' }, mounts })
   })
 
   it('redeploys a rolled-back service once a server-wide value it reaches changes after the rollback', async () => {
@@ -260,7 +368,7 @@ describe('server-wide variables in use', () => {
     expect(redeploys()).toBeUndefined()
     // one it reaches through another global does
     await api.variables.upsert({ target: GLOBAL, key: 'ZONE', value: 'UTC' })
-    expect(redeploys()).toEqual(expect.arrayContaining(['TZ']))
+    expect(redeploys()?.map((c) => c.label)).toEqual(expect.arrayContaining(['TZ']))
   })
 
   it('refuses to remove or rename one that is still referenced, however it is removed', async () => {

@@ -1,8 +1,10 @@
 import {
   type GithubSource,
   groupExposedPorts,
+  hasReferences,
   type IconColor,
   imageRefSchema,
+  imageTemplateSchema,
   likeliestHttpPort,
   MAX_PORTS,
   MAX_ROUTES,
@@ -40,7 +42,6 @@ import {
   useState,
 } from 'react'
 import { toast } from 'sonner'
-import { AutocompleteInput } from '@/components/autocomplete-input'
 import { Combobox, type ComboItem } from '@/components/combobox'
 import { BlockedButton, InfoTip, LabelInfo } from '@/components/common'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -63,6 +64,8 @@ import { HttpAddresses, type HttpAddressesHandle } from '@/features/http-address
 import { IconPicker } from '@/features/icon-picker'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
+import { ResolvedLine, useResolvedTexts } from '@/features/reference-text'
+import { type FieldReferences, ReferenceInput, useDraftFieldReferences } from '@/features/variable-suggest'
 import { DraftVariablesEditor } from '@/features/variables'
 import { useDebounced } from '@/hooks/use-debounced'
 import { useReturnFocus } from '@/hooks/use-return-focus'
@@ -85,6 +88,7 @@ import {
   stagedRoutes,
 } from '@/lib/port-drafts'
 import { type PullLayerState, pullAnnouncement, pullProgress, pullStatusText } from '@/lib/pull-progress'
+import type { ResolvedTextView } from '@/lib/resolved-references'
 import { errorMessage, type RouterOutputs, signedOut, trpc, trpcClient, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
@@ -119,7 +123,8 @@ const tagsQuery = (image: string) => ({
  * The image of a new service: a combobox that suggests Docker Hub repositories while typing, and a tag picker
  * with the newest tags of the repository. Both only help: typing image:tag by hand always works. The suggestions
  * are a popover in a portal, so the scrolling dialog body cannot clip them, and as the topmost layer they take the
- * first Escape (the dialog closes on the next one).
+ * first Escape (the dialog closes on the next one). A name with `${{…}}` references (`nginx:${{global.NGINX_TAG}}`)
+ * has them completed instead, and what it resolves to under it: neither Docker Hub nor the tags are asked about it.
  */
 function ImageField({
   value,
@@ -127,22 +132,29 @@ function ImageField({
   autoFocus,
   pulling,
   invalid,
+  references,
+  view,
 }: {
   value: string
   onChange: (image: string) => void
   autoFocus: boolean
   /** A pull of the image runs: the text stays as it is (read-only, so a focused field keeps the focus). */
   pulling: boolean
-  /** The text is no image reference Docker could pull (imageRefSchema): said at the field, and never sent. */
+  /** The text is no image reference Docker could pull (imageTemplateSchema): said at the field, and never sent. */
   invalid: boolean
+  references: FieldReferences
+  /** What the text resolves to, when it has references. */
+  view: ResolvedTextView | undefined
 }) {
   const qc = useQueryClient()
   const [listOpen, setListOpen] = useState(false)
   const [tagsOpen, setTagsOpen] = useState(false)
+  const templated = hasReferences(value)
   const term = useDebounced(value.trim(), 300)
   const search = useQuery({
     ...trpc.images.search.queryOptions({ term }),
-    enabled: listOpen && term.length >= 2 && !term.includes(':') && !term.includes('.'),
+    enabled:
+      listOpen && term.length >= 2 && !term.includes(':') && !term.includes('.') && !hasReferences(term),
     staleTime: 60_000,
   })
   const results = search.data ?? []
@@ -209,11 +221,12 @@ function ImageField({
       <div className="flex items-start gap-3">
         <Field className="min-w-0 flex-1" data-invalid={invalid}>
           <FieldLabel htmlFor="ns-image">Docker image</FieldLabel>
-          <AutocompleteInput
+          <ReferenceInput
             id="ns-image"
+            references={references.sources}
             value={value}
             onValueChange={onChange}
-            options={options}
+            options={templated ? [] : options}
             onPick={(name) => {
               onChange(name)
               void qc.prefetchQuery(tagsQuery(name))
@@ -225,7 +238,13 @@ function ImageField({
             loading={search.isFetching}
             startAddon={<Container />}
             inputProps={{
-              'aria-describedby': invalid ? 'ns-image-problem ns-image-hint' : 'ns-image-hint',
+              'aria-describedby': [
+                invalid && 'ns-image-problem',
+                templated && 'ns-image-resolved',
+                'ns-image-hint',
+              ]
+                .filter(Boolean)
+                .join(' '),
               'aria-invalid': invalid,
               autoFocus,
               readOnly: pulling,
@@ -238,6 +257,7 @@ function ImageField({
               Not a valid image reference: write it like postgres:17 or ghcr.io/owner/app:1.0, without spaces.
             </FieldError>
           )}
+          {view && <ResolvedLine id="ns-image-resolved" text={value} view={view} />}
         </Field>
         <Field className="w-44 shrink-0">
           <FieldLabel htmlFor="ns-tag">Tag</FieldLabel>
@@ -253,7 +273,7 @@ function ImageField({
             onOpenChange={setTagsOpen}
             loading={tags.isFetching}
             empty={tags.error ? errorMessage(tags.error) : 'No tag matches'}
-            disabled={repository === '' || pulling}
+            disabled={repository === '' || pulling || templated}
           />
         </Field>
         {/* after the Tag field, not beside the image's label: the next Tab from the tabs goes to the image field
@@ -567,7 +587,8 @@ export function NewServiceDialog({
   }
 
   const configure = ({ image: info, fallback: why }: Pulled) => {
-    setImage(info.ref)
+    // a name with references stays as written: the deploy resolves it again, pulling what it resolves to then
+    if (!hasReferences(image)) setImage(info.ref)
     setInspected(info)
     setFallback(why)
     setName(nameFromImage(info.ref))
@@ -591,11 +612,7 @@ export function NewServiceDialog({
   const footer = useFooterClicks()
   const pulling = pull.state.phase === 'pulling'
   // the server checks the reference the same way (images.pull, services.create): a typo is said at the field
-  const imageOk = imageRefSchema.safeParse(image).success
-  const startPull = () => {
-    if (!imageOk || pulling) return
-    pull.start(image.trim(), configure)
-  }
+  const imageOk = imageTemplateSchema.safeParse(image).success
   const exposed = useMemo(() => (inspected ? groupExposedPorts(inspected.exposedPorts) : null), [inspected])
 
   const variablesProblem = rawProblem(variables)
@@ -645,6 +662,45 @@ export function NewServiceDialog({
     )
   const create = useMutation(trpc.services.create.mutationOptions())
   const { reset: resetCreate } = create
+
+  // the image name and the mounts may have references, which resolve as in the draft's variables' values
+  const fieldTexts = [image, ...mounts.flatMap((m) => [m.type === 'volume' ? m.volume : m.source, m.target])]
+  const references = useDraftFieldReferences(projectId, effectiveSlug, variables, fieldTexts)
+  const [imageView] = useResolvedTexts(references.target, [image])
+  /**
+   * What Continue pulls: the name, or what its references resolve to. Null while that is not known, or it does not
+   * resolve (the line under the field says why), or names no image (imageRefSchema). A name that reaches a secret
+   * cannot be resolved in the browser: Continue then goes on without reading the image, as for a repository.
+   */
+  const imageTemplated = hasReferences(image)
+  const pullRef = !imageTemplated
+    ? image.trim()
+    : imageView?.value != null && imageRefSchema.safeParse(imageView.value).success
+      ? imageView.value
+      : null
+  const unreadable =
+    imageTemplated && !!imageView?.parts.some((p) => p.kind === 'secret') && !imageView.errors.length
+  const resolvedProblem =
+    imageTemplated && imageView?.value != null && pullRef === null
+      ? `${image.trim()} resolves to "${imageView.value}", which is not an image Docker can pull.`
+      : null
+  const canContinue = imageOk && (pullRef !== null || unreadable)
+  /** Without reading the image (its name reaches a secret): its ports and folders are entered by hand. */
+  const configureUnread = () => {
+    setInspected(null)
+    setFallback(null)
+    setName(nameFromImage(image))
+    if (!iconPicked) setIcon(guessIcon(image))
+    setMappings([])
+    setRoutes([])
+    setMountRows([])
+    setStep('configure')
+  }
+  const startPull = () => {
+    if (!canContinue || pulling) return
+    if (pullRef === null) configureUnread()
+    else pull.start(pullRef, configure)
+  }
 
   useEffect(() => {
     // closing stops a pull, and a pull from an earlier session must not land in this one (useImagePull)
@@ -763,7 +819,15 @@ export function NewServiceDialog({
                   autoFocus={focusSource === 'image'}
                   pulling={pulling}
                   invalid={image.trim() !== '' && !imageOk}
+                  references={references}
+                  view={imageView}
                 />
+                {resolvedProblem && (
+                  <Alert variant="destructive">
+                    <Box />
+                    <AlertDescription>{resolvedProblem}</AlertDescription>
+                  </Alert>
+                )}
                 {pull.state.phase === 'pulling' && (
                   <PullProgressBar image={pull.state.ref} layers={pull.state.layers} />
                 )}
@@ -907,7 +971,9 @@ export function NewServiceDialog({
                 empty={
                   kind === 'github'
                     ? 'Its ports are known after the first build: map the port your app listens on below, or give it an HTTP address.'
-                    : 'The image exposes no ports: map the port your app listens on below, or give it an HTTP address.'
+                    : inspected
+                      ? 'The image exposes no ports: map the port your app listens on below, or give it an HTTP address.'
+                      : 'The image was not read, as its name uses a secret: map the port your app listens on below, or give it an HTTP address.'
                 }
               />
             </section>
@@ -936,7 +1002,12 @@ export function NewServiceDialog({
 
             <section className="space-y-2">
               <h3 className="font-medium text-sm">Volumes</h3>
-              <MountsEditor mounts={mounts} onChange={setMounts} projectSlug={projectSlug} />
+              <MountsEditor
+                mounts={mounts}
+                onChange={setMounts}
+                projectSlug={projectSlug}
+                references={references}
+              />
             </section>
 
             <section className="space-y-2">
@@ -982,7 +1053,7 @@ export function NewServiceDialog({
               key="pull"
               data-action={pulling ? 'cancel-pull' : 'continue'}
               variant={pulling ? 'outline' : 'default'}
-              disabled={!pulling && !imageOk}
+              disabled={!pulling && !canContinue}
               onClick={
                 pulling
                   ? footer.clicked('cancel-pull', () => cancelPull(true))

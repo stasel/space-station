@@ -6,7 +6,14 @@
  * shows as a pending redeploy in its project (engine/apply.ts derivedRedeploys compares the deployed values; for a
  * rolled-back service it asks `globalsChangedSince`). One that is referenced can't be removed (variables router).
  */
-import { findReferences, resolveServiceEnv, type Variables } from '@space-station/shared'
+import {
+  findReferences,
+  resolveServiceEnv,
+  type ServiceSpec,
+  specTemplateTexts,
+  type TemplateText,
+  type Variables,
+} from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { openVariables, sealVariables } from './specs.ts'
 
@@ -70,14 +77,17 @@ export function globalSecrets(app: App): string[] {
   return out
 }
 
-/** Where a server-wide variable is used: a service's variable or a project's shared one that references it. */
+/**
+ * Where a server-wide variable is used: a service's variable, its image name or a mount, or a project's shared
+ * variable, that references it.
+ */
 export interface GlobalUse {
   projectId: string
   projectSlug: string
   /** The service, or null for the project's shared variables. */
   serviceId: string | null
   serviceSlug: string | null
-  /** The variables that reference it. */
+  /** The variables that reference it, and `Image` or `Volume at /data` for the image name or a mount. */
   keys: string[]
 }
 
@@ -87,11 +97,26 @@ interface UseRow {
   service_id: string | null
   service_slug: string | null
   vars: string | null
+  /** The image name and mounts with references, of a service's settings. */
+  templates?: TemplateText[]
 }
 
-/** The names `${{global.NAME}}` references in a stored variable map. Values are opened: references are in them. */
-function referencedGlobals(app: App, json: string | null): Map<string, string[]> {
+/**
+ * The names `${{global.NAME}}` references in a stored variable map (values are opened: references are in them), and in
+ * the image name and mounts of a service's settings (`templates`), each with what references it.
+ */
+function referencedGlobals(
+  app: App,
+  json: string | null,
+  templates: TemplateText[] = [],
+): Map<string, string[]> {
   const out = new Map<string, string[]>()
+  for (const t of templates)
+    for (const ref of findReferences(t.text))
+      if (ref.startsWith('global.')) {
+        const name = ref.slice('global.'.length)
+        out.set(name, [...new Set([...(out.get(name) ?? []), t.label])])
+      }
   if (json === null) return out
   let stored: Variables
   try {
@@ -139,12 +164,13 @@ export function globalUses(app: App): Map<string, GlobalUse[]> {
           service_id: s.id,
           service_slug: s.slug,
           vars: variablesJson(json),
+          templates: templatesOf(json),
         })),
       ),
   ]
   const uses = new Map<string, Map<string, GlobalUse>>()
   for (const r of rows)
-    for (const [name, keys] of referencedGlobals(app, r.vars)) {
+    for (const [name, keys] of referencedGlobals(app, r.vars, r.templates)) {
       const byOwner = uses.get(name) ?? new Map<string, GlobalUse>()
       const owner = `${r.project_id}/${r.service_id ?? ''}`
       const use = byOwner.get(owner) ?? {
@@ -162,6 +188,18 @@ export function globalUses(app: App): Map<string, GlobalUse[]> {
   return new Map(
     [...uses].map(([name, m]) => [name, [...m.values()].sort((a, b) => order(a).localeCompare(order(b)))]),
   )
+}
+
+/** A stored spec's image name and mounts that have references (stored as written, not sealed). */
+function templatesOf(spec: string | null): TemplateText[] {
+  if (spec === null) return []
+  try {
+    const parsed = JSON.parse(spec) as Partial<Pick<ServiceSpec, 'source' | 'mounts'>>
+    if (!parsed.source) return []
+    return specTemplateTexts({ source: parsed.source, mounts: parsed.mounts ?? [] })
+  } catch {
+    return []
+  }
 }
 
 /** A stored spec's variable map, as JSON. */

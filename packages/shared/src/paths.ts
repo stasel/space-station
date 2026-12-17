@@ -1,3 +1,5 @@
+import { hasReferences, REFERENCE_RE } from './variables.ts'
+
 /**
  * The rules of an absolute path on the server: a mount's source and target (spec.ts), and a host folder that
  * hostFolders.list looks up (apps/server/src/docker/host-folders.ts). One copy for the browser and the server, so the
@@ -17,6 +19,26 @@ export function absPathProblem(path: string): string | null {
   if (path.length > ABS_PATH_MAX) return `Use at most ${ABS_PATH_MAX} characters`
   if (path.split('/').includes('..')) return 'Path may not contain ..'
   return null
+}
+
+/** A text that starts with a `${{…}}` reference. */
+const LEADING_REFERENCE = new RegExp(`^${REFERENCE_RE.source}`)
+
+/**
+ * What is written around the `${{…}}` references of a path, to check before it resolves: each reference stands for a
+ * name, and a leading one for the start of the path too (`${{global.ROOT}}/media` checks as `/x/media`).
+ */
+export function pathStandIn(path: string): string {
+  const stand = path.replace(REFERENCE_RE, 'x')
+  return LEADING_REFERENCE.test(path) ? `/${stand}` : stand
+}
+
+/**
+ * absPathProblem for a path the settings hold (a mount's source or target), which may have `${{…}}` references: what
+ * is written around them (pathStandIn). The path it resolves to is checked with absPathProblem when deploying.
+ */
+export function pathTemplateProblem(path: string): string | null {
+  return absPathProblem(hasReferences(path) ? pathStandIn(path) : path)
 }
 
 /**

@@ -1,15 +1,18 @@
 import {
   groupExposedPorts,
+  hasReferences,
   type ImageExposedPorts,
   idSchema,
   normalizeImageRef,
+  type ServiceSpec,
   type Source,
   sourceSchema,
 } from '@space-station/shared'
 import type Docker from 'dockerode'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
-import { type DeploymentRow, getDeployment, type Service } from '#/core/records.ts'
+import { resolveEnv } from '#/core/env.ts'
+import { type DeploymentRow, getDeployment, getProject, listServices, type Service } from '#/core/records.ts'
 import { isConflict, isNotFound } from '#/docker/client.ts'
 import { isOurs } from '#/docker/labels.ts'
 import { readListeningPorts } from '#/docker/probe.ts'
@@ -32,11 +35,35 @@ async function stillRunning(docker: Docker, id: string): Promise<boolean> {
   return !!info?.State.Running && !info.State.Restarting
 }
 
-/** The source a deployment was made from, read without opening its variables; null when it cannot be read. */
+/**
+ * The source a deployment was made from, read without opening its variables, with the image name its references
+ * resolved to (image_ref); null when it cannot be read.
+ */
 function deployedSource(d: DeploymentRow): Source | null {
   try {
     const parsed = sourceSchema.safeParse((JSON.parse(d.spec) as { source?: unknown }).source)
-    return parsed.success ? parsed.data : null
+    if (!parsed.success) return null
+    const s = parsed.data
+    return s.type === 'image' && d.image_ref && hasReferences(s.image) ? { ...s, image: d.image_ref } : s
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The settings the Networking tab edits (the staged ones when there are any), with the references in an image name
+ * resolved as the next deploy would; null when there are none, or the name does not resolve.
+ */
+function stagedImageSpec(app: App, svc: Service): ServiceSpec | null {
+  const spec = svc.draft ?? svc.spec
+  if (spec?.source.type !== 'image' || !hasReferences(spec.source.image)) return spec
+  const project = getProject(app, svc.projectId)
+  if (!project) return null
+  try {
+    const r = resolveEnv(app, project, listServices(app, project.id), svc.slug, { staged: true })
+    const image = r.templates.image
+    if (image === null || r.templates.errors.some((e) => e.key === 'Image')) return null
+    return { ...spec, source: { ...spec.source, image } }
   } catch {
     return null
   }
@@ -78,8 +105,8 @@ type ImageToRead =
  *   repository and Dockerfile (`sameImageSource`), else 'not-built'.
  */
 async function imageToRead(app: App, docker: Docker, svc: Service): Promise<ImageToRead> {
-  const spec = svc.draft ?? svc.spec
-  if (!spec) return { info: null, reason: 'no-image' }
+  const spec = stagedImageSpec(app, svc)
+  if (!spec) return { info: null, reason: (svc.draft ?? svc.spec) ? 'not-pulled' : 'no-image' }
   const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
   const ran = active ? deployedSource(active) : null
   const deployed = active && ran && sameImageSource(ran, spec.source) ? active : null

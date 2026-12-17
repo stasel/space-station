@@ -17,6 +17,7 @@ import { globalSecrets } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
   deploymentEnv,
+  deploymentSettings,
   deploymentSpec,
   getDeployment,
   getProject,
@@ -139,7 +140,8 @@ export const deploymentsRouter = router({
     )
     const project = getProject(app, svc.projectId) ?? notFound('Project')
     const services = listServices(app, project.id)
-    const spec = deploymentSpec(app, d)
+    // the settings as written, references and all, as the diff compares them
+    const spec = deploymentSettings(app, d)
     // stored redacted with the secrets of their time; redacted again with today's (staged ones too), for a value made
     // secret since. The settings diff too: it holds the values of the snapshots, which may have been plain then
     const redact = createRedactor([
@@ -147,7 +149,7 @@ export const deploymentsRouter = router({
       ...secretsFor(project, services, { staged: true }),
     ])
     for (const s of steps) if (s.detail) s.detail = redact(s.detail)
-    const prevSpec = prev ? deploymentSpec(app, prev) : null
+    const prevSpec = prev ? deploymentSettings(app, prev) : null
     return {
       ...deploymentSummary(d),
       /** Names downloaded logs. */
@@ -359,7 +361,8 @@ export const deploymentsRouter = router({
       const svc = requireService(app, target.service_id)
       const project = getProject(app, svc.projectId) ?? notFound('Project')
       const services = listServices(app, project.id)
-      const targetSpec = deploymentSpec(app, target)
+      // the settings a rollback restores, as written: compared with the current ones
+      const targetSpec = deploymentSettings(app, target)
       const domains = domainNames(app)
       const secrets = [
         ...secretsFor(project, services),

@@ -5,11 +5,12 @@
  * one goes on to its own sub-folders. `useHostFolderCheck` says whether the folder is there: Docker creates a missing
  * one as root when the service starts.
  */
-import { absPathProblem, cleanAbsPath } from '@space-station/shared'
+import { absPathProblem, cleanAbsPath, hasReferences } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
 import { FolderOpen } from 'lucide-react'
 import { useRef, useState } from 'react'
-import { AutocompleteInput, type AutocompleteOption } from '@/components/autocomplete-input'
+import type { AutocompleteOption } from '@/components/autocomplete-input'
+import { ReferenceInput } from '@/features/variable-suggest'
 import { useDebounced } from '@/hooks/use-debounced'
 import {
   type FolderListing,
@@ -21,6 +22,7 @@ import {
   tidyFolder,
 } from '@/lib/host-folders'
 import { errorMessage, trpc, UNBATCHED } from '@/lib/trpc'
+import type { ReferenceSources } from '@/lib/variable-suggest'
 
 /** How long the text must stay unchanged before its folder is looked up: each lookup starts a container. */
 const LOOKUP_DEBOUNCE_MS = 250
@@ -49,6 +51,7 @@ export function HostFolderInput({
   describedBy,
   className,
   onFocusChange,
+  references = null,
 }: {
   id: string
   value: string
@@ -59,11 +62,15 @@ export function HostFolderInput({
   /** For the field's box, e.g. its place in a grid. */
   className?: string
   onFocusChange?: (focused: boolean) => void
+  /** What a `${{…}}` reference in the path can name; null: none is suggested. */
+  references?: ReferenceSources | null
 }) {
   const [focused, setFocused] = useState(false)
   // the text when the field took the focus: leaving it tidies only what was typed or picked meanwhile
   const atFocus = useRef(value)
-  const lookup = folderLookup(value)
+  // a path with references suggests no folders: a pick would replace what they resolve to
+  const templated = hasReferences(value)
+  const lookup = templated ? null : folderLookup(value)
   const parent = useDebounced(lookup?.parent ?? null, LOOKUP_DEBOUNCE_MS)
   const settled = parent !== null && parent === lookup?.parent
   // only while the field has the focus: suggestions are only shown then
@@ -88,19 +95,21 @@ export function HostFolderInput({
     ),
   }))
   const looking = lookup !== null && (!settled || listing.isFetching) && !current
-  const empty = !value
-    ? null
-    : !lookup
-      ? 'A host folder is an absolute path, starting with /'
-      : looking
-        ? 'Looking up folders…'
-        : listing.error && !current
-          ? `Cannot list the folders: ${errorMessage(listing.error)}`
-          : noSuggestions(current, lookup.partial, options.length)
+  const empty =
+    !value || templated
+      ? null
+      : !lookup
+        ? 'A host folder is an absolute path, starting with /'
+        : looking
+          ? 'Looking up folders…'
+          : listing.error && !current
+            ? `Cannot list the folders: ${errorMessage(listing.error)}`
+            : noSuggestions(current, lookup.partial, options.length)
   return (
-    <AutocompleteInput
+    <ReferenceInput
       id={id}
       className={className}
+      references={references}
       value={value}
       // not trimmed while typing: a folder name may hold a space, typed before the rest of the name
       onValueChange={onValueChange}

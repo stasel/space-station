@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import { CAP_NAME_RE } from './capabilities.ts'
-import { envKeySchema, idSchema, slugSchema, subdomainSchema } from './ids.ts'
-import { ABS_PATH_MAX, cleanAbsPath } from './paths.ts'
+import { envKeySchema, idSchema, SLUG_HINT, SLUG_RE, slugSchema, subdomainSchema } from './ids.ts'
+import { ABS_PATH_MAX, cleanAbsPath, pathStandIn } from './paths.ts'
+import { hasReferences, REFERENCE_RE } from './variables.ts'
 
 export const portNumberSchema = z.number().int().min(1).max(65535)
 
@@ -10,6 +11,21 @@ const absPath = z
   .max(ABS_PATH_MAX)
   .regex(/^\/[^\0]*$/, 'Use an absolute path starting with /')
   .refine((p) => !p.split('/').includes('..'), 'Path may not contain ..')
+
+/**
+ * A mount's path as the settings hold it: an absolute path, or one with `${{…}}` references
+ * (`${{global.STORAGE_ROOT}}/media`), whose resolved path a deploy checks (templates.ts). What is written around the
+ * references is checked as absPath does (pathStandIn).
+ */
+const absPathTemplate = z
+  .string()
+  .max(ABS_PATH_MAX)
+  .superRefine((p, ctx) => {
+    const t = hasReferences(p) ? pathStandIn(p) : p
+    if (!/^\/[^\0]*$/.test(t))
+      ctx.addIssue({ code: 'custom', message: 'Use an absolute path starting with /' })
+    else if (t.split('/').includes('..')) ctx.addIssue({ code: 'custom', message: 'Path may not contain ..' })
+  })
 
 const relPath = z
   .string()
@@ -21,16 +37,31 @@ const relPath = z
 
 // ── Source ────────────────────────────────────────────────────────────────────
 
+const IMAGE_REF_RE = /^[a-z0-9][a-z0-9._\-/:@]*$/i
+
+/** An image reference Docker can pull: what an image name resolves to. */
 export const imageRefSchema = z
   .string()
   .trim()
   .min(1)
   .max(512)
-  .regex(/^[a-z0-9][a-z0-9._\-/:@]*$/i, 'Not a valid image reference')
+  .regex(IMAGE_REF_RE, 'Not a valid image reference')
+
+/**
+ * An image name as the settings hold it: an image reference, or one with `${{…}}` references
+ * (`nginx:${{global.NGINX_VERSION}}`), which a deploy resolves and checks as imageRefSchema (templates.ts). What is
+ * written around the references must fit an image reference, each reference standing for a name.
+ */
+export const imageTemplateSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine((t) => IMAGE_REF_RE.test(t.replace(REFERENCE_RE, 'x')), 'Not a valid image reference')
 
 export const imageSourceSchema = z.object({
   type: z.literal('image'),
-  image: imageRefSchema,
+  image: imageTemplateSchema,
 })
 
 export const githubSourceSchema = z.object({
@@ -419,21 +450,38 @@ export interface ImageExposedPorts {
 
 // ── Mounts ────────────────────────────────────────────────────────────────────
 
+/** The longest volume name the settings hold with `${{…}}` references in it; what it resolves to is a slug. */
+export const VOLUME_TEMPLATE_MAX = 256
+
+/**
+ * What is wrong with a volume name as the settings hold it, in words; null when nothing: a slug, or one with
+ * `${{…}}` references (`${{SPACE_STATION_PROJECT}}-data`) where what is written around them fits a slug, each
+ * reference standing for a name. What it resolves to is checked as a slug when deploying.
+ */
+export function volumeTemplateProblem(name: string): string | null {
+  if (name.length > VOLUME_TEMPLATE_MAX) return `Use at most ${VOLUME_TEMPLATE_MAX} characters`
+  return SLUG_RE.test(name.replace(REFERENCE_RE, 'x')) ? null : SLUG_HINT
+}
+
 export const volumeMountSchema = z.object({
   type: z.literal('volume'),
   /**
    * A volume of the server, by name: any service of any project that names it mounts the same one. Its files are the
-   * folder `volumes/<volume>` in Space station's data folder; the Docker volume is `<prefix>_<volume>`.
+   * folder `volumes/<volume>` in Space station's data folder; the Docker volume is `<prefix>_<volume>`. It may have
+   * `${{…}}` references, resolved when deploying (templates.ts).
    */
-  volume: slugSchema,
-  target: absPath,
+  volume: z.string().superRefine((v, ctx) => {
+    const problem = volumeTemplateProblem(v)
+    if (problem) ctx.addIssue({ code: 'custom', message: problem })
+  }),
+  target: absPathTemplate,
   readOnly: z.boolean().default(false),
 })
 
 export const bindMountSchema = z.object({
   type: z.literal('bind'),
-  source: absPath,
-  target: absPath,
+  source: absPathTemplate,
+  target: absPathTemplate,
   readOnly: z.boolean().default(false),
 })
 

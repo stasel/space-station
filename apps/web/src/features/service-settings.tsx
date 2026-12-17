@@ -14,6 +14,7 @@ import {
   type GithubSource,
   GROUP_RE,
   type Healthcheck,
+  hasReferences,
   likeliestHttpPort,
   MAX_PORTS,
   MAX_ROUTES,
@@ -63,9 +64,11 @@ import { IconPicker } from '@/features/icon-picker'
 import { LimitField } from '@/features/limit-field'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
+import { ResolvedLine, useResolvedTexts } from '@/features/reference-text'
 import { DeleteServiceDialog, DuplicateServiceDialog, useServiceActions } from '@/features/service-actions'
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { useReportUnstaged } from '@/features/unstaged-edits'
+import { ReferenceInput, useServiceFieldReferences } from '@/features/variable-suggest'
 import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
 import { dateTime } from '@/lib/format'
 import {
@@ -321,6 +324,10 @@ export function SourceSection({
   const [pinPending, setPinPending] = useState(false)
   const stage = useStage(source)
   const dirty = !deepEqual(source, initial)
+  // the image name may have references: completed as typed, and what they resolve to said under it
+  const imageText = source.type === 'image' ? source.image : ''
+  const refs = useServiceFieldReferences(service, [imageText])
+  const [imageView] = useResolvedTexts(refs.target, [imageText])
   const valid =
     source.type === 'image' ? source.image.trim().length > 0 : githubSourceValid(source) && !pinPending
   return (
@@ -354,13 +361,18 @@ export function SourceSection({
       {source.type === 'image' ? (
         <Field>
           <FieldLabel htmlFor="src-image">Image</FieldLabel>
-          <Input
+          <ReferenceInput
             id="src-image"
-            className="font-mono"
+            references={refs.sources}
             value={source.image}
-            placeholder="postgres:17 or ghcr.io/owner/app:1.2"
-            onChange={(e) => setSource({ type: 'image', image: e.target.value.trim() })}
+            onValueChange={(image) => setSource({ type: 'image', image: image.trim() })}
+            inputProps={{
+              className: 'font-mono',
+              placeholder: 'postgres:17 or ghcr.io/owner/app:1.2',
+              'aria-describedby': hasReferences(imageText) ? 'src-image-resolved' : undefined,
+            }}
           />
+          {imageView && <ResolvedLine id="src-image-resolved" text={imageText} view={imageView} />}
         </Field>
       ) : editing ? (
         <GithubSourceFields
@@ -514,7 +526,8 @@ export function PortsSections({
           empty={exposedPortsEmpty({
             view: image.data,
             error: image.error ? errorMessage(image.error) : null,
-            image: source?.type === 'image' ? source.image : null,
+            // as the header shows it: with its references resolved
+            image: source?.type === 'image' ? service.source : null,
           })}
         />
       </SectionCard>
@@ -757,6 +770,10 @@ export function MountsSection({ service, initial }: { service: ServiceDetail; in
   const [mounts, setMounts] = useState<Mount[]>(initial)
   const stage = useStage(mounts)
   const dirty = differs(service, { mounts })
+  const references = useServiceFieldReferences(
+    service,
+    mounts.flatMap((m) => [m.type === 'volume' ? m.volume : m.source, m.target]),
+  )
   return (
     <SectionCard
       title="Volumes"
@@ -779,6 +796,7 @@ export function MountsSection({ service, initial }: { service: ServiceDetail; in
         onChange={setMounts}
         projectSlug={service.projectSlug}
         serviceId={service.id}
+        references={references}
       />
     </SectionCard>
   )

@@ -6,7 +6,7 @@ import { defaultSpec, type ServiceSpec } from '@space-station/shared'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import { volumeName } from '#/core/naming.ts'
-import { storeSpec } from '#/core/specs.ts'
+import { sealVariables, storeSpec } from '#/core/specs.ts'
 import { UsageUnknownError, usage } from '#/core/usage.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
@@ -30,6 +30,8 @@ const log = {
 migrate(join(dir, 'space-station.db'), join(dir, 'backups'), log as never)
 const db = new Db(join(dir, 'space-station.db'))
 const box = new SecretBox(randomBytes(32))
+/** The server-wide variables, sealed as the settings hold them. */
+let globalVars: unknown = null
 /** The Docker volumes volumes.list finds: none, unless a test puts some there. */
 let dockerVolumes: {
   Name: string
@@ -47,7 +49,8 @@ const app = {
   db,
   box,
   bus: { change() {} },
-  settings: { get: () => null },
+  // the server-wide variables a volume name with references reads; none unless a test sets some
+  settings: { get: (key: string) => (key === 'globalVars' ? globalVars : null) },
   docker: {
     conn: null,
     // volumes.list asks Docker for the volumes that exist: dockerVolumes, and it lists those services use
@@ -75,6 +78,7 @@ afterAll(() => {
 
 beforeEach(() => {
   dockerVolumes = []
+  globalVars = null
   db.run('DELETE FROM deployments')
   db.run('DELETE FROM services')
   db.run('DELETE FROM projects')
@@ -114,6 +118,8 @@ function service(
     spec?: ServiceSpec
     draft?: ServiceSpec
     deployed?: ServiceSpec | 'unreadable'
+    /** The mounts the current deployment resolved its references to. */
+    deployedMounts?: ServiceSpec['mounts']
     pendingDelete?: 1 | 2
   },
 ): string {
@@ -135,12 +141,13 @@ function service(
   if (o.deployed) {
     const deploymentId = `dep_${id}`
     db.run(
-      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, container_name, created_at)
-       VALUES (:id, :s, 1, 'active', 'apply', :spec, :name, :t)`,
+      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, mounts, container_name, created_at)
+       VALUES (:id, :s, 1, 'active', 'apply', :spec, :mounts, :name, :t)`,
       {
         id: deploymentId,
         s: id,
         spec: o.deployed === 'unreadable' ? '{"source":42}' : storeSpec(box, o.deployed),
+        mounts: o.deployedMounts ? JSON.stringify(o.deployedMounts) : null,
         name: `${slug}-1`,
         t,
       },
@@ -260,6 +267,33 @@ describe('usage', () => {
     })
     // like a shared network, which is one for every project
     expect(brief(found.networks)).toEqual({ data: ['shop/db applied', 'blog/db applied'] })
+  })
+
+  it('names a volume with references by the one it resolves to, applied, staged and deployed each as its own', () => {
+    globalVars = sealVariables(box, {
+      MEDIA: { value: 'media', secret: false, buildArg: false },
+      NEXT: { value: 'media2', secret: false, buildArg: false },
+    })
+    const shop = project('shop')
+    const at = (volume: string): ServiceSpec['mounts'] => [
+      { type: 'volume', volume, target: '/m', readOnly: false },
+    ]
+    const mounting = (volume: string): ServiceSpec => ({ ...spec(), mounts: at(volume) })
+    service(shop, 'app', { spec: mounting('${{global.MEDIA}}') })
+    service(shop, 'next', { spec: spec(), draft: mounting('${{global.NEXT}}-${{SPACE_STATION_SERVICE}}') })
+    // deployed while the variable said otherwise: the deployment's resolved mounts say which volume it has
+    service(shop, 'old', {
+      spec: spec(),
+      deployed: mounting('${{global.MEDIA}}'),
+      deployedMounts: at('media-before'),
+    })
+    // one that does not resolve names no volume, and the rest is still listed
+    service(shop, 'bad', { spec: mounting('${{global.MISSING}}') })
+    expect(brief(usage(app).volumes)).toEqual({
+      media: ['shop/app applied'],
+      'media2-next': ['shop/next staged'],
+      'media-before': ['shop/old deployment leaving'],
+    })
   })
 
   it('leaves out what nobody uses: bind mounts, a service using nothing', () => {

@@ -11,6 +11,7 @@ import {
 } from '../../../web/src/lib/host-folders.ts'
 import {
   isExisting,
+  lowerVolumeName,
   otherUsers,
   type PickerUser,
   type PickerVolume,
@@ -239,5 +240,17 @@ describe('volume field', () => {
     ])
     // the volumes not loaded (yet): neither new nor existing is known, so nothing is said
     expect(volumeCaption({ volume: 'media', volumes: undefined, ctx })).toEqual([])
+  })
+})
+
+describe('volume name with references', () => {
+  it('is lower-cased outside its references only, as a variable keeps the case of its name', () => {
+    expect(lowerVolumeName('Media')).toBe('media')
+    expect(lowerVolumeName('${{global.MEDIA_VOLUME}}')).toBe('${{global.MEDIA_VOLUME}}')
+    expect(lowerVolumeName('App-${{ SPACE_STATION_PROJECT }}-Data')).toBe(
+      'app-${{ SPACE_STATION_PROJECT }}-data',
+    )
+    // an unfinished reference is no reference yet: lower-cased like the rest until its }} is typed
+    expect(lowerVolumeName('${{global.MEDIA')).toBe('${{global.media')
   })
 })

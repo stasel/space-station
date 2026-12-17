@@ -312,6 +312,106 @@ describe('networking and data', () => {
   })
 })
 
+describe('references in the image name and mounts', () => {
+  const GLOBAL = { kind: 'global' as const }
+  const setGlobal = (key: string, value: string) =>
+    h.api.variables.upsert.mutate({ target: GLOBAL, key, value, secret: false, buildArg: false })
+  // volumes are server-wide: names of this test's own
+  const volumeA = `${project}-tpl-a`
+  const volumeB = `${project}-tpl-b`
+  let id = ''
+
+  /** The container's image, by the tag that names it here, and the volume mounted at /data. */
+  async function running() {
+    const info = await (await containerOf(id)).inspect()
+    const { docker } = h.panel.app.docker.get()
+    // the engine creates a container from the pulled image's id: the tag is the one with that id
+    const tagged = async (tag: string) => (await docker.getImage(tag).inspect()).Id
+    const [v137, latest] = await Promise.all([tagged('busybox:1.37'), tagged('busybox:latest')])
+    return {
+      image: info.Image === v137 ? 'busybox:1.37' : info.Image === latest ? 'busybox:latest' : info.Image,
+      volume: info.Mounts.find((m) => m.Destination === '/data')?.Name ?? null,
+    }
+  }
+
+  afterAll(async () => {
+    // the server-wide variables are the instance's: the other tests never see these
+    for (const key of ['TPL_TAG', 'TPL_VOLUME'])
+      await h.api.variables.remove.mutate({ target: GLOBAL, key }).catch(() => {})
+  })
+
+  it('deploys the image and volume the references name, and stores what they resolved to', async () => {
+    await setGlobal('TPL_TAG', '1.37')
+    await setGlobal('TPL_VOLUME', volumeA)
+    id = (
+      await h.api.services.create.mutate({
+        projectId,
+        name: 'Templated',
+        source: { type: 'image', image: 'busybox:${{global.TPL_TAG}}' },
+        mounts: [{ type: 'volume', volume: '${{global.TPL_VOLUME}}', target: '/data', readOnly: false }],
+      })
+    ).id
+    const svc = await h.api.services.get.query({ id })
+    const deploy = svc.effective?.deploy
+    if (!deploy) throw new Error('no deploy')
+    await h.api.services.update.mutate({
+      id,
+      change: {
+        section: 'deploy',
+        value: {
+          ...deploy,
+          ...fastDeploy,
+          stopTimeoutSeconds: 1,
+          command: ['sh', '-c', 'date >> /data/boots; sleep 3600'],
+          healthcheck: { type: 'uptime', seconds: 1 },
+        },
+      },
+    })
+    const [d] = await deployStaged()
+    expect(d?.status, d?.error ?? '').toBe('active')
+    const now = await running()
+    expect(now.image).toBe('busybox:1.37')
+    expect(now.volume?.endsWith(`_${volumeA}`)).toBe(true)
+    // the settings keep the text as written
+    const after = await h.api.services.get.query({ id })
+    expect(after.effective?.source).toEqual({ type: 'image', image: 'busybox:${{global.TPL_TAG}}' })
+  })
+
+  it('redeploys with the new image and volume once the server-wide values change', async () => {
+    await setGlobal('TPL_TAG', 'latest')
+    await setGlobal('TPL_VOLUME', volumeB)
+    const summary = await h.api.changes.summary.query({ projectId })
+    const item = summary.items.find((i) => i.serviceId === id)
+    expect(item?.kind).toBe('redeploy')
+    expect(item?.changes.map((c) => `${c.label}: ${c.before} → ${c.after}`)).toEqual(
+      expect.arrayContaining([
+        'Image: busybox:1.37 → busybox:latest',
+        `Volume at /data: volume ${volumeA} → /data → volume ${volumeB} → /data`,
+      ]),
+    )
+    const [d] = await deployStaged()
+    expect(d?.status, d?.error ?? '').toBe('active')
+    const now = await running()
+    expect(now.image).toBe('busybox:latest')
+    expect(now.volume?.endsWith(`_${volumeB}`)).toBe(true)
+  })
+
+  it('rolls back to the image and volume the first deployment resolved to, whatever the values say now', async () => {
+    const list = await h.api.deployments.list.query({ serviceId: id })
+    const first = list.at(-1)
+    if (!first?.id) throw new Error('no first deployment')
+    const { deploymentId } = await h.api.services.rollback.mutate({ deploymentId: first.id })
+    const d = await waitForDeployment(h, deploymentId)
+    expect(d.status, d.error ?? '').toBe('active')
+    const now = await running()
+    expect(now.image).toBe('busybox:1.37')
+    expect(now.volume?.endsWith(`_${volumeA}`)).toBe(true)
+    // the volume's files are the first deployment's: written once by it, and once now
+    const boots = readFileSync(join(h.panel.app.cfg.dataDir, 'volumes', volumeA, 'boots'), 'utf8')
+    expect(boots.trim().split('\n')).toHaveLength(2)
+  })
+})
+
 describe('project network', () => {
   it('is created once when two deployments of a new project ask for it at the same time', async () => {
     // both find it missing and both create it: the one that loses the race uses the other's network
