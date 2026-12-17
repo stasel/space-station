@@ -1068,7 +1068,20 @@ test('the New service dialog edits its variables as the sheet does, and the rows
   // the variable dialog closes with Escape, and the New service dialog stays
   await dialog.getByRole('button', { name: 'New variable' }).click()
   const variable = page.getByRole('dialog', { name: 'New variable' })
-  await expect(variable.getByRole('combobox', { name: 'Name' })).toBeFocused()
+  const variableName = variable.getByRole('combobox', { name: 'Name' })
+  await expect(variableName).toBeFocused()
+  // the Secret switch follows a name that looks secret, until it is set by hand
+  const secretSwitch = variable.getByRole('switch', { name: 'Secret' })
+  await expect(secretSwitch).not.toBeChecked()
+  await variableName.pressSequentially('DB_PASSWORD')
+  await expect(secretSwitch).toBeChecked()
+  await variableName.fill('DB_HOST')
+  await expect(secretSwitch).not.toBeChecked()
+  await secretSwitch.click()
+  await variableName.fill('DB_PORT')
+  await expect(secretSwitch).toBeChecked()
+  // an empty name has no suggestions open, so Escape closes the dialog
+  await variableName.fill('')
   await page.keyboard.press('Escape')
   await expect(variable).toBeHidden()
   await expect(dialog).toBeVisible()

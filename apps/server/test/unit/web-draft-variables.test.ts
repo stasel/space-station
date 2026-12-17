@@ -6,9 +6,11 @@ import {
   draftVariablesToCreate,
   editRaw,
   emptyVariablesDraft,
+  looksSecret,
   openRaw,
   rawProblem,
   removeDraft,
+  secretFromName,
   upsertDraft,
   type VariablesDraft,
   variableKeyProblem,
@@ -97,6 +99,64 @@ describe('the New service dialog’s variables', () => {
     expect(variableKeyProblem('1ABC')).toMatch(/^Start with a letter/)
     expect(variableKeyProblem('__proto__')).toBe('__proto__ is a reserved name')
     expect(variableKeyProblem(`A${'B'.repeat(255)}`)).toBe('Use at most 255 characters')
+  })
+
+  it('tells names that usually hold a secret by their words', () => {
+    for (const key of [
+      'PASSWORD',
+      'MYSQL_ROOT_PASSWORD',
+      'DBPASSWORD',
+      'DB_PASS',
+      'SMTP_PWD',
+      'GITHUB_TOKEN',
+      'accessToken',
+      'OAuth2Token',
+      'JWT_SECRET',
+      'SECRET_KEY_BASE',
+      'clientSecret',
+      'API_KEY',
+      'apiKey',
+      'APIKEY',
+      'STRIPE_KEY',
+      'AWS_SECRET_ACCESS_KEY',
+      'SSH_PRIVATE_KEY',
+      'GCP_CREDENTIALS',
+      'HASH_SALT',
+      'GPG_PASSPHRASE',
+    ])
+      expect(looksSecret(key), key).toBe(true)
+    for (const key of [
+      'PORT',
+      'DATABASE_URL',
+      'PASSENGER_COUNT',
+      'COMPASS_HEADING',
+      'KEYCLOAK_REALM',
+      'MONKEY',
+      'TOKENIZERS_PARALLELISM',
+      // a public key, a key's id, and where a secret is rather than the secret
+      'SSH_PUBLIC_KEY',
+      'AWS_ACCESS_KEY_ID',
+      'POSTGRES_PASSWORD_FILE',
+      'OAUTH_TOKEN_URL',
+      'SECRETS_DIR',
+      // the shell's working directory
+      'PWD',
+      '',
+    ])
+      expect(looksSecret(key), key).toBe(false)
+  })
+
+  it('turns the dialog’s Secret switch on for such a name, and never a secret plain', () => {
+    // a new variable follows its name both ways
+    expect(secretFromName('API_TOKEN', null)).toBe(true)
+    expect(secretFromName('API_URL', null)).toBe(false)
+    // an existing one keeps its flag under its own name, also one made plain on purpose
+    expect(secretFromName('TOKEN', { key: 'TOKEN', secret: false })).toBe(false)
+    expect(secretFromName('LABEL', { key: 'LABEL', secret: true })).toBe(true)
+    // a rename to a secret's name turns it on; a secret stays one whatever it is renamed to
+    expect(secretFromName('DB_PASSWORD', { key: 'DB', secret: false })).toBe(true)
+    expect(secretFromName('DB_HOST', { key: 'DB', secret: false })).toBe(false)
+    expect(secretFromName('API_URL', { key: 'API_KEY', secret: true })).toBe(true)
   })
 
   it('sends a build arg only for a source that is built', () => {

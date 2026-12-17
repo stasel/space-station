@@ -68,6 +68,7 @@ import {
   portableKey,
   rawErrors,
   removeDraft,
+  secretFromName,
   upsertDraft,
   type VariablesDraft,
   variableKeyProblem,
@@ -401,7 +402,8 @@ const CAN_MASK_TEXT = typeof CSS !== 'undefined' && CSS.supports('-webkit-text-s
  * Adds or edits one variable (`row` null: a new one). `onSubmit` saves it; the dialog closes when it resolves and
  * shows its error when it rejects. An existing secret opens masked, with an eye button to show it; one the browser
  * has no value of (`row.value` null) is fetched with `loadSecret` (an audited reveal) and prefilled. Its value is
- * kept unless one is typed or generated: an untouched value is not sent.
+ * kept unless one is typed or generated: an untouched value is not sent. The Secret switch turns on by itself for a
+ * name that looks like a secret's (DB_PASSWORD, API_KEY) until the user sets it.
  */
 export function VariableDialog({
   row,
@@ -439,10 +441,13 @@ export function VariableDialog({
 }) {
   const [key, setKey] = useState('')
   const [value, setValue] = useState('')
-  const [secret, setSecret] = useState(false)
+  // the Secret switch as the user set it; null: it follows the name (`secretFromName`)
+  const [secretSet, setSecretSet] = useState<boolean | null>(null)
+  const secret = secretSet ?? secretFromName(key, row)
   const [buildArg, setBuildArg] = useState(false)
-  // a secret's value is masked until the eye button shows it
+  // a secret's value is masked until the eye button shows it; a plain one's never is, as when the name turns it plain
   const [masked, setMasked] = useState(false)
+  const hidden = secret && masked
   // the value of a secret the browser did not have, while it is fetched or when that failed
   const [secretLoad, setSecretLoad] = useState<{ error: unknown } | 'loading' | null>(null)
   // an existing variable keeps its value unless the user types (or generates) a new one
@@ -465,7 +470,7 @@ export function VariableDialog({
     saved.current = null
     setKey(row?.key ?? '')
     setValue(row?.value ?? '')
-    setSecret(row?.secret ?? false)
+    setSecretSet(null)
     setBuildArg(row?.buildArg ?? false)
     setMasked(!!row?.secret)
     setValueTouched(false)
@@ -573,12 +578,12 @@ export function VariableDialog({
                       size="icon-xs"
                       variant="ghost"
                       className="text-muted-foreground"
-                      title={masked ? 'Show the value' : 'Hide the value'}
-                      aria-label={masked ? 'Show the value' : 'Hide the value'}
-                      aria-pressed={!masked}
+                      title={hidden ? 'Show the value' : 'Hide the value'}
+                      aria-label={hidden ? 'Show the value' : 'Hide the value'}
+                      aria-pressed={!hidden}
                       onClick={() => setMasked((m) => !m)}
                     >
-                      {masked ? <Eye /> : <EyeOff />}
+                      {hidden ? <Eye /> : <EyeOff />}
                     </Button>
                   )}
                   <Button
@@ -590,7 +595,7 @@ export function VariableDialog({
                       touch()
                       setSecretLoad(null)
                       setMasked(false)
-                      setSecret(true)
+                      setSecretSet(true)
                     }}
                   >
                     <WandSparkles />
@@ -603,7 +608,7 @@ export function VariableDialog({
                   <Spinner />
                   Loading the value…
                 </div>
-              ) : masked && !CAN_MASK_TEXT ? (
+              ) : hidden && !CAN_MASK_TEXT ? (
                 <button
                   type="button"
                   className="rounded-lg border px-3 py-2 text-left font-mono text-[13px] text-muted-foreground"
@@ -619,8 +624,8 @@ export function VariableDialog({
                   autoFocus={!!row}
                   rows={value.includes('\n') ? 6 : 2}
                   // masked like a password field, still typed and pasted into
-                  className={cn('font-mono text-[13px]', masked && '[-webkit-text-security:disc]')}
-                  spellCheck={masked ? false : undefined}
+                  className={cn('font-mono text-[13px]', hidden && '[-webkit-text-security:disc]')}
+                  spellCheck={hidden ? false : undefined}
                   value={value}
                   placeholder={'postgres://${{db.USER}}@${{db.SPACE_STATION_PRIVATE_DOMAIN}}/app'}
                   // `${{KEY}}` names another variable of the same ones; never the one edited, which would be circular
@@ -658,7 +663,7 @@ export function VariableDialog({
                 aria-describedby="var-secret-info"
                 checked={secret}
                 onCheckedChange={(v) => {
-                  setSecret(v)
+                  setSecretSet(v)
                   // a plain variable's value is shown
                   if (!v) setMasked(false)
                 }}
