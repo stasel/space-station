@@ -12,7 +12,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   pulls, which is low. When the registry can't be reached, the copy the server already has is used, with a warning,
   and deploys do the same.
 - **Duplicate a service** from its card's menu or its General tab: the copy is staged with every setting, secret
-  variables included, even when the original was never deployed. It gets new empty volumes of its own.
+  variables included, even when the original was never deployed. It gets new empty volumes of its own. The copy can
+  go to another project.
 - **Staged changes**: every edit is a draft until you deploy it, shown as a diff with secrets masked. Each change is
   tagged as live (no restart), start-first or recreate.
 - **Deploys** come with a health gate and automatic rollback. Proxied services switch over with zero downtime. You can

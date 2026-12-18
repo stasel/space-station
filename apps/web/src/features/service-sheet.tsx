@@ -42,7 +42,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DeploymentsTab, RuntimeLog } from '@/features/deployments'
 import { MetricsTab } from '@/features/metrics'
 import { ShownSource } from '@/features/reference-text'
-import { heldControl, useRunningControl, useServiceActions } from '@/features/service-actions'
+import {
+  heldControl,
+  type OnDuplicated,
+  useRunningControl,
+  useServiceActions,
+} from '@/features/service-actions'
 import { ServiceControls } from '@/features/service-controls'
 import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } from '@/features/service-tabs'
 import { UnstagedEditsContext } from '@/features/unstaged-edits'
@@ -112,7 +117,7 @@ export function ServiceSheet({
   onDeployment: (id: string | undefined) => void
   onReview: () => void
   /** The General tab staged a copy of the service: its slug. */
-  onDuplicated: (slug: string) => void
+  onDuplicated: OnDuplicated
 }) {
   const svc = useQuery(trpc.services.get.queryOptions({ id: serviceId }))
   const s = svc.data

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { defaultSpec, type ServiceSpec, sameSpec } from '@space-station/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
-import { getService, listServices, saveDraft } from '#/core/records.ts'
+import { getProject, getService, listServices, saveDraft } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
 import { listAudit } from '#/db/audit.ts'
 import { migrate } from '#/db/migrate.ts'
@@ -15,12 +15,13 @@ import { stagedSummary } from '#/engine/apply.ts'
 import { Engine } from '#/engine/engine.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
-import { copyName, copySlug, copyVolumes } from '../../../web/src/lib/duplicate-service.ts'
+import { copyDefaults, copyName, copySlug, copyVolumes } from '../../../web/src/lib/duplicate-service.ts'
 
 // Duplicating a service (services.duplicate): the copy is a new staged service with what the original's sheet shows
 // (its staged settings, else its applied ones), secret values included, next to it on the page; its slug is checked
 // as a new service's is; its volumes are the original's unless renamed; it is audited; and the review's regular
-// checks refuse what it still shares with the original (a hostname). Also the names the Duplicate dialog suggests
+// checks refuse what it still shares with the original (a hostname). A copy in another project: the original stays,
+// and the target's review checks the copy there. Also the names the Duplicate dialog suggests
 // (apps/web/src/lib/duplicate-service.ts). A throwaway database; Docker is a stub that lists no containers.
 
 const quiet = {
@@ -296,7 +297,83 @@ describe('services.duplicate', () => {
   })
 })
 
+const summaryOf = async (projectId: string) => stagedSummary(app, must(getProject(app, projectId)))
+
+describe('services.duplicate to another project', () => {
+  it('stages the copy there, last, placed by the page, with the slug checked against that project', async () => {
+    const shop = addProject('shop')
+    const blog = addProject('blog')
+    addService(blog, 'web', { spec: defaultSpec({ type: 'image', image: 'nginx:alpine' }) })
+    addService(blog, 'cache', { spec: defaultSpec({ type: 'image', image: 'redis:8' }) })
+    const db = addService(shop, 'db', { spec: full() })
+    app.db.run('UPDATE services SET canvas_x = 10, canvas_y = 20 WHERE id = :id', { id: db })
+
+    // a slug the target has is refused, whatever the original's project has
+    await expect(
+      api.services.duplicate({ id: db, name: 'Cache', slug: 'cache', projectId: blog }),
+    ).rejects.toThrow('This project already has a service called "cache"')
+    // the original's own slug is free there
+    const r = await api.services.duplicate({ id: db, name: 'DB', slug: 'db', projectId: blog })
+    expect(r).toEqual({ id: r.id, slug: 'db', projectSlug: 'blog' })
+    const copy = must(getService(app, r.id))
+    expect([copy.projectId, copy.canvas, copy.pendingDelete]).toEqual([blog, null, 0])
+    expect(sameSpec(must(copy.draft), full())).toBe(true)
+    expect(slugsOf(blog)).toEqual(['web', 'cache', 'db'])
+    expect(slugsOf(shop)).toEqual(['db'])
+    // a copy: the original is left as it is
+    expect(must(getService(app, db)).pendingDelete).toBe(0)
+    const [row] = listAudit(app.db, 1)
+    expect([row?.action, row?.target, row?.detail]).toEqual([
+      'service.stage_duplicate',
+      'blog/db',
+      'from shop/db',
+    ])
+  })
+
+  it('warns, without refusing, when the copy shares a volume with the original', async () => {
+    const shop = addProject('shop')
+    const blog = addProject('blog')
+    const db = addService(shop, 'db', { spec: full({ ports: [], routes: [] }) })
+    // no volume renames: both would run on the volume, which may be on purpose
+    const r = await api.services.duplicate({ id: db, name: 'DB', slug: 'db', projectId: blog })
+    const item = must((await summaryOf(blog)).items.find((i) => i.serviceId === r.id))
+    expect(item.errors).toEqual([])
+    expect(item.warnings.map((w) => w.message)).toContain(
+      'Volume db-data is also mounted by shop/db: they read and write the same files',
+    )
+  })
+
+  it("resolves the copy's references in the target, whose review refuses one that does not resolve", async () => {
+    const shop = addProject('shop')
+    const blog = addProject('blog')
+    addService(shop, 'cache', { spec: defaultSpec({ type: 'image', image: 'redis:8' }) })
+    const api_ = addService(shop, 'api', {
+      spec: {
+        ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
+        variables: {
+          CACHE: { value: 'redis://${{cache.SPACE_STATION_PRIVATE_DOMAIN}}', secret: false, buildArg: false },
+        },
+      },
+    })
+    const r = await api.services.duplicate({ id: api_, name: 'API', slug: 'api', projectId: blog })
+    const item = must((await summaryOf(blog)).items.find((i) => i.serviceId === r.id))
+    expect(item.errors.join('\n')).toContain('CACHE')
+  })
+})
+
 describe('the names the Duplicate dialog suggests', () => {
+  it("keeps the original's name and slug in another project when they are free there", () => {
+    const none = { names: new Set<string>(), slugs: new Set<string>() }
+    expect(copyDefaults({ name: 'API', slug: 'api' }, none, false)).toEqual({ name: 'API', slug: 'api' })
+    expect(
+      copyDefaults({ name: 'API', slug: 'api' }, { names: new Set(['API']), slugs: new Set(['api']) }, false),
+    ).toEqual({ name: 'API copy', slug: 'api-copy' })
+    // in its own project a copy is always called one
+    expect(
+      copyDefaults({ name: 'API', slug: 'api' }, { names: new Set(['API']), slugs: new Set(['api']) }, true),
+    ).toEqual({ name: 'API copy', slug: 'api-copy' })
+  })
+
   it('calls a copy "<name> copy", and numbers a copy of a copy', () => {
     expect(copyName('API')).toBe('API copy')
     expect(copyName('API', new Set(['API copy']))).toBe('API copy 2')

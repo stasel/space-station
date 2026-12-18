@@ -21,11 +21,12 @@ import {
 } from '@/components/ui/dialog'
 import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { useResolvedTexts } from '@/features/reference-text'
 import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
-import { copyName, copySlug, copyVolumes } from '@/lib/duplicate-service'
+import { copyDefaults, copyVolumes } from '@/lib/duplicate-service'
 import type { ServiceControl } from '@/lib/service-actions'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, trpc } from '@/lib/trpc'
@@ -247,16 +248,20 @@ export function DiscardStagedDialog({
   )
 }
 
+/** The copy is staged: its slug, and the slug of the project it is in (the original's, or the one chosen). */
+export type OnDuplicated = (slug: string, projectSlug: string) => void
+
 /**
  * Stages a copy of a service (`services.duplicate`): the settings its sheet shows (the staged ones, else the applied
  * ones), its variables with their secret values, its port mappings and HTTP addresses (the review says which ones
- * the original still holds) and its mounts. It asks for the copy's name and slug, suggested from the original's
- * (lib/duplicate-service.ts); the slug follows the name once the name is edited, until it is edited itself. The
- * copy never shares the original's volumes, whose files a second service would read and write too: it gets new empty
- * ones, named after its slug and never a volume the server has, which the dialog lists. Host folders are mounted as
- * they are, and so is a volume whose name has references, which cannot be renamed: the dialog says the copy shares it.
- * Edits in the sheet that are not staged yet are not copied (`unstagedEdits`): it says so. The page then
- * opens the copy (`onDuplicated`).
+ * the original still holds) and its mounts. It asks for the project (the original's by default), and the copy's name
+ * and slug, suggested from the original's (lib/duplicate-service.ts copyDefaults: in another project the original's
+ * own when free there); the slug follows the name once the name is edited, until it is edited itself. The copy never
+ * shares the original's volumes, whose files a second service would read and write too: it gets new empty ones, named
+ * after its slug and never a volume the server has, which the dialog lists. Host folders are mounted as they are, and
+ * so is a volume whose name has references, which cannot be renamed: the dialog says the copy shares it.
+ * Edits in the sheet that are not staged yet are not copied (`unstagedEdits`): it says so. The page then opens the
+ * copy, in its project (`onDuplicated`).
  */
 export function DuplicateServiceDialog({
   service,
@@ -268,18 +273,20 @@ export function DuplicateServiceDialog({
   service: { id: string; name: string; slug: string; projectSlug: string }
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** The copy is staged: its slug. */
-  onDuplicated?: (slug: string) => void
+  onDuplicated?: OnDuplicated
   /** The sheet holds edits of this service that are not staged yet. */
   unstagedEdits?: boolean
 }) {
   const id = useId()
   const returnFocus = useReturnFocus()
   const detail = useQuery({ ...trpc.services.get.queryOptions({ id: service.id }), enabled: open })
-  const project = useQuery({
-    ...trpc.projects.get.queryOptions({ slug: service.projectSlug }),
-    enabled: open,
-  })
+  const projects = useQuery({ ...trpc.projects.list.queryOptions(), enabled: open })
+  // null: the original's project
+  const [targetSlug, setTargetSlug] = useState<string | null>(null)
+  const target = targetSlug ?? service.projectSlug
+  const elsewhere = target !== service.projectSlug
+  const project = useQuery({ ...trpc.projects.get.queryOptions({ slug: target }), enabled: open })
+  const targetName = projects.data?.find((p) => p.slug === target)?.name ?? target
   const volumeNames = [
     ...new Set(
       (detail.data?.effective?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : [])),
@@ -297,7 +304,7 @@ export function DuplicateServiceDialog({
         onOpenChange(false)
         // the copy's sheet opens, and the staged bar is on screen
         toast.success('Duplicate staged')
-        onDuplicated?.(r.slug)
+        onDuplicated?.(r.slug, r.projectSlug)
       },
     }),
   )
@@ -305,6 +312,7 @@ export function DuplicateServiceDialog({
   useOnOpen(
     open,
     useCallback(() => {
+      setTargetSlug(null)
       setName(null)
       setSlug(null)
       reset()
@@ -312,8 +320,9 @@ export function DuplicateServiceDialog({
   )
   const others = project.data?.services ?? []
   const slugs = new Set(others.map((s) => s.slug))
-  const shownName = name ?? copyName(service.name, new Set(others.map((s) => s.name)))
-  const shownSlug = slug ?? (name !== null ? slugify(name) : copySlug(service.slug, slugs))
+  const suggested = copyDefaults(service, { names: new Set(others.map((s) => s.name)), slugs }, !elsewhere)
+  const shownName = name ?? suggested.name
+  const shownSlug = slug ?? (name !== null ? slugify(name) : suggested.slug)
   const slugTaken = slugs.has(shownSlug)
   const slugReserved = RESERVED_SERVICE_SLUGS.has(shownSlug)
   const slugOk = SLUG_RE.test(shownSlug) && !slugTaken && !slugReserved
@@ -326,7 +335,7 @@ export function DuplicateServiceDialog({
       ? `${SLUG_HINT}.`
       : null
     : slugTaken
-      ? `This project already has a service called ${shownSlug}.`
+      ? `${elsewhere ? targetName : 'This project'} already has a service called ${shownSlug}.`
       : slugReserved
         ? `"${shownSlug}" is reserved for \${{${shownSlug}.KEY}} references.`
         : !SLUG_RE.test(shownSlug)
@@ -349,6 +358,7 @@ export function DuplicateServiceDialog({
       name: shownName.trim(),
       slug: shownSlug,
       volumes: renames,
+      ...(elsewhere && project.data ? { projectId: project.data.id } : {}),
     })
   }
   return (
@@ -371,6 +381,31 @@ export function DuplicateServiceDialog({
           </DialogHeader>
           <FieldGroup className="py-5">
             <Field>
+              <FieldLabel htmlFor={`${id}-project`}>Project</FieldLabel>
+              <Select
+                value={target}
+                onValueChange={(next) => setTargetSlug(next === service.projectSlug ? null : next)}
+              >
+                <SelectTrigger id={`${id}-project`} className="w-full">
+                  {/* the name, also while the list of projects loads */}
+                  <SelectValue>{targetName}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {/* the original's project first, then the others as the Projects page lists them */}
+                  {[...(projects.data ?? [])]
+                    .sort(
+                      (a, b) =>
+                        Number(b.slug === service.projectSlug) - Number(a.slug === service.projectSlug),
+                    )
+                    .map((p) => (
+                      <SelectItem key={p.id} value={p.slug}>
+                        {p.name}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
               <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
               <Input
                 id={`${id}-name`}
@@ -384,7 +419,7 @@ export function DuplicateServiceDialog({
               <LabelInfo
                 htmlFor={`${id}-slug`}
                 label="Slug"
-                info={`Other services reach it as \`${shownSlug || '…'}\` or \`${shownSlug || '…'}.${service.projectSlug}.internal\`. It cannot change later.`}
+                info={`Other services reach it as \`${shownSlug || '…'}\` or \`${shownSlug || '…'}.${target}.internal\`. It cannot change later.`}
                 descriptionId={`${id}-slug-hint`}
               />
               <Input

@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page, type Route, test } from '@playwright/test'
-import { CONTAINER_TIMEOUT, DATA_VOLUME, DEPLOY_TIMEOUT, PROJECT } from './fixtures.ts'
+import { CONTAINER_TIMEOUT, DATA_VOLUME, DEPLOY_TIMEOUT, PROJECT, RUN } from './fixtures.ts'
 import { call, openProject, query, serviceCard, serviceSheet, stubQuery } from './helpers.ts'
 
 // The context menus of the project page (features/service-card-menu.tsx, features/project-canvas-menu.tsx): a service
@@ -7,9 +7,10 @@ import { call, openProject, query, serviceCard, serviceSheet, stubQuery } from '
 // the browser's menu), which opens the sheet's tabs, runs its controls (the card shows one while it runs, and the
 // others wait, the sheet's and its drift banner's too), copies the private hostname (with the async clipboard and
 // without it, as over http:// on a LAN address), opens the service's addresses, stages a copy (Duplicate…, which a
-// staged copy's General tab offers too), and asks before discarding or deleting, as the sheet does; an item that
-// cannot run says why, in full. A click that closes a menu does nothing else. The canvas's, on empty space: a new
-// service from either source, the project's settings. Where the focus goes after each, a removed card's included.
+// staged copy's General tab offers too), in this project or another one, and asks before discarding or deleting, as
+// the sheet does; an item that cannot run says why, in full. A click that closes a menu does nothing else. The
+// canvas's, on empty space: a new service from either source, the project's settings. Where the focus goes after
+// each, a removed card's included.
 // Pull and redeploy is not run: it pulls busybox from its registry again, and its rule is the sheet's (unit tests,
 // service-card.test.ts). Continues with the project of deploy.spec.ts and its busybox, which it leaves running with
 // nothing staged, also when a test fails (delete.spec.ts expects that).
@@ -571,6 +572,46 @@ test('Duplicate… stages a copy and opens it; a staged copy duplicates from its
     const left = await query<ProjectView>(page, 'projects.get', { slug: PROJECT.slug })
     for (const s of left.services)
       if (s.slug.startsWith('busybox-copy')) await call(page, 'services.discard', { id: s.id })
+  }
+})
+
+test('Duplicate… copies a service to another project, whose page opens on the copy', async ({ page }) => {
+  // a project of its own, which only ever has staged services: nothing of it reaches Docker
+  const other = { name: `E2E ${RUN} copies`, slug: `e2e-${RUN}-copies` }
+  await page.goto('/projects')
+  const { id: otherId } = await call<{ id: string }>(page, 'projects.create', other)
+  const { id } = await busybox(page)
+  try {
+    await openProject(page, PROJECT)
+    const menu = await openCardMenu(page, 'busybox')
+    await item(menu, 'Duplicate…').click()
+    const dialog = page.getByRole('dialog', { name: 'Duplicate busybox' })
+    await expect(dialog.getByLabel('Name')).toHaveValue('busybox copy')
+    await dialog.getByRole('combobox', { name: 'Project' }).click()
+    await page.getByRole('option', { name: other.name, exact: true }).click()
+    // in another project the original's name and slug are free, and the copy still gets volumes of its own
+    await expect(dialog.getByLabel('Name')).toHaveValue('busybox')
+    await expect(dialog.getByLabel('Slug', { exact: true })).toHaveValue('busybox')
+    await expect(dialog).toContainText(`It gets new empty volumes: busybox-${DATA_VOLUME.name}.`)
+    await dialog.getByRole('button', { name: 'Stage duplicate' }).click()
+    await expect(toast(page, 'Duplicate staged')).toBeVisible()
+
+    // the other project's page opens on the copy
+    await expect(page).toHaveURL(new RegExp(`/projects/${other.slug}\\?service=busybox$`))
+    await expect(serviceSheet(page, 'busybox')).toContainText('Not deployed')
+    type Detail = { effective: { mounts: { volume?: string }[] } }
+    const copied = await query<ProjectView>(page, 'projects.get', { slug: other.slug })
+    const copyId = copied.services.find((s) => s.slug === 'busybox')?.id
+    const copy = await query<Detail>(page, 'services.get', { id: copyId })
+    expect(copy.effective.mounts.map((m) => m.volume)).toEqual([`busybox-${DATA_VOLUME.name}`])
+
+    // and busybox is left as it is
+    const original = await query<{ pendingDelete: number }>(page, 'services.get', { id })
+    expect(original.pendingDelete).toBe(0)
+  } finally {
+    const left = await query<ProjectView>(page, 'projects.get', { slug: other.slug })
+    for (const s of left.services) await call(page, 'services.discard', { id: s.id })
+    await call(page, 'projects.delete', { id: otherId, confirm: other.slug })
   }
 })
 

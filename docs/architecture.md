@@ -166,6 +166,12 @@ a draft and no spec. Nothing touches Docker until an apply.
   a volume left out is shared with the original, which the review warns about. The project's services are numbered again
   with the copy right after the original. Variable references are copied as written: `${{KEY}}` is then the copy's
   own variable, `${{<original>.KEY}}` still the original's.
+- `duplicate` with `projectId` stages the copy in another project instead: last in its order, placed by the page, its
+  slug checked against that project's services, its references resolved there (the review refuses one that does not
+  resolve). The copy is an ordinary new service, so every name built from the slugs (container, network,
+  `<service>.<project>.internal`, built image) is its own, and nothing in the engine changes. There is no move: a
+  service's slugs, and the names built from them, never change; deleting the original after the copy is up is the
+  user's own step.
 - The web shows this in `apps/web/src/features/staged-changes.tsx` (the review sheet) and
   `components/staged-pill.tsx`; `trpc/routers/changes.ts` serves it.
 
@@ -926,7 +932,8 @@ name proved to be this instance's (or there is none).
   `changes`) and risky settings (`warningTab`, from `specWarnings`). Terminal (`features/service-terminal.tsx`, see
   [Terminal](#terminal)) mounts on its first visit too and stays mounted until the sheet closes, which keeps its shell
   open across tab switches. General's Duplicate section, above the Danger zone (`DuplicateServiceDialog`), stages a
-  copy and opens it; edits not staged yet are left out, as the dialog says.
+  copy and opens it, in this project or another one (the page goes there); edits not staged yet are left out, as the
+  dialog says.
 - Context menus (`components/ui/context-menu.tsx`, shadcn/ui's shape on the `radix-ui` package's ContextMenu). A service
   card's (`features/service-card-menu.tsx`; a right click, a long press, or the context-menu key or Shift+F10 on the
   focused card itself, `openMenuFromKeyboard`) has Open, Logs, Terminal and Deployments (the sheet on that tab), Stop

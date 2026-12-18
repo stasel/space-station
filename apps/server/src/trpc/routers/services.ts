@@ -223,9 +223,14 @@ export const servicesRouter = router({
    * the browser never gets secret values. Port mappings and HTTP addresses are copied as they are: the review's
    * checks say which ones the original still holds. `volumes` renames the volumes the copy mounts (old name → new
    * name): the Duplicate dialog gives each one a new empty volume, named by the client as the New service dialog
-   * names them; a volume left out is shared with the original, files and all. Its card goes right after the
-   * original's; its icon and icon colour are the original's. Audited (`service.stage_duplicate`, by the copy's
-   * name, from which service).
+   * names them; a volume left out is shared with the original, files and all. Its icon and icon colour are the
+   * original's.
+   *
+   * `projectId` puts the copy in another project, as a new service there: every name made from the project and
+   * the slug is the copy's own (container, private name, project network), and its references resolve in that
+   * project, which the target's review checks. Its card goes last there, placed by the page; in the same project it
+   * goes right after the original's. The original is left as it is: there is no move, which would change every name
+   * the original runs under. Audited (`service.stage_duplicate`, by the copy's name, from which service).
    */
   duplicate: protectedProcedure
     .input(
@@ -234,12 +239,15 @@ export const servicesRouter = router({
         name: z.string().trim().min(1).max(64),
         slug: slugSchema.optional(),
         volumes: z.record(slugSchema, slugSchema).default({}),
+        projectId: idSchema.optional(),
       }),
     )
     .mutation(({ ctx, input }) => {
       const { app } = ctx
       const src = requireService(app, input.id)
-      const project = requireProject(app, src.projectId)
+      const from = requireProject(app, src.projectId)
+      const project = input.projectId ? requireProject(app, input.projectId) : from
+      const elsewhere = project.id !== from.id
       const base = src.draft ?? src.spec
       if (!base)
         fail(
@@ -263,7 +271,9 @@ export const servicesRouter = router({
       const id = newId()
       const t = Date.now()
       app.db.tx(() => {
-        // on the canvas, a little below and right of the original, when it has a place there
+        // on the canvas, a little below and right of the original, when it has a place there; on another project's
+        // canvas the page places it
+        const near = !elsewhere && src.canvas
         app.db.run(
           `INSERT INTO services (id, project_id, slug, name, icon, icon_color, canvas_x, canvas_y, created_at, updated_at)
            VALUES (:id, :p, :slug, :name, :icon, :color, :x, :y, :t, :t)`,
@@ -274,21 +284,21 @@ export const servicesRouter = router({
             name: input.name,
             icon: src.icon,
             color: src.iconColor,
-            x: src.canvas ? src.canvas.x + DUPLICATE_OFFSET : null,
-            y: src.canvas ? src.canvas.y + DUPLICATE_OFFSET : null,
+            x: near ? near.x + DUPLICATE_OFFSET : null,
+            y: near ? near.y + DUPLICATE_OFFSET : null,
             t,
           },
         )
         saveDraft(app, id, spec)
-        // right after the original: the project's services are numbered again in their order (positions may tie:
-        // the page orders those by creation), the copy put after it
+        // the project's services are numbered again in their order (positions may tie: the page orders those by
+        // creation), the copy put right after the original, or last in another project
         const order = app.db
           .all<{ id: string }>(
             'SELECT id FROM services WHERE project_id = :p AND id != :id ORDER BY position, created_at',
             { p: project.id, id },
           )
           .map((r) => r.id)
-        order.splice(order.indexOf(src.id) + 1, 0, id)
+        order.splice(elsewhere ? order.length : order.indexOf(src.id) + 1, 0, id)
         for (const [i, sid] of order.entries())
           app.db.run('UPDATE services SET position = :pos WHERE id = :id', { pos: i + 1, id: sid })
       })
@@ -296,11 +306,11 @@ export const servicesRouter = router({
         actor: ctx.user.username,
         action: 'service.stage_duplicate',
         target: `${project.slug}/${slug}`,
-        detail: `from ${src.slug}`,
+        detail: `from ${elsewhere ? `${from.slug}/` : ''}${src.slug}`,
         ip: ctx.ip,
       })
       app.bus.change({ kind: 'project', projectId: project.id })
-      return { id, slug }
+      return { id, slug, projectSlug: project.slug }
     }),
 
   /**

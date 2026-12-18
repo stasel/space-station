@@ -8,6 +8,7 @@ import { stableStringify } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
 import { Trash2, TriangleAlert } from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import type { OnDuplicated } from '@/features/service-actions'
 import {
   AdvancedSection,
   DangerZone,
@@ -71,7 +72,7 @@ export function GeneralTab({
   /** The sheet holds edits not staged yet (a duplicate leaves them out). */
   unstagedEdits: boolean
   /** A copy of the service is staged: its slug. */
-  onDuplicated: (slug: string) => void
+  onDuplicated: OnDuplicated
 }) {
   const eff = service.effective
   return (

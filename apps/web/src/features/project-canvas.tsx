@@ -50,6 +50,7 @@ import {
 } from 'react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import type { OnDuplicated } from '@/features/service-actions'
 import { ServiceCard, type ServiceCardData } from '@/features/service-card'
 import {
   arrange,
@@ -74,7 +75,7 @@ type ReferenceEdge = Edge<{ staged: boolean; label: string }, 'reference'>
 
 interface CanvasActions {
   open: (slug: string, tab?: ServiceTab) => void
-  duplicated: (slug: string) => void
+  duplicated: OnDuplicated
   /** Whether a drag just ended on this card: the click the browser sends after it must not open the sheet. */
   justDragged: (id: string) => boolean
 }
@@ -97,7 +98,7 @@ function ServiceNodeView({ data }: NodeProps<ServiceNode>) {
         onOpen={(tab) => {
           if (!actions?.justDragged(s.id)) actions?.open(s.slug, tab)
         }}
-        onDuplicated={(slug) => actions?.duplicated(slug)}
+        onDuplicated={(slug, projectSlug) => actions?.duplicated(slug, projectSlug)}
       />
     </div>
   )
@@ -161,7 +162,7 @@ export function ProjectCanvas(props: {
   project: ProjectData
   selectedSlug: string | undefined
   onOpen: (slug: string, tab?: ServiceTab) => void
-  onDuplicated: (slug: string) => void
+  onDuplicated: OnDuplicated
   /** Opens the canvas menu at this point of the screen. */
   onCanvasMenu: (x: number, y: number) => void
 }) {
@@ -182,7 +183,7 @@ function Canvas({
   project: ProjectData
   selectedSlug: string | undefined
   onOpen: (slug: string, tab?: ServiceTab) => void
-  onDuplicated: (slug: string) => void
+  onDuplicated: OnDuplicated
   onCanvasMenu: (x: number, y: number) => void
 }) {
   const qc = useQueryClient()

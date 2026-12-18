@@ -11,7 +11,7 @@ import { DriftBadge, ServiceStatusBadge } from '@/components/status'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { ShownSource } from '@/features/reference-text'
-import { useRunningControl, useServiceActions } from '@/features/service-actions'
+import { type OnDuplicated, useRunningControl, useServiceActions } from '@/features/service-actions'
 import { ServiceCardMenu } from '@/features/service-card-menu'
 import { UpdateArrows } from '@/features/update-arrows'
 import { openMenuFromKeyboard } from '@/hooks/use-menu-actions'
@@ -40,7 +40,7 @@ export function ServiceCard({
   /** Opens the service's sheet, on General or on this tab. */
   onOpen: (tab?: ServiceTab) => void
   /** Its menu staged a copy of the service: the copy's slug. */
-  onDuplicated: (slug: string) => void
+  onDuplicated: OnDuplicated
 }) {
   const ref = useRef<HTMLButtonElement>(null)
   const actions = useServiceActions(s.id)

@@ -46,6 +46,7 @@ import {
   DeleteServiceDialog,
   DiscardStagedDialog,
   DuplicateServiceDialog,
+  type OnDuplicated,
   type useServiceActions,
 } from '@/features/service-actions'
 import type { ServiceCardData } from '@/features/service-card'
@@ -98,7 +99,7 @@ export function ServiceCardMenu({
   /** Opens the service's sheet, on General or on this tab. */
   onOpen: (tab?: ServiceTab) => void
   /** A copy of the service is staged: its slug. */
-  onDuplicated: (slug: string) => void
+  onDuplicated: OnDuplicated
   /** The card: the menu's trigger. */
   children: ReactElement
 }) {

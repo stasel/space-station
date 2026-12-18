@@ -30,6 +30,24 @@ export function copySlug(slug: string, taken: ReadonlySet<string>): string {
 }
 
 /**
+ * The name and slug the dialog suggests for a copy in a project whose services have `taken` names and slugs: in the
+ * original's own project a copy's ("API copy", api-copy); in another project the original's own, each unless that
+ * project has it already.
+ */
+export function copyDefaults(
+  original: { name: string; slug: string },
+  taken: { names: ReadonlySet<string>; slugs: ReadonlySet<string> },
+  sameProject: boolean,
+): { name: string; slug: string } {
+  return {
+    name:
+      !sameProject && !taken.names.has(original.name) ? original.name : copyName(original.name, taken.names),
+    slug:
+      !sameProject && !taken.slugs.has(original.slug) ? original.slug : copySlug(original.slug, taken.slugs),
+  }
+}
+
+/**
  * New volume names for a copy, by the original's volume: named after the copy's slug as the New service dialog names
  * them after a new service's. A name that starts with the original's slug gets the copy's instead (api-data →
  * api-copy-data); another gets the copy's slug in front (pgdata → db-copy-pgdata). None is a volume of the server

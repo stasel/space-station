@@ -65,7 +65,12 @@ import { LimitField } from '@/features/limit-field'
 import { MountsEditor, mountsValid } from '@/features/mounts-editor'
 import { PortForwarding, type PortForwardingHandle } from '@/features/port-forwarding'
 import { ResolvedLine, useResolvedTexts } from '@/features/reference-text'
-import { DeleteServiceDialog, DuplicateServiceDialog, useServiceActions } from '@/features/service-actions'
+import {
+  DeleteServiceDialog,
+  DuplicateServiceDialog,
+  type OnDuplicated,
+  useServiceActions,
+} from '@/features/service-actions'
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { useReportUnstaged } from '@/features/unstaged-edits'
 import { ReferenceInput, useServiceFieldReferences } from '@/features/variable-suggest'
@@ -1480,7 +1485,7 @@ export function DuplicateSection({
   /** The sheet holds edits not staged yet. */
   unstagedEdits: boolean
   /** A copy is staged: its slug. */
-  onDuplicated: (slug: string) => void
+  onDuplicated: OnDuplicated
 }) {
   const [open, setOpen] = useState(false)
   return (

@@ -74,6 +74,17 @@ export function ProjectPage() {
     await qc.invalidateQueries({ queryKey: trpc.projects.get.queryKey({ slug: projectSlug }) })
     await setSearch((prev) => ({ ...prev, service: slug, tab, deployment: undefined }))
   }
+  // a duplicate staged in another project opens there; that project's list is marked stale
+  // first, so its page loads it afresh rather than close the sheet of a service its cached list doesn't have
+  const openDuplicate = async (slug: string, inProject: string) => {
+    if (inProject === projectSlug) return openStaged(slug)
+    await qc.invalidateQueries({ queryKey: trpc.projects.get.queryKey({ slug: inProject }) })
+    await navigate({
+      to: '/projects/$projectSlug',
+      params: { projectSlug: inProject },
+      search: { service: slug },
+    })
+  }
 
   // A service that disappeared (discarded, deleted) closes its sheet, in place of the history entry that names it,
   // so that Back doesn't land there again. Not while the list is loading: a cached one may not have the service yet
@@ -227,7 +238,7 @@ export function ProjectPage() {
               onOpen={(slug, tab) =>
                 setSearch((prev) => ({ ...prev, service: slug, tab, deployment: undefined }))
               }
-              onDuplicated={(slug) => void openStaged(slug)}
+              onDuplicated={(slug, inProject) => void openDuplicate(slug, inProject)}
               onCanvasMenu={(x, y) => openCanvasMenu(canvasMenu.current, x, y)}
             />
           </div>
@@ -275,7 +286,7 @@ export function ProjectPage() {
                 setSearch((prev) => ({ ...prev, tab: sheetTab(prev), deployment }))
               }
               onReview={() => setSearch((prev) => ({ ...prev, review: true }))}
-              onDuplicated={(slug) => void openStaged(slug)}
+              onDuplicated={(slug, inProject) => void openDuplicate(slug, inProject)}
             />
           )}
           <ReviewDialog
