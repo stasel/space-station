@@ -40,6 +40,13 @@ const domainRoutes = () => [trpc.domains.list.queryKey()]
  */
 const imagePorts = () => [trpc.ports.exposed.queryKey()]
 
+/**
+ * The Resources page's list of every service (`metrics.overview`): a service created, renamed, stopped or deleted, or
+ * a project renamed or deleted, shows there at once rather than at its next 10-second refetch. A deployment refetches
+ * it with the rest of `metrics`.
+ */
+const resources = () => [trpc.metrics.overview.queryKey()]
+
 /** Which query groups to refetch for each kind of server-side change. */
 const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // a project deleted or renamed takes its routes, or their links, with it; a deleted one its network's addresses,
@@ -52,6 +59,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.networks.list.queryKey(),
     trpc.networks.projects.queryKey(),
     trpc.variables.suggestions.queryKey(),
+    ...resources(),
   ],
   // the server-wide variables: their editor, and the redeploys and resolved values of every project that uses them
   variables: () => [
@@ -69,6 +77,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     ...usage(),
     ...domainRoutes(),
     ...imagePorts(),
+    ...resources(),
   ],
   service: () => [
     trpc.services.pathKey(),
@@ -78,6 +87,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     ...usage(),
     ...domainRoutes(),
     ...imagePorts(),
+    ...resources(),
   ],
   deployment: () => [
     trpc.deployments.pathKey(),

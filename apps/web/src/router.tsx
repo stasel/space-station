@@ -13,6 +13,7 @@ import { z } from 'zod'
 import { AppLayout } from '@/components/app-layout'
 import { ThemeSync } from '@/components/theme-sync'
 import { Button } from '@/components/ui/button'
+import { SORT_KEYS } from '@/lib/resources'
 import { SERVICE_TABS } from '@/lib/service-tabs'
 import { errorCode, errorMessage, trpc } from '@/lib/trpc'
 import { LoginPage, SetupPage } from '@/pages/auth'
@@ -21,6 +22,7 @@ import { NetworksPage } from '@/pages/networks'
 import { ProjectPage } from '@/pages/project'
 import { ProjectSettingsPage } from '@/pages/project-settings'
 import { ProjectsPage } from '@/pages/projects'
+import { ResourcesPage } from '@/pages/resources'
 import { SettingsPage } from '@/pages/settings'
 import { SystemPage } from '@/pages/system'
 import { VolumesPage } from '@/pages/volumes'
@@ -146,6 +148,16 @@ const networksRoute = createRoute({
   component: NetworksPage,
 })
 const volumesRoute = createRoute({ getParentRoute: () => appRoute, path: '/volumes', component: VolumesPage })
+/** Every service's CPU and memory (pages/resources.tsx); the table's sort is in the URL, so Back keeps it. */
+const resourcesRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/resources',
+  component: ResourcesPage,
+  validateSearch: z.object({
+    sort: z.enum(SORT_KEYS).optional().catch(undefined),
+    dir: z.enum(['asc', 'desc']).optional().catch(undefined),
+  }),
+})
 const settingsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/settings',
@@ -164,6 +176,7 @@ const routeTree = rootRoute.addChildren([
     domainsRoute,
     networksRoute,
     volumesRoute,
+    resourcesRoute,
     settingsRoute,
     systemRoute,
   ]),

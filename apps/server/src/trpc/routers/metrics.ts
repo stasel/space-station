@@ -1,11 +1,91 @@
 import { idSchema } from '@space-station/shared'
 import { z } from 'zod'
-import { type DeploymentRow, deploymentSpec, getDeployment } from '#/core/records.ts'
+import type { App } from '#/app.ts'
+import {
+  type DeploymentRow,
+  deploymentSpec,
+  getDeployment,
+  listAllServices,
+  type Service,
+} from '#/core/records.ts'
+import type { Db } from '#/db/sqlite.ts'
+import { hostResources } from '#/docker/host.ts'
 import { INTERVAL_MS, type Sample } from '#/metrics/sampler.ts'
 import { protectedProcedure, router } from '../init.ts'
 import { requireService } from '../views.ts'
 
 const RANGES = { '1h': 60, '6h': 360, '24h': 1440, '7d': 10_080 } as const
+
+/** What the stored minutes of the last 7 days say of one service (`weekOfMinutes`). */
+interface WeekOfMinutes {
+  /** Stored minutes, deploy minutes included. */
+  minutes: number
+  /** The highest one-minute averages outside deploys; null when every stored minute was one. */
+  cpu: number | null
+  mem: number | null
+}
+
+/**
+ * The highest stored minute of each service over the last 7 days, and how many minutes are stored. Minutes when a
+ * deployment of the service ran (from its start to its finish, or to now while it still runs) are left out of the
+ * highest: a start-first deploy runs the old and the new container side by side, and the sampler adds them up, while
+ * a memory limit applies to each container. One grouped query for every service. The deploy minutes are listed
+ * once (a recursive CTE over this week's deployments) and joined by service and minute: a correlated EXISTS per
+ * stored minute took seconds on a week of 40 services, this takes milliseconds. The CAST gives the listed minutes
+ * the stored column's type, without which SQLite's automatic index would cover the service alone.
+ */
+function queryWeekOfMinutes(db: Db, now: number): Map<string, WeekOfMinutes> {
+  const from = Math.floor(now / 60_000) - RANGES['7d']
+  const rows = db.all<{ id: string; minutes: number; cpu: number | null; mem: number | null }>(
+    `WITH RECURSIVE deploy_windows (service_id, minute, last) AS (
+       SELECT service_id, MAX(started_at / 60000, :from), COALESCE(finished_at, :now) / 60000 FROM deployments
+       WHERE started_at IS NOT NULL AND COALESCE(finished_at, :now) >= :from * 60000
+         AND (finished_at IS NOT NULL OR status IN ('queued', 'building', 'deploying'))
+       UNION ALL
+       SELECT service_id, minute + 1, last FROM deploy_windows WHERE minute < last
+     ),
+     deploy_minutes AS MATERIALIZED (
+       SELECT DISTINCT service_id, CAST(minute AS INTEGER) AS minute FROM deploy_windows
+     )
+     SELECT m.service_id AS id, COUNT(*) AS minutes,
+            MAX(CASE WHEN d.minute IS NULL THEN m.cpu_pct END) AS cpu,
+            MAX(CASE WHEN d.minute IS NULL THEN m.mem_bytes END) AS mem
+     FROM metrics_1m m
+     LEFT JOIN deploy_minutes d ON d.service_id = m.service_id AND d.minute = m.minute
+     WHERE m.minute >= :from
+     GROUP BY m.service_id`,
+    // integers, not REAL: the minutes are whole numbers to compare and divide
+    { from: BigInt(from), now: BigInt(now) },
+  )
+  return new Map(rows.map((r) => [r.id, { minutes: r.minutes, cpu: r.cpu, mem: r.mem }]))
+}
+
+/** Per database: the minute it was asked in, and the answer. */
+const weeks = new WeakMap<Db, { minute: number; rows: Map<string, WeekOfMinutes> }>()
+
+/**
+ * `queryWeekOfMinutes`, asked at most once a minute: the sampler stores each minute once it is over, while the
+ * Resources page asks every 10 s.
+ */
+function weekOfMinutes(app: App, now: number): Map<string, WeekOfMinutes> {
+  const minute = Math.floor(now / 60_000)
+  const kept = weeks.get(app.db)
+  if (kept?.minute === minute) return kept.rows
+  const rows = queryWeekOfMinutes(app.db, now)
+  weeks.set(app.db, { minute, rows })
+  return rows
+}
+
+/** The limits a service runs with: its active deployment's, as `metrics.service` takes them. Null without any. */
+function runningLimits(app: App, svc: Service, active: DeploymentRow | null) {
+  try {
+    const spec = active ? deploymentSpec(app, active) : svc.spec
+    return spec ? { cpus: spec.resources.cpus, memoryMb: spec.resources.memoryMb } : null
+  } catch {
+    // a deployment whose settings cannot be read: its row shows no limits rather than break the page
+    return null
+  }
+}
 
 export const metricsRouter = router({
   /**
@@ -74,4 +154,56 @@ export const metricsRouter = router({
         deployments,
       }
     }),
+
+  /**
+   * Every service of every project, for the Resources page: its CPU and memory now (null while it does not run), the
+   * limits it runs with (the active deployment's, not newer settings; null for a service never deployed), the highest
+   * stored minute of the last 7 days outside deploys and how many hours of minutes are stored. Plus the server's
+   * CPUs and memory (null while Docker cannot say).
+   */
+  overview: protectedProcedure.query(async ({ ctx }) => {
+    const { app } = ctx
+    const now = Date.now()
+    const projects = new Map(
+      app.db
+        .all<{ id: string; slug: string; name: string }>('SELECT id, slug, name FROM projects')
+        .map((p) => [p.id, p]),
+    )
+    const week = weekOfMinutes(app, now)
+    const services = listAllServices(app)
+      .flatMap((svc) => {
+        const project = projects.get(svc.projectId)
+        return project ? [{ svc, project }] : []
+      })
+      .sort(
+        (a, b) =>
+          a.project.name.localeCompare(b.project.name, undefined, { sensitivity: 'base' }) ||
+          a.project.id.localeCompare(b.project.id) ||
+          a.svc.position - b.svc.position,
+      )
+      .map(({ svc, project }) => {
+        const { status, active } = app.engine.status(svc)
+        const current = app.metrics.current(svc.id)
+        const stored = week.get(svc.id)
+        return {
+          serviceId: svc.id,
+          serviceSlug: svc.slug,
+          serviceName: svc.name,
+          icon: svc.icon,
+          iconColor: svc.iconColor,
+          projectSlug: project.slug,
+          projectName: project.name,
+          status,
+          desiredState: svc.desiredState,
+          now: current ? { cpu: current.cpu, memBytes: current.mem } : null,
+          limits: runningLimits(app, svc, active),
+          highest:
+            stored && stored.cpu !== null && stored.mem !== null
+              ? { cpu: Math.round(stored.cpu * 100) / 100, memBytes: stored.mem }
+              : null,
+          hours: stored ? stored.minutes / 60 : 0,
+        }
+      })
+    return { services, host: await hostResources(app) }
+  }),
 })

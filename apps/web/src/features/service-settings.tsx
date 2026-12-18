@@ -31,12 +31,13 @@ import {
   stableStringify,
 } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useLocation } from '@tanstack/react-router'
 import { Check, CopyPlus, ExternalLink, Pencil, Trash2 } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Code, CopyButton, InfoTip, LabelInfo } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
+import { sectionTitleId } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -99,6 +100,7 @@ import {
   stagedMappings,
   stagedRoutes,
 } from '@/lib/port-drafts'
+import { RESOURCES_SECTION_ID } from '@/lib/resources'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
@@ -178,7 +180,10 @@ function SectionCard({
   actions,
   extra,
 }: {
-  /** For links to the section from another one. */
+  /**
+   * For links to the section from another one, or from another page (`#id`). Its heading can then take the focus
+   * (tabIndex -1, no ring), as a link to it moves the focus there.
+   */
   id?: string
   title: string
   /** A line under the title, only for what the section cannot do without (UI text rules, docs/development.md). */
@@ -207,7 +212,13 @@ function SectionCard({
     <section id={id} className={cn('rounded-xl border bg-card/40', dirty && 'border-primary/40')}>
       <header className="px-5 pt-4">
         <div className="flex items-center gap-2">
-          <h3 className="font-medium">{title}</h3>
+          <h3
+            id={id && sectionTitleId(id)}
+            tabIndex={id ? -1 : undefined}
+            className="font-medium outline-none"
+          >
+            {title}
+          </h3>
           {/* beside the heading, not in it: its name would join the heading's */}
           {info && <InfoTip label={`About ${title}`} text={info} />}
           {staged && <TonePill tone="staged">Staged</TonePill>}
@@ -1115,7 +1126,35 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
   )
 }
 
+/**
+ * The navigations (the router's history keys) the Resources section was shown for: once each, so a remount (a staged
+ * change remounts the section), Back or Forward leave the sheet where the user has it. See space-station-address.tsx.
+ */
+const resourcesShownFor = new Set<string>()
+
+/**
+ * Shows the Resources section when the URL's hash names it (`#resources`, the Resources page's hints link there):
+ * scrolls it into view and puts the focus on its heading, as following a link to an anchor does. In the next frame:
+ * the sheet puts each tab at the place it was left as the tab opens, which would undo the scroll. A section gone by
+ * then (the sheet closed) is shown by its next mount.
+ */
+function useShowResourcesOnArrival() {
+  const location = useLocation()
+  const navigation = location.state.__TSR_key ?? location.href
+  useEffect(() => {
+    if (location.hash !== RESOURCES_SECTION_ID || resourcesShownFor.has(navigation)) return
+    requestAnimationFrame(() => {
+      const section = document.getElementById(RESOURCES_SECTION_ID)
+      if (!section || resourcesShownFor.has(navigation)) return
+      resourcesShownFor.add(navigation)
+      section.scrollIntoView({ block: 'start' })
+      document.getElementById(sectionTitleId(RESOURCES_SECTION_ID))?.focus({ preventScroll: true })
+    })
+  }, [location.hash, navigation])
+}
+
 export function ResourcesSection({ service, initial }: { service: ServiceDetail; initial: Resources }) {
+  useShowResourcesOnArrival()
   const [r, setR] = useState<Resources>(initial)
   const stage = useStage(r)
   // The server's CPUs and memory: where the sliders end, and what is more than it has. A request of its own: `docker
@@ -1166,6 +1205,7 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
   )
   return (
     <SectionCard
+      id={RESOURCES_SECTION_ID}
       title="Resources"
       info="CPU, memory and process limits apply live, without a restart. Removing one, and changing /dev/shm or ulimits, needs a restart."
       staged={isStaged(service, 'resources')}

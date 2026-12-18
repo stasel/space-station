@@ -59,6 +59,7 @@ before changing it.
 | volume states and sizes (`volumes.*`)     | `core/volume-list.ts`, `core/volume-sizes.ts`, `trpc/routers/infra.ts`   |
 | volume backup downloads                   | `apps/server/src/docker/volume-backup.ts`, `http/backup-download.ts`     |
 | the Volumes page                          | `apps/web/src/pages/volumes.tsx`, `lib/volumes.ts`                       |
+| the Resources page, its hints and totals  | `pages/resources.tsx`, `lib/resources.ts`, `trpc/routers/metrics.ts`     |
 | the mounts editor, "How volumes work"     | `apps/web/src/features/mounts-editor.tsx`                                |
 | a mount's volume field (pick or create)   | `apps/web/src/features/volume-picker.tsx`, `lib/volume-picker.ts`        |
 | host folder lookups (`hostFolders.*`)     | `docker/host-folders.ts`, `trpc/routers/host-folders.ts`                 |

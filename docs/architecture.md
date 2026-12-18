@@ -749,7 +749,19 @@ suggestion is highlighted and Enter takes it.
   online, unhealthy, crashing, crashed, oom, stopped, missing, failed), used by the server and the web.
 - Runtime logs come from Docker (`docker/logs.ts`). Build and deploy logs are the JSONL files above.
 - `metrics/sampler.ts` samples every running service every 10 s, keeps an hour in memory and stores one-minute
-  averages for 7 days. `trpc/routers/metrics.ts` groups them to about 360 points per range.
+  averages for 7 days. While a start-first deploy overlaps, a sample adds up the old and the new container.
+  `trpc/routers/metrics.ts` groups them to about 360 points per range (`metrics.service`, the Metrics tab).
+- `metrics.overview` (the Resources page, `pages/resources.tsx`) lists every service of every project. For each it
+  gives the CPU and memory now (the sampler's `current`), the limits of its active deployment (`deploymentSpec`, not
+  newer settings), the highest stored minute of the last 7 days and the hours of minutes stored. It also gives the
+  server's CPUs and memory (`hostResources`). The highest minute comes from one grouped query over `metrics_1m`. That
+  query leaves out the minutes when a deployment of the service ran, listed once by a recursive CTE and joined by
+  service and minute: a memory limit applies to each container, and a start-first deploy's minutes would read
+  double. It is kept for the current minute, since the table changes only once a minute. The hints, the sort and the
+  totals are `apps/web/src/lib/resources.ts`, with the thresholds as named constants (90% of the limit, a limit 4×
+  the use, 24 hours of samples, and a suggested limit of the first memory slider stop at 1.5× the highest minute). A
+  hint links to `#resources`, the Resources section of the service's Advanced tab, which scrolls into view on
+  arrival.
 - `engine/drift.ts` `DriftChecker` compares every active container with its deployment every 60 s. It only reads;
   a redeploy is the fix it offers. Busy services are skipped.
 - Exposed ports (`trpc/routers/ports.ts`): `ports.exposed` reads the EXPOSE list of the image a service will run,
@@ -926,8 +938,8 @@ name proved to be this instance's (or there is none).
 ## Web app
 
 - `apps/web/src/router.tsx`: the routes. `/setup`, `/login`, then inside `AppLayout`: `/projects`,
-  `/projects/$projectSlug`, `/projects/$projectSlug/settings`, `/domains`, `/networks`, `/volumes`, `/settings`,
-  `/system`. The project page opens a
+  `/projects/$projectSlug`, `/projects/$projectSlug/settings`, `/domains`, `/networks`, `/volumes`, `/resources`
+  (its sort in `?sort=&dir=`), `/settings`, `/system`. The project page opens a
   service sheet through search parameters:
   `?service=<slug>&tab=general|networking|environment|volumes|deployments|metrics|logs|advanced` (General when
   there is none, Deployments when there is a `deployment`; a `tab` it doesn't know is dropped), plus `deployment`,

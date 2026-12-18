@@ -248,6 +248,15 @@ if (typeof document !== 'undefined') {
 }
 
 /**
+ * The focus handler of a tooltip's trigger that lets only a Tab open the text (see useTapTooltip). Radix's own focus
+ * handler runs only if this one leaves the event alone. On its own, for a trigger whose click does something else,
+ * such as a link: hover and Tab show the text, a click follows the link.
+ */
+export function openOnTabOnly(e: FocusEvent<HTMLElement>): void {
+  if (!tabbing) e.preventDefault()
+}
+
+/**
  * A Radix tooltip that a tap toggles too: spread `root` on the Tooltip and `trigger` on its trigger, a button that does
  * nothing else on a click. Tooltips open on hover and keyboard focus, which a touch screen has neither of. What a click
  * does is decided when the press begins (the tooltip's own pointerdown handler hides the text): a mouse shows it
@@ -265,10 +274,7 @@ export function useTapTooltip() {
   return {
     root: { open, onOpenChange: setOpen },
     trigger: {
-      // Radix's own focus handler runs only if this one leaves the event alone
-      onFocus: (e: FocusEvent<HTMLElement>) => {
-        if (!tabbing) e.preventDefault()
-      },
+      onFocus: openOnTabOnly,
       onPointerDown: (e: PointerEvent<HTMLElement>) => {
         clickShows.current = e.pointerType === 'mouse' || !open
       },

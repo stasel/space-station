@@ -4,6 +4,7 @@ import {
   Activity,
   ChevronsUpDown,
   FolderKanban,
+  Gauge,
   Globe,
   HardDrive,
   LogOut,
@@ -47,6 +48,7 @@ const NAV = [
   { to: '/domains', label: 'Domains', icon: Globe },
   { to: '/networks', label: 'Networks', icon: Network },
   { to: '/volumes', label: 'Volumes', icon: HardDrive },
+  { to: '/resources', label: 'Resources', icon: Gauge },
   { to: '/settings', label: 'Settings', icon: Settings },
   { to: '/system', label: 'System', icon: Activity },
 ] as const
