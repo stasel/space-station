@@ -1,3 +1,4 @@
+import { looksSecret } from '@space-station/shared'
 import { describe, expect, it } from 'vitest'
 import {
   closeRaw,
@@ -6,7 +7,6 @@ import {
   draftVariablesToCreate,
   editRaw,
   emptyVariablesDraft,
-  looksSecret,
   openRaw,
   rawProblem,
   removeDraft,

@@ -1,6 +1,7 @@
 /**
  * The project page's canvas menu: a right click (or a long press) on the page's empty space offers a new service,
- * from a Docker image or a GitHub repository (the New service dialog on that tab), and the project's settings.
+ * from a Docker image or a GitHub repository (the New service dialog on that tab), an import of a Compose file or
+ * docker run commands (features/import-dialog.tsx), and the project's settings.
  *
  * Its trigger is a layer under the page's content and nobody's ancestor, so a service card's menu, a link's or a field's
  * browser menu, selected text, and what the page's parts open in portals (their React events bubble to their React
@@ -11,7 +12,7 @@
  * buttons and the command palette stay the keyboard's way to the same things.
  */
 import { useNavigate } from '@tanstack/react-router'
-import { Container, Settings } from 'lucide-react'
+import { Container, FileUp, Settings } from 'lucide-react'
 import type { Ref } from 'react'
 import { pageHeading } from '@/components/page'
 import {
@@ -27,10 +28,13 @@ import { GithubIcon } from '@/lib/icons'
 export function ProjectCanvasMenu({
   project,
   onNewService,
+  onImport,
   trigger,
 }: {
   project: { slug: string; name: string }
   onNewService: (kind: 'image' | 'github') => void
+  /** The Import dialog, for a Compose file or docker run commands. */
+  onImport: () => void
   /** The trigger layer, for the canvas over it to open the menu with (openCanvasMenu). */
   trigger?: Ref<HTMLDivElement>
 }) {
@@ -55,6 +59,10 @@ export function ProjectCanvasMenu({
         <ContextMenuItem onSelect={() => later(() => onNewService('github'))}>
           <GithubIcon />
           New service from GitHub repository
+        </ContextMenuItem>
+        <ContextMenuItem onSelect={() => later(onImport)}>
+          <FileUp />
+          Import Compose file or docker run
         </ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem

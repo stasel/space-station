@@ -209,6 +209,40 @@ refuses it), the volumes (those a delete cut short recorded included) and per vo
 `core/volume-list.ts` for a Docker volume of that name this install did not create; volumes not created yet have
 nothing to remove and are left out).
 
+### Import
+
+`imports.preview` and `imports.stage` (`trpc/routers/imports.ts`) turn a pasted Compose file or `docker run` commands
+into staged services of a project, a new one or one that exists. Nothing runs: they are staged changes like any
+others, reviewed and deployed the usual way. Both are mutations, so a file's secrets never travel in a URL.
+
+- Reading (`import/compose.ts`, `import/docker-run.ts`) gives a draft: per service a spec, its mounts, `depends_on`
+  and notes (`info`, `warn`, or `skip` for what is left out), and the file's `${VAR}` names. Text is read as
+  `docker run` when a line starts one (after `$`, `sudo` and comments; backslash lines joined; other `docker`
+  commands are skipped with a note), else as YAML (duplicate keys refused, merge keys allowed; an error carries its
+  line). Compose interpolation is Docker's (`$$`, `${VAR:-default}`, `${VAR:?error}`, `${VAR:+alt}`, …,
+  `Interpolator` in `import/common.ts`): a `${VAR}` that is a variable's whole value or a part of it becomes a
+  reference to a project shared variable of that name, valued from the pasted `.env`, else the default, else empty
+  with a warning. Elsewhere (ports, image, command) it is substituted. `env_file` and `--env-file` read the pasted
+  `.env`. A local `build:` is left out with a note; a GitHub URL as its context becomes a GitHub source. Everything
+  without a setting here (`logging`, `security_opt`, `secrets`, `configs`, …) gets a note naming it, never silence.
+- Planning (`import/plan.ts`, `fullPlan`) places the draft on this server: slugs made unique and checked as a new
+  service's (`core/slugs.ts`, which `services.create` and `projects.create` use too); named volumes
+  `<project>-<name>`, never one a service already uses or one with a folder (`uniqueVolumeName`), so an import never
+  shares a database's data by accident (an external volume keeps its name, with a warning when it does not exist; a
+  `./folder` becomes a volume, with a warning to copy its files in; an anonymous one a volume too); a variable with the
+  same value as a secret of a service it `depends_on` becomes `${{that.KEY}}`, so the canvas draws the arrow and the
+  value is set in one place; host ports another service, Space station or the proxy maps get a warning (the review
+  refuses them). A secret whose value is a placeholder (`isPlaceholder`: `changeme`, `example`, `<…>`, …) is replaced
+  with a random one (`generateSecrets`), the same value wherever the file repeats it, but only when every place it
+  appears is a whole secret's value; a placeholder also inside a URL or a plain variable stays, with a warning. Into an
+  existing project a shared variable it has keeps its value. `previewImport` blanks every secret value before it
+  answers.
+- Staging (`applyImport`) plans again and refuses an unreadable file, a project problem, no service chosen, or a chosen
+  service whose spec does not validate. In one transaction it creates the project (when new), adds the shared
+  variables it lacks to the project's draft, and inserts each service (last in the order, the icon the dialog guessed)
+  with its spec as its draft, so the page places the cards and the review lists every service as new. It audits
+  `project.create` (when new) and `project.import` (the format, the services and how many secrets it generated).
+
 ### Deploy engine
 
 `Engine` (`engine/engine.ts`) runs one queue per service (`KeyedMutex` in `engine/locks.ts`); builds run one at a
@@ -898,6 +932,11 @@ name proved to be this instance's (or there is none).
   `?service=<slug>&tab=general|networking|environment|volumes|deployments|metrics|logs|advanced` (General when
   there is none, Deployments when there is a `deployment`; a `tab` it doesn't know is dropped), plus `deployment`,
   `review` (the staged changes) and `shared` (shared variables).
+- The top bar (`PageHeader` in `components/page.tsx`) is a CSS container (`@container/header`), so what it shows
+  follows its own width, which an open sidebar takes from, not the window's. As it narrows, the project page's
+  actions become icons (below 60rem; their names stay for screen readers), then the palette's button (below 48rem),
+  then the trail starts at the crumb that truncates and the staged pill shows just its count (below 36rem); below
+  28rem the project page leaves out Shared variables, which its settings page has too.
 - The command palette (`components/command-palette.tsx`, Cmd+K or Ctrl+K, and the top bar's button) closes before
   the entry chosen runs. A sheet or dialog that entry opens (a service, New service, New project, shared variables,
   the staged-changes review) gives the focus back, when it closes, to what had it before the palette (`handOnOpener`
@@ -952,7 +991,8 @@ name proved to be this instance's (or there is none).
   `heldControl`, so the pressed one keeps the focus): each has its own mutations (`useServiceActions`), keyed per
   service and control, and each reads the one running from the mutation cache (`useRunningControl`), so a second one is
   not sent from another. The canvas's menu (`features/project-canvas-menu.tsx`) offers a new service from a Docker image
-  or a GitHub repository (`NewServiceDialog`'s `initialKind`) and the project's settings. With services, its trigger is
+  or a GitHub repository (`NewServiceDialog`'s `initialKind`), an import into the project (`ImportDialog`) and the
+  project's settings. With services, its trigger is
   the canvas (below), whose cards, arrows and buttons stop the right click and the pointerdown (the long press) from
   reaching it, so the cards' menus, links and what a card opens in portals keep their own menus. Without services, its
   trigger is a layer under the page's content, which is `pointer-events-none` where it shows nothing. What the content
@@ -1120,6 +1160,14 @@ name proved to be this instance's (or there is none).
   region next to the field, so a screen reader says it. The tab panels are no Tab stop of their own: Tab goes from
   the tabs to the panel's field. The source field takes the focus when the dialog opens and after Change, not when
   a tab is chosen.
+- The Import dialog (`features/import-dialog.tsx`, words in `lib/import.ts`; see [Import](#import)), from the Projects
+  page's Import (a new project), the project page's Import, the canvas's menu and the empty project (into this one)
+  and the command palette:
+  the text on the left (pasted, opened, or a file dropped on it; an `.env` dropped goes to its own field), the preview
+  on the right, asked for 250ms after the last keystroke and shown only while it matches what was typed. A service row
+  has a checkbox, its icon (`guessIcon`, sent along when staging), its ports, volumes, folders, variables, limits,
+  command, health check and links as chips, its warnings in a line each, and its other notes behind an info button.
+  Stage is a `BlockedButton` that says why it cannot run (`stageBlocked`); after staging, the dialog opens the project.
 - The Domains page (`pages/domains.tsx`): with no domain it shows one "Add domain" button; the header's button
   joins once there is a domain, and the DNS API keys section once there is a key (a list that does not load says
   why instead). The Add a domain dialog
@@ -1201,7 +1249,8 @@ name proved to be this instance's (or there is none).
 
 - **Docker API, not compose.** Compose mangles values with `$`, `#` and quotes, can recreate or restart services
   you didn't touch, and can't do health-gated cutovers. Space station writes env values straight into the container.
-  Export to compose (`engine/compose.ts`) is the way out.
+  Export to compose (`engine/compose.ts`) is the way out, and import (`import/`) the way in: a Compose file is read
+  once into service specs, never run.
 - **SQLite with plain SQL.** `node:sqlite` needs no native module; no ORM. Backups use `VACUUM INTO`.
 - **No server build.** Node 26 strips the TypeScript types at run time, so the server source is what runs.
 - **One container per service, a new one per deploy.** The container a deploy replaces is removed once the new one
@@ -1257,5 +1306,5 @@ name proved to be this instance's (or there is none).
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.
 - Drift detection has no way to ignore a difference. A service on a shared network Space station has no record of still
   gets `s-<slug>` on deploy, and drift reports it with a general message.
-- Not built: compose import, auto-deploy on push, image update alerts, a browser shell, several hosts, replicas,
+- Not built: auto-deploy on push, image update alerts, a browser shell, several hosts, replicas,
   environments, private registries.

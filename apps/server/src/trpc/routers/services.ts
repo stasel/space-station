@@ -8,7 +8,6 @@ import {
   MAX_ROUTES,
   mountSchema,
   portMappingSchema,
-  RESERVED_SERVICE_SLUGS,
   type ServiceSpec,
   sameSpec,
   serviceSpecSchema,
@@ -24,12 +23,11 @@ import {
   getDeployment,
   getProject,
   getService,
-  listAllServices,
-  listServices,
   type Project,
   type Service,
   saveDraft,
 } from '#/core/records.ts'
+import { newServiceSlugProblem } from '#/core/slugs.ts'
 import { audit } from '#/db/audit.ts'
 import { ApplyError, rollbackTo } from '#/engine/apply.ts'
 import { DeployError } from '#/engine/engine.ts'
@@ -78,26 +76,10 @@ function notStagedForDeletion(svc: Service): void {
   if (svc.pendingDelete) fail('This service is staged for deletion')
 }
 
-/**
- * Refuses a slug a new service of the project cannot have: not a slug, reserved for a variable scope, taken in the
- * project, or giving the same container names (`<project>-<service>-<n>`) as a service of another project.
- */
+/** Refuses a slug a new service of the project cannot have (core/slugs.ts). */
 function checkNewSlug(app: App, project: Project, slug: string): void {
-  if (!slugSchema.safeParse(slug).success) fail('Choose a slug: lowercase letters, digits and dashes')
-  if (RESERVED_SERVICE_SLUGS.has(slug))
-    fail(
-      `"${slug}" is reserved: \${{${slug}.KEY}} means a ${slug === 'global' ? 'server-wide' : 'shared'} variable. Choose another slug.`,
-    )
-  if (listServices(app, project.id).some((s) => s.slug === slug))
-    fail(`This project already has a service called "${slug}"`)
-  const prefix = `${project.slug}-${slug}`
-  for (const s of listAllServices(app)) {
-    const p = getProject(app, s.projectId)
-    if (p && p.id !== project.id && `${p.slug}-${s.slug}` === prefix)
-      fail(
-        `"${slug}" would clash with service ${s.slug} of project ${p.slug} (both named ${prefix}-…). Pick another slug.`,
-      )
-  }
+  const problem = newServiceSlugProblem(app, project, slug)
+  if (problem) fail(problem)
 }
 
 /** An audit entry for a staging step on a service, named `<project>/<service>` as `service.stage_create`'s is. */

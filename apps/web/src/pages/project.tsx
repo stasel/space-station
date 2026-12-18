@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
-import { Braces, Plus, Settings, TriangleAlert } from 'lucide-react'
+import { Braces, FileUp, Plus, Settings, TriangleAlert } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { InfoTip, LoadError, Loading } from '@/components/common'
 import { PageHeader } from '@/components/page'
@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/empty'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Spinner } from '@/components/ui/spinner'
+import { ImportDialog } from '@/features/import-dialog'
 import { NewServiceDialog } from '@/features/new-service-dialog'
 import { ProjectCanvas } from '@/features/project-canvas'
 import { openCanvasMenu, ProjectCanvasMenu } from '@/features/project-canvas-menu'
@@ -37,6 +38,8 @@ export function ProjectPage() {
   const qc = useQueryClient()
   const project = useQuery(trpc.projects.get.queryOptions({ slug: projectSlug }))
   const [adding, setAdding] = useState(false)
+  // a Compose file or docker run commands, staged as services of this project
+  const [importing, setImporting] = useState(false)
   // the New service dialog's tab: the canvas menu offers a GitHub repository too
   const [addKind, setAddKind] = useState<'image' | 'github'>('image')
   const newService = (kind: 'image' | 'github') => {
@@ -49,6 +52,7 @@ export function ProjectPage() {
   if (dialogsOf !== projectSlug) {
     setDialogsOf(projectSlug)
     setAdding(false)
+    setImporting(false)
   }
   const sharedFocus = useReturnFocus()
   /** The canvas menu's trigger layer, under the canvas, which opens the menu on it (openCanvasMenu). */
@@ -163,18 +167,29 @@ export function ProjectPage() {
         actions={
           p && (
             <>
+              {/* gone in a header narrower than 28rem (a phone): it would leave the project's name a letter, and Project
+                  settings (the gear) has the shared variables too */}
               <Button
                 size="sm"
                 variant="ghost"
+                className="@max-md/header:hidden"
                 onClick={() => setSearch((prev) => ({ ...prev, shared: true }))}
               >
                 <Braces />
-                Shared variables
+                {/* in a header narrower than 60rem (components/page.tsx), Shared variables, Import and New service are
+                    their icons: with their labels they leave the project's name no room. Their names stay for screen
+                    readers. */}
+                <span className="sr-only @min-[60rem]/header:not-sr-only">Shared variables</span>
                 {p.sharedCount > 0 && <span className="text-muted-foreground">{p.sharedCount}</span>}
+              </Button>
+              {/* a Compose file or docker run commands, staged into this project, as on the Projects page */}
+              <Button size="sm" variant="ghost" onClick={() => setImporting(true)}>
+                <FileUp />
+                <span className="sr-only @min-[60rem]/header:not-sr-only">Import</span>
               </Button>
               <Button size="sm" onClick={() => newService('image')}>
                 <Plus />
-                New service
+                <span className="sr-only @min-[60rem]/header:not-sr-only">New service</span>
               </Button>
               {/* the name, shared variables, network, export and delete: the project's own page */}
               <Button size="icon-sm" variant="ghost" asChild>
@@ -197,7 +212,7 @@ export function ProjectPage() {
         </div>
       ) : p.services.length === 0 ? (
         <div className="canvas-dots relative flex flex-1 flex-col">
-          <ProjectCanvasMenu project={p} onNewService={newService} />
+          <ProjectCanvasMenu project={p} onNewService={newService} onImport={() => setImporting(true)} />
           {/* Over the canvas menu's trigger, and transparent to the pointer where it shows nothing: a right click there
               is on the canvas's empty space. What it shows takes the pointer again, but not while a menu or a dialog is
               open (pointer-events-auto-unless-modal); the staged changes bar's own wrapper lets it through around the
@@ -213,10 +228,18 @@ export function ProjectPage() {
                 <EmptyTitle>Add the first service</EmptyTitle>
                 <EmptyDescription>Nothing starts until you deploy.</EmptyDescription>
               </EmptyHeader>
-              <EmptyContent>
+              <EmptyContent className="flex-row justify-center">
                 <Button className="pointer-events-auto-unless-modal" onClick={() => newService('image')}>
                   <Plus />
                   New service
+                </Button>
+                <Button
+                  variant="outline"
+                  className="pointer-events-auto-unless-modal"
+                  onClick={() => setImporting(true)}
+                >
+                  <FileUp />
+                  Import
                 </Button>
               </EmptyContent>
             </Empty>
@@ -227,7 +250,12 @@ export function ProjectPage() {
         // the canvas fills the rest of the window (the layout's column is at least the window's height); the heading
         // and the staged changes bar float over it, transparent to the pointer where they show nothing, as above
         <div className="relative min-h-96 flex-1">
-          <ProjectCanvasMenu project={p} onNewService={newService} trigger={canvasMenu} />
+          <ProjectCanvasMenu
+            project={p}
+            onNewService={newService}
+            onImport={() => setImporting(true)}
+            trigger={canvasMenu}
+          />
           <div className="absolute inset-0 bg-background">
             {/* one per project: a project switch starts from that project's own zoom and pan */}
             <ProjectCanvas
@@ -263,6 +291,12 @@ export function ProjectPage() {
             onOpenChange={setAdding}
             initialKind={addKind}
             onCreated={(slug) => openStaged(slug, 'environment')}
+          />
+          <ImportDialog
+            key={`import-${p.id}`}
+            open={importing}
+            onOpenChange={setImporting}
+            project={{ id: p.id, slug: p.slug, name: p.name }}
           />
           {selected && (
             <ServiceSheet

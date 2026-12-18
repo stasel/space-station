@@ -112,6 +112,10 @@ before changing it.
 | the exposed ports, port editing rules     | `apps/web/src/features/exposed-ports.tsx`, `lib/port-drafts.ts`          |
 | the image's exposed ports, the port scan  | `apps/server/src/trpc/routers/ports.ts`, `lib/exposed-ports.ts` (web)    |
 | the staged-changes review                 | `apps/web/src/features/staged-changes.tsx`                               |
+| Compose and docker run import, its plan   | `apps/server/src/import/`, `trpc/routers/imports.ts`                     |
+| the Import dialog                         | `apps/web/src/features/import-dialog.tsx`, `lib/import.ts`               |
+| slug checks of a new project or service   | `apps/server/src/core/slugs.ts`                                          |
+| names that look like a secret's           | `packages/shared/src/secret-names.ts` (`looksSecret`)                    |
 | duplicating a service                     | `trpc/routers/services.ts` (`duplicate`), `lib/duplicate-service.ts`     |
 | Space station's image, bootstrap compose  | `deploy/Dockerfile`, `deploy/docker-compose.yml`                         |
 | publishing the image to GHCR, its version | `.github/workflows/publish-image.yml`, `deploy/docker-compose.image.yml` |

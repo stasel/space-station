@@ -692,6 +692,7 @@ test("the canvas's empty space offers a new service from either source and the p
   await expect(menu.getByRole('menuitem')).toHaveText([
     'New service from Docker image',
     'New service from GitHub repository',
+    'Import Compose file or docker run',
     'Project settings',
   ])
   await item(menu, 'New service from GitHub repository').click()

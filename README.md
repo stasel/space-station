@@ -98,11 +98,17 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   variables, exports it, and deletes it with its services at once, typed to confirm. Its volumes are kept unless you
   tick "Also delete its volumes", and even then one a service of another project mounts stays; the dialog lists which.
 - **Command palette**: press ⌘K (Ctrl+K on Windows and Linux) to jump to a project, service or page, or to add a
-  service, open the project's settings, review the staged changes or sign out.
+  service, import a Compose file, open the project's settings, review the staged changes or sign out.
 - **Context menus**: right-click a service card (or press Shift+F10 on it) to open its logs, terminal or
   deployments, stop, start, restart, redeploy or update it, open its address, copy its private hostname, or duplicate,
   discard or delete it; right-click the project's empty space to add a service from an image or a GitHub repository,
-  or open the project's settings.
+  import a Compose file, or open the project's settings.
+- **A way in**: paste a Compose file or `docker run` commands, or open the file, with its `.env` if it has one
+  (Import on the Projects page or a project's page, the project's right-click menu, or ⌘K). The Import dialog shows what each service becomes and
+  what is left out before it stages anything, as a new project or into one you have. Placeholder passwords such as
+  `changeme` become random secrets, a password a service shares with a service it depends on becomes a reference to
+  it, volumes get the project's name in front, and a host port already in use is flagged. Nothing deploys until you
+  review it.
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
   (Project settings → Export).
 

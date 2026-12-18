@@ -2,6 +2,7 @@ import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type LinkOptions, useNavigate, useParams } from '@tanstack/react-router'
 import {
   Braces,
+  FileUp,
   FolderKanban,
   FolderPlus,
   LogOut,
@@ -46,6 +47,7 @@ import {
   GLOBAL_VARIABLES_SECTION_ID,
   showGlobalVariables,
 } from '@/features/global-variables'
+import { ImportDialog } from '@/features/import-dialog'
 import { NewProjectDialog } from '@/features/new-project-dialog'
 import { NewServiceDialog } from '@/features/new-service-dialog'
 import { atAddressSection, showAddressSection } from '@/features/space-station-address'
@@ -73,7 +75,11 @@ function isShortcut(e: KeyboardEvent): boolean {
 
 const OpenPalette = createContext<() => void>(() => {})
 
-type Form = { kind: 'project' } | { kind: 'service'; projectSlug: string }
+type Form =
+  | { kind: 'project' }
+  | { kind: 'service'; projectSlug: string }
+  /** The Import dialog: into the project, or as a new one. */
+  | { kind: 'import'; project?: { id: string; slug: string; name: string } }
 
 /** An entry chosen: where the focus was before the palette, the page then, and the navigation it started, if any. */
 interface Chosen {
@@ -253,11 +259,20 @@ export function CommandPalette({
             onClosed={restoreFocus}
             onNewProject={() => startForm({ kind: 'project' })}
             onNewService={(projectSlug) => startForm({ kind: 'service', projectSlug })}
+            onImport={(project) => startForm({ kind: 'import', project })}
             onSignOut={onSignOut}
           />
         </CommandDialog>
       </div>
       {form?.kind === 'project' && <NewProjectDialog open={formOpen} onOpenChange={setFormOpen} />}
+      {form?.kind === 'import' && (
+        <ImportDialog
+          key={form.project?.id ?? 'new'}
+          open={formOpen}
+          onOpenChange={setFormOpen}
+          project={form.project}
+        />
+      )}
       {form?.kind === 'service' && (
         <NewServiceForm
           key={form.projectSlug}
@@ -285,6 +300,7 @@ function PaletteBody({
   onClosed,
   onNewProject,
   onNewService,
+  onImport,
   onSignOut,
 }: {
   root: Ref<HTMLDivElement>
@@ -293,6 +309,7 @@ function PaletteBody({
   onClosed: () => void
   onNewProject: () => void
   onNewService: (projectSlug: string) => void
+  onImport: (project?: { id: string; slug: string; name: string }) => void
   onSignOut: () => void
 }) {
   useEffect(() => onClosed, [onClosed])
@@ -371,6 +388,18 @@ function PaletteBody({
         ),
       },
       {
+        value: 'action:import-here',
+        action: true,
+        keywords: ['Import Compose file docker run', 'yaml compose.yml', here.name],
+        onSelect: () => choose(() => onImport({ id: here.id, slug: here.slug, name: here.name })),
+        content: (
+          <>
+            <FileUp />
+            Import Compose file or docker run <InProject name={here.name} />
+          </>
+        ),
+      },
+      {
         value: 'action:shared-variables',
         action: true,
         keywords: ['Shared variables', 'environment env', here.name],
@@ -420,6 +449,18 @@ function PaletteBody({
         <>
           <FolderPlus />
           New project
+        </>
+      ),
+    },
+    {
+      value: 'action:import',
+      action: true,
+      keywords: ['Import Compose file docker run as a new project', 'yaml compose.yml'],
+      onSelect: () => choose(() => onImport()),
+      content: (
+        <>
+          <FileUp />
+          Import as a new project
         </>
       ),
     },
@@ -653,21 +694,21 @@ function NewServiceForm({
   )
 }
 
-/** The search-style button in the top bar of every page; on a narrow screen it is just the icon. */
+/** The search-style button in the top bar of every page; in a header narrower than 48rem it is just the icon. */
 export function CommandPaletteTrigger() {
   const openPalette = useContext(OpenPalette)
   return (
     <Button
       size="sm"
       variant="outline"
-      className="text-muted-foreground md:w-48 md:justify-start"
+      className="text-muted-foreground @3xl/header:w-48 @3xl/header:justify-start"
       aria-label="Search and run commands"
       aria-keyshortcuts={IS_MAC ? 'Meta+K' : 'Control+K'}
       onClick={openPalette}
     >
       <Search />
-      <span className="hidden flex-1 text-left font-normal md:inline">Search…</span>
-      <Shortcut className="hidden md:inline-flex" />
+      <span className="hidden flex-1 text-left font-normal @3xl/header:inline">Search…</span>
+      <Shortcut className="hidden @3xl/header:inline-flex" />
     </Button>
   )
 }

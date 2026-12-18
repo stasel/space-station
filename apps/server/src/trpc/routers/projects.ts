@@ -3,7 +3,6 @@ import {
   idSchema,
   type NetworkSettings,
   projectNetworkSettingsSchema,
-  RESERVED_PROJECT_SLUGS,
   slugify,
   slugSchema,
 } from '@space-station/shared'
@@ -11,6 +10,7 @@ import { z } from 'zod'
 import { domainNames } from '#/core/env.ts'
 import { getProjectBySlug, listServices, type ProjectRow, toProject } from '#/core/records.ts'
 import { serviceReferences } from '#/core/references.ts'
+import { newProjectSlugProblem } from '#/core/slugs.ts'
 import { hostDataDir, VOLUMES_FOLDER } from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
 import { derivedRedeploys, stagedSummary } from '#/engine/apply.ts'
@@ -123,9 +123,8 @@ export const projectsRouter = router({
     .mutation(({ ctx, input }) => {
       const { app } = ctx
       const slug = input.slug ?? slugify(input.name)
-      if (!slugSchema.safeParse(slug).success) fail('Choose a slug: lowercase letters, digits and dashes')
-      if (RESERVED_PROJECT_SLUGS.has(slug)) fail(`"${slug}" is reserved; choose another slug`)
-      if (getProjectBySlug(app, slug)) fail(`A project with the slug "${slug}" already exists`)
+      const problem = newProjectSlugProblem(app, slug)
+      if (problem) fail(problem)
       const id = newId()
       const t = Date.now()
       app.db.run(

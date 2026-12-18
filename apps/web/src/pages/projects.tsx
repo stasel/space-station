@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { ArrowUp, FolderPlus, Plus } from 'lucide-react'
+import { ArrowUp, FileUp, FolderPlus, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle } from '@/components/page'
@@ -8,6 +8,7 @@ import { Dot } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
+import { ImportDialog } from '@/features/import-dialog'
 import { NewProjectDialog } from '@/features/new-project-dialog'
 import { plural } from '@/lib/format'
 import { ServiceIcon } from '@/lib/icons'
@@ -19,15 +20,24 @@ export const PROJECTS_TITLE_ID = 'projects-title'
 export function ProjectsPage() {
   const projects = useQuery(trpc.projects.list.queryOptions())
   const [creating, setCreating] = useState(false)
+  const [importing, setImporting] = useState(false)
   return (
     <>
       <PageHeader
         crumbs={[{ label: 'Projects' }]}
         actions={
-          <Button size="sm" onClick={() => setCreating(true)}>
-            <Plus />
-            New project
-          </Button>
+          <>
+            {/* a Compose file or docker run commands, as a new project; just its icon in a header narrower than 36rem
+                (a phone, components/page.tsx), where the label would leave "Projects" no room */}
+            <Button size="sm" variant="ghost" onClick={() => setImporting(true)}>
+              <FileUp />
+              <span className="sr-only @xl/header:not-sr-only">Import</span>
+            </Button>
+            <Button size="sm" onClick={() => setCreating(true)}>
+              <Plus />
+              New project
+            </Button>
+          </>
         }
       />
       <PageBody wide>
@@ -53,10 +63,14 @@ export function ProjectsPage() {
               </EmptyMedia>
               <EmptyTitle>No projects yet</EmptyTitle>
             </EmptyHeader>
-            <EmptyContent>
+            <EmptyContent className="flex-row justify-center">
               <Button onClick={() => setCreating(true)}>
                 <Plus />
                 New project
+              </Button>
+              <Button variant="outline" onClick={() => setImporting(true)}>
+                <FileUp />
+                Import
               </Button>
             </EmptyContent>
           </Empty>
@@ -111,6 +125,7 @@ export function ProjectsPage() {
         )}
       </PageBody>
       <NewProjectDialog open={creating} onOpenChange={setCreating} />
+      <ImportDialog open={importing} onOpenChange={setImporting} />
     </>
   )
 }

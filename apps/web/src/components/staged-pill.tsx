@@ -39,7 +39,10 @@ export function StagedPill({
       }
     >
       <span aria-hidden className="size-1.5 rounded-full bg-staged" />
-      {count} staged
+      {count}
+      {/* "staged" in a header of 36rem or more (components/page.tsx): the dot and the colour say it on a phone, the
+          label (aria-label, title) in full */}
+      <span className="@max-xl/header:hidden"> staged</span>
       {errors > 0 && (
         <span className="inline-flex items-center gap-0.5 text-destructive">
           <CircleAlert />

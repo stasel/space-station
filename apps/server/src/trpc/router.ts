@@ -6,6 +6,7 @@ import { domainsRouter } from './routers/domains.ts'
 import { eventsRouter } from './routers/events.ts'
 import { githubRouter } from './routers/github.ts'
 import { hostFoldersRouter } from './routers/host-folders.ts'
+import { importsRouter } from './routers/imports.ts'
 import { imagesRouter, networksRouter, volumesRouter } from './routers/infra.ts'
 import { metricsRouter } from './routers/metrics.ts'
 import { portsRouter } from './routers/ports.ts'
@@ -25,6 +26,7 @@ export const appRouter = router({
   github: githubRouter,
   hostFolders: hostFoldersRouter,
   images: imagesRouter,
+  imports: importsRouter,
   metrics: metricsRouter,
   networks: networksRouter,
   ports: portsRouter,

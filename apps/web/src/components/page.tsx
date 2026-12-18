@@ -27,7 +27,11 @@ export interface Crumb {
 
 /**
  * The top bar of every page: sidebar toggle, breadcrumbs, a status next to them (the project's staged-changes pill),
- * the command palette's button and page-level actions on the right.
+ * the command palette's button and page-level actions on the right. It is a container, `header`, and gives way by its
+ * own width, which the sidebar takes from too: the actions' labels go first (each page says from which width, 60rem
+ * for the project page's many), then the palette's (below `@3xl/header`), then the crumbs before the one that
+ * truncates and the pill's word (below `@xl/header`). Labels that go stay for screen readers (`sr-only`). Below
+ * `@md/header` the project page leaves out Shared variables, which its settings page has too.
  */
 export function PageHeader({
   crumbs,
@@ -38,11 +42,14 @@ export function PageHeader({
   status?: ReactNode
   actions?: ReactNode
 }) {
-  // the crumb that truncates when the trail is too long: the project switcher's where there is one, else the last
+  // the crumb that truncates when the trail is too long: the project switcher's where there is one, else the last.
+  // In a header narrower than 36rem (a phone) the trail starts there: no room for "Projects ›", which the sidebar has.
+  // The header is a container (`@container/header`): what fits depends on its own width, which the sidebar takes
+  // from too, not on the window's.
   const control = crumbs.findLastIndex((c) => c.control)
   const shrinking = control >= 0 ? control : crumbs.length - 1
   return (
-    <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-2 border-b bg-background/80 px-3 backdrop-blur">
+    <header className="@container/header sticky top-0 z-20 flex h-12 shrink-0 items-center gap-2 border-b bg-background/80 px-3 backdrop-blur">
       <SidebarTrigger className="-ml-1" />
       <Separator
         orientation="vertical"
@@ -58,6 +65,7 @@ export function PageHeader({
                 crumb={c}
                 last={i === crumbs.length - 1}
                 shrinks={i === shrinking}
+                wide={i < shrinking}
               />
             ))}
           </BreadcrumbList>
@@ -70,11 +78,22 @@ export function PageHeader({
   )
 }
 
-function BreadcrumbFragment({ crumb, last, shrinks }: { crumb: Crumb; last: boolean; shrinks: boolean }) {
+function BreadcrumbFragment({
+  crumb,
+  last,
+  shrinks,
+  wide,
+}: {
+  crumb: Crumb
+  last: boolean
+  shrinks: boolean
+  /** Shown only in a header of 36rem or more: a crumb before the one that truncates, and its separator. */
+  wide: boolean
+}) {
   return (
     <>
       {/* one crumb truncates (PageHeader picks it); the others keep their width */}
-      <BreadcrumbItem className={shrinks ? 'min-w-0' : 'shrink-0'}>
+      <BreadcrumbItem className={cn(shrinks ? 'min-w-0' : 'shrink-0', wide && '@max-xl/header:hidden')}>
         {crumb.control ??
           (last || !crumb.to ? (
             <BreadcrumbPage className="truncate">{crumb.label}</BreadcrumbPage>
@@ -86,7 +105,7 @@ function BreadcrumbFragment({ crumb, last, shrinks }: { crumb: Crumb; last: bool
             </BreadcrumbLink>
           ))}
       </BreadcrumbItem>
-      {!last && <BreadcrumbSeparator />}
+      {!last && <BreadcrumbSeparator className={cn(wide && '@max-xl/header:hidden')} />}
     </>
   )
 }
