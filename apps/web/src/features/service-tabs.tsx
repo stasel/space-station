@@ -1,6 +1,6 @@
 /**
  * What the service sheet's settings tabs hold (lib/service-tabs.ts lists the tabs): General (name and icon, source
- * with its updates, Duplicate…, Danger zone; the controls are in the sheet's header, features/service-controls.tsx), Networking (exposed ports, port mappings, HTTP addresses, networks), Environment
+ * with its updates, Depends on, Duplicate…, Danger zone; the controls are in the sheet's header, features/service-controls.tsx), Networking (exposed ports, port mappings, HTTP addresses, networks), Environment
  * (variables), Volumes and Advanced (deploy, resources, low-level options). The sections themselves are in
  * service-settings.tsx; each tab starts with the staged-deletion lock and the risky settings that belong on it.
  */
@@ -12,6 +12,7 @@ import type { OnDuplicated } from '@/features/service-actions'
 import {
   AdvancedSection,
   DangerZone,
+  DependenciesSection,
   DeploySection,
   DuplicateSection,
   GeneralSection,
@@ -86,6 +87,13 @@ export function GeneralTab({
           service={service}
           initial={eff.source}
           updates={hasUpdates(service) && <ServiceUpdates service={service} onDeployment={onDeployment} />}
+        />
+      )}
+      {eff && !locked(service) && (
+        <DependenciesSection
+          key={`deps-${stableStringify(eff.dependsOn)}`}
+          service={service}
+          initial={eff.dependsOn}
         />
       )}
       <DuplicateSection service={service} unstagedEdits={unstagedEdits} onDuplicated={onDuplicated} />

@@ -35,6 +35,7 @@ export interface SpecChange {
     | 'mounts'
     | 'networking'
     | 'advanced'
+    | 'dependsOn'
   label: string
   kind: 'added' | 'removed' | 'changed'
   before: string | null
@@ -218,9 +219,9 @@ export const advancedOf = (spec: ServiceSpec): ServiceSpec['advanced'] => ({
 
 /**
  * Whether two specs run the same way, so a staged draft that only reorders lists is no change. Port mappings, HTTP
- * addresses, mounts, ulimits, shared networks and the added and dropped capabilities compare as sets, except that the
- * first HTTP address still counts (primaryRoute). The order of every other list counts (commands, health check
- * commands, devices…). Object keys never do: deepEqual sorts them.
+ * addresses, mounts, ulimits, shared networks, the added and dropped capabilities and the services it depends on
+ * compare as sets, except that the first HTTP address still counts (primaryRoute). The order of every other list
+ * counts (commands, health check commands, devices…). Object keys never do: deepEqual sorts them.
  */
 export function sameSpec(a: ServiceSpec, b: ServiceSpec): boolean {
   return deepEqual(canonicalSpec(a), canonicalSpec(b))
@@ -235,9 +236,13 @@ function canonicalSpec(spec: ServiceSpec) {
     mounts: [...spec.mounts].sort(byKey((m) => m.target)),
     networking: { ...spec.networking, shared: [...new Set(spec.networking.shared)].sort() },
     advanced: advancedOf(spec),
+    dependsOn: dependsOnOf(spec),
     firstRoute: primaryRoute(spec),
   }
 }
+
+/** The services a spec depends on as a set: the order of the list does nothing. */
+const dependsOnOf = (spec: ServiceSpec): string[] => [...new Set(spec.dependsOn)].sort()
 
 /** Added, removed and changed variables; secret values are never included, only that they changed. */
 export function diffVariables(before: Variables, after: Variables): SpecChange[] {
@@ -506,6 +511,12 @@ export function diffSpecs(
       impact: 'restart',
     })
   }
+
+  // which services start first and stop after it: nothing of the container changes
+  const bDeps = dependsOnOf(before)
+  const aDeps = dependsOnOf(after)
+  if (!deepEqual(bDeps, aDeps))
+    push({ section: 'dependsOn', label: 'Depends on', before: fmt(bDeps), after: fmt(aDeps), impact: 'live' })
   return out
 }
 

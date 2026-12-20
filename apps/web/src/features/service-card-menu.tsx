@@ -48,6 +48,7 @@ import {
   DuplicateServiceDialog,
   type OnDuplicated,
   type useServiceActions,
+  useStartStop,
 } from '@/features/service-actions'
 import type { ServiceCardData } from '@/features/service-card'
 import { useMenuActions } from '@/hooks/use-menu-actions'
@@ -108,6 +109,7 @@ export function ServiceCardMenu({
   const [duplicating, setDuplicating] = useState(false)
   const { later, contentProps } = useMenuActions(card)
   const id = { id: s.id }
+  const startStop = useStartStop(s, actions, { focusFallback: card })
   const run = (action: ServiceMenuAction, e: Event) => {
     switch (action) {
       case 'open':
@@ -117,9 +119,9 @@ export function ServiceCardMenu({
       case 'deployments':
         return later(() => onOpen(action))
       case 'stop':
-        return actions.stop.mutate(id)
       case 'start':
-        return actions.start.mutate(id)
+        // after the menu has closed: it may ask first, in a dialog
+        return later(() => startStop.run(action))
       case 'restart':
         return actions.restart.mutate(id)
       case 'redeploy':
@@ -174,6 +176,7 @@ export function ServiceCardMenu({
         focusFallback={pageHeading}
       />
       <DiscardStagedDialog service={s} open={discarding} onOpenChange={setDiscarding} />
+      {startStop.dialog}
       <DuplicateServiceDialog
         service={s}
         open={duplicating}

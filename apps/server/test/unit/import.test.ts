@@ -441,6 +441,21 @@ volumes:
 `
 
 describe('imports.preview and imports.stage', () => {
+  it('turns depends_on into Depends on, for the services imported with it', async () => {
+    const plan = await api.imports.preview({ text: STACK, target: { kind: 'new' } })
+    expect(plan.services.map((s) => [s.slug, s.spec?.dependsOn])).toEqual([
+      ['db', []],
+      ['wiki', ['db']],
+      ['cache', ['db']],
+    ])
+    const without = await api.imports.preview({ text: STACK, target: { kind: 'new' }, exclude: ['db'] })
+    const wiki = without.services.find((s) => s.slug === 'wiki')
+    expect(wiki?.spec?.dependsOn).toEqual([])
+    expect(wiki?.notes.map((n) => n.text)).toContain(
+      'It depends on db, which is not imported: left out of its Depends on',
+    )
+  })
+
   it('previews a new project: slugs, prefixed volumes, shared variables and placeholders, no secret values', async () => {
     const plan = await api.imports.preview({ text: STACK, target: { kind: 'new' } })
     expect(plan.format).toBe('compose')

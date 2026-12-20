@@ -105,7 +105,7 @@ export const projectsRouter = router({
       services: services.map((s) =>
         serviceCard(app, s, project, { redeployStaged: redeploys.has(s.id), services }),
       ),
-      /** The canvas's arrows: which service references which (core/references.ts). */
+      /** The canvas's arrows: which service depends on or references which (core/references.ts). */
       references: serviceReferences(project, services),
       stagedCount: staged.count,
       stagedErrors: staged.errors.length + staged.items.reduce((n, i) => n + i.errors.length, 0),

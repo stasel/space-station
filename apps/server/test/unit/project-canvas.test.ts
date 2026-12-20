@@ -96,9 +96,9 @@ describe('serviceReferences', () => {
       service('worker', { draft: spec({ Q: '${{db.X}}' }) }),
     ])
     expect(refs).toEqual([
-      { from: 'api', to: 'db', staged: false },
-      { from: 'api', to: 'worker', staged: true },
-      { from: 'worker', to: 'db', staged: true },
+      { from: 'api', to: 'db', staged: false, dependsOn: false, references: true },
+      { from: 'api', to: 'worker', staged: true, dependsOn: false, references: true },
+      { from: 'worker', to: 'db', staged: true, dependsOn: false, references: true },
     ])
   })
 
@@ -108,7 +108,7 @@ describe('serviceReferences', () => {
       service('db', { spec: spec() }),
       service('cache', { spec: spec() }),
     ])
-    expect(refs).toEqual([{ from: 'api', to: 'cache', staged: true }])
+    expect(refs).toEqual([{ from: 'api', to: 'cache', staged: true, dependsOn: false, references: true }])
   })
 
   it('keeps the arrows of a service staged for deletion, and the arrows to it', () => {
@@ -118,9 +118,53 @@ describe('serviceReferences', () => {
       service('web', { spec: spec({ A: '${{api.X}}' }) }),
     ])
     expect(refs).toEqual([
-      { from: 'api', to: 'db', staged: false },
-      { from: 'web', to: 'api', staged: false },
+      { from: 'api', to: 'db', staged: false, dependsOn: false, references: true },
+      { from: 'web', to: 'api', staged: false, dependsOn: false, references: true },
     ])
+  })
+})
+
+describe('serviceReferences: dependencies', () => {
+  const project = { shared: {}, sharedDraft: null } as unknown as Project
+  const service = (id: string, s: Partial<Pick<Service, 'spec' | 'draft' | 'pendingDelete'>>) =>
+    ({ id, slug: id, spec: null, draft: null, pendingDelete: 0, ...s }) as Service
+  const deps = (dependsOn: string[], values: Record<string, string> = {}) => ({ ...spec(values), dependsOn })
+
+  it('draws one arrow per pair, a dependency and a reference together', () => {
+    const refs = serviceReferences(project, [
+      service('api', { spec: deps(['db', 'cache'], { A: '${{db.X}}' }) }),
+      service('db', { spec: spec() }),
+      service('cache', { spec: spec() }),
+    ])
+    expect(refs).toEqual([
+      { from: 'api', to: 'db', staged: false, dependsOn: true, references: true },
+      { from: 'api', to: 'cache', staged: false, dependsOn: true, references: false },
+    ])
+  })
+
+  it('marks a dependency only the staged settings have, also over a reference that is there now', () => {
+    const refs = serviceReferences(project, [
+      service('api', { spec: spec({ A: '${{db.X}}' }), draft: deps(['db', 'cache'], { A: '${{db.X}}' }) }),
+      service('db', { spec: spec() }),
+      service('cache', { spec: spec() }),
+    ])
+    expect(refs).toEqual([
+      { from: 'api', to: 'db', staged: true, dependsOn: true, references: true },
+      { from: 'api', to: 'cache', staged: true, dependsOn: true, references: false },
+    ])
+  })
+
+  it('leaves a reference as it is when the staged settings drop the dependency', () => {
+    const refs = serviceReferences(project, [
+      service('api', { spec: deps(['db'], { A: '${{db.X}}' }), draft: spec({ A: '${{db.X}}' }) }),
+      service('db', { spec: spec() }),
+    ])
+    expect(refs).toEqual([{ from: 'api', to: 'db', staged: false, dependsOn: false, references: true }])
+  })
+
+  it('leaves out a service the project does not have, and the service itself', () => {
+    const refs = serviceReferences(project, [service('api', { spec: deps(['gone', 'api']) })])
+    expect(refs).toEqual([])
   })
 })
 
@@ -284,7 +328,9 @@ describe('canvas places on the server', () => {
 
     const before = await api.projects.get({ slug: 'shop' })
     expect(before.services.map((s) => s.canvas)).toEqual([null, null])
-    expect(before.references).toEqual([{ from: api1, to: db, staged: false }])
+    expect(before.references).toEqual([
+      { from: api1, to: db, staged: false, dependsOn: false, references: true },
+    ])
 
     await api.services.layout({
       projectId: p,

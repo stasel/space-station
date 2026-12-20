@@ -12,11 +12,11 @@ import { AUTH_FILE, BASE_URL } from './e2e/fixtures.ts'
  * tests-coverage removes its own at the end, and ui-coverage, which may run before it, the one it creates), auth →
  * lan-ip, auth → ui-coverage, auth → appearance, auth → updates (a project of its own and the fake registry's
  * answers, removed again), auth → home-parity (a domain and a project of its own, removed again), auth → terminal (a
- * project of its own with a running busybox, removed again) and auth → import (a project of its own, only staged,
- * removed again). lan-ip clears the server LAN IP while it
- * runs and puts it back, and appearance does the same with the accent colour; with one worker no other spec runs
- * meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses to load while one has none, as
- * Playwright would skip it without a word.
+ * project of its own with a running busybox, removed again), auth → import (a project of its own, only staged,
+ * removed again) and auth → dependencies (a project of its own with two running busyboxes, removed again). lan-ip
+ * clears the server LAN IP while it runs and puts it back, and appearance does the same with the accent colour; with
+ * one worker no other spec runs meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses to load
+ * while one has none, as Playwright would skip it without a word.
  */
 const config = defineConfig({
   testDir: './e2e',
@@ -149,6 +149,12 @@ const config = defineConfig({
     {
       name: 'import',
       testMatch: 'import.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'dependencies',
+      testMatch: 'dependencies.spec.ts',
       dependencies: ['auth'],
       use: { storageState: AUTH_FILE },
     },

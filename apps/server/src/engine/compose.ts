@@ -369,6 +369,13 @@ export function exportCompose(
       if (dep.git_sha && !src.commit) commits.push(`${svc.slug} (${shortSha(dep.git_sha)} of ${src.branch})`)
     }
     const body = serviceBody(spec, project, svc.slug, kept, buildArgs, lanIp, ref)
+    // what it depends on, of the services exported: a stopped one is in the `stopped` profile, which a running service
+    // cannot depend on (Compose refuses a dependency its profiles leave out)
+    const dependsOn = spec.dependsOn
+      .map((slug) => running.find((r) => r.svc.slug === slug)?.svc)
+      .filter((d): d is Service => !!d && (d.desiredState !== 'stopped' || svc.desiredState === 'stopped'))
+      .map((d) => privateDomain(project.slug, d.slug))
+    if (dependsOn.length) body.depends_on = dependsOn
     if (svc.desiredState === 'stopped') stopped.push(svc.slug)
     out[key] = svc.desiredState === 'stopped' ? { profiles: ['stopped'], ...body } : body
     // as the review compares them (sameSpec): settings that only list the same ports or capabilities in another

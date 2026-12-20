@@ -4,21 +4,25 @@
  * apply, the same rule as the cards' menus. A never-deployed service has none of them.
  *
  * Each button's name is its accessible name and the first line of its tooltip. What Stop and the redeploy do beyond
- * their names is the tooltip's second line and the button's accessible description, from sr-only spans in the group.
+ * their names is the tooltip's second line and the button's accessible description, from sr-only spans in the group:
+ * for Stop and Start, also that services that depend on it, or that it depends on, go first, when there are any (a
+ * dialog names them before it happens: useStartStop).
  * A disabled button takes no pointer events, so the tooltip hangs on a span around it, which a hover still reaches.
  * While one of them runs, started here, from the drift banner or from the service card's menu (useRunningControl), its
  * button shows a spinner and all of them wait (`heldControl`), as the menu's do, with what runs as the last part of
  * their description and their tooltip. Stop and Start share one button, so the focus stays on it when one turns into
  * the other.
  */
+import { useQuery } from '@tanstack/react-query'
 import { Play, RefreshCw, RotateCcw, Square } from 'lucide-react'
 import { type ReactNode, useId } from 'react'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { heldControl, useRunningControl, useServiceActions } from '@/features/service-actions'
+import { heldControl, useRunningControl, useServiceActions, useStartStop } from '@/features/service-actions'
 import type { ServiceDetail } from '@/features/service-settings'
 import { CONTROL_RUNNING, serviceActionState } from '@/lib/service-actions'
+import { trpc } from '@/lib/trpc'
 
 function ControlButton({
   label,
@@ -70,6 +74,7 @@ export function ServiceControls({
   onDeployment: (id: string) => void
 }) {
   const { redeploy, restart, start, stop } = useServiceActions(s.id, { onDeployment })
+  const startStop = useStartStop(s, { start, stop })
   const running = useRunningControl(s.id)
   const held = running !== null
   const id = useId()
@@ -77,14 +82,21 @@ export function ServiceControls({
   const describedBy = (...ids: (string | null)[]) =>
     [...ids, held && `${id}-running`].filter(Boolean).join(' ') || undefined
   const state = serviceActionState(s)
+  // the project page's query, which the canvas already has: whether other services depend on this one
+  const project = useQuery(trpc.projects.get.queryOptions({ slug: s.projectSlug }))
   if (s.isNew) return null
+  // what Start and Stop do to other services, only when there are any (the dialog names them before it happens)
+  const needed = !!project.data?.references.some((r) => r.to === s.id && r.dependsOn)
+  const needs = (s.spec?.dependsOn.length ?? 0) > 0
+  const stopsOthers = needed ? ' The services that depend on it stop first.' : ''
+  const startsOthers = needs ? ' The services it depends on start first.' : ''
   const stopNote = !state.canControl
     ? null
     : state.running
-      ? 'Stop keeps the service stopped, across reboots too, until you start it again.'
+      ? `Stop keeps the service stopped, across reboots too, until you start it again.${stopsOthers}`
       : s.desiredState === 'stopped'
-        ? 'Stopped: the service stays stopped, across reboots too, until you start it.'
-        : "Start runs the active deployment's container again."
+        ? `Stopped: the service stays stopped, across reboots too, until you start it.${startsOthers}`
+        : `Start runs the active deployment's container again.${startsOthers}`
   const applied = s.spec?.source
   const rebuilds =
     applied?.type === 'github'
@@ -104,7 +116,7 @@ export function ServiceControls({
         note={runningNote ?? stopNote}
         disabled={!state.canControl}
         held={held}
-        onClick={() => (state.running ? stop : start).mutate({ id: s.id })}
+        onClick={() => startStop.run(state.running ? 'stop' : 'start')}
         describedBy={describedBy(stopNote && `${id}-stop`)}
       >
         {running === 'stop' || running === 'start' ? <Spinner /> : state.running ? <Square /> : <Play />}
@@ -143,6 +155,7 @@ export function ServiceControls({
       <span id={`${id}-redeploy`} className="sr-only">
         {redeployNote}
       </span>
+      {startStop.dialog}
     </fieldset>
   )
 }

@@ -23,6 +23,7 @@ import {
   getDeployment,
   getProject,
   getService,
+  listServices,
   type Project,
   type Service,
   saveDraft,
@@ -30,6 +31,7 @@ import {
 import { newServiceSlugProblem } from '#/core/slugs.ts'
 import { audit } from '#/db/audit.ts'
 import { ApplyError, rollbackTo } from '#/engine/apply.ts'
+import { cascadePlan, startWithDependencies, stopWithDependents } from '#/engine/dependencies.ts'
 import { DeployError } from '#/engine/engine.ts'
 import { serviceAddresses } from '#/engine/networks.ts'
 import { newId } from '#/ids.ts'
@@ -242,8 +244,11 @@ export const servicesRouter = router({
       const mounted = new Set(base.mounts.flatMap((m) => (m.type === 'volume' ? [m.volume] : [])))
       for (const v of Object.keys(input.volumes))
         if (!mounted.has(v)) fail(`${src.slug} does not mount a volume called ${v}`)
+      // what it depends on goes by slug: in another project, only the services of those names there
+      const there = elsewhere ? new Set(listServices(app, project.id).map((s) => s.slug)) : null
       const spec = validateSpec(app, {
         ...base,
+        dependsOn: there ? base.dependsOn.filter((d) => there.has(d)) : base.dependsOn,
         mounts: base.mounts.map((m) =>
           m.type === 'volume' && Object.hasOwn(input.volumes, m.volume)
             ? { ...m, volume: input.volumes[m.volume] as string }
@@ -435,16 +440,34 @@ export const servicesRouter = router({
     return { ok: true }
   }),
 
+  /**
+   * The other services Start or Stop of this one acts on, in order (engine/dependencies.ts): the stopped services it
+   * depends on, which start first, or the running services that depend on it, which stop first. The dialogs that ask
+   * before a start or stop name them.
+   */
+  cascade: protectedProcedure
+    .input(z.object({ id: idSchema, action: z.enum(['start', 'stop']) }))
+    .query(({ ctx, input }) => {
+      requireService(ctx.app, input.id)
+      return cascadePlan(ctx.app, input.id, input.action).map((s) => ({
+        id: s.id,
+        slug: s.slug,
+        name: s.name,
+      }))
+    }),
+
+  /** Starts the service, after the stopped services it depends on. */
   start: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) =>
     guarded(async () => {
-      await ctx.app.engine.start(input.id, ctx.user.username)
+      await startWithDependencies(ctx.app, input.id, ctx.user.username)
       return { ok: true }
     }),
   ),
 
+  /** Stops the service, after the running services that depend on it. */
   stop: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) =>
     guarded(async () => {
-      await ctx.app.engine.stop(input.id, ctx.user.username)
+      await stopWithDependents(ctx.app, input.id, ctx.user.username)
       return { ok: true }
     }),
   ),

@@ -1,11 +1,12 @@
 /**
  * A service's actions, shared by the service sheet (the controls, the General section's Duplicate… and the Danger
  * zone of its General tab, the drift banner's fixes) and the service cards' context menus
- * (features/service-card-menu.tsx): the mutations with their toasts, and the dialogs that ask first. serviceActionState
+ * (features/service-card-menu.tsx): the mutations with their toasts, and the dialogs that ask first (Start and Stop
+ * when they act on other services too: useStartStop). serviceActionState
  * and serviceMenu (lib/service-actions.ts) say which of them apply.
  */
 import { hasReferences, RESERVED_SERVICE_SLUGS, SLUG_HINT, SLUG_RE, slugify } from '@space-station/shared'
-import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
+import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useId, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog, LabelInfo } from '@/components/common'
@@ -26,6 +27,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { useResolvedTexts } from '@/features/reference-text'
 import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
+import { type CascadeAction, cascadeText } from '@/lib/dependencies'
 import { copyDefaults, copyVolumes } from '@/lib/duplicate-service'
 import type { ServiceControl } from '@/lib/service-actions'
 import { toastError } from '@/lib/toast-error'
@@ -116,6 +118,66 @@ export function useServiceActions(
     }),
   )
   return { redeploy, restart, start, stop, update, keep }
+}
+
+/**
+ * Start and Stop as the controls send them (the sheet's header, its drift banner, a card's menu). When one also acts on
+ * other services (services.cascade: the stopped services it depends on, which start first, or the running ones that
+ * depend on it, which stop first), `dialog` names them and asks first; otherwise it runs at once, as it always did.
+ * Render `dialog` next to the controls.
+ */
+export function useStartStop(
+  service: { id: string; name: string },
+  actions: Pick<ReturnType<typeof useServiceActions>, 'start' | 'stop'>,
+  opts: { focusFallback?: () => HTMLElement | null | undefined } = {},
+) {
+  const qc = useQueryClient()
+  const [asking, setAsking] = useState<{
+    action: CascadeAction
+    others: { id: string; name: string }[]
+  } | null>(null)
+  const run = (action: CascadeAction) => {
+    // asked afresh each time: what runs changes without the page knowing
+    qc.fetchQuery({ ...trpc.services.cascade.queryOptions({ id: service.id, action }), staleTime: 0 }).then(
+      (others) => {
+        if (others.length) setAsking({ action, others })
+        else actions[action].mutate({ id: service.id })
+      },
+      (e: unknown) => toastError(e),
+    )
+  }
+  const text = asking ? cascadeText(asking.action, service.name, asking.others) : null
+  const dialog = (
+    <ConfirmDialog
+      open={asking !== null}
+      onOpenChange={(o) => {
+        if (!o) setAsking(null)
+      }}
+      title={text?.title ?? ''}
+      description={
+        text &&
+        asking && (
+          <>
+            <p>{text.lead}</p>
+            <ul className="list-disc space-y-0.5 pl-5">
+              {asking.others.map((o) => (
+                <li key={o.id}>{o.name}</li>
+              ))}
+            </ul>
+            <p>{text.after}</p>
+          </>
+        )
+      }
+      confirmLabel={text?.confirmLabel ?? ''}
+      destructive={asking?.action === 'stop'}
+      focusFallback={opts.focusFallback}
+      onConfirm={() => {
+        if (asking) actions[asking.action].mutate({ id: service.id })
+        setAsking(null)
+      }}
+    />
+  )
+  return { run, dialog }
 }
 
 /**

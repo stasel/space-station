@@ -365,6 +365,8 @@ export function routeOptionsText(r: Pick<HttpRoute, 'bufferRequests' | 'http3'>)
 
 /** Most port mappings one service can list; checked on input (services.create, services.update), not when loading. */
 export const MAX_PORTS = 64
+/** How many services one service can depend on. */
+export const MAX_DEPENDENCIES = 64
 /** Most HTTP addresses one service can list; checked on input, like MAX_PORTS. */
 export const MAX_ROUTES = 64
 
@@ -571,6 +573,12 @@ export const serviceSpecObject = z.object({
   mounts: z.array(mountSchema).max(64).default([]),
   networking: networkingSchema.prefault({}),
   advanced: advancedSchema.prefault({}),
+  /**
+   * The services of the same project this one needs, by slug (Compose's `depends_on`): starting this service starts
+   * them first, stopping one of them stops this service first, and an apply deploys them first (dependencies.ts).
+   * Nothing of the container depends on it, so a change is applied live. Specs stored before it parse with none.
+   */
+  dependsOn: z.array(slugSchema).max(MAX_DEPENDENCIES).default([]),
 })
 
 /** The host side of a mapping: in host network mode the address is not used, so only the port and protocol. */
@@ -653,6 +661,12 @@ export const serviceSpecSchema = serviceSpecObject.superRefine((spec, ctx) => {
   for (const [i, m] of spec.mounts.entries()) mount(m.target, ['mounts', i, 'target'])
   // Docker silently mounts a tmpfs over a volume or bind mount on its path: the data would go to memory instead
   for (const [i, t] of spec.advanced.tmpfs.entries()) mount(t.target, ['advanced', 'tmpfs', i, 'target'])
+  const deps = new Set<string>()
+  spec.dependsOn.forEach((slug, i) => {
+    if (deps.has(slug))
+      ctx.addIssue({ code: 'custom', path: ['dependsOn', i], message: `${slug} is listed twice` })
+    deps.add(slug)
+  })
   if (spec.deploy.healthcheck.type === 'http' && spec.networking.mode === 'host') {
     // fine: the probe runs in the host namespace and reaches 127.0.0.1:<port>
   }
@@ -694,6 +708,7 @@ export const specSectionSchema = z.discriminatedUnion('section', [
   z.object({ section: z.literal('mounts'), value: z.array(mountSchema).max(64) }),
   z.object({ section: z.literal('networking'), value: networkingSchema }),
   z.object({ section: z.literal('advanced'), value: advancedSchema }),
+  z.object({ section: z.literal('dependsOn'), value: z.array(slugSchema).max(MAX_DEPENDENCIES) }),
 ])
 export type SpecSection = z.output<typeof specSectionSchema>
 export type SpecSectionName = SpecSection['section']

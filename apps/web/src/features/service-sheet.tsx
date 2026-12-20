@@ -47,6 +47,7 @@ import {
   type OnDuplicated,
   useRunningControl,
   useServiceActions,
+  useStartStop,
 } from '@/features/service-actions'
 import { ServiceControls } from '@/features/service-controls'
 import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } from '@/features/service-tabs'
@@ -613,7 +614,8 @@ function ServiceBanner({
  * started (useRunningControl), the fixes wait and say what runs.
  */
 function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployment: (id: string) => void }) {
-  const { redeploy, stop } = useServiceActions(s.id, { onDeployment })
+  const { redeploy, start, stop } = useServiceActions(s.id, { onDeployment })
+  const startStop = useStartStop(s, { start, stop })
   const running = useRunningControl(s.id)
   const held = running !== null
   const id = useId()
@@ -665,7 +667,7 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
             <Button
               size="xs"
               variant="outline"
-              {...heldControl(held, () => stop.mutate({ id: s.id }))}
+              {...heldControl(held, () => startStop.run('stop'))}
               aria-describedby={held ? `${id}-running` : undefined}
             >
               {running === 'stop' ? <Spinner /> : <Square />}
@@ -699,6 +701,7 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
             Check again
           </Button>
         </div>
+        {startStop.dialog}
       </AlertDescription>
     </Alert>
   )

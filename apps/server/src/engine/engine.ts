@@ -63,7 +63,7 @@ import { lsRemoteHeads } from '#/github/git.ts'
 import { newId } from '#/ids.ts'
 import { createRedactor } from '#/security/redact.ts'
 import { DriftChecker, type DriftReport } from './drift.ts'
-import { healthGate } from './health.ts'
+import { type GateResult, healthGate } from './health.ts'
 import { beginImageWork, markImageUsed, trackPulledImage } from './image-tracking.ts'
 import {
   type ImageInfo,
@@ -124,6 +124,9 @@ function unkeptImageVolumes(volumes: readonly string[], spec: ServiceSpec): stri
   const covered = [...spec.mounts, ...spec.advanced.tmpfs].map((m) => trim(m.target))
   return volumes.filter((v) => !covered.some((t) => trim(v) === t || trim(v).startsWith(`${t}/`)))
 }
+
+/** The audit detail of a start or stop that is part of another service's: `via <slug>`. */
+const viaDetail = (via: string | undefined): string | undefined => (via ? `via ${via}` : undefined)
 
 export class DeployError extends Error {
   override name = 'DeployError'
@@ -1565,7 +1568,11 @@ export class Engine {
       )
   }
 
-  async start(serviceId: string, actor: string): Promise<void> {
+  /**
+   * Starts the service's active container. `via`: the service whose start this one is part of, as one it depends on
+   * (engine/dependencies.ts), said in the audit entry.
+   */
+  async start(serviceId: string, actor: string, opts: { via?: string } = {}): Promise<void> {
     await this.#action(serviceId, async () => {
       const svc = getService(this.#app, serviceId)
       if (!svc) throw new DeployError('Service not found')
@@ -1579,12 +1586,16 @@ export class Engine {
           throw withMountHint(err)
         })
       await this.states.inspect(container.id)
-      audit(this.#app.db, { actor, action: 'service.start', target: svc.slug })
+      audit(this.#app.db, { actor, action: 'service.start', target: svc.slug, detail: viaDetail(opts.via) })
       this.#changed(svc)
     })
   }
 
-  async stop(serviceId: string, actor: string): Promise<void> {
+  /**
+   * Stops the service's active container, and keeps it stopped. `via`: the service whose stop this one is part of, as
+   * one that depends on it (engine/dependencies.ts), said in the audit entry.
+   */
+  async stop(serviceId: string, actor: string, opts: { via?: string } = {}): Promise<void> {
     await this.#action(serviceId, async () => {
       const svc = getService(this.#app, serviceId)
       if (!svc) throw new DeployError('Service not found')
@@ -1594,8 +1605,36 @@ export class Engine {
       await this.#setRestartPolicy(container, { Name: 'no' })
       await container.stop({ t: spec.deploy.stopTimeoutSeconds }).catch(ignore304)
       await this.states.inspect(container.id)
-      audit(this.#app.db, { actor, action: 'service.stop', target: svc.slug })
+      audit(this.#app.db, { actor, action: 'service.stop', target: svc.slug, detail: viaDetail(opts.via) })
       this.#changed(svc)
+    })
+  }
+
+  /**
+   * Waits until the service's active container passes its health check, the one its deploys wait for (without their
+   * watch for crashes after it), within its health timeout. Starting a service waits for this of each service it
+   * depends on (engine/dependencies.ts). Holds no lock: it only reads the container.
+   */
+  async waitHealthy(serviceId: string): Promise<GateResult> {
+    const app = this.#app
+    const svc = getService(app, serviceId)
+    if (!svc) return { ok: false, reason: 'Service not found' }
+    const { container, spec } = this.#activeContainer(svc)
+    const info = await container.inspect()
+    const domains = domainNames(app)
+    const route = primaryRoute(spec)
+    const domain = route ? domains.get(route.domainId) : undefined
+    const say = (m: string) => app.log.debug({ service: svc.slug }, m)
+    return healthGate({
+      app,
+      docker: app.docker.get().docker,
+      containerId: container.id,
+      spec: { ...spec, deploy: { ...spec.deploy, watchSeconds: 0 } },
+      probeHost: route && domain ? hostnameFor(route.subdomain, domain) : 'localhost',
+      // the image's HEALTHCHECK is in the container's config when it has one
+      imageHasHealthcheck: !!info.Config?.Healthcheck?.Test?.length,
+      log: { sys: say, out: say, err: say },
+      signal: new AbortController().signal,
     })
   }
 

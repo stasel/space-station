@@ -62,6 +62,7 @@ export const CHANGE_TAB: Readonly<Record<SpecChange['section'], ServiceTab>> = {
   deploy: 'advanced',
   resources: 'advanced',
   advanced: 'advanced',
+  dependsOn: 'general',
 }
 
 /** The section a path into the spec starts with (`advanced.capAdd` → `advanced`), if it is a known one. */

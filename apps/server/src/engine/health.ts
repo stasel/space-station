@@ -7,7 +7,7 @@ import { execCollect } from '#/docker/exec.ts'
 import { baseLabels, LABEL } from '#/docker/labels.ts'
 import { ensureImage } from './images.ts'
 import { sleep } from './locks.ts'
-import type { DeploymentLogger } from './logger.ts'
+import type { LogSink } from './logger.ts'
 
 export interface GateResult {
   ok: boolean
@@ -89,7 +89,7 @@ export interface GateInput {
   /** Host header for HTTP probes (the hostname of the first HTTP address, else localhost). */
   probeHost: string
   imageHasHealthcheck: boolean
-  log: DeploymentLogger
+  log: LogSink
   signal: AbortSignal
 }
 

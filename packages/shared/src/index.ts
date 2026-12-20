@@ -1,4 +1,5 @@
 export * from './capabilities.ts'
+export * from './dependencies.ts'
 export * from './diff.ts'
 export * from './dotenv.ts'
 export * from './external-routes.ts'

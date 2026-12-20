@@ -26,6 +26,7 @@ import { SecretBox } from '#/security/secretbox.ts'
 
 interface ComposeService {
   image?: string
+  depends_on?: string[]
   hostname?: string
   profiles?: string[]
   environment?: Record<string, string>
@@ -448,6 +449,22 @@ describe('compose export: what runs', () => {
     expect(s.unknown?.build?.args).toBeUndefined()
     expect(s.unknown?.build?.context).toBe('https://github.com/acme/app.git#main')
     expect(s.own?.build?.args).toEqual({ SPACE_STATION_GIT_SHA: 'my-version' })
+  })
+
+  it('writes Depends on as depends_on, by private name, leaving out what a running service cannot depend on', () => {
+    const p = addProject('deps')
+    const deps = (dependsOn: string[]) => specOf(image('busybox:1.37'), {}, { dependsOn })
+    addService(p, 'db', { deployed: deps([]), env: {} })
+    addService(p, 'old', { deployed: deps([]), env: {}, stopped: true })
+    addService(p, 'web', { deployed: deps(['db', 'old', 'never']), env: {} })
+    addService(p, 'cron', { deployed: deps(['db', 'old']), env: {}, stopped: true })
+    addService(p, 'never', { deployed: null, current: deps([]) })
+    const s = exported(p).s
+    // a stopped one is in the `stopped` profile, which a running service cannot depend on; one never deployed is not
+    // exported at all
+    expect(s.web?.depends_on).toEqual(['db.deps.internal'])
+    expect(s.cron?.depends_on).toEqual(['db.deps.internal', 'old.deps.internal'])
+    expect(s.db).not.toHaveProperty('depends_on')
   })
 
   it('gives unlimited swap where Space station does', () => {

@@ -82,7 +82,7 @@ describe('CHANGE_TAB', () => {
   // SpecChange['section'] in packages/shared/src/diff.ts: every section a staged change can name
   const diff = source('packages/shared/src/diff.ts')
   const union = diff.match(/export interface SpecChange \{\s*section:([\s\S]*?)\n {2}label:/)?.[1] ?? ''
-  const changeSections = [...union.matchAll(/'([a-z]+)'/g)].map((m) => m[1] as string)
+  const changeSections = [...union.matchAll(/'([a-zA-Z]+)'/g)].map((m) => m[1] as string)
 
   it('has a tab for exactly the sections a staged change can name', () => {
     expect(changeSections.length).toBeGreaterThan(5)
@@ -114,6 +114,7 @@ describe('CHANGE_TAB', () => {
       deploy: 'advanced',
       resources: 'advanced',
       advanced: 'advanced',
+      dependsOn: 'general',
     })
     for (const t of Object.values(CHANGE_TAB)) expect(EDIT_TABS.has(t)).toBe(true)
   })

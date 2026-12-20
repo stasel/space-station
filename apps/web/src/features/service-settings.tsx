@@ -58,6 +58,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { CapabilityPicker } from '@/features/capability-picker'
+import { DependsOnPicker } from '@/features/depends-on-picker'
 import { ExposedPorts, useScannedPorts } from '@/features/exposed-ports'
 import { GithubSourceFields, githubSourceValid } from '@/features/github-source'
 import { type DomainOption, HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
@@ -75,6 +76,7 @@ import {
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { useReportUnstaged } from '@/features/unstaged-edits'
 import { ReferenceInput, useServiceFieldReferences } from '@/features/variable-suggest'
+import { listText, neededBy } from '@/lib/dependencies'
 import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
 import { dateTime } from '@/lib/format'
 import {
@@ -115,6 +117,7 @@ type SectionName =
   | 'mounts'
   | 'networking'
   | 'advanced'
+  | 'dependsOn'
 
 /** Like JSON, but tells NaN (invalid number text) apart from null (an empty field). */
 const fingerprint = (v: unknown) =>
@@ -319,6 +322,47 @@ export function GeneralSection({ service }: { service: ServiceDetail }) {
 }
 
 /**
+ * Depends on: the services of the project this one needs (`dependsOn`, engine/dependencies.ts on the server).
+ * Starting it starts them first, stopping one of them stops it first, and an apply deploys them first. Staged like the
+ * other settings, though nothing of the container changes. Under the picker: the services that need this one. The
+ * project's services and who depends on whom come from the project page's query (the canvas's arrows).
+ */
+export function DependenciesSection({ service, initial }: { service: ServiceDetail; initial: string[] }) {
+  const [deps, setDeps] = useState<string[]>(initial)
+  const project = useQuery(trpc.projects.get.queryOptions({ slug: service.projectSlug }))
+  const stage = useStage(deps)
+  const dirty = differs(service, { dependsOn: deps })
+  const services = project.data?.services ?? []
+  const links = project.data?.references ?? []
+  const self = { id: service.id, slug: service.slug, name: service.name }
+  const needing = neededBy(self, services, links)
+  return (
+    <SectionCard
+      title="Depends on"
+      info="Starting this service starts the services it depends on first, each once the one before passes its health check. Stopping one of them stops this service first, and deploys wait for them. Restart acts on this service only."
+      staged={isStaged(service, 'dependsOn')}
+      dirty={dirty}
+      pending={stage.isPending}
+      error={stage.error ? errorMessage(stage.error) : null}
+      onSave={() => stage.mutate({ id: service.id, change: { section: 'dependsOn', value: deps } })}
+      onReset={() => setDeps(initial)}
+    >
+      <DependsOnPicker
+        self={self}
+        services={services}
+        links={links}
+        value={deps}
+        onChange={setDeps}
+        disabled={!project.data}
+      />
+      {needing.length > 0 && (
+        <p className="mt-3 text-muted-foreground text-sm">Needed by {listText(needing)}</p>
+      )}
+    </SectionCard>
+  )
+}
+
+/**
  * The image, or the GitHub repository, branch and build settings. A GitHub source shows as a summary until "Change
  * source": its editor looks up the repository, branches and commits on GitHub, which opening the General tab must
  * not do. An image is a plain field with nothing to look up, so it is edited in place. `updates` goes under them
@@ -375,21 +419,26 @@ export function SourceSection({
       }
     >
       {source.type === 'image' ? (
-        <Field>
-          <FieldLabel htmlFor="src-image">Image</FieldLabel>
-          <ReferenceInput
-            id="src-image"
-            references={refs.sources}
-            value={source.image}
-            onValueChange={(image) => setSource({ type: 'image', image: image.trim() })}
-            inputProps={{
-              className: 'font-mono',
-              placeholder: 'postgres:17 or ghcr.io/owner/app:1.2',
-              'aria-describedby': hasReferences(imageText) ? 'src-image-resolved' : undefined,
-            }}
-          />
-          {imageView && <ResolvedLine id="src-image-resolved" text={imageText} view={imageView} />}
-        </Field>
+        // the label beside the field, in line with the field's text; what it resolves to goes under the field
+        <div className="flex items-start gap-3">
+          <FieldLabel htmlFor="src-image" className="h-8 shrink-0 items-center">
+            Image
+          </FieldLabel>
+          <div className="min-w-0 flex-1 space-y-2">
+            <ReferenceInput
+              id="src-image"
+              references={refs.sources}
+              value={source.image}
+              onValueChange={(image) => setSource({ type: 'image', image: image.trim() })}
+              inputProps={{
+                className: 'font-mono',
+                placeholder: 'postgres:17 or ghcr.io/owner/app:1.2',
+                'aria-describedby': hasReferences(imageText) ? 'src-image-resolved' : undefined,
+              }}
+            />
+            {imageView && <ResolvedLine id="src-image-resolved" text={imageText} view={imageView} />}
+          </div>
+        </div>
       ) : editing ? (
         <GithubSourceFields
           value={source}

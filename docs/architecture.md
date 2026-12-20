@@ -147,7 +147,9 @@ a draft and no spec. Nothing touches Docker until an apply.
   redeploy (`derivedRedeploys`).
 - `applyStaged()` holds the project's lock (`withProjectLocks` in `engine/locks.ts`, which `rollbackTo()` and the
   project delete take too). It refuses while there are errors, promotes the drafts to specs, queues the deployments
-  in dependency order (a service deploys after the services its variables refer to), then runs the staged deletes.
+  in dependency order (a service deploys after the services its variables refer to and the ones it depends on), then
+  runs the staged deletes. The review refuses a Depends on list that names the service itself, a service the project
+  does not have, or closes a loop, and the staged delete of a service another one still depends on (see Dependencies).
 - `discardStaged()` drops the drafts (audited, `changes.discard`); `changes.discardShared` only the staged shared
   variables (audited, `changes.discard_shared`, by the project's slug and without the variables). `rollbackTo()`
   queues a deployment of an old deployment's snapshot.
@@ -231,9 +233,9 @@ others, reviewed and deployed the usual way. Both are mutations, so a file's sec
   `<project>-<name>`, never one a service already uses or one with a folder (`uniqueVolumeName`), so an import never
   shares a database's data by accident (an external volume keeps its name, with a warning when it does not exist; a
   `./folder` becomes a volume, with a warning to copy its files in; an anonymous one a volume too); a variable with the
-  same value as a secret of a service it `depends_on` becomes `${{that.KEY}}`, so the canvas draws the arrow and the
-  value is set in one place; host ports another service, Space station or the proxy maps get a warning (the review
-  refuses them). A secret whose value is a placeholder (`isPlaceholder`: `changeme`, `example`, `<…>`, …) is replaced
+  same value as a secret of a service it `depends_on` becomes `${{that.KEY}}`, so the value is set in one place; its
+  `depends_on` (and `links`) becomes its Depends on, for the services imported with it (one left out gets a note);
+  host ports another service, Space station or the proxy maps get a warning (the review refuses them). A secret whose value is a placeholder (`isPlaceholder`: `changeme`, `example`, `<…>`, …) is replaced
   with a random one (`generateSecrets`), the same value wherever the file repeats it, but only when every place it
   appears is a whole secret's value; a placeholder also inside a URL or a plain variable stays, with a warning. Into an
   existing project a shared variable it has keeps its value. `previewImport` blanks every secret value before it
@@ -281,7 +283,8 @@ When a step before activate fails, the new container is stopped and kept for its
 started again: the auto-rollback. Cancel works until the point of no return. Deployment statuses (`packages/shared/
 src/status.ts`): queued, building, deploying, active, superseded, failed, cancelled, removed.
 
-Start, stop and restart act on the active container and create no deployment. `deleteService()` removes the
+Start, stop and restart act on the active container and create no deployment. Start and Stop from the API go through
+`engine/dependencies.ts` first (see Dependencies). `deleteService()` removes the
 service's containers, routes and built images, and its volumes only when asked: once its row is gone, it removes each
 volume no other service uses (`removeUnusedVolumes()`, `core/usage.ts`, every project) and reports the ones it kept,
 and why, in a `DeleteResult`, which the apply passes on (`keptVolumes`) and the audit log records. A volume it could
@@ -293,6 +296,34 @@ Projects).
 cross (a network recreate). It is refused (`ServicesBusyError`) when one of them is busy, before any lock is taken,
 rather than wait behind a deploy; otherwise it claims every lock in the same tick, in sorted id order, so a deploy or
 action asked for afterwards waits, and the services read as busy meanwhile. Not reentrant, like every lock here.
+
+### Dependencies
+
+A service's `dependsOn` (its Depends on, Compose's `depends_on`) lists the services of the same project it needs, by
+slug. Only the services picked count: a variable reference (`${{db.URL}}`) orders deploys and draws an arrow, but
+never starts or stops anything. The graph helpers are pure, in `packages/shared/src/dependencies.ts`
+(`dependenciesOf` in start order, `dependentsOf` in stop order, `dependencyProblems`, `dependencyLoop`), so the review
+and the web app's picker (`apps/web/src/lib/dependencies.ts`) say the same.
+
+- **Start** (`startWithDependencies` in `engine/dependencies.ts`, behind `services.start`): first the services it
+  depends on, directly or through others, that are stopped or whose container does not run, deepest first; each must
+  pass its own health check (`engine.waitHealthy`: the deploy's `healthGate`, without the crash watch) before the next
+  one starts. One that cannot start or is not healthy in its health timeout stops it there: the ones started so far stay
+  running, and the service is not started.
+- **Stop** (`stopWithDependents`, behind `services.stop`): first the services that depend on it, directly or through
+  others, that run or are meant to, the top-most first; each stays stopped (`desired_state`), across reboots too.
+- **Restart** acts on the one service. Restarting the services that depend on it too (as Compose's `restart` does) was
+  left out on purpose: most apps reconnect, and the restart policy brings back one that crashes.
+- **Deploys** (apply, redeploy, rollback) only wait for what a service depends on; nothing else restarts, as a deploy
+  can switch over without a pause, which restarting the services that depend on it would undo.
+- Each step is the engine's own `start` or `stop`, under that service's lock, audited with `via <slug>` as detail.
+  The graph is the applied settings', and a service with no deployment is left out. `services.cascade` says which
+  other services a Start or Stop would act on, for the dialog that asks first.
+- A change to the list is staged like any setting, but applied live: the container fingerprint leaves it out. The
+  review refuses a list that names the service itself, a service the project does not have, or closes a loop, and the
+  delete of a service another one still depends on. Import fills the list from `depends_on` and `links` (`--link`),
+  for the services imported with it; the Compose export writes it back as `depends_on`; a duplicate in another project
+  keeps the services of the same slugs there.
 
 ### Recovery
 
@@ -1001,10 +1032,13 @@ name proved to be this instance's (or there is none).
   hostname, URLs, the controls, the deployment and drift banners) and the tabs listed in `lib/service-tabs.ts`. The
   controls (`features/service-controls.tsx`: stop or start, restart, pull or build and redeploy) are icon buttons, each
   named in its tooltip, with what Stop and the redeploy do beyond their names as the tooltip's second line and the
-  button's description; they stay while any tab is open. A banner is its state as a title and its
+  button's description; they stay while any tab is open. When Start or Stop also acts on other services
+  (`services.cascade`), a dialog names them first (`useStartStop` in `features/service-actions.tsx`, which the card's
+  menu and the drift banner use too). A banner is its state as a title and its
   button; why, and what the button does, is behind the title's info button (`BannerTitle`), and an sr-only line of the
   banner, so a screen reader still hears it. General has the name, icon and icon colour, the source with its updates,
-  and the Danger zone; Networking the exposed ports, port
+  Depends on (`features/depends-on-picker.tsx`, its choices in `lib/dependencies.ts`: the referenced services first,
+  one that would close a loop disabled with why, and the services that need this one under it), and the Danger zone; Networking the exposed ports, port
   mappings, HTTP addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources
   and low-level settings (`features/service-tabs.tsx` puts the sections of `features/service-settings.tsx` on them). A
   GitHub source shows as a summary until "Change source", so opening General asks GitHub nothing. The settings tabs
@@ -1051,10 +1085,11 @@ name proved to be this instance's (or there is none).
   deleted) hands it to the project's heading. Duplicate…'s dialog is the General tab's (`DuplicateServiceDialog`), which
   opens the copy once it is staged.
 - The project canvas (`features/project-canvas.tsx`, React Flow; geometry in `lib/canvas.ts`): the service cards
-  (256px wide), where someone dragged them, with an arrow from each service to every service its variables reference,
-  directly or through shared variables (`projects.get`'s `references`, `core/references.ts`, by `referencedServices`
-  in `packages/shared/src/variables.ts`; it does not follow into another service's values). An arrow only the staged
-  settings have is dashed in the staged colour; one they drop is left out. A card's place is `services.canvas_x/_y`
+  (256px wide), where someone dragged them, with an arrow from each service to every service it depends on or its
+  variables reference, directly or through shared variables (`projects.get`'s `references`, `core/references.ts`, by
+  `referencedServices` in `packages/shared/src/variables.ts`; it does not follow into another service's values). One
+  arrow per pair; a dependency's is stronger. An arrow only the staged settings have, or whose dependency only they
+  have, is dashed in the staged colour; one they drop is left out. A card's place is `services.canvas_x/_y`
   (`canvas` on the card), saved at once by `services.layout` on drop or by Arrange (columns by reference, so the arrows
   point right), neither staged nor audited: it changes nothing that runs. A card that was never moved is placed by the
   page (`placeNodes`, a grid below the placed ones) and saved only once moved; a duplicate goes 40px down and right of

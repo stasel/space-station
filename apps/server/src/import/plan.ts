@@ -24,6 +24,7 @@ import {
   hasReferences,
   idSchema,
   looksSecret,
+  MAX_DEPENDENCIES,
   type Mount,
   parseDotenv,
   type ServiceSpec,
@@ -363,6 +364,25 @@ function fullPlan(app: App, raw: ImportInput): FullPlan {
         planned.linked.push({ key, to: `${other.slug}.${match[0]}` })
       }
     }
+  }
+
+  // ── what it depends on: the services of the file it names that are imported with it (Depends on)
+  for (const [i, svc] of draft.services.entries()) {
+    const planned = services[i] as PlannedService
+    if (!planned.spec || !planned.included) continue
+    const deps: string[] = []
+    for (const dep of svc.dependsOn) {
+      const other = byKey.get(dep)
+      if (other === planned) continue
+      if (other?.spec && other.included) {
+        if (!deps.includes(other.slug)) deps.push(other.slug)
+      } else
+        planned.notes.push({
+          level: 'info',
+          text: `It depends on ${dep}, which is not imported: left out of its Depends on`,
+        })
+    }
+    planned.spec.dependsOn = deps.slice(0, MAX_DEPENDENCIES)
   }
 
   // ── shared variables

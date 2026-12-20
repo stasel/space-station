@@ -102,6 +102,8 @@ before changing it.
 | the command palette, focus after it       | `components/command-palette.tsx`, `hooks/use-return-focus.ts` (web)      |
 | context menus: service card, canvas       | `features/service-card-menu.tsx`, `project-canvas-menu.tsx` (web)        |
 | the project canvas: places, arrows, zoom  | `features/project-canvas.tsx`, `lib/canvas.ts`, `core/references.ts`     |
+| Depends on: the graph, start/stop cascade | `shared/src/dependencies.ts`, `engine/dependencies.ts`, `apply.ts`       |
+| the Depends on card, the cascade dialogs  | `features/depends-on-picker.tsx`, `lib/dependencies.ts`, `useStartStop`  |
 | toasts of several lines                   | `apps/web/src/lib/toast-lines.ts`, `lib/toast-error.ts` (`toastError`)   |
 | UI text rules, tooltips, blocked buttons  | `docs/development.md` (UI text), `components/common.tsx`, `page.tsx`     |
 | the project settings page                 | `apps/web/src/pages/project-settings.tsx`                                |

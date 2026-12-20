@@ -1,13 +1,13 @@
 /**
  * The project page's canvas: the service cards, placed where someone dragged them, with an arrow from each service to
- * every service its variables reference (`${{db.URL}}`, directly or through a shared variable; dashed while only the
- * staged settings reference it). Built on React Flow.
+ * every service it depends on (Depends on, drawn stronger) or its variables reference (`${{db.URL}}`, directly or
+ * through a shared variable): one per pair, dashed while only the staged settings have it. Built on React Flow.
  *
  * - Dragging empty space or scrolling pans; pinching, Ctrl+scroll or the zoom buttons zoom. This browser keeps the
  *   zoom and pan per project (lib/canvas.ts); the first time, the canvas fits its cards.
  * - Dropping a card saves its place on the server at once (`services.layout`): it changes nothing that runs, so it is
  *   not staged. A card that was never moved is placed by the page (placeNodes) and saved only once moved. Arrange
- *   lays every card out in columns by reference, so the arrows point right, and saves them all.
+ *   lays every card out in columns by its arrows, so they point right, and saves them all.
  * - A card is still a button: a click (not a drag) opens its sheet, the keyboard reaches it in the project's order,
  *   and its context menu is its own (features/service-card-menu.tsx). React Flow takes no focus and selects nothing.
  * - The canvas menu (features/project-canvas-menu.tsx) opens on the canvas's empty space only: a right click there
@@ -71,7 +71,7 @@ import { type RouterOutputs, trpc } from '@/lib/trpc'
 type ProjectData = RouterOutputs['projects']['get']
 
 type ServiceNode = Node<{ service: ServiceCardData; selected: boolean }, 'service'>
-type ReferenceEdge = Edge<{ staged: boolean; label: string }, 'reference'>
+type ReferenceEdge = Edge<{ staged: boolean; dependsOn: boolean; label: string }, 'reference'>
 
 interface CanvasActions {
   open: (slug: string, tab?: ServiceTab) => void
@@ -123,7 +123,10 @@ function rectOf(node: ReturnType<typeof useInternalNode>): Rect | null {
   }
 }
 
-/** A reference: from the card whose variables reference to the referenced one, meeting each card at its border. */
+/**
+ * An arrow from the card that depends on or references to the other one, meeting each card at its border. A
+ * dependency (Depends on) is drawn stronger than a reference alone; a staged one is dashed in the staged colour.
+ */
 function ReferenceEdgeView({ id, source, target, data }: EdgeProps<ReferenceEdge>) {
   const from = rectOf(useInternalNode(source))
   const to = rectOf(useInternalNode(target))
@@ -138,13 +141,18 @@ function ReferenceEdgeView({ id, source, target, data }: EdgeProps<ReferenceEdge
     targetPosition: HANDLE_POSITION[ends.target.side],
   })
   const staged = !!data?.staged
+  const dependsOn = !!data?.dependsOn
   return (
-    <g className={staged ? 'text-staged' : 'text-muted-foreground/60'}>
+    <g className={staged ? 'text-staged' : dependsOn ? 'text-foreground/70' : 'text-muted-foreground/60'}>
       <title>{data?.label}</title>
       <BaseEdge
         id={id}
         path={path}
-        style={{ stroke: 'currentColor', strokeWidth: 1.5, strokeDasharray: staged ? '6 4' : undefined }}
+        style={{
+          stroke: 'currentColor',
+          strokeWidth: dependsOn ? 2.25 : 1.5,
+          strokeDasharray: staged ? '6 4' : undefined,
+        }}
       />
       <path
         d="M0,0 L-9,-5 L-9,5 Z"
@@ -227,7 +235,10 @@ function Canvas({
       type: 'reference',
       data: {
         staged: r.staged,
-        label: `${name.get(r.from)} references ${name.get(r.to)}${r.staged ? ' (staged)' : ''}`,
+        dependsOn: r.dependsOn,
+        label: `${name.get(r.from)} ${
+          r.dependsOn ? `depends on${r.references ? ' and references' : ''}` : 'references'
+        } ${name.get(r.to)}${r.staged ? ' (staged)' : ''}`,
       },
     }))
   }, [services, project.references])

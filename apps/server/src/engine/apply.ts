@@ -1,6 +1,8 @@
 import {
   chooseStrategy,
   type DeployStrategy,
+  dependencyGraph,
+  dependencyProblems,
   describeMount,
   describeNewService,
   diffSpecs,
@@ -501,7 +503,10 @@ async function summarize(
   // Variable resolution with everything staged applied: catches missing/circular references, and finds services
   // whose resolved env changes because of shared variables or another service's variables.
   const redeploys = derivedRedeploys(app, project, services, domains)
-  /** The services of the project each one references, with everything staged: its deploy waits for theirs. */
+  /**
+   * The services of the project each one references or depends on, with everything staged: its deploy waits for
+   * theirs.
+   */
   const references = new Map<string, Set<string>>()
   for (const s of services) {
     const spec = after(s)
@@ -571,6 +576,38 @@ async function summarize(
       item.changes.push(c)
     }
     if (changed.length || resolvedElsewhere.length) item.strategy = predictStrategy(app, s, true, spec)
+  }
+
+  // Dependencies (`dependsOn`), with everything staged: a service's deploy waits for those it depends on, as for a
+  // reference. A list that names itself, a service the project does not have, or closes a loop blocks the service
+  // whose edits it is (one that does not change was checked when it was staged); one that names a service staged for
+  // deletion blocks the delete.
+  const dependsOnGraph = dependencyGraph(
+    services.flatMap((s) => {
+      const spec = after(s)
+      return spec ? [{ slug: s.slug, dependsOn: spec.dependsOn }] : []
+    }),
+  )
+  const projectSlugs = new Set(services.map((s) => s.slug))
+  for (const s of services) {
+    const spec = after(s)
+    if (!spec) continue
+    const item = items.find((i) => i.serviceId === s.id && i.kind !== 'delete')
+    if (item) item.errors.push(...dependencyProblems(s.slug, spec.dependsOn, projectSlugs, dependsOnGraph))
+    const needed = references.get(s.id) ?? new Set<string>()
+    for (const slug of spec.dependsOn) {
+      const dep = services.find((x) => x.slug === slug)
+      if (dep && dep.id !== s.id) needed.add(dep.id)
+    }
+    references.set(s.id, needed)
+  }
+  for (const item of items) {
+    if (item.kind !== 'delete') continue
+    const needing = services.filter((s) => after(s)?.dependsOn.includes(item.slug)).map((s) => s.slug)
+    if (needing.length)
+      item.errors.push(
+        `${needing.join(', ')} ${needing.length === 1 ? 'depends' : 'depend'} on ${item.slug}: remove it from their Depends on first`,
+      )
   }
 
   // Volumes are server-wide: a staged service that mounts a volume another service mounts, of this project or
@@ -671,7 +708,7 @@ async function summarize(
         const slug = itemOf(giver)?.slug ?? giver
         const why = reaches(giver, taker, portsFrom)
           ? `${slug} takes a host port of this service`
-          : `${slug} waits for this service's deploy (a variable reference)`
+          : `${slug} waits for this service's deploy (a variable reference or Depends on)`
         itemOf(taker)?.errors.push(
           `Host port ${moved.join(', ')} moves here from ${slug} while ${why}: move it in a separate apply`,
         )
@@ -752,8 +789,8 @@ export async function applyStaged(app: App, projectId: string, actor: string): P
     const deletesRan = Promise.withResolvers<void>()
     const gate = deletes.length ? [deletesRan.promise] : []
 
-    // dependency levels: a service starts deploying after the services it references have finished, and after
-    // those whose host ports it takes (computed before the promotion, with what they hold now) have freed them
+    // dependency levels: a service starts deploying after the services it references or depends on have finished, and
+    // after those whose host ports it takes (computed before the promotion, with what they hold now) have freed them
     const fresh = listServices(app, project.id)
     const toDeploy = summary.items.filter((i) => i.kind !== 'delete').map((i) => i.serviceId)
     /** Redeployed only because of edits elsewhere: one that is stopped when its turn comes stays stopped. */
@@ -768,7 +805,7 @@ export async function applyStaged(app: App, projectId: string, actor: string): P
       } catch {
         // no order to keep; enqueue records the resolution problem on the deployment itself
       }
-      const ids = [...referenced]
+      const ids = [...referenced, ...(s.spec?.dependsOn ?? [])]
         .map((slug) => fresh.find((x) => x.slug === slug)?.id)
         .filter((x): x is string => !!x)
       ids.push(...(handoffs.get(id)?.keys() ?? []))

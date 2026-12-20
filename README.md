@@ -28,6 +28,10 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   bridge networking (not host), publishes no host ports, has no volumes or bind mounts, and neither it nor the
   container it replaces has devices or is privileged; otherwise it recreates: the old container stops before the new
   one starts, a brief downtime.
+- **Depends on**: a service lists the services of its project it needs (a database, a cache), as Compose's
+  `depends_on`, on its General tab. Starting it starts them first, each once the one before passes its health check;
+  stopping one of them stops the services that need it first, after a dialog that names them. Deploys wait for them
+  too. Restart acts on the one service. The canvas draws each dependency as a solid arrow.
 - **Image updates**: Space station checks every 6 hours (Settings → Updates) whether a service's tag names a newer
   image than the one it runs, e.g. `postgres:17` once 17.7 is out, and whether its branch has a newer commit. A small
   arrow in the accent colour on the service card and its sheet shows it, and **Update** under its Source (or in its

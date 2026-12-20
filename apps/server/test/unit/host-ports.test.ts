@@ -448,7 +448,7 @@ describe('a host port that moves between two services of one apply', () => {
     setDocker()
     expect(await errorsOf(a, x)).toEqual([])
     expect(await errorsOf(a, y)).toEqual([
-      "Host port 8080/tcp moves here from x while x waits for this service's deploy (a variable reference): move it in a separate apply",
+      "Host port 8080/tcp moves here from x while x waits for this service's deploy (a variable reference or Depends on): move it in a separate apply",
     ])
   })
 })
