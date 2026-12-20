@@ -1,10 +1,11 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
 import { PROJECT } from './fixtures.ts'
-import { serviceSheet, stubQuery } from './helpers.ts'
+import { openService, serviceSheet, stubQuery } from './helpers.ts'
 
-// The Resources page. Continues with the project of deploy.spec.ts, where busybox runs (nginx may be gone:
-// delete.spec.ts removes it). Other specs' projects may be listed too: each check finds its own row. The hints need
-// a day of samples, which no run has, so the second test answers metrics.overview in the browser.
+// The Resources page, and the live range of the Metrics tab. Continues with the project of deploy.spec.ts, where
+// busybox runs (nginx may be gone: delete.spec.ts removes it). Other specs' projects may be listed too: each check
+// finds its own row. The hints need a day of samples, which no run has, so their test answers metrics.overview in the
+// browser.
 
 const MB = 2 ** 20
 const GB = 2 ** 30
@@ -74,6 +75,41 @@ test('lists busybox with what it uses now, sorts by any column and opens its Met
   await page.goBack()
   await expect(page).toHaveURL(/\/resources\?sort=cpu&dir=asc$/)
   await expect(cpuNow).toHaveAttribute('aria-sort', 'ascending')
+})
+
+test("busybox's Metrics tab is live over the last 10 minutes: a point every 2 seconds", async ({ page }) => {
+  // each live point comes over the WebSocket as a message of its own; the first message holds the points made so far
+  const points: number[] = []
+  let stopped = 0
+  page.on('websocket', (ws) => {
+    ws.on('framereceived', (f) => {
+      if (typeof f.payload === 'string' && f.payload.includes('"reset":false')) points.push(Date.now())
+    })
+    ws.on('framesent', (f) => {
+      if (typeof f.payload === 'string' && f.payload.includes('"subscription.stop"')) stopped++
+    })
+  })
+  const sheet = await openService(page, PROJECT, 'busybox')
+  await sheet.getByRole('tab', { name: 'Metrics' }).click()
+  await expect(sheet.getByRole('radio', { name: '1h' })).toBeChecked()
+  await expect(sheet.getByText('Live', { exact: true })).toHaveCount(0)
+
+  await sheet.getByRole('radio', { name: '10m' }).click()
+  await expect(sheet.getByText('Live', { exact: true })).toBeVisible({ timeout: 15_000 })
+  // the CPU and memory on top are the newest point's
+  await expect(sheet.getByText(/^\d+\.\d%$/).first()).toBeVisible()
+  await expect(sheet.getByText(/^\d+(\.\d)? (B|KB|MB)$/).first()).toBeVisible()
+  const from = points.length
+  await expect.poll(() => points.length - from, { timeout: 20_000 }).toBeGreaterThanOrEqual(5)
+  const last = points.slice(-5)
+  const apart = ((last.at(-1) ?? 0) - (last[0] ?? 0)) / (last.length - 1)
+  expect(apart, `${apart} ms apart`).toBeGreaterThan(1500)
+  expect(apart, `${apart} ms apart`).toBeLessThan(3000)
+
+  // another range ends the stream
+  await sheet.getByRole('radio', { name: '1h' }).click()
+  await expect(sheet.getByText('Live', { exact: true })).toHaveCount(0)
+  await expect.poll(() => stopped).toBe(1)
 })
 
 test('marks a memory limit that is near, far above or missing, with the numbers, and links to the limits', async ({

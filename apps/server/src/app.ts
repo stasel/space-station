@@ -7,6 +7,7 @@ import type { Settings } from '#/db/settings.ts'
 import type { Db } from '#/db/sqlite.ts'
 import type { DockerConnection } from '#/docker/client.ts'
 import type { Engine } from '#/engine/engine.ts'
+import type { LiveMetrics } from '#/metrics/live.ts'
 import type { MetricsSampler } from '#/metrics/sampler.ts'
 import type { SecretBox } from '#/security/secretbox.ts'
 
@@ -61,5 +62,7 @@ export interface App {
   /** Set right after the App object is built (the engine needs the App). */
   engine: Engine
   metrics: MetricsSampler
+  /** The Metrics tab's live range: a reading a second of the services someone watches. */
+  liveMetrics: LiveMetrics
   caddy: CaddyManager
 }

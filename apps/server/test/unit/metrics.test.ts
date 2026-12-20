@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { defaultSpec } from '@space-station/shared'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
+import { createSession, validateSession } from '#/auth/sessions.ts'
 import { getDeployment, type Service } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
@@ -35,7 +36,20 @@ function setup() {
   const box = new SecretBox(randomBytes(32))
   /** The newest sample of each running service (the sampler's current()); none for the others. */
   const current = new Map<string, Sample>()
-  const metrics = { recent: () => [], current: (id: string) => current.get(id) ?? null }
+  /** The sampler's last hour of each service. */
+  const recent = new Map<string, Sample[]>()
+  const metrics = {
+    recent: (id: string) => recent.get(id) ?? [],
+    current: (id: string) => current.get(id) ?? null,
+  }
+  /** The live streams (metrics/live.ts): each viewer's push, the points it has made, and how many viewers left. */
+  const live = { viewers: [] as ((s: Sample) => void)[], samples: [] as Sample[], left: 0 }
+  const liveMetrics = {
+    watch: (_serviceId: string, fn: (s: Sample) => void) => {
+      live.viewers.push(fn)
+      return { samples: live.samples, off: () => live.left++ }
+    },
+  }
   // the status and active deployment the engine gives a service (metrics.overview); every service reads as online
   const engine = {
     status: (svc: Service) => ({
@@ -47,7 +61,16 @@ function setup() {
   }
   // no Docker: the server's CPUs and memory are unknown
   const docker = { conn: null }
-  const app = { log: quiet, db, box, metrics, engine, docker, instanceId: 'metrics-test' } as unknown as App
+  const app = {
+    log: quiet,
+    db,
+    box,
+    metrics,
+    liveMetrics,
+    engine,
+    docker,
+    instanceId: 'metrics-test',
+  } as unknown as App
   const spec = storeSpec(box, defaultSpec({ type: 'image', image: 'app:1' }))
   db.run(
     `INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES ('prj_shop', 'shop', 'Shop', 0, 0)`,
@@ -81,7 +104,7 @@ function setup() {
         started: started === undefined ? null : now - started * MIN,
       },
     )
-  const api = metricsRouter.createCaller({
+  const ctx = {
     app,
     user: { userId: 'u1', username: 'admin', tokenHash: 'x' },
     token: 't',
@@ -89,7 +112,18 @@ function setup() {
     userAgent: 'test',
     secure: false,
     reply: {} as never,
-  } as never)
+  }
+  const api = metricsRouter.createCaller(ctx as never)
+  /** Subscriptions go over the WebSocket (no reply), which checks its session on every call: a real one. */
+  const ws = () => {
+    db.run(
+      `INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES ('u1', 'admin', 'x', 0, 0)`,
+    )
+    const { token } = createSession(db, 'u1', '127.0.0.1', 'test', { bound: false })
+    const credentials = { token, plain: false, key: undefined }
+    const user = validateSession(db, credentials)
+    return metricsRouter.createCaller({ ...ctx, user, token, credentials, reply: null } as never)
+  }
   /** Stored one-minute rows of a steady service, for the `count` minutes before the current one. */
   const addMinutes = (
     serviceId: string,
@@ -105,7 +139,7 @@ function setup() {
           { s: serviceId, m, ...row, lim: 512 * 1024 * 1024 },
         )
     })
-  return { now, db, box, current, api, addService, addDeployment, addMinutes }
+  return { now, db, box, current, recent, live, api, ws, addService, addDeployment, addMinutes }
 }
 
 describe('deployment markers of the metrics charts', () => {
@@ -166,8 +200,9 @@ describe('the metrics sampling interval', () => {
   it('is 10 s: the last hour reports it, longer ranges their grouping of stored minutes', async () => {
     const { api, addService } = setup()
     addService('svc_api_000001')
-    const interval = async (range: '1h' | '6h' | '24h' | '7d') =>
+    const interval = async (range: '10m' | '1h' | '6h' | '24h' | '7d') =>
       (await api.service({ serviceId: 'svc_api_000001', range })).intervalSeconds
+    expect(await interval('10m')).toBe(10)
     expect(await interval('1h')).toBe(10)
     expect(await interval('6h')).toBe(60)
     expect(await interval('24h')).toBe(4 * 60)
@@ -195,6 +230,56 @@ describe('the metrics sampling interval', () => {
     expect(lists).toBe(2)
     await vi.advanceTimersByTimeAsync(50_000)
     expect(lists).toBe(7)
+  })
+})
+
+describe('the last 10 minutes', () => {
+  const sample = (t: number, cpu = 1): Sample => ({ t, cpu, mem: 2, memLimit: 3, rx: 4, tx: 5 })
+
+  it("are the sampler's samples of the last 10 minutes", async () => {
+    const { now, recent, api, addService } = setup()
+    addService('svc_api_000001')
+    // the sampler's hour: a sample every 10 s
+    recent.set(
+      'svc_api_000001',
+      Array.from({ length: 360 }, (_, i) => sample(now - 3_600_000 + (i + 1) * 10_000)),
+    )
+    const { points } = await api.service({ serviceId: 'svc_api_000001', range: '10m' })
+    expect(points).toHaveLength(61)
+    expect(points[0]?.t).toBe(now - 10 * MIN)
+    expect(points.at(-1)?.t).toBe(now)
+  })
+
+  it('are the stored minutes after a restart, until the sampler has samples again', async () => {
+    const { now, recent, api, addService, addMinutes } = setup()
+    addService('svc_api_000001')
+    addMinutes('svc_api_000001', 30, { cpu: 7, mem: 100, rx: 60, tx: 0 })
+    recent.set('svc_api_000001', [sample(now - 2 * MIN), sample(now - 2 * MIN + 10_000)])
+    const { points } = await api.service({ serviceId: 'svc_api_000001', range: '10m' })
+    // the minutes from 10 minutes ago, up to a minute before the samples (as in the last hour)
+    expect(points.map((p) => (p.t - now) / MIN)).toEqual([-10, -9, -8, -7, -6, -5, -4, -2, -2 + 1 / 6])
+    expect(points[0]).toMatchObject({ cpu: 7, mem: 100, rx: 1 })
+  })
+
+  it('stream live: the points made so far, then each new one, until the viewer leaves', async () => {
+    const { now, live, ws, addService } = setup()
+    addService('svc_api_000001')
+    live.samples.push(sample(now - 4000), sample(now - 2000))
+    const stream = (await ws().live({ serviceId: 'svc_api_000001' }))[Symbol.asyncIterator]()
+    expect((await stream.next()).value).toEqual({ points: live.samples, reset: true })
+    expect(live.viewers).toHaveLength(1)
+    live.viewers[0]?.(sample(now, 9))
+    expect((await stream.next()).value).toEqual({ points: [sample(now, 9)], reset: false })
+    expect(live.left).toBe(0)
+    await stream.return?.(undefined)
+    expect(live.left).toBe(1)
+  })
+
+  it('stream no service that does not exist', async () => {
+    const { live, ws } = setup()
+    const stream = (await ws().live({ serviceId: 'svc_gone_00001' }))[Symbol.asyncIterator]()
+    await expect(stream.next()).rejects.toThrow()
+    expect(live.viewers).toEqual([])
   })
 })
 

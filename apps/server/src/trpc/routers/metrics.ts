@@ -1,6 +1,7 @@
 import { idSchema } from '@space-station/shared'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
+import { channel } from '#/bus.ts'
 import {
   type DeploymentRow,
   deploymentSpec,
@@ -10,11 +11,13 @@ import {
 } from '#/core/records.ts'
 import type { Db } from '#/db/sqlite.ts'
 import { hostResources } from '#/docker/host.ts'
+import { LIVE_MS } from '#/metrics/live.ts'
 import { INTERVAL_MS, type Sample } from '#/metrics/sampler.ts'
 import { protectedProcedure, router } from '../init.ts'
 import { requireService } from '../views.ts'
 
-const RANGES = { '1h': 60, '6h': 360, '24h': 1440, '7d': 10_080 } as const
+const RANGES = { '10m': LIVE_MS / 60_000, '1h': 60, '6h': 360, '24h': 1440, '7d': 10_080 } as const
+const RANGE_NAMES = ['10m', '1h', '6h', '24h', '7d'] as const satisfies readonly (keyof typeof RANGES)[]
 
 /** What the stored minutes of the last 7 days say of one service (`weekOfMinutes`). */
 interface WeekOfMinutes {
@@ -89,12 +92,13 @@ function runningLimits(app: App, svc: Service, active: DeploymentRow | null) {
 
 export const metricsRouter = router({
   /**
-   * CPU, memory and network of a service. The last hour comes from 10-second samples in memory (plus stored minutes
-   * from before a restart); longer ranges from one-minute averages, grouped to keep about 360 points. The deployments
-   * that started in the range mark the charts.
+   * CPU, memory and network of a service. The last 10 minutes and the last hour come from 10-second samples in memory
+   * (plus stored minutes from before a restart); longer ranges from one-minute averages, grouped to keep about 360
+   * points. The deployments that started in the range mark the charts. The Metrics tab adds the points every 2 s of
+   * `metrics.live` to the last 10 minutes.
    */
   service: protectedProcedure
-    .input(z.object({ serviceId: idSchema, range: z.enum(['1h', '6h', '24h', '7d']).default('1h') }))
+    .input(z.object({ serviceId: idSchema, range: z.enum(RANGE_NAMES).default('1h') }))
     .query(({ ctx, input }) => {
       const svc = requireService(ctx.app, input.serviceId)
       const minutes = RANGES[input.range]
@@ -129,9 +133,11 @@ export const metricsRouter = router({
           tx: r.tx / secs,
         }
       })
-      const recent = ctx.app.metrics.recent(svc.id)
+      const fromSamples = input.range === '10m' || input.range === '1h'
+      // the sampler keeps the last hour
+      const recent = ctx.app.metrics.recent(svc.id).filter((s) => s.t >= now - minutes * 60_000)
       let points = stored
-      if (input.range === '1h') {
+      if (fromSamples) {
         const firstRecent = recent[0]?.t ?? Number.POSITIVE_INFINITY
         points = [...stored.filter((p) => p.t < firstRecent - 60_000), ...recent]
       }
@@ -150,10 +156,32 @@ export const metricsRouter = router({
         points,
         current: ctx.app.metrics.current(svc.id),
         limits: { cpus: spec?.resources.cpus ?? null, memoryMb: spec?.resources.memoryMb ?? null },
-        intervalSeconds: input.range === '1h' ? INTERVAL_MS / 1000 : group * 60,
+        intervalSeconds: fromSamples ? INTERVAL_MS / 1000 : group * 60,
         deployments,
       }
     }),
+
+  /**
+   * The Metrics tab's last 10 minutes, live: a point every 2 s of the service's running containers (`LiveMetrics`).
+   * First the points already made (`reset`: the streams outlive the last viewer by a minute, and every viewer shares
+   * them), then each new one. Nothing comes while no container runs. What came before the first point is
+   * metrics.service's.
+   */
+  live: protectedProcedure.input(z.object({ serviceId: idSchema })).subscription(async function* ({
+    ctx,
+    input,
+    signal,
+  }) {
+    const svc = requireService(ctx.app, input.serviceId)
+    const ch = channel<Sample>(signal)
+    const { samples, off } = ctx.app.liveMetrics.watch(svc.id, ch.push)
+    try {
+      yield { points: samples, reset: true }
+      for await (const s of ch.iterator) yield { points: [s], reset: false }
+    } finally {
+      off()
+    }
+  }),
 
   /**
    * Every service of every project, for the Resources page: its CPU and memory now (null while it does not run), the

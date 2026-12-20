@@ -87,7 +87,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   A totals row sets their use against the server's CPUs and memory, and the sum of the memory limits against its
   memory. After a day of samples, a mark says when a memory limit is near what the service uses, far above it, or
   missing, with a limit that would leave room, and links to the service's limits. Each service's Metrics tab charts
-  its CPU, memory and network over the last hour to 7 days.
+  its CPU, memory and network over the last 10 minutes to 7 days; the last 10 minutes are live, with a point every
+  2 seconds.
 - **Supplementary groups**: a container can join extra groups, by name or number, e.g. `dialout` for a USB serial
   dongle or the render group's number for `/dev/dri`, when its image runs as a user that is not root.
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is

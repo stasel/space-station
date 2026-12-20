@@ -783,6 +783,12 @@ suggestion is highlighted and Enter takes it.
 - `metrics/sampler.ts` samples every running service every 10 s, keeps an hour in memory and stores one-minute
   averages for 7 days. While a start-first deploy overlaps, a sample adds up the old and the new container.
   `trpc/routers/metrics.ts` groups them to about 360 points per range (`metrics.service`, the Metrics tab).
+- The Metrics tab's 10m range is live: `metrics/live.ts` `LiveMetrics` opens Docker's stats stream (a reading a
+  second) of each running container of a service while a browser watches it (`metrics.live`, a subscription), and
+  makes a point every 2 s of the readings in between, averaged: 300 points over the 10 minutes. Viewers share one set
+  of streams, which ends a minute after the last one leaves; the container list is read again every 5 s, so a deploy's
+  new container joins. The tab draws `metrics.service`'s 10-second samples up to the first live point
+  (`withLive`, `features/metrics-ticks.ts`).
 - `metrics.overview` (the Resources page, `pages/resources.tsx`) lists every service of every project. For each it
   gives the CPU and memory now (the sampler's `current`), the limits of its active deployment (`deploymentSpec`, not
   newer settings), the highest stored minute of the last 7 days and the hours of minutes stored. It also gives the

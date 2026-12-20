@@ -67,6 +67,12 @@ describe('timeTickFormatter', () => {
     }
   })
 
+  // the live range spans about 10 minutes: around the limit, the axis would switch formats from one point to the next
+  it('always adds seconds to the last 10 minutes', () => {
+    for (const span of [MIN, SECONDS_BELOW_MS - 2000, SECONDS_BELOW_MS, SECONDS_BELOW_MS + 2000])
+      expect(timeTickFormatter('10m', samples(span, 2000), utc)(T0)).toBe('14:03:05')
+  })
+
   it('shows hours and minutes once the samples span 10 minutes or more', () => {
     expect(timeTickFormatter('1h', samples(SECONDS_BELOW_MS - 10_000), utc)(T0)).toBe('14:03:05')
     expect(timeTickFormatter('1h', samples(SECONDS_BELOW_MS), utc)(T0)).toBe('14:03')

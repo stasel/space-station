@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { withGaps } from '../../../web/src/features/metrics-ticks.ts'
+import { LIVE_MS, liveWindow, withGaps, withLive } from '../../../web/src/features/metrics-ticks.ts'
 
 // The metrics charts drew a straight line through the time no container ran (a stopped service, the minutes between
 // a cancelled deploy and the next one), as if the service had run at the last values all along.
@@ -34,5 +34,37 @@ describe('withGaps', () => {
   it('leaves an empty or single-point series alone', () => {
     expect(withGaps([], 10)).toEqual([])
     expect(withGaps([point(T0)], 10)).toEqual([point(T0)])
+  })
+})
+
+// The Metrics tab's last 10 minutes: metrics.service's 10-second samples, then the live stream's point every 2 s.
+describe('withLive', () => {
+  const NOW = T0 + 30 * MIN
+  /** Every `step` ms from `from` to `to` (ms before NOW), both included. */
+  const every = (step: number, from: number, to: number) =>
+    Array.from({ length: (from - to) / step + 1 }, (_, i) => point(NOW - from + i * step))
+
+  it('draws the samples before the first live point, then the live points', () => {
+    const samples = every(10_000, 10 * MIN, 0)
+    const live = every(2000, 60_000, 0)
+    const out = withLive(samples, live)
+    // the sample exactly 10 minutes before the newest point is out
+    expect(out).toEqual([...samples.filter((p) => p.t > NOW - 10 * MIN && p.t < NOW - 60_000), ...live])
+    expect(out[0]?.t).toBe(NOW - 10 * MIN + 10_000)
+  })
+
+  it('keeps 10 minutes before the newest point, 300 live points at most', () => {
+    const live = every(2000, 12 * MIN, 0)
+    const out = withLive(every(10_000, 15 * MIN, 0), live)
+    expect(out).toHaveLength(300)
+    expect(out[0]?.t).toBe(NOW - LIVE_MS + 2000)
+    expect(liveWindow(live)).toEqual(out)
+  })
+
+  it('is the samples alone without live points, or the live points alone without samples', () => {
+    const samples = every(10_000, 5 * MIN, 0)
+    expect(withLive(samples, [])).toEqual(samples)
+    expect(withLive([], samples)).toEqual(samples)
+    expect(withLive([], [])).toEqual([])
   })
 })

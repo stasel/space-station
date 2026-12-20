@@ -14,7 +14,7 @@ export interface Sample {
   tx: number
 }
 
-interface DockerStats {
+export interface DockerStats {
   read?: string
   cpu_stats?: { cpu_usage?: { total_usage?: number }; system_cpu_usage?: number; online_cpus?: number }
   precpu_stats?: { cpu_usage?: { total_usage?: number }; system_cpu_usage?: number }
@@ -22,7 +22,7 @@ interface DockerStats {
   networks?: Record<string, { rx_bytes?: number; tx_bytes?: number }>
 }
 
-interface Counters {
+export interface Counters {
   containerId: string
   t: number
   rx: number

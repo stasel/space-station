@@ -24,6 +24,7 @@ import { sleep } from '#/engine/locks.ts'
 import { resumeNetworkRecreates } from '#/engine/network-recreate.ts'
 import { checkAfterDeploy, startUpdateSchedule, stopUpdateWork } from '#/engine/updates.ts'
 import { createFastify, registerHttp } from '#/http/server.ts'
+import { LiveMetrics } from '#/metrics/live.ts'
 import { MetricsSampler } from '#/metrics/sampler.ts'
 import { openSecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
@@ -106,6 +107,7 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
   const states = new ContainerStates(app)
   app.engine = new Engine(app, states)
   app.metrics = new MetricsSampler(app)
+  app.liveMetrics = new LiveMetrics(app)
   app.caddy = new CaddyManager(app)
   app.engine.routesChanged = () => app.caddy.apply()
   app.engine.activeChanged = (serviceId) => checkAfterDeploy(app, serviceId)
@@ -244,6 +246,7 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
       // button or a deploy started run without the schedule too
       await (updateSchedule?.stop() ?? stopUpdateWork(app))
       app.metrics.stop()
+      app.liveMetrics.stop()
       // a recovery still running would go on with a closed database; what it has not done yet, the next start does
       const wait = new AbortController()
       await Promise.race([recovery, sleep(RECOVERY_WAIT_MS, wait.signal)])

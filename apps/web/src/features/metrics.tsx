@@ -1,6 +1,7 @@
 import { DEPLOYMENT_STATUS_META, formatBytes } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useSubscription } from '@trpc/tanstack-react-query'
+import { useRef, useState } from 'react'
 import {
   Area,
   AreaChart,
@@ -14,15 +15,30 @@ import {
   YAxis,
 } from 'recharts'
 import { Loading } from '@/components/common'
+import { Dot } from '@/components/status'
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { type RouterOutputs, trpc } from '@/lib/trpc'
-import { type MetricsRange, timeTickFormatter, withGaps } from './metrics-ticks'
+import {
+  LIVE_SECONDS,
+  liveWindow,
+  type MetricsRange,
+  timeTickFormatter,
+  withGaps,
+  withLive,
+} from './metrics-ticks'
 
 type Deployment = RouterOutputs['metrics']['service']['deployments'][number]
+type Point = RouterOutputs['metrics']['service']['points'][number]
 
 /** How often the server samples; for the last hour, metrics.service reports it as intervalSeconds. */
 const SAMPLE_SECONDS = 10
+const RANGES = ['10m', '1h', '6h', '24h', '7d'] as const satisfies readonly MetricsRange[]
+/**
+ * The live range counts as live while its last point came less than this long ago, by the browser's clock (the
+ * points are timed by the server's, which may differ).
+ */
+const LIVE_STALE_MS = 3 * LIVE_SECONDS * 1000
 
 const TRIGGER: Record<Deployment['trigger'], string> = {
   apply: 'Deploy',
@@ -46,29 +62,60 @@ const dateTime = (t: number) =>
 const markerText = (d: Deployment) =>
   `Deployment #${d.seq}: ${DEPLOYMENT_STATUS_META[d.status].label}, ${TRIGGER[d.trigger]}, ${dateTime(d.at)}`
 
+/**
+ * The charts of a service's CPU, memory and network over a range. The last 10 minutes are live: the points every
+ * 2 seconds of `metrics.live` after metrics.service's 10-second samples, and the values on top are the newest point.
+ */
 export function MetricsTab({ serviceId }: { serviceId: string }) {
   const [range, setRange] = useState<MetricsRange>('1h')
+  const liveRange = range === '10m'
+  const [live, setLive] = useState<Point[]>([])
+  /** When the last live point came, by the browser's clock. */
+  const liveAt = useRef(0)
+  const sub = useSubscription(
+    trpc.metrics.live.subscriptionOptions(
+      { serviceId },
+      {
+        enabled: liveRange,
+        onData: (d) => {
+          if (d.points.length) liveAt.current = Date.now()
+          setLive((prev) => liveWindow(d.reset ? d.points : [...prev, ...d.points]))
+        },
+      },
+    ),
+  )
   const q = useQuery({
     ...trpc.metrics.service.queryOptions({ serviceId, range }),
-    // the last hour gains a sample every interval; longer ranges only keep the current values fresh
+    // the last 10 minutes and the last hour gain a sample every interval (the live points come on their own); longer
+    // ranges only keep the current values fresh
     refetchInterval: (query) =>
-      range === '1h' ? (query.state.data?.intervalSeconds ?? SAMPLE_SECONDS) * 1000 : 60_000,
+      range === '10m' || range === '1h'
+        ? (query.state.data?.intervalSeconds ?? SAMPLE_SECONDS) * 1000
+        : 60_000,
     placeholderData: (prev) => prev,
   })
   if (q.isPending) return <Loading />
   const data = q.data
   if (!data) return null
-  const tick = timeTickFormatter(range, data.points)
-  const series = withGaps(data.points, data.intervalSeconds)
+  const streaming =
+    liveRange && sub.status === 'pending' && live.length > 0 && Date.now() - liveAt.current < LIVE_STALE_MS
+  const points = liveRange ? withLive(data.points, live) : data.points
+  const tick = timeTickFormatter(range, points)
+  const series = withGaps(points, data.intervalSeconds)
   const label = (_: unknown, payload: readonly { payload?: { t?: number } }[]) => {
     const t = payload[0]?.payload?.t
     return t ? dateTime(t) : ''
   }
-  const sampleSeconds = range === '1h' && !q.isPlaceholderData ? data.intervalSeconds : SAMPLE_SECONDS
+  const sampleSeconds =
+    liveRange && sub.status !== 'error'
+      ? LIVE_SECONDS
+      : (range === '10m' || range === '1h') && !q.isPlaceholderData
+        ? data.intervalSeconds
+        : SAMPLE_SECONDS
   const markers = <DeployMarkers deployments={data.deployments} />
-  const cur = data.current
+  const cur = streaming ? (live.at(-1) ?? data.current) : data.current
   const memLimit = data.limits.memoryMb ? data.limits.memoryMb * 1024 * 1024 : null
-  const empty = data.points.length === 0
+  const empty = points.length === 0
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center gap-6">
@@ -84,20 +131,32 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
         />
         <Stat label="Network in" value={cur ? rate(cur.rx) : '–'} />
         <Stat label="Network out" value={cur ? rate(cur.tx) : '–'} />
-        <ToggleGroup
-          type="single"
-          variant="outline"
-          size="sm"
-          value={range}
-          onValueChange={(v) => v && setRange(v as MetricsRange)}
-          className="ml-auto"
-        >
-          {(['1h', '6h', '24h', '7d'] as const).map((r) => (
-            <ToggleGroupItem key={r} value={r} className="px-3 text-xs">
-              {r}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
+        <div className="ml-auto flex items-center gap-3">
+          {streaming && (
+            <span className="inline-flex items-center gap-1.5 text-muted-foreground text-xs">
+              <Dot tone="success" pulse />
+              Live
+            </span>
+          )}
+          <ToggleGroup
+            type="single"
+            variant="outline"
+            size="sm"
+            value={range}
+            onValueChange={(v) => {
+              if (!v) return
+              // a later return to the live range starts from the points the server still has
+              if (v !== '10m') setLive([])
+              setRange(v as MetricsRange)
+            }}
+          >
+            {RANGES.map((r) => (
+              <ToggleGroupItem key={r} value={r} className="px-3 text-xs">
+                {r}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+        </div>
       </div>
       {empty ? (
         <p className="rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
