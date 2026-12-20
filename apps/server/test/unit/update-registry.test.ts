@@ -8,7 +8,7 @@ import {
 } from '#/docker/registry.ts'
 
 // The anonymous registry client of the update checks (docker/registry.ts). fetch is mocked: no test reaches the
-// network. The answers are shaped like Docker Hub's and GHCR's, as read by hand.
+// network. The answers are shaped like Docker Hub's and GHCR's (and Docker Hub's own API), as read by hand.
 
 const DIGEST = `sha256:${'a'.repeat(64)}`
 
@@ -252,6 +252,20 @@ describe('RegistryClient.tags', () => {
     })
   })
 
+  it('reads the list after a tag, as a registry that lists tags in push order gives the newer ones', async () => {
+    const calls = tokenRegistry(
+      () => Response.json({ tags: ['commit-1a2b3c4', 'v3.4.3', 'v4.0.0', 'v4'] }),
+      'https://ghcr.io/token',
+      'ghcr.io',
+    )
+    const t = registryTarget('ghcr.io/immich-app/immich-server:v3') as never
+    expect(await new RegistryClient().tags(t, 'v3')).toEqual({
+      tags: ['commit-1a2b3c4', 'v3.4.3', 'v4.0.0', 'v4'],
+      complete: true,
+    })
+    expect(calls.at(-1)?.url).toBe('https://ghcr.io/v2/immich-app/immich-server/tags/list?n=1000&last=v3')
+  })
+
   it('takes a null list as none, and refuses an answer that is not one', async () => {
     tokenRegistry(() => Response.json({ name: 'library/nginx', tags: null }))
     expect((await new RegistryClient().tags(registryTarget('nginx') as never)).tags).toEqual([])
@@ -266,5 +280,85 @@ describe('RegistryClient.tags', () => {
     await expect(new RegistryClient().tags(registryTarget('nginx') as never)).rejects.toThrow(
       'unexpectedly large answer',
     )
+  })
+})
+
+describe('RegistryClient.createdAt', () => {
+  const at = Date.UTC(2026, 11, 13, 22, 29)
+  const config = `sha256:${'c'.repeat(64)}`
+  const image = `sha256:${'b'.repeat(64)}`
+  const attestation = `sha256:${'e'.repeat(64)}`
+
+  it("asks Docker Hub's own API on Docker Hub, never the registry: reading the image there counts as a pull", async () => {
+    const calls = mockFetch(() =>
+      Response.json({ name: '5.3.1', last_updated: new Date(at).toISOString(), tag_last_pushed: null }),
+    )
+    const t = registryTarget('linuxserver/qbittorrent:5.3.1') as never
+    expect(await new RegistryClient().createdAt(t)).toBe(at)
+    expect(calls.map((c) => c.url)).toEqual([
+      'https://hub.docker.com/v2/namespaces/linuxserver/repositories/qbittorrent/tags/5.3.1',
+    ])
+    expect(await new RegistryClient().createdAt(registryTarget('postgres:16') as never, '17')).toBe(at)
+    expect(calls.at(-1)?.url).toBe(
+      'https://hub.docker.com/v2/namespaces/library/repositories/postgres/tags/17',
+    )
+  })
+
+  it('has no date for a tag Docker Hub does not know, and fails when it cannot answer', async () => {
+    mockFetch(() => new Response(null, { status: 404 }))
+    expect(await new RegistryClient().createdAt(registryTarget('user/app:1') as never)).toBeNull()
+    mockFetch(() => new Response(null, { status: 429 }))
+    await expect(new RegistryClient().createdAt(registryTarget('user/app:1') as never)).rejects.toThrow(
+      "Docker Hub's rate limit is used up",
+    )
+  })
+
+  it("reads elsewhere the config's created, through the index's first image that is not an attestation", async () => {
+    const calls = tokenRegistry(
+      (url) => {
+        if (url.pathname.endsWith('/manifests/v4'))
+          return Response.json({
+            manifests: [
+              { digest: attestation, platform: { os: 'unknown', architecture: 'unknown' } },
+              { digest: image, platform: { os: 'linux', architecture: 'amd64' } },
+            ],
+          })
+        if (url.pathname.endsWith(`/manifests/${image}`)) return Response.json({ config: { digest: config } })
+        if (url.pathname.endsWith(`/blobs/${config}`))
+          return Response.json({ created: new Date(at).toISOString(), architecture: 'amd64' })
+        return new Response(null, { status: 404 })
+      },
+      'https://ghcr.io/token',
+      'ghcr.io',
+    )
+    const t = registryTarget('ghcr.io/immich-app/immich-server:v3') as never
+    expect(await new RegistryClient().createdAt(t, 'v4')).toBe(at)
+    expect(
+      calls.filter((c) => c.headers.authorization).map((c) => `${c.method} ${new URL(c.url).pathname}`),
+    ).toEqual([
+      'GET /v2/immich-app/immich-server/manifests/v4',
+      `GET /v2/immich-app/immich-server/manifests/${image}`,
+      `GET /v2/immich-app/immich-server/blobs/${config}`,
+    ])
+  })
+
+  it('has no date for a reproducible build, or a config without one', async () => {
+    let created: string | undefined = '1970-01-01T00:00:00Z'
+    mockFetch((url) =>
+      url.pathname.includes('/blobs/')
+        ? Response.json({ created })
+        : Response.json({ config: { digest: config } }),
+    )
+    const t = registryTarget('quay.io/acme/app:1') as never
+    expect(await new RegistryClient().createdAt(t)).toBeNull()
+    created = undefined
+    expect(await new RegistryClient().createdAt(t)).toBeNull()
+  })
+
+  it('refuses a manifest that is not one', async () => {
+    mockFetch(() => new Response('<html>'))
+    await expect(
+      new RegistryClient().createdAt(registryTarget('quay.io/acme/app:1') as never),
+    ).rejects.toThrow('quay.io sent an unexpected answer for quay.io/acme/app:1')
   })
 })

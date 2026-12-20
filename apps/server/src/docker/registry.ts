@@ -1,17 +1,20 @@
 /**
  * An anonymous client of the registries images come from, for the update checks (engine/updates.ts): the digest a tag
- * names now, and a repository's tags. Docker Hub, GHCR, Quay, lscr.io, MCR and the others all speak the same API (the
- * OCI distribution spec), so one client serves them all.
+ * names now, a repository's tags, and when a tag's image was made. Docker Hub, GHCR, Quay, lscr.io, MCR and the others
+ * all speak the same API (the OCI distribution spec), so one client serves them all.
  *
  * It never pulls. A tag's digest comes from a HEAD of its manifest, which Docker Hub does not count against its pull
  * rate limit; a GET does, and so does the daemon's own lookup (`/distribution/{name}/json`), which is why the daemon
- * is not asked. No credentials are ever sent: a registry that wants a token gets an anonymous one from the realm its
- * challenge names (HTTPS only), so a private image answers "denied" and is simply not checked. Every request has a
- * timeout, a body is read only up to a size, and a tag list at most MAX_TAG_PAGES pages deep.
+ * is not asked. So when a tag was made comes, on Docker Hub, from Docker Hub's own API; only other registries are
+ * sent a GET of a manifest, and of the small config blob it names, never of a layer. No credentials are ever sent: a
+ * registry that wants a token gets an anonymous one from the realm its challenge names (HTTPS only), so a private
+ * image answers "denied" and is simply not checked. Every request has a timeout, a body is read only up to a size,
+ * and a tag list at most MAX_TAG_PAGES pages deep.
  */
 import { createHash } from 'node:crypto'
 import { normalizeImageRef, splitImageRef } from '@space-station/shared'
 import { z } from 'zod'
+import { hubTagPushedAt } from './hub.ts'
 
 /** Where an image's tag lives: the registry's host, the repository on it and the tag. */
 export interface RegistryTarget {
@@ -44,7 +47,10 @@ const TAG_RE = /^\w[\w.-]{0,127}$/
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/
 
 const TIMEOUT_MS = 10_000
-/** Pages of a tag list read at most: Docker Hub's busiest repositories have a few thousand tags. */
+/**
+ * Pages of a tag list read at most, from its start and again from the current tag (engine/updates.ts): Docker Hub's
+ * busiest repositories have a few thousand tags, a GHCR repository with a tag per commit tens of thousands.
+ */
 export const MAX_TAG_PAGES = 20
 const TAG_PAGE_SIZE = 1000
 /** A tag list page of 1000 tags is a few dozen KB; a manifest a few KB. */
@@ -57,6 +63,22 @@ const MANIFEST_ACCEPT = [
   'application/vnd.oci.image.manifest.v1+json',
   'application/vnd.docker.distribution.manifest.v2+json',
 ].join(', ')
+/** What a GET of one platform's manifest asks for, by its digest. */
+const IMAGE_MANIFEST_ACCEPT = [
+  'application/vnd.oci.image.manifest.v1+json',
+  'application/vnd.docker.distribution.manifest.v2+json',
+].join(', ')
+const CONFIG_ACCEPT = [
+  'application/vnd.oci.image.config.v1+json',
+  'application/vnd.docker.container.image.v1+json',
+  'application/json',
+].join(', ')
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/
+/**
+ * A `created` before this is no date: reproducible builds write the epoch (ko, Nix, distroless) or another fixed
+ * moment, and Docker images were not made before 2013.
+ */
+const FIRST_IMAGE_AT = Date.UTC(2013, 0, 1)
 
 /**
  * The registry, repository and tag of an image reference; null for one pinned to a digest (it never changes, so there
@@ -97,6 +119,19 @@ const tokenSchema = z.union([
   z.object({ access_token: z.string().min(1) }),
 ])
 const tagsSchema = z.object({ tags: z.array(z.string()).nullish() })
+/** An index (`manifests`) or one image's manifest (`config`), of the OCI or the Docker format. */
+const manifestSchema = z.object({
+  manifests: z
+    .array(
+      z.object({
+        digest: z.string(),
+        platform: z.object({ os: z.string().nullish() }).passthrough().nullish(),
+      }),
+    )
+    .nullish(),
+  config: z.object({ digest: z.string() }).nullish(),
+})
+const configSchema = z.object({ created: z.string().nullish() })
 
 /** The Bearer challenge of a 401: where to get a token, and for which service. Null for any other challenge. */
 function bearerChallenge(header: string | null): { realm: string; service: string | null } | null {
@@ -159,7 +194,7 @@ export class RegistryClient {
     const url = new URL(`https://${t.host}/v2/${t.repository}/manifests/${encodeURIComponent(tag)}`)
     const res = await this.#request(t, url, 'HEAD', MANIFEST_ACCEPT, describeTarget(t, tag))
     const digest = res.headers.get('docker-content-digest')
-    if (digest && /^sha256:[0-9a-f]{64}$/.test(digest)) return digest
+    if (digest && DIGEST_RE.test(digest)) return digest
     // A registry that leaves the header out of a HEAD: the manifest's own bytes are its digest. Never on Docker Hub,
     // which always sends it and counts a GET as a pull.
     if (t.host === HUB_HOST) throw new RegistryError('Docker Hub sent no digest', 'unreachable')
@@ -169,12 +204,15 @@ export class RegistryClient {
   }
 
   /**
-   * The repository's tags, in the registry's order, following its pages up to MAX_TAG_PAGES. `complete` is false
-   * when the list goes on beyond them.
+   * The repository's tags, in the registry's order, from its start or after the tag `after` (the API's `last`),
+   * following its pages up to MAX_TAG_PAGES. `complete` is false when the list goes on beyond them. A registry that
+   * lists tags in the order they were pushed (GHCR) has the newest last, and after a tag gives those pushed since it;
+   * one that lists them by name (Docker Hub) gives those after it by name.
    */
-  async tags(t: RegistryTarget): Promise<{ tags: string[]; complete: boolean }> {
+  async tags(t: RegistryTarget, after: string | null = null): Promise<{ tags: string[]; complete: boolean }> {
     const out: string[] = []
-    let url: URL | null = new URL(`https://${t.host}/v2/${t.repository}/tags/list?n=${TAG_PAGE_SIZE}`)
+    const query = new URLSearchParams({ n: String(TAG_PAGE_SIZE), ...(after ? { last: after } : {}) })
+    let url: URL | null = new URL(`https://${t.host}/v2/${t.repository}/tags/list?${query}`)
     for (let page = 0; url && page < MAX_TAG_PAGES; page++) {
       const res = await this.#request(
         t,
@@ -194,6 +232,70 @@ export class RegistryClient {
       url = nextPage(res.headers.get('link'), url)
     }
     return { tags: out, complete: url === null }
+  }
+
+  /**
+   * When the tag's image was made (ms since the epoch), or null when the registry does not say. On Docker Hub, when
+   * the tag was last pushed, from Docker Hub's own API, as reading the image there counts as a pull. Elsewhere, the
+   * `created` of the image's config, through its manifest: of an index, the first image that is not an attestation
+   * (platform unknown/unknown), as each platform's image of one release is made at about the same time.
+   */
+  async createdAt(t: RegistryTarget, tag = t.tag): Promise<number | null> {
+    let at: number
+    if (t.host === HUB_HOST) {
+      const pushed = await hubTagPushedAt(t.repository, tag, {
+        signal: this.#signal,
+        timeoutMs: this.#timeoutMs,
+      })
+      if (pushed === null) return null
+      at = pushed
+    } else {
+      const what = describeTarget(t, tag)
+      let manifest = await this.#json(
+        t,
+        `manifests/${encodeURIComponent(tag)}`,
+        MANIFEST_ACCEPT,
+        what,
+        manifestSchema,
+      )
+      if (manifest.manifests) {
+        const image = manifest.manifests.find((m) => DIGEST_RE.test(m.digest) && m.platform?.os !== 'unknown')
+        if (!image) return null
+        manifest = await this.#json(
+          t,
+          `manifests/${image.digest}`,
+          IMAGE_MANIFEST_ACCEPT,
+          what,
+          manifestSchema,
+        )
+      }
+      const config = manifest.config?.digest
+      if (!config || !DIGEST_RE.test(config)) return null
+      const created = (await this.#json(t, `blobs/${config}`, CONFIG_ACCEPT, what, configSchema)).created
+      at = Date.parse(created ?? '')
+    }
+    return Number.isNaN(at) || at < FIRST_IMAGE_AT ? null : at
+  }
+
+  /** A GET of the repository's `path` (manifests/…, blobs/…) as JSON of `schema`. */
+  async #json<T>(
+    t: RegistryTarget,
+    path: string,
+    accept: string,
+    what: string,
+    schema: z.ZodType<T>,
+  ): Promise<T> {
+    const url = new URL(`https://${t.host}/v2/${t.repository}/${path}`)
+    const body = await readCapped(
+      await this.#request(t, url, 'GET', accept, what),
+      MAX_BODY_BYTES,
+      registryName(t.host),
+    )
+    try {
+      return schema.parse(JSON.parse(body.toString('utf8')))
+    } catch {
+      throw new RegistryError(`${registryName(t.host)} sent an unexpected answer for ${what}`, 'unreachable')
+    }
   }
 
   /**

@@ -7,7 +7,9 @@
  * - which tags name a newer version beyond the tag (`newerBeyond`): `18` for `17`, `1.4` and `2.1` for `1.2`. A tag
  *   is compared only with tags of its own kind: as many numbers, the same `v` prefix and a suffix of the same shape
  *   (`17-alpine` with `18-alpine`, `1.27-alpine3.20` with `1.29-alpine3.22`), so a release candidate (`-rc1`, `b2`,
- *   `.dev…`) or another variant never counts as newer than a plain tag.
+ *   `.dev…`) or another variant never counts as newer than a plain tag. A higher number is not enough: a tag last
+ *   pushed long before the current one (`newerByDate`) is the leftover of an old numbering, such as
+ *   linuxserver/qbittorrent's `14.3.9` and `20.04.1` beside `5.3.1`, years older.
  * - which more specific tags could name what a floating tag points to now (`specificTags`): `1.2.10` for `1.2`,
  *   `18.1` for `latest`. The check asks the registry for their digests, highest first, and names the first that
  *   matches.
@@ -24,6 +26,10 @@ export interface TagVersion {
 
 /** Newer versions beyond the tag that a check reports, newest first. */
 export const MAX_NEWER = 4
+/** Tags beyond the tag a check asks the date of, newest first, to leave the old releases among them out. */
+export const MAX_DATED = 8
+/** A tag last pushed this long before the current one is an older release, whatever its number. */
+export const OLDER_RELEASE_MS = 90 * 24 * 3_600_000
 /** More specific tags a check asks the digest of, to name the version a floating tag points to. */
 export const MAX_SPECIFIC = 3
 
@@ -71,10 +77,10 @@ function sameKind(a: TagVersion, b: TagVersion): boolean {
 
 /**
  * Tags of the same kind that name a newer version than `current`, the newest of each major version (the first number),
- * newest first, at most MAX_NEWER: `1.4` and `2.1` for `1.2`, when 1.3, 1.4, 2.0 and 2.1 exist. Empty for a tag that
+ * newest first, at most `limit`: `1.4` and `2.1` for `1.2`, when 1.3, 1.4, 2.0 and 2.1 exist. Empty for a tag that
  * names no version.
  */
-export function newerBeyond(current: string, tags: Iterable<string>): string[] {
+export function newerBeyond(current: string, tags: Iterable<string>, limit = MAX_NEWER): string[] {
   const cur = parseTag(current)
   if (!cur) return []
   const best = new Map<number, TagVersion>()
@@ -87,8 +93,17 @@ export function newerBeyond(current: string, tags: Iterable<string>): string[] {
   }
   return [...best.values()]
     .sort((a, b) => compareVersions(b, a))
-    .slice(0, MAX_NEWER)
+    .slice(0, limit)
     .map((v) => v.tag)
+}
+
+/**
+ * Whether a tag beyond the current one is a newer release by its date too: not when it was last pushed (or made) more
+ * than OLDER_RELEASE_MS before the current tag. Weeks apart are no evidence, as a publisher rebuilds its tags on its
+ * own schedule; years are. A date the registry does not give leaves the tag a newer release, as its number says.
+ */
+export function newerByDate(at: number | null, currentAt: number | null): boolean {
+  return at === null || currentAt === null || at >= currentAt - OLDER_RELEASE_MS
 }
 
 /**

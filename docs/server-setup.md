@@ -497,10 +497,11 @@ nothing else to configure.
   more specific tag names it (`17.7` for `17`). **Update** pulls the tag and deploys it like **Pull and redeploy**,
   health-checked and rolled back when it fails; the deployment history says "Update".
 - **A newer version beyond the tag**: `18` for `17`, `1.29-alpine` for `1.27-alpine`. Only tags of the same kind
-  count: as many numbers, the same `v` prefix and the same variant, so release candidates and betas never do. The card
-  shows a violet arrow (amber when the accent colour is violet or periwinkle) and Source lists them; to move,
-  change the tag there and deploy. A major version can change the data format, which a rollback does not undo, so this
-  is always your call.
+  count: as many numbers, the same `v` prefix and the same variant, so release candidates and betas never do. A tag
+  last pushed more than 90 days before yours doesn't either, whatever its number: an image that changed its
+  numbering keeps old tags such as `20.04.1` beside `5.3.1`. The card shows a violet arrow (amber when the accent
+  colour is violet or periwinkle) and Source lists them; to move, change the tag there and deploy. A major version
+  can change the data format, which a rollback does not undo, so this is always your call.
 - **A service built from GitHub** has an update when its branch has a newer commit than the one it runs. Update builds
   it.
 - An image pinned to a digest (`nginx@sha256:…`) and a pinned commit never change and are not checked. A tag that
@@ -513,8 +514,10 @@ that you rolled back, is not tried again; the next new version is. A stopped ser
 volumes or host ports restart, with a few seconds of downtime; that is why the hour is yours to pick.
 
 The checks never pull: they read the tag's digest with a request Docker Hub does not count against its anonymous pull
-limit, and the tag list. They send no credentials, so a private image says it can't be checked. An image built or
-tagged on the server itself, with no registry behind it, says the same.
+limit, and the tag list. When a higher version is listed, they also read when it and your tag were pushed: on Docker
+Hub from its own API, on other registries from the image's small config file, never its layers. They send no
+credentials, so a private image says it can't be checked. An image built or tagged on the server itself, with no
+registry behind it, says the same.
 
 ## Restarts during a deploy
 

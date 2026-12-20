@@ -1,8 +1,10 @@
 /**
- * Docker Hub's public APIs for the New service dialog, both anonymous (no credentials are sent) and with a short
- * timeout. The tags API feeds the tag picker: one page of tags, newest first, and only Docker Hub is ever asked, so
- * an image of another registry is refused before any request is made. The repository search feeds the image
- * field's suggestions with their pull counts, which the daemon's own search (`docker search`) does not give.
+ * Docker Hub's public APIs for the New service dialog and the update checks, all anonymous (no credentials are sent)
+ * and with a short timeout. The tags API feeds the tag picker: one page of tags, newest first, and only Docker Hub is
+ * ever asked, so an image of another registry is refused before any request is made. The repository search feeds the
+ * image field's suggestions with their pull counts, which the daemon's own search (`docker search`) does not give.
+ * One tag's page says when it was last pushed, which the update checks ask (docker/registry.ts) because reading the
+ * image from the registry would count as a pull.
  */
 import { splitImageRef } from '@space-station/shared'
 import { z } from 'zod'
@@ -33,15 +35,19 @@ export interface HubTag {
   updatedAt: number | null
 }
 
-const pageSchema = z.object({
-  results: z.array(
-    z.object({
-      name: z.string(),
-      last_updated: z.string().nullish(),
-      tag_last_pushed: z.string().nullish(),
-    }),
-  ),
+const tagSchema = z.object({
+  name: z.string(),
+  last_updated: z.string().nullish(),
+  tag_last_pushed: z.string().nullish(),
 })
+const pageSchema = z.object({ results: z.array(tagSchema) })
+const datesSchema = tagSchema.pick({ last_updated: true, tag_last_pushed: true })
+
+/** When a tag was last pushed (ms), if Docker Hub says. */
+function pushedAt(t: z.infer<typeof datesSchema>): number | null {
+  const at = Date.parse(t.last_updated ?? t.tag_last_pushed ?? '')
+  return Number.isNaN(at) ? null : at
+}
 
 export interface HubRepository {
   /** As `docker pull` takes it: "postgres" for an official image, "owner/name" otherwise. */
@@ -166,8 +172,30 @@ export async function listHubTags(
   if (!page.success) throw new HubError(`Docker Hub sent an unexpected answer: ${FALLBACK}`)
   return page.data.results
     .filter((t) => TAG_RE.test(t.name))
-    .map((t) => {
-      const at = Date.parse(t.last_updated ?? t.tag_last_pushed ?? '')
-      return { name: t.name, updatedAt: Number.isNaN(at) ? null : at }
-    })
+    .map((t) => ({ name: t.name, updatedAt: pushedAt(t) }))
+}
+
+/**
+ * When a tag of a Docker Hub repository was last pushed (ms), for the update checks; null when Docker Hub has no such
+ * tag or does not say. `repository` as the registry names it: library/nginx, user/app. Throws a HubError when Docker
+ * Hub cannot answer.
+ */
+export async function hubTagPushedAt(
+  repository: string,
+  tag: string,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<number | null> {
+  const [namespace = '', name = '', ...rest] = repository.split('/')
+  if (rest.length || !COMPONENT_RE.test(namespace) || !COMPONENT_RE.test(name) || !TAG_RE.test(tag))
+    return null
+  const url = `${HUB}/v2/namespaces/${namespace}/repositories/${name}/tags/${encodeURIComponent(tag)}`
+  const { status, body } = await hubJson(url, {
+    signal: opts.signal,
+    timeoutMs: opts.timeoutMs ?? TIMEOUT_MS,
+    suffix: '',
+  })
+  if (status === 404) return null
+  const parsed = datesSchema.safeParse(body)
+  if (!parsed.success) throw new HubError('Docker Hub sent an unexpected answer')
+  return pushedAt(parsed.data)
 }

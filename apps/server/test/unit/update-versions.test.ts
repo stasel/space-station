@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { compareNums, newerBeyond, parseTag, specificTags } from '#/engine/versions.ts'
+import {
+  compareNums,
+  newerBeyond,
+  newerByDate,
+  OLDER_RELEASE_MS,
+  parseTag,
+  specificTags,
+} from '#/engine/versions.ts'
 
 // The version rules of the update checks (engine/versions.ts): which tags name a newer version beyond a service's
 // tag, and which more specific tags could name what a floating tag points to. Tag sets are cut from real registries.
@@ -74,9 +81,37 @@ describe('newerBeyond', () => {
     expect(newerBeyond('1.29.3', NGINX)).toEqual([])
   })
 
-  it('reports at most four, newest first', () => {
+  it('reports at most four, newest first, or as many as asked', () => {
     const years = ['2020.1', '2021.1', '2022.1', '2023.1', '2024.1', '2025.1', '2025.6']
     expect(newerBeyond('2020.1', years)).toEqual(['2025.6', '2024.1', '2023.1', '2022.1'])
+    expect(newerBeyond('2020.1', years, 8)).toEqual(['2025.6', '2024.1', '2023.1', '2022.1', '2021.1'])
+  })
+
+  it('goes by the number alone: the leftovers of an old numbering are left out by their date', () => {
+    // linuxserver/qbittorrent: 20.04.1 and 14.3.9 were last pushed in 2021 and 2022, 5.3.1 in 2026
+    const qbittorrent = ['4.6.7', '5.0.0', '5.3.0', '5.3.1', '14.3.9', '20.04.1', '5.3.1-r0-ls494', 'latest']
+    expect(newerBeyond('5.3.1', qbittorrent)).toEqual(['20.04.1', '14.3.9'])
+  })
+})
+
+describe('newerByDate', () => {
+  const day = 24 * 3_600_000
+  const now = Date.UTC(2026, 11, 13)
+
+  it('leaves out a tag last pushed long before the current one', () => {
+    expect(newerByDate(Date.UTC(2021, 10, 29), now)).toBe(false)
+    expect(newerByDate(now - OLDER_RELEASE_MS - day, now)).toBe(false)
+  })
+
+  it('keeps one pushed after it, or weeks before it, as publishers rebuild tags on their own schedule', () => {
+    expect(newerByDate(now + day, now)).toBe(true)
+    expect(newerByDate(now - 30 * day, now)).toBe(true)
+    expect(newerByDate(now - OLDER_RELEASE_MS, now)).toBe(true)
+  })
+
+  it('keeps a tag when either date is unknown', () => {
+    expect(newerByDate(null, now)).toBe(true)
+    expect(newerByDate(Date.UTC(2021, 0, 1), null)).toBe(true)
   })
 })
 

@@ -6,9 +6,9 @@
  * the registry gives for the tag (docker/registry.ts, a HEAD that costs no pull) differs from every digest of the image
  * the deployment runs. Update deploys it: a redeploy under its own trigger ('update'), pulled, health-checked and
  * rolled back like any. What is newer beyond the tag (`18` for `17`) comes from the repository's tag list
- * (engine/versions.ts) and is only told: moving to it is a change of the tag, by hand. A service built from GitHub has
- * an update when its branch has a newer commit than the one it runs. A reference pinned to a digest, and a pinned
- * commit, never change and are not checked.
+ * (engine/versions.ts), less the tags last pushed long before the current one, and is only told: moving to it is a
+ * change of the tag, by hand. A service built from GitHub has an update when its branch has a newer commit than the
+ * one it runs. A reference pinned to a digest, and a pinned commit, never change and are not checked.
  *
  * What a check found is kept per service (`service_updates`, migration 005) with the deployment it compared with, and
  * counts only while that deployment is active: a deploy or a rollback makes it stale until the next check, which the
@@ -33,7 +33,7 @@ import {
 import { RegistryClient, RegistryError, type RegistryTarget, registryTarget } from '#/docker/registry.ts'
 import { getCommit } from '#/github/api.ts'
 import { lsRemoteHeads } from '#/github/git.ts'
-import { newerBeyond, specificTags } from './versions.ts'
+import { MAX_DATED, MAX_NEWER, newerBeyond, newerByDate, specificTags } from './versions.ts'
 
 /** The intervals the Settings page offers, in hours; 0 = no checks on their own. */
 export const UPDATE_CHECK_HOURS = [0, 1, 6, 12, 24] as const
@@ -226,8 +226,28 @@ export class CheckPass {
     return this.once(`digest ${t.host}/${t.repository}:${tag}`, () => this.client.digest(t, tag))
   }
 
+  /**
+   * The repository's tags. A list longer than the client reads (MAX_TAG_PAGES) is read again from the target's tag:
+   * a registry that lists tags in the order they were pushed (GHCR, a tag per commit) has the newest beyond the
+   * pages read, and those pushed after the tag are the ones a newer version can be among.
+   */
   tags(t: RegistryTarget): Promise<string[]> {
-    return this.once(`tags ${t.host}/${t.repository}`, async () => (await this.client.tags(t)).tags)
+    return this.once(`tags ${t.host}/${t.repository}:${t.tag}`, async () => {
+      const head = await this.once(`tags ${t.host}/${t.repository}`, () => this.client.tags(t))
+      if (head.complete) return head.tags
+      const after = await this.client.tags(t, t.tag)
+      return [...new Set([...head.tags, ...after.tags])]
+    })
+  }
+
+  /** When the tag's image was made, or null when the registry does not say or cannot answer. */
+  createdAt(t: RegistryTarget, tag = t.tag): Promise<number | null> {
+    return this.once(`created ${t.host}/${t.repository}:${tag}`, () =>
+      this.client.createdAt(t, tag).catch((err: unknown) => {
+        if (this.signal?.aborted) throw err
+        return null
+      }),
+    )
   }
 }
 
@@ -261,6 +281,24 @@ async function runningDigests(app: App, active: DeploymentRow): Promise<Set<stri
     for (const d of (info.RepoDigests ?? []) as string[]) out.add(at(d))
   } catch {
     // the image is gone (cleaned up): the recorded digest is all there is
+  }
+  return out
+}
+
+/**
+ * The newer versions beyond the tag, newest first, at most MAX_NEWER: of the newest of each major version the tag list
+ * has (newerBeyond, MAX_DATED of them), those not last pushed long before the current tag (newerByDate). Dates are
+ * asked only when there is a tag beyond, and of the current tag first: when it has none, nothing can be left out.
+ */
+async function newerReleases(pass: CheckPass, t: RegistryTarget, tags: string[]): Promise<string[]> {
+  const candidates = newerBeyond(t.tag, tags, MAX_DATED)
+  if (candidates.length === 0) return []
+  const current = await pass.createdAt(t)
+  if (current === null) return candidates.slice(0, MAX_NEWER)
+  const out: string[] = []
+  for (const tag of candidates) {
+    if (out.length === MAX_NEWER) break
+    if (newerByDate(await pass.createdAt(t, tag), current)) out.push(tag)
   }
   return out
 }
@@ -315,7 +353,7 @@ async function checkImage(
       versionOf,
       // what the tag named while the deployment ran it, kept once the tag moves on
       running: installable ? (prev.sameDeployment ? prev.detail.running : null) : version,
-      newer: tags ? newerBeyond(t.tag, tags) : prev.detail.newer,
+      newer: tags ? await newerReleases(pass, t, tags) : prev.detail.newer,
       message: null,
     },
   }

@@ -883,7 +883,9 @@ repository for the pass; a Basic challenge or a refused token means a private im
 from a `HEAD` of its manifest (an index first in `Accept`), which Docker Hub does not count as a pull; the daemon's
 `/distribution/{name}/json` would, so it is never used. Only a registry other than Docker Hub that sends no
 `Docker-Content-Digest` gets a `GET`, hashed. Tag lists follow `Link` headers on the same host, 20 pages of 1000 at
-most.
+most; a longer one is read again from the service's tag (`last`), 20 pages more (`CheckPass.tags`): GHCR lists tags
+in the order they were pushed, so a repository with a tag per commit has its newest versions beyond the first pages,
+and from the tag it gives those pushed since.
 
 - **Within the tag**: the tag's digest is not among the digests of the image the active deployment runs (its recorded
   `repo_digest`, the `RepoDigests` Docker has for its `image_id`, and the id itself, which is the index digest on the
@@ -891,7 +893,13 @@ most.
   `engine/versions.ts`), only when the digest moved. A deployment of other settings that failed leaves the old one
   active: its check claims no update.
 - **Beyond the tag**: `newerBeyond` compares the tag with the tag list: same count of numbers, `v` prefix and suffix
-  shape (`-alpine3.20` and `-alpine3.21` alike, `-rc1` another), the newest of each major version, four at most.
+  shape (`-alpine3.20` and `-alpine3.21` alike, `-rc1` another), the newest of each major version. Of up to eight,
+  those last pushed more than 90 days before the service's tag are left out (`newerByDate`), four are kept: an old
+  numbering leaves higher numbers behind (linuxserver/qbittorrent's `14.3.9` and `20.04.1` beside `5.3.1`). The date
+  is asked only when there is a tag beyond (`RegistryClient.createdAt`): on Docker Hub its own API's `last_updated`,
+  as a manifest `GET` there counts as a pull; elsewhere the `created` of the image's config, through the manifest (an
+  index's first image that is not an attestation). An unknown date, or a `created` before 2013 (reproducible builds),
+  keeps the tag.
 - **GitHub**: `git ls-remote` (no API quota) for the branch head, `getCommit` for its message once.
 - Pinned digests and commits are not checked.
 
@@ -1311,8 +1319,10 @@ name proved to be this instance's (or there is none).
 - Image updates: a tag's digest that moved while the image for this server's platform stayed the same (a rebuild for
   another platform) still shows as an update once; telling them apart would need the index, a `GET` that Docker Hub
   counts as a pull. Registries are asked without credentials, so private images and images only on the server are not
-  checked. Automatic updates run in one hour of the day: when the server is off then, they wait for the next day, and
-  an hour summer time skips (02:00 in much of Europe, one night a year) has none.
+  checked. A newer version beyond the tag whose tag was last pushed more than 90 days before the service's (a
+  publisher that rebuilt the old tag but not the newer one) is not shown. Automatic updates run in one hour of the
+  day: when the server is off then, they wait for the next day, and an hour summer time skips (02:00 in much of
+  Europe, one night a year) has none.
 - Volume sizes are walked in Space station's own process: where it runs as a user rather than root (Linux
   development), folders a container made for another user cannot be read, and their sizes show "at least".
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.

@@ -26,8 +26,8 @@ import {
 import { SecretBox } from '#/security/secretbox.ts'
 
 // The update checks (engine/updates.ts) on a throwaway database: what a check stores and what the card and sheet are
-// told, the automatic pass's rules and the schedule's timing. The registries are a mocked fetch, git and the GitHub
-// API mocked modules, Docker a stub that knows one image's digests.
+// told, the automatic pass's rules and the schedule's timing. The registries (and Docker Hub's own API) are a mocked
+// fetch, git and the GitHub API mocked modules, Docker a stub that knows one image's digests.
 
 const heads = vi.hoisted(() => ({ value: [] as { name: string; sha: string }[] }))
 vi.mock('#/github/git.ts', () => ({ lsRemoteHeads: vi.fn(async () => heads.value) }))
@@ -49,8 +49,17 @@ let ids = 0
 const newId = (prefix: string) => `${prefix}_${String(++ids).padStart(10, '0')}`
 /** Docker's digests of each image id (RepoDigests). */
 let images: Map<string, string[]>
-/** The registry's answers: tag → digest, and the tag list. */
-let registry: { digests: Map<string, string>; tags: string[]; status: number }
+/**
+ * The registry's answers: tag → digest, the tag list in the order it is listed (`pageSize` tags a page), and when
+ * each tag's image was made, which Docker Hub's API gives and elsewhere the image's config.
+ */
+let registry: {
+  digests: Map<string, string>
+  tags: string[]
+  pageSize: number
+  created: Map<string, string>
+  status: number
+}
 let fetches: string[]
 let enqueued: { serviceId: string; trigger: string; actor: string }[]
 let busy: Set<string>
@@ -61,7 +70,7 @@ beforeEach(() => {
   migrate(file, join(dir, 'backups'), quiet)
   const db = new Db(file)
   images = new Map()
-  registry = { digests: new Map(), tags: [], status: 200 }
+  registry = { digests: new Map(), tags: [], pageSize: 1000, created: new Map(), status: 200 }
   fetches = []
   enqueued = []
   busy = new Set()
@@ -95,10 +104,30 @@ beforeEach(() => {
   // a registry that needs no token, as Quay's and MCR's
   vi.stubGlobal('fetch', async (input: URL | string, init: RequestInit = {}) => {
     const url = new URL(String(input))
-    fetches.push(`${init.method ?? 'GET'} ${url.pathname}`)
+    const method = init.method ?? 'GET'
+    fetches.push(`${method} ${url.pathname}`)
     if (registry.status !== 200) return new Response(null, { status: registry.status })
-    if (url.pathname.endsWith('/tags/list')) return Response.json({ tags: registry.tags })
-    const tag = decodeURIComponent(url.pathname.split('/manifests/')[1] ?? '')
+    const last = (path: string) => decodeURIComponent(path.slice(path.lastIndexOf('/') + 1))
+    if (url.host === 'hub.docker.com') {
+      const created = registry.created.get(last(url.pathname))
+      return created ? Response.json({ last_updated: created }) : new Response(null, { status: 404 })
+    }
+    if (url.pathname.endsWith('/tags/list')) {
+      const after = url.searchParams.get('last')
+      const from = after ? registry.tags.indexOf(after) + 1 : 0
+      const page = after && from === 0 ? [] : registry.tags.slice(from, from + registry.pageSize)
+      const more = page.length > 0 && from + page.length < registry.tags.length
+      const link = `<${url.pathname}?n=1000&last=${page.at(-1)}>; rel="next"`
+      return Response.json({ tags: page }, { headers: more ? { link } : {} })
+    }
+    // an image's config, named after its tag
+    if (url.pathname.includes('/blobs/'))
+      return Response.json({ created: registry.created.get(last(url.pathname)) })
+    const tag = last(url.pathname)
+    if (method === 'GET')
+      return registry.created.has(tag)
+        ? Response.json({ config: { digest: `sha256:${tag}` } })
+        : new Response(null, { status: 404 })
     const digest = registry.digests.get(tag)
     return digest
       ? new Response(null, { headers: { 'docker-content-digest': digest } })
@@ -198,6 +227,7 @@ describe('image checks', () => {
       repoDigest: `quay.io/acme/app@${D('a')}`,
     })
     expect(await checkService(app, id)).toBe('available')
+    // no dates (the registry gives none): the tags beyond go by their numbers
     expect(view(id)).toMatchObject({
       kind: 'image',
       pinned: false,
@@ -206,8 +236,44 @@ describe('image checks', () => {
       newer: ['2.1', '1.3'],
       error: null,
     })
-    // no GET of a manifest: that would count as a pull
+  })
+
+  it('leaves out a tag beyond last pushed long before the current one, as old numberings leave behind', async () => {
+    // linuxserver/qbittorrent: 20.04.1 and 14.3.9 are years older than 5.3.1
+    registry.digests = new Map([['5.3.1', D('a')]])
+    registry.tags = ['4.6.7', '5.3.1', '6.0.0', '14.3.9', '20.04.1', 'latest']
+    registry.created = new Map([
+      ['5.3.1', '2026-12-13T22:29:15Z'],
+      ['6.0.0', '2026-12-18T10:00:00Z'],
+      ['14.3.9', '2022-01-06T18:15:27Z'],
+      ['20.04.1', '2021-11-29T03:59:15Z'],
+    ])
+    const id = addService({
+      applied: spec(image('linuxserver/qbittorrent:5.3.1')),
+      repoDigest: `x@${D('a')}`,
+    })
+    expect(await checkService(app, id)).toBe('current')
+    expect(view(id)?.newer).toEqual(['6.0.0'])
+    // on Docker Hub the dates come from its own API: a GET of a manifest would count as a pull
     expect(fetches.filter((f) => f.startsWith('GET') && f.includes('/manifests/'))).toEqual([])
+    expect(fetches).toContain('GET /v2/namespaces/linuxserver/repositories/qbittorrent/tags/20.04.1')
+  })
+
+  it('reads a long tag list again from the tag, as one listed in push order has the newer versions last', async () => {
+    // ghcr.io/immich-app/immich-server: tens of thousands of tags, a tag per commit and per pull request
+    const commits = Array.from({ length: 25 }, (_, i) => `commit-${i}`)
+    registry.tags = ['v1.36.0', ...commits, 'v3.0.0', 'v3', 'pr-1', 'v3.4.3', 'v4.0.0', 'v4']
+    registry.pageSize = 1
+    registry.digests = new Map([
+      ['v3', D('a')],
+      ['v3.4.3', D('a')],
+    ])
+    const id = addService({
+      applied: spec(image('ghcr.io/immich-app/immich-server:v3')),
+      repoDigest: `x@${D('a')}`,
+    })
+    expect(await checkService(app, id)).toBe('current')
+    expect(view(id)).toMatchObject({ version: 'v3.4.3', running: 'v3.4.3', newer: ['v4'] })
   })
 
   it('knows the running version once the tag names it, and keeps it when the tag moves on', async () => {
@@ -290,14 +356,18 @@ describe('image checks', () => {
   })
 
   it('asks the registry once per repository in a pass', async () => {
-    registry.digests = new Map([['1.2', D('b')]])
+    registry.digests = new Map([
+      ['1.2', D('b')],
+      ['1.3', D('a')],
+    ])
     addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
     addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    addService({ applied: spec(image('quay.io/acme/app:1.3')), repoDigest: `x@${D('a')}` })
     const summary = await checkAll(app)
-    expect(summary).toMatchObject({ checked: 2, available: 2, failed: 0 })
+    expect(summary).toMatchObject({ checked: 3, available: 2, failed: 0 })
     expect(fetches.filter((f) => f.endsWith('/manifests/1.2')).length).toBe(1)
     expect(fetches.filter((f) => f.endsWith('/tags/list')).length).toBe(1)
-    expect(app.settings.get('lastUpdateCheck')).toMatchObject({ checked: 2, available: 2 })
+    expect(app.settings.get('lastUpdateCheck')).toMatchObject({ checked: 3, available: 2 })
   })
 })
 
