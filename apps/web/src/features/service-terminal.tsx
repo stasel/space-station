@@ -21,6 +21,7 @@ import { Terminal } from '@xterm/xterm'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
+import { readSessionKey } from '@/lib/session-key'
 import {
   binaryBytes,
   clipboardKey,
@@ -143,6 +144,11 @@ export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
     const ws = new WebSocket(terminalSocketUrl(window.location, path))
     ws.binaryType = 'arraybuffer'
     socket.current = ws
+    // a plain-HTTP session's key comes first: the server opens nothing before it (lib/session-key.ts)
+    ws.onopen = () => {
+      const key = readSessionKey()
+      if (key) ws.send(JSON.stringify({ type: 'auth', key }))
+    }
     /** The server said how it ended (exit or error): the close that follows says nothing more. */
     let settled = false
     ws.onmessage = (e) => {
@@ -173,6 +179,7 @@ export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
       if (!settled) setState({ kind: 'ended', text: 'The connection closed' })
     }
     return () => {
+      ws.onopen = null
       ws.onmessage = null
       ws.onclose = null
       if (socket.current === ws) socket.current = null

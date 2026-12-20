@@ -483,7 +483,7 @@ export const volumesRouter = router({
 
   /**
    * A link to download a volume's folder as .tar.gz, by the volume's name (docker/volume-backup.ts), named
-   * `<volume>-<UTC time>.tar.gz`: single-use, valid for 60 s, and only with this user's session. The browser fetches
+   * `<volume>-<UTC time>.tar.gz`: single-use, valid for 60 s, and only with the session that asked for it. The browser fetches
    * it with a plain GET (http/backup-download.ts), so the archive never passes through the page. Refused for a volume
    * without a folder (one a deploy has yet to create, or whose folder is gone) and while the storage check fails.
    */
@@ -500,7 +500,7 @@ export const volumesRouter = router({
         throw err
       }
       const filename = backupFilename(volume)
-      const token = createBackupToken(app, { userId: ctx.user.userId, volume, filename })
+      const token = createBackupToken(app, { tokenHash: ctx.user.tokenHash, volume, filename })
       audit(app.db, {
         actor: ctx.user.username,
         action: 'volume.backup',

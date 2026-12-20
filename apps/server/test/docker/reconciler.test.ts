@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SESSION_KEY_HEADER } from '@space-station/shared'
 import { createTRPCClient, httpLink } from '@trpc/client'
 import type Docker from 'dockerode'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -320,7 +321,7 @@ describe('a Space station restart in the middle of a deploy', () => {
         links: [
           httpLink({
             url: `${panel.url}/api/trpc`,
-            headers: () => ({ origin: panel.url, cookie }),
+            headers: () => ({ origin: panel.url, cookie, [SESSION_KEY_HEADER]: first.key() }),
             fetch: async (url, init) => {
               const res = await fetch(url, init as RequestInit)
               const set = res.headers.getSetCookie()

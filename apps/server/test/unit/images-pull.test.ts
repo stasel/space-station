@@ -132,14 +132,16 @@ const app = {
 db.run(
   `INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES ('u1', 'admin', 'x', 0, 0)`,
 )
-const token = createSession(db, 'u1', '127.0.0.1', 'test')
+const { token } = createSession(db, 'u1', '127.0.0.1', 'test', { bound: false })
+const credentials = { token, plain: false, key: undefined }
 /** Subscriptions go over the WebSocket (no reply); aborting the signal is the browser unsubscribing. */
 const ws = (signal?: AbortSignal, on: App = app) =>
   appRouter.createCaller(
     {
       app: on,
-      user: validateSession(db, token),
+      user: validateSession(db, credentials),
       token,
+      credentials,
       ip: '127.0.0.1',
       userAgent: 'test',
       secure: false,

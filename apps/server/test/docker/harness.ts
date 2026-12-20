@@ -2,6 +2,7 @@ import { mkdtempSync } from 'node:fs'
 import { type AddressInfo, createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SESSION_KEY_HEADER } from '@space-station/shared'
 import { createTRPCClient, httpLink } from '@trpc/client'
 import { type Panel, startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
@@ -16,6 +17,8 @@ export interface Harness {
   api: ReturnType<typeof createTRPCClient<AppRouter>>
   /** The session cookie the API client signed in with, for plain HTTP requests (e.g. downloads). */
   cookie(): string
+  /** The session key that goes with the cookie: the session was signed in over plain HTTP (shared/src/session.ts). */
+  key(): string
   close(): Promise<void>
 }
 
@@ -45,11 +48,12 @@ export async function bootPanel(env: Record<string, string> = {}): Promise<Harne
     updateSchedule: false,
   })
   let cookie = ''
+  let key = ''
   const api = createTRPCClient<AppRouter>({
     links: [
       httpLink({
         url: `${panel.url}/api/trpc`,
-        headers: () => ({ origin: panel.url, cookie }),
+        headers: () => ({ origin: panel.url, cookie, ...(key ? { [SESSION_KEY_HEADER]: key } : {}) }),
         fetch: async (url, init) => {
           const res = await fetch(url, init as RequestInit)
           const set = res.headers.getSetCookie()
@@ -59,11 +63,17 @@ export async function bootPanel(env: Record<string, string> = {}): Promise<Harne
       }),
     ],
   })
-  await api.auth.setup.mutate({ token: SETUP_TOKEN, username: 'admin', password: 'integration-password' })
+  const setup = await api.auth.setup.mutate({
+    token: SETUP_TOKEN,
+    username: 'admin',
+    password: 'integration-password',
+  })
+  key = setup.sessionKey ?? ''
   return {
     panel,
     api,
     cookie: () => cookie,
+    key: () => key,
     async close() {
       const { docker } = panel.app.docker.get()
       const filters = instanceFilter(panel.app.instanceId)

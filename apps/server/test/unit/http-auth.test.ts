@@ -4,15 +4,22 @@ import { request } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec } from '@space-station/shared'
+import { defaultSpec, SESSION_KEY_HEADER } from '@space-station/shared'
 import type { CreateFastifyContextOptions } from '@trpc/server/adapters/fastify'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { hashPassword } from '#/auth/password.ts'
-import { COOKIE_PLAIN, COOKIE_SECURE, createSession, SESSION_TTL_MS } from '#/auth/sessions.ts'
+import {
+  COOKIE_PLAIN,
+  COOKIE_SECURE,
+  createSession,
+  knownAddresses,
+  SESSION_TTL_MS,
+} from '#/auth/sessions.ts'
 import { closeEndedSessionSockets, SESSION_ENDED_CLOSE_CODE } from '#/auth/socket-registry.ts'
 import { type Panel, startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
 import { storeSpec } from '#/core/specs.ts'
+import { createBackupToken } from '#/http/backup-download.ts'
 import { HSTS } from '#/http/server.ts'
 import { newId } from '#/ids.ts'
 import { createContextFactory } from '#/trpc/context.ts'
@@ -29,8 +36,14 @@ interface TestPanel {
   host: string
   origin: string
   userId: string
-  /** The cookie of the session that setup signed in. */
+  /** The session that setup signed in: over plain HTTP, so a cookie and its session key. */
+  session: Creds
+}
+
+/** What a browser signed in over plain HTTP sends: the session cookie, and the session key in a header. */
+interface Creds {
   cookie: string
+  key?: string
 }
 
 /** A real panel on a random port with its own data dir; its Docker endpoint doesn't exist, so Docker is never used. */
@@ -55,8 +68,9 @@ async function boot(username: string): Promise<TestPanel> {
   })
   expect(res.statusCode).toBe(200)
   const token = res.cookies.find((c) => c.name === COOKIE_PLAIN)?.value ?? ''
+  const key = (res.json() as { result: { data: { sessionKey: string } } }).result.data.sessionKey
   const userId = panel.app.db.get<{ id: string }>('SELECT id FROM users')?.id ?? ''
-  return { panel, dir, host, origin, userId, cookie: `${COOKIE_PLAIN}=${token}` }
+  return { panel, dir, host, origin, userId, session: { cookie: `${COOKIE_PLAIN}=${token}`, key } }
 }
 
 async function shutdown(p: TestPanel | undefined): Promise<void> {
@@ -65,11 +79,12 @@ async function shutdown(p: TestPanel | undefined): Promise<void> {
   rmSync(p.dir, { recursive: true, force: true })
 }
 
-/** A second session for the same user, as another browser would have. */
-function newSession(p: TestPanel): { token: string; cookie: string; tokenHash: string } {
-  const token = createSession(p.panel.app.db, p.userId, '127.0.0.1', 'test')
+/** A second session for the same user, as another browser signed in over plain HTTP would have. */
+function newSession(p: TestPanel): Creds & { token: string; key: string; tokenHash: string } {
+  const { token, key } = createSession(p.panel.app.db, p.userId, '127.0.0.1', 'test', { bound: true })
   return {
     token,
+    key: key ?? '',
     cookie: `${COOKIE_PLAIN}=${token}`,
     tokenHash: createHash('sha256').update(token).digest('hex'),
   }
@@ -91,6 +106,8 @@ function sessionCount(p: TestPanel): number {
 
 interface PostOptions {
   cookie?: string
+  /** The session key header */
+  key?: string
   /** null: no Origin header */
   origin?: string | null
   ip?: string
@@ -107,6 +124,7 @@ function post(p: TestPanel, url: string, o: PostOptions = {}) {
   }
   if (o.origin !== null) headers.origin = o.origin ?? p.origin
   if (o.cookie) headers.cookie = o.cookie
+  if (o.key) headers[SESSION_KEY_HEADER] = o.key
   return p.panel.fastify.inject({
     method: 'POST',
     url,
@@ -116,9 +134,10 @@ function post(p: TestPanel, url: string, o: PostOptions = {}) {
   })
 }
 
-function get(p: TestPanel, url: string, o: Pick<PostOptions, 'cookie' | 'ip' | 'headers'> = {}) {
+function get(p: TestPanel, url: string, o: Pick<PostOptions, 'cookie' | 'key' | 'ip' | 'headers'> = {}) {
   const headers: Record<string, string> = { host: p.host, ...o.headers }
   if (o.cookie) headers.cookie = o.cookie
+  if (o.key) headers[SESSION_KEY_HEADER] = o.key
   return p.panel.fastify.inject({ method: 'GET', url, headers, remoteAddress: o.ip })
 }
 
@@ -193,8 +212,11 @@ interface TestSocket {
 
 const openSockets = new Set<TestSocket>()
 
-async function openSocket(p: TestPanel, cookie: string): Promise<TestSocket> {
-  const ws = new WebSocket(`ws://${p.host}/api/trpc`, { headers: { cookie, origin: p.origin } })
+/** A tRPC WebSocket as the web app opens it: the session key, if any, as its connection parameter (first message). */
+async function openSocket(p: TestPanel, { cookie, key }: Creds): Promise<TestSocket> {
+  const ws = new WebSocket(`ws://${p.host}/api/trpc?connectionParams=1`, {
+    headers: { cookie, origin: p.origin },
+  })
   const answers = new Map<number, TrpcMessage>()
   const waiting = new Map<number, (m: TrpcMessage) => void>()
   ws.addEventListener('message', (e) => {
@@ -214,6 +236,7 @@ async function openSocket(p: TestPanel, cookie: string): Promise<TestSocket> {
     ws.addEventListener('open', () => resolve())
     ws.addEventListener('error', () => reject(new Error('the WebSocket was refused')))
   })
+  ws.send(JSON.stringify({ method: 'connectionParams', data: key ? { key } : null }))
   const socket: TestSocket = {
     call(id, method, path) {
       ws.send(JSON.stringify({ id, method, params: { path } }))
@@ -253,12 +276,12 @@ describe('request guard', () => {
       '/a%70i/trpc/auth.revokeOtherSessions',
       '/%61%70%69/%74rpc/auth.revokeOtherSessions',
     ]) {
-      expect((await post(p, url, { cookie: p.cookie, origin: FOREIGN })).statusCode, url).toBe(403)
-      expect((await post(p, url, { cookie: p.cookie, origin: null })).statusCode, url).toBe(403)
+      expect((await post(p, url, { ...p.session, origin: FOREIGN })).statusCode, url).toBe(403)
+      expect((await post(p, url, { ...p.session, origin: null })).statusCode, url).toBe(403)
     }
     // a form post needs no CORS preflight
     const form = await post(p, '/%61pi/trpc/auth.revokeOtherSessions', {
-      cookie: p.cookie,
+      ...p.session,
       origin: FOREIGN,
       contentType: 'multipart/form-data; boundary=x',
       payload: '--x--\r\n',
@@ -266,14 +289,14 @@ describe('request guard', () => {
     expect(form.statusCode).toBe(403)
     expect(sessionCount(p)).toBe(2)
 
-    const own = await post(p, '/api/trpc/auth.revokeOtherSessions', { cookie: p.cookie })
+    const own = await post(p, '/api/trpc/auth.revokeOtherSessions', p.session)
     expect(own.statusCode).toBe(200)
     expect(own.json()).toEqual({ result: { data: { revoked: 1 } } })
     expect(sessionCount(p)).toBe(1)
   })
 
   it('refuses WebSocket upgrades from other origins on every path', async () => {
-    const cookie = `\r\nCookie: ${p.cookie}`
+    const cookie = `\r\nCookie: ${p.session.cookie}`
     for (const path of [
       '/api/trpc',
       '/%61pi/trpc',
@@ -288,7 +311,7 @@ describe('request guard', () => {
   })
 
   it('rejects request targets that are not a plain path', async () => {
-    const common = `Host: ${p.host}\r\nOrigin: ${FOREIGN}\r\nCookie: ${p.cookie}`
+    const common = `Host: ${p.host}\r\nOrigin: ${FOREIGN}\r\nCookie: ${p.session.cookie}`
     const target = `http://${p.host}/api/trpc`
     const key = randomBytes(16).toString('base64')
     const change = `POST ${target}/auth.revokeOtherSessions HTTP/1.1\r\n${common}\r\nConnection: close`
@@ -313,9 +336,13 @@ describe('request guard', () => {
     const createContext = createContextFactory(p.panel.app)
     const contextFor = (origin: string) =>
       createContext({
-        req: { headers: { host: p.host, origin, cookie: p.cookie }, socket: { remoteAddress: '127.0.0.1' } },
+        req: {
+          headers: { host: p.host, origin, cookie: p.session.cookie },
+          socket: { remoteAddress: '127.0.0.1' },
+        },
         // closed already, so it isn't tracked
         res: { readyState: 3, close() {}, once() {} },
+        info: { connectionParams: { key: p.session.key } },
       } as unknown as CreateFastifyContextOptions)
     expect(contextFor(FOREIGN).user).toBeNull()
     expect(contextFor(p.origin).user?.userId).toBe(p.userId)
@@ -333,7 +360,7 @@ describe('WebSocket sessions', () => {
   })
 
   it('carries subscriptions only; queries and mutations go over HTTP', async () => {
-    const ws = await openSocket(p, p.cookie)
+    const ws = await openSocket(p, p.session)
     expect((await ws.call(1, 'subscription', 'events.changes')).result?.data).toEqual(SUBSCRIBED)
     for (const [id, method, path] of [
       [2, 'query', 'auth.sessions'],
@@ -344,7 +371,12 @@ describe('WebSocket sessions', () => {
     const sse = await p.panel.fastify.inject({
       method: 'GET',
       url: '/api/trpc/events.changes',
-      headers: { host: p.host, cookie: p.cookie, accept: 'text/event-stream' },
+      headers: {
+        host: p.host,
+        cookie: p.session.cookie,
+        [SESSION_KEY_HEADER]: p.session.key ?? '',
+        accept: 'text/event-stream',
+      },
     })
     expect(sse.body).toContain('METHOD_NOT_SUPPORTED')
     expect(sse.body).not.toContain('"system"')
@@ -352,11 +384,11 @@ describe('WebSocket sessions', () => {
   })
 
   it('closes the sockets of sessions signed out elsewhere, and only those', async () => {
-    const own = await openSocket(p, p.cookie)
+    const own = await openSocket(p, p.session)
     const other = newSession(p)
-    const ws = await openSocket(p, other.cookie)
+    const ws = await openSocket(p, other)
     expect((await ws.call(1, 'subscription', 'events.changes')).result?.data).toEqual(SUBSCRIBED)
-    expect((await post(p, '/api/trpc/auth.revokeOtherSessions', { cookie: p.cookie })).statusCode).toBe(200)
+    expect((await post(p, '/api/trpc/auth.revokeOtherSessions', p.session)).statusCode).toBe(200)
     expect(await ws.closed).toBe(SESSION_ENDED_CLOSE_CODE)
     expect((await own.call(1, 'subscription', 'events.changes')).result?.data).toEqual(SUBSCRIBED)
     own.close()
@@ -364,9 +396,11 @@ describe('WebSocket sessions', () => {
 
   it('closes the sockets of other sessions when the password changes', async () => {
     const other = newSession(p)
-    const ws = await openSocket(p, other.cookie)
+    const ws = await openSocket(p, other)
+    // signed in, and so tracked, only once its connection parameters (the first message) are read
+    expect((await ws.call(1, 'subscription', 'events.changes')).result?.data).toEqual(SUBSCRIBED)
     const res = await post(p, '/api/trpc/auth.changePassword', {
-      cookie: p.cookie,
+      ...p.session,
       payload: JSON.stringify({ current: PASSWORD, next: 'http-auth-password-2' }),
     })
     expect(res.statusCode).toBe(200)
@@ -375,15 +409,15 @@ describe('WebSocket sessions', () => {
 
   it("closes a session's own sockets when it signs out", async () => {
     const session = newSession(p)
-    const ws = await openSocket(p, session.cookie)
+    const ws = await openSocket(p, session)
     expect((await ws.call(1, 'subscription', 'events.changes')).result?.data).toEqual(SUBSCRIBED)
-    expect((await post(p, '/api/trpc/auth.logout', { cookie: session.cookie })).statusCode).toBe(200)
+    expect((await post(p, '/api/trpc/auth.logout', session)).statusCode).toBe(200)
     expect(await ws.closed).toBe(SESSION_ENDED_CLOSE_CODE)
   })
 
   it('re-checks the session on every call and sweeps sockets whose session expired', async () => {
     const session = newSession(p)
-    const ws = await openSocket(p, session.cookie)
+    const ws = await openSocket(p, session)
     expect((await ws.call(1, 'subscription', 'events.changes')).result?.data).toEqual(SUBSCRIBED)
     p.panel.app.db.run('UPDATE sessions SET expires_at = 0 WHERE token_hash = :h', { h: session.tokenHash })
     expect((await ws.call(2, 'subscription', 'events.changes')).error?.data?.code).toBe('UNAUTHORIZED')
@@ -396,9 +430,15 @@ describe('WebSocket sessions', () => {
 async function terminalAnswer(
   p: TestPanel,
   path: string,
-  cookie: string,
+  { cookie, key }: Creds,
+  first?: string,
 ): Promise<{ messages: unknown[]; code: number }> {
   const ws = new WebSocket(`ws://${p.host}${path}`, { headers: { cookie, origin: p.origin } })
+  // the session key is the first message, as the web app sends it; `first` sends something else first instead
+  ws.addEventListener('open', () => {
+    if (first !== undefined) ws.send(first)
+    else if (key) ws.send(JSON.stringify({ type: 'auth', key }))
+  })
   const messages: unknown[] = []
   ws.addEventListener('message', (e) => messages.push(JSON.parse(String(e.data))))
   const code = await new Promise<number>((resolve) => ws.addEventListener('close', (e) => resolve(e.code)))
@@ -445,28 +485,30 @@ describe('terminal socket', () => {
   const refused = (message: string) => ({ messages: [{ type: 'error', message }], code: 1000 })
 
   it('signs a socket without a session out at once', async () => {
-    expect(await terminalAnswer(p, path(deployed), '')).toEqual({
+    expect(await terminalAnswer(p, path(deployed), { cookie: '' })).toEqual({
       messages: [],
       code: SESSION_ENDED_CLOSE_CODE,
     })
     const gone = newSession(p)
     p.panel.app.db.run('DELETE FROM sessions WHERE token_hash = :h', { h: gone.tokenHash })
-    expect(await terminalAnswer(p, path(deployed), gone.cookie)).toEqual({
+    expect(await terminalAnswer(p, path(deployed), gone)).toEqual({
       messages: [],
       code: SESSION_ENDED_CLOSE_CODE,
     })
   })
 
   it('says why it cannot open: an unknown service, one never deployed, Docker down, a size out of range', async () => {
-    expect(await terminalAnswer(p, path('svc_9999999999'), p.cookie)).toEqual(refused('Service not found'))
-    expect(await terminalAnswer(p, path(undeployed), p.cookie)).toEqual(refused('The service is not running'))
-    const docker = await terminalAnswer(p, path(deployed), p.cookie)
+    expect(await terminalAnswer(p, path('svc_9999999999'), p.session)).toEqual(refused('Service not found'))
+    expect(await terminalAnswer(p, path(undeployed), p.session)).toEqual(
+      refused('The service is not running'),
+    )
+    const docker = await terminalAnswer(p, path(deployed), p.session)
     expect(docker.code).toBe(1000)
     expect(docker.messages).toEqual([
       { type: 'error', message: expect.stringMatching(/^Docker is unavailable: /) },
     ])
     for (const query of ['cols=1&rows=24', 'cols=80&rows=201', 'cols=80', 'cols=eighty&rows=24', ''])
-      expect(await terminalAnswer(p, path(deployed, query), p.cookie), query).toEqual(
+      expect(await terminalAnswer(p, path(deployed, query), p.session), query).toEqual(
         refused('The terminal’s size is out of range'),
       )
     // nothing opened, so nothing was audited
@@ -476,13 +518,13 @@ describe('terminal socket', () => {
   })
 
   it('answers a plain GET with 404', async () => {
-    expect((await get(p, path(deployed), { cookie: p.cookie })).statusCode).toBe(404)
+    expect((await get(p, path(deployed), p.session)).statusCode).toBe(404)
   })
 })
 
 const DAY = 24 * 3600 * 1000
 
-describe('session cookie', () => {
+describe('session cookie and key', () => {
   let p: TestPanel
   /** The managed Caddy's address on the internal network: the only proxy the panel trusts. */
   const CADDY = '10.89.0.2'
@@ -493,6 +535,7 @@ describe('session cookie', () => {
     p.panel.app.trustedProxies.add(CADDY)
   })
   afterAll(async () => {
+    for (const s of openSockets) s.close()
     await shutdown(p)
   })
 
@@ -502,6 +545,8 @@ describe('session cookie', () => {
       ...o,
       payload: JSON.stringify({ username: 'owner', password: PASSWORD }),
     })
+  const sessionKeyOf = (res: { json(): unknown }) =>
+    (res.json() as { result: { data: { sessionKey: string | null } } }).result.data.sessionKey
   const lastAudit = () =>
     p.panel.app.db.get<{ action: string; ip: string }>(
       'SELECT action, ip FROM audit_log ORDER BY id DESC LIMIT 1',
@@ -517,20 +562,27 @@ describe('session cookie', () => {
       'UPDATE sessions SET last_seen_at = last_seen_at - :d, expires_at = expires_at - :d WHERE token_hash = :h',
       { d: days * DAY, h: tokenHash(token) },
     )
-  const signedInAs = async (cookie: string, o: Pick<PostOptions, 'ip' | 'headers'> = {}) => {
-    const res = await get(p, '/api/trpc/auth.state', { ...o, cookie })
+  const signedInAs = async (creds: Creds, o: Pick<PostOptions, 'ip' | 'headers'> = {}) => {
+    const res = await get(p, '/api/trpc/auth.state', { ...o, ...creds })
     expect(res.statusCode).toBe(200)
     return (res.json() as { result: { data: { user: { username: string } | null } } }).result.data.user
       ?.username
   }
+  /** A sign-in over HTTPS through Caddy: its __Host- cookie's token. */
+  const httpsToken = async () => {
+    const res = await login({ ip: CADDY, origin: https(), headers: viaCaddy })
+    expect(res.statusCode).toBe(200)
+    return res.cookies.find((c) => c.name === COOKIE_SECURE)?.value ?? ''
+  }
 
-  it('is a __Host- cookie, Secure and host-only, over HTTPS through the trusted proxy', async () => {
+  it('is a __Host- cookie, Secure and host-only, over HTTPS through the trusted proxy, with no session key', async () => {
     const res = await login({ ip: CADDY, origin: https(), headers: viaCaddy })
     expect(res.statusCode).toBe(200)
     const cookie = res.cookies.find((c) => c.name === COOKIE_SECURE)
     expect(cookie).toMatchObject({ secure: true, httpOnly: true, sameSite: 'Strict', path: '/' })
     expect(cookie?.domain).toBeUndefined()
     expect(cookie?.maxAge).toBe(SESSION_TTL_MS / 1000)
+    expect(sessionKeyOf(res)).toBeNull()
     // a plain cookie from an earlier sign-in over HTTP goes
     expect(res.cookies.find((c) => c.name === COOKIE_PLAIN)?.maxAge).toBe(0)
     // a header of its own, not just whatever the module exports: this host only, no includeSubDomains
@@ -538,6 +590,10 @@ describe('session cookie', () => {
     expect(res.headers['strict-transport-security']).toBe(HSTS)
     // the client's address is the one Caddy forwarded
     expect(lastAudit()).toEqual({ action: 'auth.login', ip: CLIENT })
+    // the cookie alone signs in, over HTTPS
+    expect(
+      await signedInAs({ cookie: `${COOKIE_SECURE}=${cookie?.value}` }, { ip: CADDY, headers: viaCaddy }),
+    ).toBe('owner')
   })
 
   it('ignores X-Forwarded-* from any other address', async () => {
@@ -548,6 +604,7 @@ describe('session cookie', () => {
     expect(res.statusCode).toBe(200)
     expect(res.cookies.map((c) => c.name)).toEqual([COOKIE_PLAIN])
     expect(res.cookies[0]?.secure).toBeFalsy()
+    expect(sessionKeyOf(res)).toEqual(expect.any(String))
     expect(res.headers['strict-transport-security']).toBeUndefined()
     expect(lastAudit()).toEqual({ action: 'auth.login', ip: other })
     expect((await get(p, '/api/health')).headers['strict-transport-security']).toBeUndefined()
@@ -556,16 +613,78 @@ describe('session cookie', () => {
     ).toBe(HSTS)
   })
 
+  it('signs in a plain-HTTP session only with its session key, which another port never gets', async () => {
+    const res = await login({})
+    const token = res.cookies.find((c) => c.name === COOKIE_PLAIN)?.value ?? ''
+    const key = sessionKeyOf(res) ?? ''
+    expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    // the key is stored only as its hash, like the token
+    expect(
+      p.panel.app.db.get<{ k: string }>('SELECT key_hash AS k FROM sessions WHERE token_hash = :h', {
+        h: tokenHash(token),
+      })?.k,
+    ).toBe(createHash('sha256').update(key).digest('hex'))
+    const cookie = `${COOKIE_PLAIN}=${token}`
+    expect(await signedInAs({ cookie, key })).toBe('owner')
+    // what a service on another port of this host receives: the cookie, without the key
+    expect(await signedInAs({ cookie })).toBeUndefined()
+    expect(
+      await signedInAs({ cookie, key: `${key.slice(0, -1)}${key.endsWith('A') ? 'B' : 'A'}` }),
+    ).toBeUndefined()
+    expect(await signedInAs({ cookie, key: 'x'.repeat(200) })).toBeUndefined()
+    // nor does anything else of its own count: a key of another session, or the key in tRPC's connectionParams
+    expect(await signedInAs({ cookie, key: newSession(p).key })).toBeUndefined()
+    const inQuery = await get(
+      p,
+      `/api/trpc/auth.state?connectionParams=${encodeURIComponent(JSON.stringify({ key }))}`,
+      { cookie },
+    )
+    expect(inQuery.json()).toMatchObject({ result: { data: { user: null } } })
+    // a cookie without its key is not signed in for changes either
+    expect((await post(p, '/api/trpc/auth.revokeOtherSessions', { cookie })).statusCode).toBe(401)
+  })
+
+  it('takes no token in the other cookie than the one it was signed in with', async () => {
+    // a token of a plain-HTTP session, taken from another port, replayed over HTTPS as a __Host- cookie
+    const plain = newSession(p)
+    const viaHttps = { ip: CADDY, headers: viaCaddy }
+    expect(
+      await signedInAs({ cookie: `${COOKIE_SECURE}=${plain.token}`, key: plain.key }, viaHttps),
+    ).toBeUndefined()
+    expect(await signedInAs({ cookie: `${COOKIE_SECURE}=${plain.token}`, key: plain.key })).toBeUndefined()
+    // an HTTPS session's token in the plain cookie (a sibling subdomain can set one): it has no key, so it never counts
+    const secure = await httpsToken()
+    expect(await signedInAs({ cookie: `${COOKIE_PLAIN}=${secure}` }, viaHttps)).toBeUndefined()
+    expect(await signedInAs({ cookie: `${COOKIE_PLAIN}=${secure}` })).toBeUndefined()
+  })
+
   it('reads the __Host- cookie first when both are sent', async () => {
-    const valid = newSession(p).token
-    expect(await signedInAs(`${COOKIE_PLAIN}=garbage; ${COOKIE_SECURE}=${valid}`)).toBe('owner')
+    const valid = await httpsToken()
+    const viaHttps = { ip: CADDY, headers: viaCaddy }
+    expect(await signedInAs({ cookie: `${COOKIE_PLAIN}=garbage; ${COOKIE_SECURE}=${valid}` }, viaHttps)).toBe(
+      'owner',
+    )
     // the plain cookie is not a fallback: another service on this host could have set it
-    expect(await signedInAs(`${COOKIE_PLAIN}=${valid}; ${COOKIE_SECURE}=garbage`)).toBeUndefined()
+    const plain = newSession(p)
+    expect(
+      await signedInAs({ cookie: `${plain.cookie}; ${COOKIE_SECURE}=garbage`, key: plain.key }, viaHttps),
+    ).toBeUndefined()
+  })
+
+  it('needs the key as the connection parameter of a WebSocket', async () => {
+    const session = newSession(p)
+    const signedIn = await openSocket(p, session)
+    expect((await signedIn.call(1, 'subscription', 'events.changes')).result?.data).toEqual(SUBSCRIBED)
+    signedIn.close()
+    for (const key of [undefined, newSession(p).key]) {
+      const ws = await openSocket(p, { cookie: session.cookie, key })
+      expect((await ws.call(1, 'subscription', 'events.changes')).error?.data?.code).toBe('UNAUTHORIZED')
+      ws.close()
+    }
   })
 
   it('clears both cookies on sign-out over HTTPS', async () => {
-    const res = await login({ ip: CADDY, origin: https(), headers: viaCaddy })
-    const token = res.cookies.find((c) => c.name === COOKIE_SECURE)?.value ?? ''
+    const token = await httpsToken()
     const out = await post(p, '/api/trpc/auth.logout', {
       ip: CADDY,
       origin: https(),
@@ -582,34 +701,53 @@ describe('session cookie', () => {
   })
 
   it('sends the cookie again, with a fresh Max-Age, when the session slides', async () => {
-    const { token, cookie } = newSession(p)
-    age(token, 20)
-    const res = await get(p, '/api/trpc/auth.state', { cookie })
+    const session = newSession(p)
+    age(session.token, 20)
+    const res = await get(p, '/api/trpc/auth.state', session)
     expect(res.cookies).toEqual([
-      expect.objectContaining({ name: COOKIE_PLAIN, value: token, maxAge: SESSION_TTL_MS / 1000 }),
+      expect.objectContaining({ name: COOKIE_PLAIN, value: session.token, maxAge: SESSION_TTL_MS / 1000 }),
     ])
-    expect(expiresAt(token)).toBeGreaterThan(Date.now() + SESSION_TTL_MS - 60_000)
+    expect(expiresAt(session.token)).toBeGreaterThan(Date.now() + SESSION_TTL_MS - 60_000)
     // touched only once a minute: the next request sends nothing
-    expect((await get(p, '/api/trpc/auth.state', { cookie })).cookies).toEqual([])
+    expect((await get(p, '/api/trpc/auth.state', session)).cookies).toEqual([])
 
-    // over HTTPS it moves to the __Host- cookie, as a sign-in there would
-    age(token, 1)
-    const secure = await get(p, '/api/trpc/auth.state', { cookie, ip: CADDY, headers: viaCaddy })
+    // an HTTPS session slides in its __Host- cookie
+    const token = await httpsToken()
+    age(token, 20)
+    const secure = await get(p, '/api/trpc/auth.state', {
+      cookie: `${COOKIE_SECURE}=${token}`,
+      ip: CADDY,
+      headers: viaCaddy,
+    })
     expect(secure.cookies.find((c) => c.name === COOKIE_SECURE)).toMatchObject({
       value: token,
       secure: true,
       maxAge: SESSION_TTL_MS / 1000,
     })
-    expect(secure.cookies.find((c) => c.name === COOKIE_PLAIN)?.maxAge).toBe(0)
   })
 
   it('clears the cookie on sign-out even when the session slid on that request', async () => {
-    const { token, cookie } = newSession(p)
-    age(token, 20)
-    const out = await post(p, '/api/trpc/auth.logout', { cookie })
+    const session = newSession(p)
+    age(session.token, 20)
+    const out = await post(p, '/api/trpc/auth.logout', session)
     expect(out.statusCode).toBe(200)
     expect(out.cookies).toEqual([expect.objectContaining({ name: COOKIE_PLAIN, value: '', maxAge: 0 })])
-    expect(expiresAt(token)).toBeUndefined()
+    expect(expiresAt(session.token)).toBeUndefined()
+  })
+
+  it('downloads a backup only with the cookie of the session that asked for it', async () => {
+    const asked = newSession(p)
+    const link = () =>
+      createBackupToken(p.panel.app, { tokenHash: asked.tokenHash, volume: 'data', filename: 'x' })
+    const download = (token: string, cookie?: string) =>
+      get(p, `/api/volumes/backup/${token}`, cookie === undefined ? {} : { cookie })
+    expect((await download(link())).statusCode).toBe(401)
+    expect((await download(link(), newSession(p).cookie)).statusCode).toBe(403)
+    // a browser's download carries no key: the single-use link stands in for it, and the archive is next (this
+    // panel has no Docker, so it stops there)
+    const ok = await download(link(), asked.cookie)
+    expect(ok.statusCode).toBe(503)
+    expect(ok.json()).toEqual({ error: expect.stringMatching(/^Docker is unavailable/) })
   })
 })
 
@@ -619,6 +757,7 @@ describe('login limiter', () => {
     p = await boot('admin')
     await addUser(p, 'helper')
     await addUser(p, 'victim')
+    await addUser(p, 'target')
   })
   afterAll(async () => {
     await shutdown(p)
@@ -627,7 +766,7 @@ describe('login limiter', () => {
   const login = (ip: string, username: string, password: string) =>
     post(p, '/api/trpc/auth.login', { ip, payload: JSON.stringify({ username, password }) })
 
-  it('counts spelling variants against one account and address, and never locks another address out', async () => {
+  it('counts spelling variants against one account and address; one address alone locks no one else out', async () => {
     const ip = '10.1.0.1'
     const variants = ['admin', ' admin ', 'admin\t', '\u3000admin', 'ADMIN']
     for (let i = 0; i < 20; i++) {
@@ -638,11 +777,68 @@ describe('login limiter', () => {
     for (const username of variants)
       expect((await login(ip, username, PASSWORD)).statusCode, JSON.stringify(username)).toBe(429)
     expect((await login(ip, 'someone-else', 'wrong-password')).statusCode).toBe(401)
-
-    // 20 failures against the account: another address still gets in with the password, only more slowly
-    const started = performance.now()
+    // 20 attempts on the account, all from one address: that address is held to its own limit, and any other,
+    // known or not, still signs in
     expect((await login('10.1.0.2', 'ADMIN', PASSWORD)).statusCode).toBe(200)
-    expect(performance.now() - started).toBeGreaterThanOrEqual(1_900)
+  }, 30_000)
+
+  it('takes sign-ins only from known addresses once many addresses tried an account', async () => {
+    await addUser(p, 'keeper')
+    // a device the admin signed in from, and signed out of since
+    const device = '10.2.0.1'
+    const first = await login(device, 'keeper', PASSWORD)
+    expect(first.statusCode).toBe(200)
+    const session = {
+      cookie: `${COOKIE_PLAIN}=${first.cookies.find((c) => c.name === COOKIE_PLAIN)?.value}`,
+      key: (first.json() as { result: { data: { sessionKey: string } } }).result.data.sessionKey,
+    }
+    expect((await post(p, '/api/trpc/auth.logout', { ...session, ip: device })).statusCode).toBe(200)
+    // with that sign-in, a guess from each of 19 addresses makes 20 attempts: the 21st, from a third address and
+    // more, is refused for any address the account doesn't know, even with the right password, and at once: no
+    // password check
+    for (let i = 1; i <= 19; i++)
+      expect((await login(`10.2.1.${i}`, 'keeper', 'wrong-password')).statusCode, String(i)).toBe(401)
+    const started = performance.now()
+    expect((await login('10.2.2.1', 'keeper', PASSWORD)).statusCode).toBe(429)
+    expect(performance.now() - started).toBeLessThan(1_000)
+    // the device still gets in: its sign-in left it in known_addresses, though its session is gone
+    expect((await login(device, 'keeper', PASSWORD)).statusCode).toBe(200)
+    // a name that is no account is limited the same way, in a limiter of its own
+    for (let i = 1; i <= 20; i++)
+      expect((await login(`10.2.3.${i}`, 'nobody', 'wrong-password')).statusCode, String(i)).toBe(401)
+    expect((await login('10.2.4.1', 'nobody', 'wrong-password')).statusCode).toBe(429)
+  }, 30_000)
+
+  it('keeps an address known while a session is in use from it, however long ago it signed in', async () => {
+    await addUser(p, 'daily')
+    const db = p.panel.app.db
+    const userId = db.get<{ id: string }>("SELECT id FROM users WHERE username = 'daily'")?.id ?? ''
+    const device = '10.4.0.1'
+    const first = await login(device, 'daily', PASSWORD)
+    const session = {
+      cookie: `${COOKIE_PLAIN}=${first.cookies.find((c) => c.name === COOKIE_PLAIN)?.value}`,
+      key: (first.json() as { result: { data: { sessionKey: string } } }).result.data.sessionKey,
+    }
+    expect(knownAddresses(db, userId)).toEqual([device])
+    // as if it signed in 40 days ago, and its session (which slides) was last used two minutes ago
+    db.run('UPDATE known_addresses SET last_seen_at = last_seen_at - :d WHERE user_id = :u', {
+      d: 40 * DAY,
+      u: userId,
+    })
+    db.run('UPDATE sessions SET last_seen_at = last_seen_at - 120000 WHERE user_id = :u', { u: userId })
+    expect(knownAddresses(db, userId)).toEqual([])
+    // using it renews the session, and the address with it
+    expect((await get(p, '/api/trpc/auth.state', { ...session, ip: device })).statusCode).toBe(200)
+    expect(knownAddresses(db, userId)).toEqual([device])
+    // signed out, and the account then tried from 19 other addresses: 20 attempts with the sign-in, so the 21st is
+    // refused for an address the account doesn't know, while the device still gets in
+    expect((await post(p, '/api/trpc/auth.logout', { ...session, ip: device })).statusCode).toBe(200)
+    for (let i = 1; i <= 19; i++)
+      expect((await login(`10.4.1.${i}`, 'daily', 'wrong-password')).statusCode, String(i)).toBe(401)
+    expect((await login('10.4.2.1', 'daily', PASSWORD)).statusCode).toBe(429)
+    expect((await login(device, 'daily', PASSWORD)).statusCode).toBe(200)
+    // and its attempts never counted towards that refusal: wrong ones neither
+    expect((await login(device, 'daily', 'wrong-password')).statusCode).toBe(401)
   }, 30_000)
 
   it('counts no attempt the address limit refused against the account', async () => {
@@ -652,26 +848,36 @@ describe('login limiter', () => {
     expect(codes).toEqual([...Array<number>(10).fill(401), ...Array<number>(20).fill(429)])
     // the burst shut out its own address only
     expect((await login('10.1.0.4', 'victim', PASSWORD)).statusCode).toBe(200)
-    // a minute on, the address's own limit has passed; the account counted 10 failures from it, not 30
-    vi.useFakeTimers({ toFake: ['Date'] })
-    try {
-      vi.setSystemTime(Date.now() + 61_000)
-      for (let i = 0; i < 10; i++) expect((await login(ip, 'victim', 'wrong-password')).statusCode).toBe(401)
-    } finally {
-      vi.useRealTimers()
-    }
+    // the account counted 11 attempts (10 failures, 1 success), not 31: 9 more from a third address pass the
+    // account's limit (20), and only the one after is refused, for an address the account doesn't know
+    for (let i = 0; i < 9; i++)
+      expect((await login('10.1.0.6', 'victim', 'wrong-password')).statusCode).toBe(401)
+    expect((await login('10.1.0.7', 'victim', PASSWORD)).statusCode).toBe(429)
+    expect((await login('10.1.0.4', 'victim', PASSWORD)).statusCode).toBe(200)
+  }, 30_000)
+
+  it('counts an IPv6 address by its /64, and an IPv4-mapped one as IPv4', async () => {
+    const codes: number[] = []
+    for (let i = 1; i <= 11; i++)
+      codes.push((await login(`2001:db8:7:8::${i.toString(16)}`, 'target', 'wrong-password')).statusCode)
+    expect(codes).toEqual([...Array<number>(10).fill(401), 429])
+    // another /64 is another address
+    expect((await login('2001:db8:7:9::1', 'target', 'wrong-password')).statusCode).toBe(401)
+    for (let i = 0; i < 10; i++)
+      expect((await login('10.1.0.5', 'helper', 'wrong-password')).statusCode).toBe(401)
+    expect((await login('::ffff:10.1.0.5', 'helper', PASSWORD)).statusCode).toBe(429)
   }, 30_000)
 
   it('limits guesses at the current password per session, apart from failed sign-ins', async () => {
     // the account has more than 20 failed sign-ins behind it (above): a signed-in admin can still change it
-    const change = (cookie: string, current: string) =>
+    const change = (session: Creds, current: string) =>
       post(p, '/api/trpc/auth.changePassword', {
-        cookie,
+        ...session,
         payload: JSON.stringify({ current, next: 'http-auth-password-3' }),
       })
     const guesser = newSession(p)
-    for (let i = 0; i < 10; i++) expect((await change(guesser.cookie, 'wrong-password')).statusCode).toBe(403)
-    expect((await change(guesser.cookie, PASSWORD)).statusCode).toBe(429)
-    expect((await change(p.cookie, PASSWORD)).statusCode).toBe(200)
+    for (let i = 0; i < 10; i++) expect((await change(guesser, 'wrong-password')).statusCode).toBe(403)
+    expect((await change(guesser, PASSWORD)).statusCode).toBe(429)
+    expect((await change(p.session, PASSWORD)).statusCode).toBe(200)
   }, 30_000)
 })

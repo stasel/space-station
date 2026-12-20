@@ -95,6 +95,7 @@ before changing it.
 | GitHub repository suggestions (ranking)   | `apps/web/src/lib/repo-suggest.ts`                                       |
 | GitHub API calls, `github.*` procedures   | `apps/server/src/github/api.ts`, `trpc/routers/github.ts`                |
 | auth, sessions, request checks            | `apps/server/src/auth/`, `trpc/init.ts`, `http/server.ts`                |
+| the session key (plain HTTP), sign-ins    | `shared/src/session.ts`, `lib/session-key.ts` (web), `routers/auth.ts`   |
 | live updates to browsers                  | `apps/server/src/bus.ts` → `apps/web/src/lib/live.ts`                    |
 | web routes                                | `apps/web/src/router.tsx`, pages in `apps/web/src/pages/`                |
 | the accent colour (theme), the favicon    | `packages/shared/src/theme.ts`, `core/theme.ts`, `lib/theme.ts` (web)    |

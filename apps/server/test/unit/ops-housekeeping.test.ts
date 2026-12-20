@@ -111,14 +111,14 @@ describe('sessions', () => {
     t.db.run(
       "INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES ('u1', 'admin', 'x', 0, 0)",
     )
-    const live = createSession(t.db, 'u1', '10.0.0.1', 'live browser')
-    createSession(t.db, 'u1', '10.0.0.2', 'abandoned browser')
+    const live = createSession(t.db, 'u1', '10.0.0.1', 'live browser', { bound: false })
+    createSession(t.db, 'u1', '10.0.0.2', 'abandoned browser', { bound: false })
     t.db.run("UPDATE sessions SET expires_at = :t WHERE ip = '10.0.0.2'", { t: Date.now() - 1000 })
 
     expect(listSessions(t.db, 'u1').map((s) => s.ip)).toEqual(['10.0.0.1'])
     expect(purgeExpiredSessions(t.db)).toBe(1)
     expect(t.db.get('SELECT COUNT(*) AS n FROM sessions')).toEqual({ n: 1 })
-    expect(validateSession(t.db, live)?.userId).toBe('u1')
+    expect(validateSession(t.db, { token: live.token, plain: false, key: undefined })?.userId).toBe('u1')
   })
 })
 
@@ -224,7 +224,7 @@ describe('panel start', () => {
     db.run(
       "INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES ('u1', 'a', 'x', 0, 0)",
     )
-    createSession(db, 'u1', '10.0.0.2', 'abandoned browser')
+    createSession(db, 'u1', '10.0.0.2', 'abandoned browser', { bound: false })
     db.run('UPDATE sessions SET expires_at = :t', { t: Date.now() - 1000 })
     // as after restoring an older copy: its last backup was long ago
     panel.app.settings.set('lastBackupAt', Date.now() - 3 * 86_400_000)

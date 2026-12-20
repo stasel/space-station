@@ -145,11 +145,13 @@ class TestTerminal {
   readonly closed: Promise<number>
   readonly #ws: WebSocket
 
-  constructor(path: string, cookie: string) {
+  constructor(path: string, cookie: string, key: string) {
     this.#ws = new WebSocket(`${h.panel.url.replace(/^http/, 'ws')}${path}`, {
       headers: { cookie, origin: h.panel.url },
     })
     this.#ws.binaryType = 'arraybuffer'
+    // the session was signed in over plain HTTP: its key is the first message, as the browser sends it
+    this.#ws.addEventListener('open', () => this.#ws.send(JSON.stringify({ type: 'auth', key })))
     this.#ws.addEventListener('message', (e) => {
       if (typeof e.data === 'string') {
         const m = parseTerminalServerMessage(e.data)
@@ -219,13 +221,13 @@ describe('the terminal route against Docker', () => {
     const c = await container({ user: '1000' })
     const svc = serviceOf(c)
 
-    const asRoot = new TestTerminal(path(svc.id, true), h.cookie())
+    const asRoot = new TestTerminal(path(svc.id, true), h.cookie(), h.key())
     expect(await asRoot.message('ready')).toEqual({ type: 'ready', user: 'root', containerUser: '1000' })
     asRoot.type('echo "uid=$(id -u)."\n')
     await asRoot.until('uid=0.')
     asRoot.close()
 
-    const t = new TestTerminal(path(svc.id), h.cookie())
+    const t = new TestTerminal(path(svc.id), h.cookie(), h.key())
     expect(await t.message('ready')).toEqual({ type: 'ready', user: '1000', containerUser: '1000' })
     t.type('echo $((6*7))\n')
     await t.until('42')
@@ -243,7 +245,7 @@ describe('the terminal route against Docker', () => {
     const c = await container()
     const svc = serviceOf(c)
 
-    const t = new TestTerminal(path(svc.id), h.cookie())
+    const t = new TestTerminal(path(svc.id), h.cookie(), h.key())
     await t.message('ready')
     expect(await shells(c)).toBe(1)
     t.close()
@@ -251,8 +253,8 @@ describe('the terminal route against Docker', () => {
 
     // a session of its own: signing it out must not sign the harness's API client out
     const userId = h.panel.app.db.get<{ id: string }>('SELECT id FROM users')?.id ?? ''
-    const token = createSession(h.panel.app.db, userId, '127.0.0.1', 'test')
-    const other = new TestTerminal(path(svc.id), `${COOKIE_PLAIN}=${token}`)
+    const session = createSession(h.panel.app.db, userId, '127.0.0.1', 'test', { bound: true })
+    const other = new TestTerminal(path(svc.id), `${COOKIE_PLAIN}=${session.token}`, session.key ?? '')
     await other.message('ready')
     expect(await shells(c)).toBe(1)
     h.panel.app.db.run('DELETE FROM sessions WHERE user_agent = :ua', { ua: 'test' })
@@ -264,9 +266,12 @@ describe('the terminal route against Docker', () => {
   it(`refuses a terminal past ${MAX_TERMINALS} open ones`, async () => {
     const c = await container()
     const svc = serviceOf(c)
-    const open = Array.from({ length: MAX_TERMINALS }, () => new TestTerminal(path(svc.id), h.cookie()))
+    const open = Array.from(
+      { length: MAX_TERMINALS },
+      () => new TestTerminal(path(svc.id), h.cookie(), h.key()),
+    )
     await Promise.all(open.map((t) => t.message('ready')))
-    const extra = new TestTerminal(path(svc.id), h.cookie())
+    const extra = new TestTerminal(path(svc.id), h.cookie(), h.key())
     expect(await extra.message('error')).toEqual({
       type: 'error',
       message: `${MAX_TERMINALS} terminals are open already. Close one first.`,

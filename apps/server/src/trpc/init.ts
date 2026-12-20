@@ -2,13 +2,18 @@ import { initTRPC, TRPCError } from '@trpc/server'
 import type { FastifyReply } from 'fastify'
 import { ZodError } from 'zod'
 import { type App, DockerUnavailableError } from '#/app.ts'
-import { type SessionUser, validateSession } from '#/auth/sessions.ts'
+import { type SessionCredentials, type SessionUser, validateSession } from '#/auth/sessions.ts'
 
 export interface Context {
   app: App
   user: SessionUser | null
   /** The session token from the cookie (to log out or keep this session). */
   token: string | null
+  /**
+   * What the request signed in with: the cookie, and the session key of a plain-HTTP session. A WebSocket checks it
+   * again on every call; without it (a context made by hand) nobody is signed in there.
+   */
+  credentials?: SessionCredentials
   ip: string
   userAgent: string
   /** Whether the browser reached the panel over HTTPS (through Caddy). */
@@ -62,8 +67,8 @@ export const protectedProcedure = publicProcedure.use(({ ctx, next }) => {
 
 /** A WebSocket's session was checked when it connected; on every call, check that it still exists. */
 function currentSocketSession(ctx: Context): SessionUser | null {
-  if (!ctx.user) return null
-  const user = validateSession(ctx.app.db, ctx.token ?? undefined)
+  if (!ctx.user || !ctx.credentials) return null
+  const user = validateSession(ctx.app.db, ctx.credentials)
   return user?.tokenHash === ctx.user.tokenHash ? user : null
 }
 

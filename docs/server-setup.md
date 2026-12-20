@@ -226,8 +226,8 @@ backups wait until it passes.
    shows the progress, and the proxy starts once it is done. The wildcard certificate then usually arrives within a
    minute or two. Your keys are listed under **DNS API keys** on the Domains page, where **Test** checks one again.
 3. **Domains → Space station address.** Give Space station its own name, e.g. `station.example.com`: type the
-   subdomain, pick the domain and press **Use**. From then on you use Space station over HTTPS, and its session
-   cookie is no longer shared with other services on the same IP. Settings and the Networks page link there too. See
+   subdomain, pick the domain and press **Use**. From then on you use Space station over HTTPS, so the password and
+   the session no longer cross your network unencrypted. Settings and the Networks page link there too. See
    [Reaching Space station by name](#reaching-space-station-by-name) for the rules, closing port 3000 and what to do
    when the name does not load.
 4. **Settings → GitHub** (optional). Add a fine-grained token with _Contents: Read-only_ to build private repositories.

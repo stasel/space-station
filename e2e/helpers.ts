@@ -15,9 +15,11 @@ export interface ProjectRef {
 export async function call<T>(page: Page, path: string, input: unknown): Promise<T> {
   const res = await page.evaluate(
     async ([path, input]) => {
+      // the session key of a plain-HTTP session goes along, as the panel's own client sends it (lib/session-key.ts)
+      const key = localStorage.getItem('space-station.session-key')
       const r = await fetch(`/api/trpc/${path}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...(key ? { 'x-space-station-key': key } : {}) },
         body: JSON.stringify(input),
       })
       return { ok: r.ok, body: await r.text() }
@@ -32,7 +34,8 @@ export async function call<T>(page: Page, path: string, input: unknown): Promise
 export async function query<T>(page: Page, path: string, input?: unknown): Promise<T> {
   const url = `/api/trpc/${path}${input === undefined ? '' : `?input=${encodeURIComponent(JSON.stringify(input))}`}`
   const res = await page.evaluate(async (url) => {
-    const r = await fetch(url)
+    const key = localStorage.getItem('space-station.session-key')
+    const r = await fetch(url, { headers: key ? { 'x-space-station-key': key } : {} })
     return { ok: r.ok, body: await r.text() }
   }, url)
   if (!res.ok) throw new Error(`${path} failed: ${res.body}`)

@@ -182,9 +182,16 @@ docs              server setup, architecture, development
 
 - One admin account, meant for your LAN. Access to Space station means access to the Docker socket, which is
   root-equivalent on the host.
-- Sessions are stored server-side, with HttpOnly and SameSite=Strict cookies, and expired ones are removed daily.
-  Logins are rate-limited. Space station checks the Host header against an allowlist and requires a same-origin Origin
-  header on every change and WebSocket. The audit log keeps a year of entries.
+- Sessions are stored server-side, with HttpOnly and SameSite=Strict cookies, and expired ones are removed daily. A
+  session signed in over plain HTTP also needs a session key that the browser keeps for Space station's own origin
+  and sends with every request: browsers send a cookie to every port of an address, so other services on the same IP
+  get the cookie, but not the key, and can't use it. Space station checks the Host header against an allowlist and
+  requires a same-origin Origin header on every change and WebSocket. The audit log keeps a year of entries.
+- Sign-ins are limited per address (an IPv6 address counts by its /64) and per account: once more than 20 attempts in
+  15 minutes came from at least 3 addresses it doesn't know, the account takes sign-ins only from addresses it signed
+  in from or used Space station from in the last 30 days, until the 15 minutes are over. One address alone is held to
+  its own 20 and can't lock anyone else out. Restarting Space station clears these limits. Only a few password checks
+  run at once.
 - Variables, DNS tokens and the GitHub token are encrypted with AES-256-GCM under a master key. The key is kept in its
   own file next to the database (`/data/master.key`), and neither the database nor its daily copies contain it: back
   it up separately, and keep it out of copies of the database. When the key file of an existing database is missing

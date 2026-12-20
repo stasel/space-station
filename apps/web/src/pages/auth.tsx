@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
+import { storeSessionKey } from '@/lib/session-key'
 import { errorMessage, resetRealtime, trpc } from '@/lib/trpc'
 
 function AuthShell({
@@ -64,7 +65,8 @@ export function SetupPage() {
   })
   const setup = useMutation(
     trpc.auth.setup.mutationOptions({
-      onSuccess: async () => {
+      onSuccess: async ({ sessionKey }) => {
+        storeSessionKey(sessionKey)
         resetRealtime()
         await qc.invalidateQueries()
         // the next step is optional, so it does not hold up setup: above Projects, as above every page, the
@@ -130,7 +132,8 @@ export function LoginPage() {
   const form = useForm({ resolver: zodResolver(loginSchema), defaultValues: { username: '', password: '' } })
   const login = useMutation(
     trpc.auth.login.mutationOptions({
-      onSuccess: async () => {
+      onSuccess: async ({ sessionKey }) => {
+        storeSessionKey(sessionKey)
         resetRealtime()
         await qc.invalidateQueries()
         const target =

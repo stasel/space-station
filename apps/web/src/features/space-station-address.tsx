@@ -361,13 +361,13 @@ export function SpaceStationAddressSection({
             )
           )}
           {/* With no server LAN IP the proxy answers on every interface: the proxy card above and the banner say so.
-              Browsers share cookies between the ports of one address, so while Space station is on its port only,
-              other services on the same IP could read its session; its own HTTPS hostname keeps the cookie to
-              itself. */}
+              On its port, Space station is plain HTTP: anyone who can watch the network sees the password and the
+              session. (Other services on the same IP get the session cookie, as browsers share cookies between the
+              ports of one address, but not the session key that makes it count: lib/session-key.ts.) */}
           {!current && (
             <p className="flex items-start gap-1.5 text-warning text-xs">
               <TriangleAlert className="mt-px size-3.5 shrink-0" />
-              On http://ip:{port}, other services on the same IP could read Space station's session.
+              On http://ip:{port}, the password and session cross the network unencrypted.
             </p>
           )}
         </CardContent>

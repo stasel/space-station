@@ -4,6 +4,7 @@
  * terminal's bytes, typed input one way and output the other; a text frame is one of the JSON messages below.
  */
 import { z } from 'zod'
+import { SESSION_KEY_MAX_LENGTH } from './session.ts'
 
 /**
  * The close code of a WebSocket whose session ended (signed out, revoked or expired): the browser signs in again. The
@@ -18,9 +19,13 @@ export const TERMINAL_ROWS = { min: 1, max: 200 } as const
 const cols = z.number().int().min(TERMINAL_COLS.min).max(TERMINAL_COLS.max)
 const rows = z.number().int().min(TERMINAL_ROWS.min).max(TERMINAL_ROWS.max)
 
-/** What the browser sends besides typed input: the terminal's new size. */
+/**
+ * What the browser sends besides typed input: the terminal's new size, and `auth`, the session key (session.ts) of a
+ * session signed in over plain HTTP. `auth` is the first message on such a socket; the server opens nothing before it.
+ */
 export const terminalClientMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('resize'), cols, rows }),
+  z.object({ type: z.literal('auth'), key: z.string().min(1).max(SESSION_KEY_MAX_LENGTH) }),
 ])
 export type TerminalClientMessage = z.infer<typeof terminalClientMessageSchema>
 

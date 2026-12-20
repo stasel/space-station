@@ -1,4 +1,5 @@
 import type { AppRouter } from '@server/trpc/router.ts'
+import { SESSION_KEY_PARAM } from '@space-station/shared'
 import { MutationCache, QueryCache, QueryClient } from '@tanstack/react-query'
 import {
   createTRPCClient,
@@ -11,6 +12,7 @@ import {
 } from '@trpc/client'
 import type { inferRouterInputs, inferRouterOutputs } from '@trpc/server'
 import { createTRPCOptionsProxy } from '@trpc/tanstack-react-query'
+import { readSessionKey, sessionKeyHeaders } from './session-key'
 
 export type RouterOutputs = inferRouterOutputs<AppRouter>
 export type RouterInputs = inferRouterInputs<AppRouter>
@@ -80,6 +82,11 @@ const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${windo
 /** Logs, live status and deploy progress share this one WebSocket (no per-stream connections). */
 export const wsClient = createWSClient({
   url: wsUrl,
+  // the session key of a plain-HTTP session (lib/session-key.ts): the socket's first message, never its URL
+  connectionParams: () => {
+    const key = readSessionKey()
+    return key ? { [SESSION_KEY_PARAM]: key } : null
+  },
   lazy: { enabled: true, closeMs: 5_000 },
   retryDelayMs: (attempt) => Math.min(500 * 2 ** attempt, 10_000),
   keepAlive: { enabled: true, intervalMs: 20_000, pongTimeoutMs: 10_000 },
@@ -109,8 +116,8 @@ export const trpcClient = createTRPCClient<AppRouter>({
       true: wsLink({ client: wsClient }),
       false: splitLink({
         condition: (op) => op.context.skipBatch === true || callsOutside(op.path),
-        true: httpLink({ url: '/api/trpc' }),
-        false: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000 }),
+        true: httpLink({ url: '/api/trpc', headers: sessionKeyHeaders }),
+        false: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000, headers: sessionKeyHeaders }),
       }),
     }),
   ],

@@ -126,11 +126,13 @@ describe('an image only this server has', () => {
     try {
       // the dialog's pull, over the WebSocket (no reply), with a session
       const userId = app.db.get<{ id: string }>('SELECT id FROM users')?.id ?? ''
-      const token = createSession(app.db, userId, '127.0.0.1', 'test')
+      const { token } = createSession(app.db, userId, '127.0.0.1', 'test', { bound: false })
+      const credentials = { token, plain: false, key: undefined }
       const ws = appRouter.createCaller({
         app,
-        user: validateSession(app.db, token),
+        user: validateSession(app.db, credentials),
         token,
+        credentials,
         ip: '127.0.0.1',
         userAgent: 'test',
         secure: false,

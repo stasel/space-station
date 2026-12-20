@@ -3,6 +3,7 @@ import {
   isRootUser,
   parseTerminalClientMessage,
   parseTerminalServerMessage,
+  SESSION_KEY_MAX_LENGTH,
   TERMINAL_COLS,
   TERMINAL_ROWS,
   terminalPath,
@@ -25,6 +26,12 @@ describe('parseTerminalClientMessage', () => {
         JSON.stringify({ type: 'resize', cols: TERMINAL_COLS.max, rows: TERMINAL_ROWS.max }),
       ),
     ).not.toBeNull()
+  })
+
+  it('reads a session key, of a bounded length', () => {
+    expect(parseTerminalClientMessage('{"type":"auth","key":"abc"}')).toEqual({ type: 'auth', key: 'abc' })
+    for (const key of ['', 'x'.repeat(SESSION_KEY_MAX_LENGTH + 1), 42])
+      expect(parseTerminalClientMessage(JSON.stringify({ type: 'auth', key }))).toBeNull()
   })
 
   it('refuses sizes out of range or not whole, other types, and text that is no JSON', () => {

@@ -5,7 +5,8 @@
  *
  * A route of its own, not a tRPC subscription: those carry the server's messages only, and a terminal carries
  * keystrokes too. It gets the tRPC socket's checks: the request guard in http/server.ts (Host, a same-origin Origin)
- * runs on its upgrade, the session comes from the cookie, and the socket is tracked with that session, so signing out
+ * runs on its upgrade, the session comes from the cookie (and, for a session signed in over plain HTTP, the session key
+ * that the browser sends as its first message), and the socket is tracked with that session, so signing out
  * (or a revoked or expired session) closes it, which ends its shell. Each terminal that opens is audited; what is typed
  * is never stored or logged.
  */
@@ -19,14 +20,13 @@ import {
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { App } from '#/app.ts'
 import { checkSameOrigin } from '#/auth/guards.ts'
-import { COOKIE_PLAIN, COOKIE_SECURE, validateSession } from '#/auth/sessions.ts'
+import { sessionCredentials, validateSession } from '#/auth/sessions.ts'
 import { SESSION_ENDED_CLOSE_CODE, type SessionSocket, trackSessionSocket } from '#/auth/socket-registry.ts'
 import { getDeployment, getProject, getService } from '#/core/records.ts'
 import { audit } from '#/db/audit.ts'
 import { CALL_TIMEOUT_MS, dockerErrorMessage, isNotFound } from '#/docker/client.ts'
 import { isOurs } from '#/docker/labels.ts'
 import { NoShellError, openTerminal, type Terminal } from '#/docker/terminal.ts'
-import { parseCookieHeader } from '#/trpc/context.ts'
 
 /** What the route needs of a `ws` WebSocket (the package has no types of its own here). */
 interface TerminalSocket extends SessionSocket {
@@ -57,6 +57,8 @@ const LOW_WATER = 256 * 1024
 const SHUTDOWN_WAIT_MS = 5000
 /** Messages the browser may send before the shell is ready (it sends none: they would be typing). */
 const PENDING_MAX = 64
+/** How long a socket of a plain-HTTP session has to send its session key, its first message. */
+const KEY_WAIT_MS = 10_000
 
 const NOT_RUNNING = 'The service is not running'
 
@@ -92,10 +94,8 @@ async function serve(app: App, socket: TerminalSocket, req: TerminalRequest, ope
 
   // a second line of defence behind the request guard, as the tRPC socket has (trpc/context.ts)
   if (checkSameOrigin(req.headers, req.protocol) !== null) return socket.close(1008, 'Cross-origin')
-  const cookies = parseCookieHeader(req.headers.cookie)
-  const user = validateSession(app.db, cookies[COOKIE_SECURE] ?? cookies[COOKIE_PLAIN])
-  if (!user) return socket.close(SESSION_ENDED_CLOSE_CODE, 'Sign in first')
-  trackSessionSocket(app, user.tokenHash, socket)
+  const found = sessionCredentials(req.headers.cookie, undefined)
+  if (!found.token) return socket.close(SESSION_ENDED_CLOSE_CODE, 'Sign in first')
 
   let term: Terminal | null = null
   let closed = false
@@ -104,6 +104,20 @@ async function serve(app: App, socket: TerminalSocket, req: TerminalRequest, ope
   const endShell = (t: Terminal) =>
     t.end().catch((err) => app.log.warn({ err, pid: t.pid }, 'cannot end a terminal’s shell'))
 
+  // A session signed in over plain HTTP signs in only with its key (packages/shared/src/session.ts), which the browser
+  // sends as its first message. Until it is there, nothing else is read, and nothing opens.
+  let keyArrived: ((key: string | undefined) => void) | null = null
+  const key = found.plain
+    ? new Promise<string | undefined>((resolve) => {
+        const timer = setTimeout(() => keyArrived?.(undefined), KEY_WAIT_MS)
+        keyArrived = (k) => {
+          keyArrived = null
+          clearTimeout(timer)
+          resolve(k)
+        }
+      })
+    : Promise.resolve(undefined)
+
   const handle = (t: Terminal, data: Buffer, isBinary: boolean) => {
     if (isBinary) return t.write(data)
     const m = parseTerminalClientMessage(data.toString('utf8'))
@@ -111,6 +125,10 @@ async function serve(app: App, socket: TerminalSocket, req: TerminalRequest, ope
       t.resize(m.cols, m.rows).catch((err) => app.log.debug({ err }, 'cannot resize a terminal'))
   }
   socket.on('message', (data, isBinary) => {
+    if (keyArrived) {
+      const m = isBinary ? null : parseTerminalClientMessage(data.toString('utf8'))
+      return keyArrived(m?.type === 'auth' ? m.key : undefined)
+    }
     if (term) handle(term, data, isBinary)
     else if (pending.length < PENDING_MAX) pending.push([data, isBinary])
   })
@@ -128,11 +146,17 @@ async function serve(app: App, socket: TerminalSocket, req: TerminalRequest, ope
   })
   socket.once('close', () => {
     closed = true
+    keyArrived?.(undefined)
     clearInterval(ping)
     clearTimeout(pong)
     open.delete(entry)
     if (term) void endShell(term)
   })
+
+  const user = validateSession(app.db, { ...found, key: await key })
+  if (closed) return
+  if (!user) return socket.close(SESSION_ENDED_CLOSE_CODE, 'Sign in first')
+  trackSessionSocket(app, user.tokenHash, socket)
 
   if (open.size >= MAX_TERMINALS)
     return refuse(`${MAX_TERMINALS} terminals are open already. Close one first.`)

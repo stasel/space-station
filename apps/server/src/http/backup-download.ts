@@ -3,15 +3,15 @@ import { once } from 'node:events'
 import type { Readable } from 'node:stream'
 import type { FastifyInstance } from 'fastify'
 import { type App, DockerUnavailableError } from '#/app.ts'
-import { COOKIE_PLAIN, COOKIE_SECURE, validateSession } from '#/auth/sessions.ts'
+import { sessionCredentials, validateSession } from '#/auth/sessions.ts'
 import { dockerErrorMessage } from '#/docker/client.ts'
 import { BackupRefusedError, openVolumeBackup } from '#/docker/volume-backup.ts'
-import { parseCookieHeader } from '#/trpc/context.ts'
 
 const TOKEN_TTL_MS = 60_000
 
 interface PendingDownload {
-  userId: string
+  /** The session that asked for it: only that session's cookie may download it. */
+  tokenHash: string
   /** The volume's name, as mounts give it: its folder is what is downloaded. */
   volume: string
   filename: string
@@ -33,8 +33,11 @@ function pendingDownloads(app: App): Map<string, PendingDownload> {
   return pending
 }
 
-/** A single-use token for GET /api/volumes/backup/:token, valid for 60 s and only with this user's session. */
-export function createBackupToken(app: App, d: { userId: string; volume: string; filename: string }): string {
+/** A single-use token for GET /api/volumes/backup/:token, valid for 60 s and only with the session that asked. */
+export function createBackupToken(
+  app: App,
+  d: { tokenHash: string; volume: string; filename: string },
+): string {
   const token = randomBytes(32).toString('base64url')
   pendingDownloads(app).set(token, { ...d, expiresAt: Date.now() + TOKEN_TTL_MS })
   return token
@@ -44,7 +47,8 @@ export function createBackupToken(app: App, d: { userId: string; volume: string;
  * GET /api/volumes/backup/:token streams a volume's folder as .tar.gz (docker/volume-backup.ts). A plain GET carries
  * the session cookie even when a page on another port of this host starts it (cookies are not isolated by port), so
  * it also takes a token, which only volumes.prepareBackup hands out: a POST that has to come from the panel's own
- * origin.
+ * origin. A browser's download sends no session key (packages/shared/src/session.ts), so the token stands in for it:
+ * only the panel's own pages were given it, in the answer to a request that did carry the key.
  */
 export function registerBackupDownload(fastify: FastifyInstance, app: App): void {
   fastify.get<{ Params: { token: string } }>(
@@ -57,11 +61,12 @@ export function registerBackupDownload(fastify: FastifyInstance, app: App): void
       pending.delete(req.params.token)
       if (!download)
         return reply.code(404).send({ error: 'This download link has expired or was already used' })
-      const cookies = parseCookieHeader(req.headers.cookie)
-      const user = validateSession(app.db, cookies[COOKIE_SECURE] ?? cookies[COOKIE_PLAIN])
+      const user = validateSession(app.db, sessionCredentials(req.headers.cookie, undefined), {
+        keyProven: true,
+      })
       if (!user) return reply.code(401).send({ error: 'Sign in first' })
-      if (user.userId !== download.userId)
-        return reply.code(403).send({ error: 'This download link belongs to another user' })
+      if (user.tokenHash !== download.tokenHash)
+        return reply.code(403).send({ error: 'This download link belongs to another session' })
 
       // The headers go out with the first byte; until then a failure can still be a clean JSON error.
       const gone = new AbortController()

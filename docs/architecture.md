@@ -97,7 +97,8 @@ shape that changes (specs, drafts, snapshots, settings) gets a transform where i
 | ------------------- | ------------------------------------------------------------------------------------------------------ |
 | `settings`          | key/value: `serverLanIp`, `panelRoute`, `globalVars`, routes, theme, GitHub, backup, cleanup           |
 | `users`             | the admin account (one)                                                                                |
-| `sessions`          | sign-ins, by token hash                                                                                |
+| `sessions`          | sign-ins, by token hash, with the session key's hash for one over plain HTTP                           |
+| `known_addresses`   | where each account signed in or used Space station from in the last 30 days, for the sign-in limits    |
 | `projects`          | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes          |
 | `services`          | slug (immutable), icon and colour, `spec` (applied), `draft`, `pending_delete`, active deployment      |
 | `deployments`       | one per deploy: status, trigger, strategy, the spec and env snapshot, image, mounts, commit, container |
@@ -791,11 +792,14 @@ suggestion is highlighted and Enter takes it.
 The service sheet's Terminal tab is a shell in the service's running container, over a WebSocket of its own:
 `GET /api/services/:id/terminal?cols=&rows=[&root=1]` (`http/terminal.ts`; a plain GET gets 404). Not a tRPC
 subscription, which carries the server's messages only. Binary frames are the terminal's bytes, both ways; text frames
-are JSON (`packages/shared/src/terminal.ts`): `resize` from the browser, `ready`, `exit` and `error` from the server.
+are JSON (`packages/shared/src/terminal.ts`): `auth` and `resize` from the browser, `ready`, `exit` and `error` from
+the server.
 
 - Checks: the request guard (Host, a same-origin Origin) runs on its upgrade like any other. The route reads the session
-  from the cookie and tracks the socket with it (`auth/socket-registry.ts`), so signing out, or a revoked or expired
-  session, closes it with 4401 and the browser signs in again. The container is the active deployment's, and must pass
+  from the cookie; for a session signed in over plain HTTP, the browser's first message is `auth` with its session key
+  (see [Auth and request checks](#auth-and-request-checks)), and nothing opens before it arrives (10 s at most). It
+  tracks the socket with the session (`auth/socket-registry.ts`), so signing out, or a revoked or expired session,
+  closes it with 4401 and the browser signs in again. The container is the active deployment's, and must pass
   `isOurs` and be running. Each terminal that opens is audited (`service.terminal`, "as root" when asked); what is
   typed is never stored or logged.
 - The shell (`docker/terminal.ts`): an exec with a TTY and stdin, of the size the browser asked for, as the container's
@@ -822,14 +826,33 @@ are JSON (`packages/shared/src/terminal.ts`): `resize` from the browser, `ready`
 - Sessions (`auth/sessions.ts`): opaque tokens stored by hash, 30 days. The cookie is `space_station_session` over HTTP and
   `__Host-space_station_session` (Secure) over HTTPS, HttpOnly and SameSite=Strict. Signing out closes that session's
   WebSockets (`auth/socket-registry.ts`).
+- The session key (`packages/shared/src/session.ts`): browsers send a cookie to every port of an address, so on
+  `http://ip:3000` any service on another port of that IP receives the plain cookie. A sign-in over plain HTTP therefore
+  answers with a second secret, stored by hash in `sessions.key_hash`, which the web app keeps in localStorage (per
+  origin, port included: `lib/session-key.ts`) and sends with every request: the `x-space-station-key` header on HTTP
+  (`lib/trpc.ts`), the tRPC WebSocket's connection parameter `key` (its first message, never the URL), and the
+  terminal socket's first message. The plain cookie counts only for a session that has a key, with that key; the
+  `__Host-` cookie only for a session signed in over HTTPS, which has none, and it wins when both are sent. A token
+  taken from one cookie never works in the other. A backup download carries no header: its single-use link stands in
+  for the key, and belongs to the session that asked for it.
+- Sign-in limits (`trpc/routers/auth.ts`, `auth/guards.ts`): addresses count by `addressKey` (an IPv6 address by its
+  /64, an IPv4-mapped one as IPv4). 10 attempts a minute per address, 20 per 15 minutes per account and address, and
+  per account from everywhere: once more than 20 attempts in 15 minutes came from at least 3 addresses the account
+  doesn't know (`RateLimiter`'s `minSources`), it takes sign-ins only from its known addresses until the window ends.
+  Known (`known_addresses`, `auth/sessions.ts`): signed in from, or used from, in the last 30 days, noted at each
+  sign-in and whenever an HTTP request renews a session (`rememberAddress`), so a device in daily use stays known after
+  signing out. Their attempts never count towards that lock. One address alone stays under its own 20, so it can't
+  lock the others out. Names that are no account count in limiters of their own, so made-up names can't push a real
+  account's counts out of the maps (100k keys at most each). A `WorkLimiter` runs 2 password checks at once with 16
+  waiting (known addresses go first); past that a sign-in is refused at once. The limiters are in memory: a restart
+  clears them.
 - Every request: the Host header must be an IP, `localhost` or a configured hostname (`auth/guards.ts`, against DNS
-  rebinding). `index.html` is never served as a static file: the not-found handler sends it with the accent colour. Every change and WebSocket upgrade needs a same-origin Origin header. Logins are rate-limited; helmet
-  sets the CSP.
+  rebinding). `index.html` is never served as a static file: the not-found handler sends it with the accent colour. Every change and WebSocket upgrade needs a same-origin Origin header. Helmet sets the CSP.
 - tRPC procedures are `publicProcedure` or `protectedProcedure` (`trpc/init.ts`); almost everything is protected.
-- Volume backup downloads (`http/backup-download.ts`) use a one-time token that expires after a minute, and are
-  audited.
-- The Terminal tab's WebSocket (`http/terminal.ts`) is the second one: the same guard, the session from the cookie,
-  tracked like the tRPC socket's (see [Terminal](#terminal)).
+- Volume backup downloads (`http/backup-download.ts`) use a one-time token that expires after a minute, belongs to
+  the session that asked for it, and is audited.
+- The Terminal tab's WebSocket (`http/terminal.ts`) is the second one: the same guard, the session from the cookie and
+  the key in its first message, tracked like the tRPC socket's (see [Terminal](#terminal)).
 
 ### Cleanup
 
@@ -1209,8 +1232,7 @@ name proved to be this instance's (or there is none).
   Environment tab or the project's shared variables. Every other variables editor completes `${{global.…}}`.
 - Space station's own address (`features/space-station-address.tsx`) is a section of the Domains page, under the
   domains, with the id `space-station-address`. What it is for is behind its info button; while no address is set, one
-  warning says that on `http://ip:<port>` other services on the same IP could read Space station's session (browsers
-  share cookies between the ports of one address). That the proxy answers on every interface while no server LAN IP is
+  warning says that on `http://ip:<port>` the password and session cross the network unencrypted. That the proxy answers on every interface while no server LAN IP is
   set is for the proxy card and the LAN IP banner to say, not the section. Settings (a short section with the address
   now) and a pointer card on the Networks page (`AddressSummary`, `AddressPointer`), the Domains page's Routes and the
   command palette link to `/domains#space-station-address`. Arriving there scrolls to the section and focuses its

@@ -42,6 +42,7 @@ import {
   SidebarRail,
 } from '@/components/ui/sidebar'
 import { type LiveStatus, useLiveUpdates } from '@/lib/live'
+import { storeSessionKey } from '@/lib/session-key'
 import { resetRealtime, trpc } from '@/lib/trpc'
 
 const NAV = [
@@ -91,6 +92,7 @@ function useSignOut(): () => void {
   const logout = useMutation(
     trpc.auth.logout.mutationOptions({
       onSettled: async () => {
+        storeSessionKey(null)
         resetRealtime()
         qc.clear()
         await navigate({ to: '/login' })
