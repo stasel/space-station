@@ -12,6 +12,7 @@ import {
   deployIssues,
   formatShellWords,
   type GithubSource,
+  type Gpus,
   GROUP_RE,
   type Healthcheck,
   hasReferences,
@@ -61,6 +62,7 @@ import { CapabilityPicker } from '@/features/capability-picker'
 import { DependsOnPicker } from '@/features/depends-on-picker'
 import { ExposedPorts, useScannedPorts } from '@/features/exposed-ports'
 import { GithubSourceFields, githubSourceValid } from '@/features/github-source'
+import { GpuField } from '@/features/gpu-field'
 import { type DomainOption, HttpAddresses, type HttpAddressesHandle } from '@/features/http-addresses'
 import { IconPicker } from '@/features/icon-picker'
 import { LimitField } from '@/features/limit-field'
@@ -1392,6 +1394,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
   const [devices, setDevices] = useState(
     initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'),
   )
+  const [gpus, setGpus] = useState<Gpus>(initial.gpus)
   const [groups, setGroups] = useState(initial.groupAdd.join('\n'))
   const [hosts, setHosts] = useState(initial.extraHosts.join('\n'))
   const [tmpfs, setTmpfs] = useState(
@@ -1399,7 +1402,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
   )
   const [sysctls, setSysctls] = useState(kvText(initial.sysctls))
   const [labels, setLabels] = useState(kvText(initial.labels))
-  const stage = useStage([privileged, capAdd, capDrop, devices, groups, hosts, tmpfs, sysctls, labels])
+  const stage = useStage([privileged, capAdd, capDrop, devices, gpus, groups, hosts, tmpfs, sysctls, labels])
 
   const tmpfsLines = parseTmpfs(tmpfs)
   const groupLines = lines(groups)
@@ -1412,6 +1415,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
       const [hostPath = '', containerPath, permissions] = l.split(':')
       return { hostPath, containerPath: containerPath || hostPath, permissions: permissions || 'rwm' }
     }),
+    gpus,
     groupAdd: groupLines.filter((g) => GROUP_RE.test(g)),
     extraHosts: lines(hosts),
     tmpfs: tmpfsLines.value,
@@ -1419,7 +1423,10 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
     labels: kv(labels),
   }
   const capWarnings = capabilityWarnings({ privileged, capAdd, capDrop })
-  const valid = tmpfsLines.invalid.length === 0 && badGroups.length === 0
+  // "Choose GPUs…" with none chosen yet is no mistake to highlight: the field and the footer say to choose one
+  const gpusChosen = gpus.type !== 'ids' || gpus.ids.length > 0
+  const textValid = tmpfsLines.invalid.length === 0 && badGroups.length === 0
+  const valid = textValid && gpusChosen
   // invalid lines are left out of next: they still count as an edit. A capability unticked and ticked again goes to
   // the end of its list, which is none (differs).
   const dirty = differs(service, { advanced: next }) || !valid
@@ -1428,6 +1435,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
     setCapAdd(initial.capAdd)
     setCapDrop(initial.capDrop)
     setDevices(initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'))
+    setGpus(initial.gpus)
     setGroups(initial.groupAdd.join('\n'))
     setHosts(initial.extraHosts.join('\n'))
     setTmpfs(initial.tmpfs.map((t) => (t.sizeMb ? `${t.target}:${t.sizeMb}` : t.target)).join('\n'))
@@ -1471,6 +1479,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
       valid={valid}
       pending={stage.isPending}
       error={stage.error ? errorMessage(stage.error) : null}
+      invalidText={textValid ? 'Choose at least one GPU first' : undefined}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'advanced', value: next } })}
       onReset={reset}
     >
@@ -1526,6 +1535,14 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
           '/dev/dri:/dev/dri:rwm',
           'One per line: host path, then optionally the container path and the permissions.',
         )}
+        <GpuField
+          value={{ gpus, devices, groups }}
+          onChange={(v) => {
+            setGpus(v.gpus)
+            setDevices(v.devices)
+            setGroups(v.groups)
+          }}
+        />
         {area(
           'adv-groups',
           'Supplementary groups',

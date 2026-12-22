@@ -7,7 +7,12 @@ import {
   CAP_NAME_RE,
   defaultSpec,
   ENV_KEY_RE,
+  type Gpus,
   GROUP_RE,
+  isCdiName,
+  isGpuId,
+  MAX_GPU_COUNT,
+  MAX_GPU_IDS,
   type PortMapping,
   restartPolicies,
   type ServiceSpec,
@@ -125,6 +130,11 @@ export class Interpolator {
   /** For a variable's value: a plain `${NAME}`, with or without a default, becomes `${{shared.NAME}}`. */
   reference(text: string): string {
     return this.#run(text, true)
+  }
+
+  /** A variable's value with the references `reference` put in it written out: for a setting read from one. */
+  written(value: string): string {
+    return value.replace(/\$\{\{shared\.(\w+)\}\}/g, (ref, name) => this.shared.get(name)?.value ?? ref)
   }
 
   #resolve(name: string, op: string, arg: string, asReference: boolean): string {
@@ -467,6 +477,138 @@ export function device(
   if (!hostPath.startsWith('/') || !containerPath.startsWith('/') || !/^[rwm]{1,3}$/.test(permissions))
     return null
   return { hostPath, containerPath, permissions }
+}
+
+// ── GPUs ──────────────────────────────────────────────────────────────────────
+
+/** One request for GPUs, as Compose's `gpus` and device reservations and `docker run --gpus` make them. */
+export interface GpuRequest {
+  /** '' leaves it to Docker. */
+  driver: string
+  count: number | 'all' | null
+  ids: string[]
+  capabilities: string[]
+  /** Has driver options, which Space station has no setting for. */
+  options: boolean
+}
+
+export const cdiRequest = (id: string): GpuRequest => ({
+  driver: 'cdi',
+  count: null,
+  ids: [id],
+  capabilities: [],
+  options: false,
+})
+
+/** What NVIDIA's runtime gives a container anyway; the others have to be asked for (NVIDIA_DRIVER_CAPABILITIES). */
+const USUAL_GPU_CAPS = new Set(['gpu', 'nvidia', 'compute', 'utility'])
+
+/**
+ * The GPU setting for a service's requests, with a note for each part it has no room for. All of them wins over ids,
+ * and ids over a number: Docker would make every request, and a service has one setting. Several numbers are the
+ * highest one, as Docker takes the first GPUs for each.
+ */
+export function gpusFromRequests(requests: readonly GpuRequest[]): { gpus: Gpus; notes: ImportNote[] } {
+  const notes: ImportNote[] = []
+  const skip = (text: string) => notes.push({ level: 'skip', text })
+  let all = false
+  let count = 0
+  const ids = new Set<string>()
+  const caps = new Set<string>()
+  for (const r of requests) {
+    if (!['', 'nvidia', 'cdi'].includes(r.driver)) {
+      skip(`Devices of the ${r.driver} driver are left out`)
+      continue
+    }
+    if (r.options) skip('GPU driver options are left out')
+    for (const c of r.capabilities) caps.add(c)
+    for (const id of r.ids) {
+      if (id === 'all') all = true
+      else if (r.driver === 'cdi' ? isCdiName(id) : isGpuId(id)) ids.add(id)
+      else skip(`GPU ${id} could not be read`)
+    }
+    if (r.count === 'all' || r.count === -1) all = true
+    else if (r.count !== null && r.ids.length)
+      skip(`A count of ${r.count} GPUs next to their ids is left out`)
+    else if (r.count !== null) {
+      if (Number.isInteger(r.count) && r.count >= 1 && r.count <= MAX_GPU_COUNT)
+        count = Math.max(count, r.count)
+      else skip(`A count of ${r.count} GPUs is left out`)
+    }
+  }
+  const extra = [...caps].filter((c) => !USUAL_GPU_CAPS.has(c))
+  if (extra.length)
+    notes.push({
+      level: 'warn',
+      text: `GPU capabilities ${extra.join(', ')} are left out: set the variable NVIDIA_DRIVER_CAPABILITIES to ${[...caps].filter((c) => c !== 'gpu' && c !== 'nvidia').join(',')} instead`,
+    })
+  if (all) {
+    if (ids.size) skip(`GPUs ${[...ids].join(', ')} are left out: it gets all GPUs`)
+    return { gpus: { type: 'all' }, notes }
+  }
+  if (ids.size) {
+    if (count) skip(`A count of ${count} GPUs is left out: it gets the ones named`)
+    if (ids.size > MAX_GPU_IDS) skip(`Only the first ${MAX_GPU_IDS} GPUs are kept`)
+    return { gpus: { type: 'ids', ids: [...ids].slice(0, MAX_GPU_IDS) }, notes }
+  }
+  return { gpus: count ? { type: 'count', count } : { type: 'off' }, notes }
+}
+
+/**
+ * The GPUs of a container that runs on NVIDIA's runtime (`runtime: nvidia`, `--runtime nvidia`), the way to ask for
+ * them before `--gpus`: the ones its NVIDIA_VISIBLE_DEVICES names. Set to nothing, `none` or `void` it gives no GPU;
+ * not set here, the image has it, nearly always as `all`. Space station leaves the runtime out and asks Docker for the
+ * same GPUs. The variable stays: Docker writes its own over it.
+ */
+export function nvidiaRuntimeGpus(visible: string | undefined): { gpus: Gpus; note: ImportNote } {
+  const words = (visible ?? 'all')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!words.length || (words.length === 1 && /^(?:none|void)$/.test(words[0] ?? '')))
+    return {
+      gpus: { type: 'off' },
+      note: { level: 'skip', text: 'The nvidia runtime is left out: NVIDIA_VISIBLE_DEVICES names no GPU' },
+    }
+  const note: ImportNote = { level: 'info', text: 'The nvidia runtime is imported as the GPUs setting' }
+  if (words.every(isGpuId))
+    return { gpus: { type: 'ids', ids: [...new Set(words)].slice(0, MAX_GPU_IDS) }, note }
+  return {
+    gpus: { type: 'all' },
+    note: words.includes('all')
+      ? note
+      : { level: 'warn', text: 'NVIDIA_VISIBLE_DEVICES could not be read: it gets all GPUs' },
+  }
+}
+
+/**
+ * The value of `docker run --gpus`: comma-separated fields, one in double quotes when it has commas of its own
+ * (`"device=0,1",capabilities=utility`). A field without a name is the count; without one or ids Docker gives one GPU.
+ */
+export function gpusFlag(value: string): GpuRequest {
+  const out: GpuRequest = { driver: '', count: null, ids: [], capabilities: ['gpu'], options: false }
+  const words = (v: string) =>
+    v
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  for (const m of value.matchAll(/"([^"]*)"|([^,"]+)/g)) {
+    const field = (m[1] ?? m[2] ?? '').trim()
+    if (!field) continue
+    const eq = field.indexOf('=')
+    const key = eq === -1 ? 'count' : field.slice(0, eq)
+    const v = eq === -1 ? field : field.slice(eq + 1)
+    if (key === 'count') {
+      // `device=0,1` without the quotes, which Docker refuses: the 1 is another id
+      if (eq === -1 && out.ids.length) out.ids.push(v)
+      else out.count = v === 'all' ? 'all' : Number(v)
+    } else if (key === 'device') out.ids.push(...words(v))
+    else if (key === 'driver') out.driver = v
+    else if (key === 'capabilities') out.capabilities.push(...words(v))
+    else out.options = true
+  }
+  if (out.count === null && !out.ids.length) out.count = 1
+  return out
 }
 
 /** `/run` or `/run:size=64m,mode=1777`, as `docker run --tmpfs` and Compose's `tmpfs` write them. */

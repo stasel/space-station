@@ -26,8 +26,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   connection made to it then can be refused, reset or time out ([details](docs/server-setup.md#private-dns-names)).
   A deploy that needs a new container starts it first only when the old container is running and the service uses
   bridge networking (not host), publishes no host ports, has no volumes or bind mounts, and neither it nor the
-  container it replaces has devices or is privileged; otherwise it recreates: the old container stops before the new
-  one starts, a brief downtime.
+  container it replaces has devices or GPUs or is privileged; otherwise it recreates: the old container stops before
+  the new one starts, a brief downtime.
 - **Depends on**: a service lists the services of its project it needs (a database, a cache), as Compose's
   `depends_on`, on its General tab. Starting it starts them first, each once the one before passes its health check;
   stopping one of them stops the services that need it first, after a dialog that names them. Deploys wait for them
@@ -89,6 +89,11 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   missing, with a limit that would leave room, and links to the service's limits. Each service's Metrics tab charts
   its CPU, memory and network over the last 10 minutes to 7 days; the last 10 minutes are live, with a point every
   2 seconds.
+- **GPUs**: Space station finds the server's NVIDIA, Intel and AMD graphics cards, and a drop-down on a service's
+  Advanced tab gives the container one. An Intel or AMD card needs no setup: choosing it fills in the device and the
+  group. An NVIDIA card needs NVIDIA's driver and the NVIDIA Container Toolkit on the server, and the page says which
+  is missing and how to set it up ([details](docs/server-setup.md#gpus)); then a service gets all of them, a number,
+  or the ones you choose, as with `docker run --gpus`.
 - **Supplementary groups**: a container can join extra groups, by name or number, e.g. `dialout` for a USB serial
   dongle or the render group's number for `/dev/dri`, when its image runs as a user that is not root.
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is

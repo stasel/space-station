@@ -37,6 +37,8 @@ interface ComposeService {
   }
   networks?: Record<string, { aliases?: string[] }>
   group_add?: string[]
+  mem_reservation?: string
+  deploy?: { resources: { reservations: { memory?: string; devices: Record<string, unknown>[] } } }
   mem_limit?: string
   memswap_limit?: string | number
   healthcheck?: {
@@ -595,6 +597,39 @@ describe('compose export: what runs', () => {
     expect(exported(p).yaml).toContain(
       'Settings changed since the running deployment (a failed deploy, say): clock (#1).',
     )
+  })
+
+  it('exports GPUs as a device reservation, one per kind of id', () => {
+    const p = addProject('gpus')
+    const busybox = image('busybox:1.37')
+    const gpu = (gpus: ServiceSpec['advanced']['gpus'], memoryReservationMb: number | null = null) => {
+      const s = specOf(busybox)
+      return {
+        ...s,
+        advanced: { ...s.advanced, gpus },
+        resources: { ...s.resources, memoryReservationMb },
+      }
+    }
+    addService(p, 'all', { deployed: gpu({ type: 'all' }), env: {} })
+    addService(p, 'two', { deployed: gpu({ type: 'count', count: 2 }, 256), env: {} })
+    addService(p, 'ids', { deployed: gpu({ type: 'ids', ids: ['0', 'nvidia.com/gpu=1'] }), env: {} })
+    addService(p, 'plain', { deployed: specOf(busybox), env: {} })
+    const { s } = exported(p)
+    const reserved = (name: string) => s[name]?.deploy?.resources.reservations
+    expect(reserved('all')).toEqual({ devices: [{ count: 'all', capabilities: ['gpu'] }] })
+    // Compose refuses a mem_reservation next to a reservation that does not repeat it
+    expect(s.two?.mem_reservation).toBeTruthy()
+    expect(reserved('two')).toEqual({
+      memory: s.two?.mem_reservation,
+      devices: [{ count: 2, capabilities: ['gpu'] }],
+    })
+    expect(reserved('ids')).toEqual({
+      devices: [
+        { device_ids: ['0'], capabilities: ['gpu'] },
+        { driver: 'cdi', device_ids: ['nvidia.com/gpu=1'], capabilities: ['gpu'] },
+      ],
+    })
+    expect(s.plain).not.toHaveProperty('deploy')
   })
 
   it('adds supplementary groups to the container and the export, in any order as the same setting', () => {

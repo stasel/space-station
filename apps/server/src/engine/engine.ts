@@ -53,6 +53,8 @@ import {
 } from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
 import { dockerErrorMessage, isConflict, isNotFound } from '#/docker/client.ts'
+import { knownGpuCards } from '#/docker/gpu-cards.ts'
+import { gpuHint } from '#/docker/host.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
 import { tailContainerLogs } from '#/docker/logs.ts'
 import type { ContainerStates } from '#/docker/state.ts'
@@ -213,10 +215,13 @@ const ignore304 = (err: unknown) => {
   if ((err as { statusCode?: number }).statusCode !== 304 && !isNotFound(err)) throw err
 }
 
-/** Docker's error as it is, or, when Docker could not mount a volume's folder, with what to fix (volumeMountHint). */
-const withMountHint = (err: unknown): unknown => {
+/**
+ * Docker's error as it is, or with what to fix when it could not mount a volume's folder (volumeMountHint) or has no
+ * GPU to give (gpuHint).
+ */
+const withDockerHint = (app: App, err: unknown): unknown => {
   const message = dockerErrorMessage(err)
-  const hint = volumeMountHint(message)
+  const hint = volumeMountHint(message) ?? gpuHint(message, knownGpuCards(app))
   return hint ? new DeployError(`${message}. ${hint}`) : err
 }
 
@@ -769,7 +774,7 @@ export class Engine {
             (l) => log.sys(l),
             () =>
               docker.createContainer(options).catch((err) => {
-                throw withMountHint(err)
+                throw withDockerHint(app, err)
               }),
           )
         })
@@ -782,7 +787,7 @@ export class Engine {
         if (!stayStopped) {
           await steps.run('start', async () => {
             await created.start().catch((err) => {
-              throw withMountHint(err)
+              throw withDockerHint(app, err)
             })
             log.sys('Container started')
           })
@@ -1583,7 +1588,7 @@ export class Engine {
         .start()
         .catch(ignore304)
         .catch((err) => {
-          throw withMountHint(err)
+          throw withDockerHint(this.#app, err)
         })
       await this.states.inspect(container.id)
       audit(this.#app.db, { actor, action: 'service.start', target: svc.slug, detail: viaDetail(opts.via) })
@@ -1646,7 +1651,7 @@ export class Engine {
       this.#app.db.run(`UPDATE services SET desired_state = 'running' WHERE id = :id`, { id: serviceId })
       await this.#setRestartPolicy(container, restartPolicyFor(spec))
       await container.restart({ t: spec.deploy.stopTimeoutSeconds }).catch((err) => {
-        throw withMountHint(err)
+        throw withDockerHint(this.#app, err)
       })
       await this.states.inspect(container.id)
       audit(this.#app.db, { actor, action: 'service.restart', target: svc.slug })

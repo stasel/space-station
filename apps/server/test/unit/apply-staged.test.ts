@@ -489,6 +489,50 @@ describe('the predicted strategy', () => {
   })
 })
 
+describe('GPUs this server does not seem to have', () => {
+  const GPU_WARNING = {
+    level: 'warning',
+    path: 'advanced.gpus',
+    message:
+      'Docker shows no GPU on this server, so the deploy will probably fail. An NVIDIA GPU needs the NVIDIA Container Toolkit',
+  }
+  /** A new connection each time: docker/host.ts keeps an answer per connection. */
+  const withRuntimes = (...names: string[]) => {
+    const info = vi.fn(async () => ({ Runtimes: Object.fromEntries(names.map((n) => [n, {}])) }))
+    app.docker.conn = { apiVersion: '1.52', docker: { info, listContainers: async () => [] } } as never
+    return info
+  }
+  const gpus = (s: ServiceSpec): ServiceSpec => ({ ...s, advanced: { ...s.advanced, gpus: { type: 'all' } } })
+
+  it('are a warning in the review, never an error, and the deploy recreates', async () => {
+    const shop = addProject('shop')
+    const web = addDeployed(shop, 'web', spec())
+    stage(web, gpus)
+    withRuntimes('runc')
+    const item = (await summaryOf(shop)).items[0]
+    expect(item?.warnings).toEqual([GPU_WARNING])
+    expect(item?.errors).toEqual([])
+    expect(item?.strategy).toBe('recreate')
+    expect(item?.changes.map((c) => [c.label, c.before, c.after])).toEqual([['GPUs', 'none', 'all GPUs']])
+    withRuntimes('runc', 'nvidia')
+    expect((await summaryOf(shop)).items[0]?.warnings).toEqual([])
+  })
+
+  it('are asked about only when a service wants one, and in a rollback too', async () => {
+    const shop = addProject('shop')
+    const web = addDeployed(shop, 'web', gpus(spec()))
+    const first = must(getService(app, web)?.activeDeploymentId)
+    saveSpec(app, web, spec())
+    record(web, 'active')
+    const info = withRuntimes('runc')
+    stage(web, (s) => ({ ...s, variables: { A: v('2') } }))
+    expect((await summaryOf(shop)).items[0]?.warnings).toEqual([])
+    expect(info).not.toHaveBeenCalled()
+    const preview = await api().deployments.rollbackPreview({ deploymentId: first })
+    expect(preview.warnings).toEqual([GPU_WARNING.message])
+  })
+})
+
 describe('resource limits Docker refuses', () => {
   /** A new connection each time: docker/host.ts keeps an answer per connection. */
   const withInfo = (info: () => Promise<{ NCPU: number; MemTotal: number }>) => {

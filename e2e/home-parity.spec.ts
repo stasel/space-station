@@ -1,11 +1,11 @@
 import { expect, type Page, test } from '@playwright/test'
 import { RUN } from './fixtures.ts'
-import { call, openService, query, withSignedInPage } from './helpers.ts'
+import { call, endStubs, openReview, openService, query, stubQuery, withSignedInPage } from './helpers.ts'
 
 // What a server that used to run hand-written compose files needs: LAN hosts on the Domains page (a device outside
 // Docker by name, also one that serves only HTTPS), server-wide variables in Settings (TZ for every project, and where
-// it is used), and a service's supplementary groups on its Advanced tab. A *.localhost domain on Caddy's local CA and
-// a project of their own, removed again; the LAN hosts' addresses are never dialled.
+// it is used), and a service's supplementary groups and GPUs on its Advanced tab. A *.localhost domain on Caddy's local
+// CA and a project of their own, removed again; the LAN hosts' addresses are never dialled.
 
 test.describe.configure({ mode: 'serial' })
 
@@ -193,4 +193,117 @@ test('a service joins supplementary groups on its Advanced tab, each checked as 
       return svc.effective?.advanced.groupAdd
     })
     .toEqual(['dialout', '110'])
+})
+
+test('a service gets GPUs from a drop-down, with a warning when the server shows none', async ({ page }) => {
+  // the field's own question about the server, so the test runs the same on one that has a GPU
+  await stubQuery(page, 'system.gpus', { runtimes: ['runc'], cdiDevices: [], cards: [] })
+  const sheet = await openService(page, PROJECT, SERVICE)
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
+  const gpus = sheet.getByRole('combobox', { name: 'GPUs' })
+  const stage = sheet.getByRole('button', { name: 'Stage changes' }).first()
+  await expect(gpus).toHaveText('None')
+  await gpus.click()
+  await page.getByRole('option', { name: 'All GPUs' }).click()
+  await expect(sheet).toContainText('Space station finds no GPU on this server')
+  // a warning, not an error
+  await expect(stage).toBeEnabled()
+
+  await gpus.click()
+  await page.getByRole('option', { name: 'Choose GPUs…' }).click()
+  await expect(sheet).toContainText('Choose at least one GPU')
+  await expect(stage).toBeDisabled()
+  await sheet.getByRole('button', { name: 'Add GPU' }).click()
+  const search = page.getByRole('combobox', { name: 'Search GPUs' })
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Docker names no GPU on this server' }),
+  ).toBeAttached()
+  await search.fill('0')
+  await page.getByRole('option', { name: 'GPU 0' }).click()
+  await search.press('Escape')
+  await expect(sheet.getByRole('list', { name: 'Chosen GPUs' }).getByRole('listitem')).toHaveText(['GPU 0'])
+  await stage.click()
+  await expect
+    .poll(async () => {
+      const svc = await query<{ effective: { advanced: { gpus: unknown } } | null }>(
+        page,
+        'services.bySlug',
+        {
+          project: PROJECT.slug,
+          service: SERVICE,
+        },
+      )
+      return svc.effective?.advanced.gpus
+    })
+    .toEqual({ type: 'ids', ids: ['0'] })
+  await endStubs(page)
+
+  await page.goto(`/projects/${PROJECT.slug}`)
+  const review = await openReview(page.getByRole('button', { name: 'Review & deploy' }))
+  await expect(review).toContainText('GPUs')
+})
+
+test('a card found on the server is offered by name, and an NVIDIA one says what it lacks', async ({
+  page,
+}) => {
+  const card = {
+    driver: 'i915',
+    node: '/dev/dri/renderD128',
+    only: true,
+    kfd: false,
+    groups: [993],
+    model: null,
+    uuid: null,
+  }
+  const server = { runtimes: ['runc'], cdiDevices: [] }
+  await stubQuery(page, 'system.gpus', { ...server, cards: [{ ...card, vendor: 'intel' }] })
+  let sheet = await openService(page, PROJECT, SERVICE)
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
+  const gpus = () => sheet.getByRole('combobox', { name: 'GPUs' })
+  const devices = () => sheet.getByLabel('Devices', { exact: true })
+  const groups = () => sheet.getByLabel('Supplementary groups', { exact: true })
+  const before = await groups().inputValue()
+
+  // choosing it fills in the two fields next to it, and None takes that out again
+  await gpus().click()
+  await page.getByRole('option', { name: 'Intel GPU' }).click()
+  await expect(gpus()).toHaveText('Intel GPU')
+  await expect(devices()).toHaveValue('/dev/dri:/dev/dri:rwm')
+  await expect(groups()).toHaveValue(/(^|\n)993$/)
+  await gpus().click()
+  await page.getByRole('option', { name: 'None' }).click()
+  await expect(devices()).toHaveValue('')
+  await expect(groups()).toHaveValue(before)
+
+  // staged, it reads the same from the stored settings
+  await gpus().click()
+  await page.getByRole('option', { name: 'Intel GPU' }).click()
+  await sheet.getByRole('button', { name: 'Stage changes' }).first().click()
+  await expect
+    .poll(async () => {
+      const svc = await query<{ effective: { advanced: { gpus: unknown; devices: unknown } } | null }>(
+        page,
+        'services.bySlug',
+        { project: PROJECT.slug, service: SERVICE },
+      )
+      return [svc.effective?.advanced.gpus, svc.effective?.advanced.devices]
+    })
+    .toEqual([{ type: 'off' }, [{ hostPath: '/dev/dri', containerPath: '/dev/dri', permissions: 'rwm' }]])
+
+  await stubQuery(page, 'system.gpus', {
+    ...server,
+    cards: [{ ...card, vendor: 'nvidia', driver: 'nvidia' }],
+  })
+  await page.reload()
+  sheet = await openService(page, PROJECT, SERVICE)
+  await sheet.getByRole('tab', { name: 'Advanced' }).click()
+  // the device of a card that is not there any more is not taken for None
+  await expect(gpus()).toHaveText('Set under Devices')
+  await gpus().click()
+  await page.getByRole('option', { name: 'All GPUs' }).click()
+  await expect(devices()).toHaveValue('')
+  await expect(sheet).toContainText('Docker shows no sign of the NVIDIA Container Toolkit')
+  await expect(sheet).toContainText('sudo nvidia-ctk runtime configure --runtime=docker')
+  await expect(sheet.getByRole('button', { name: 'Copy commands' })).toBeVisible()
+  await endStubs(page)
 })

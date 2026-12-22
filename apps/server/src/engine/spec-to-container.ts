@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { advancedOf, type ServiceSpec, stableStringify } from '@space-station/shared'
+import { advancedOf, isCdiName, type ServiceSpec, stableStringify } from '@space-station/shared'
 import type Docker from 'dockerode'
 import {
   containerName,
@@ -141,6 +141,36 @@ export function liveResources(spec: ServiceSpec): Record<string, number | object
   return out
 }
 
+/**
+ * The device requests for a service's GPUs, as `docker run` makes them: `--gpus` asks for the `gpu` capability and
+ * leaves the driver to Docker (Count -1 is all of them; with ids it is 0, as Docker refuses both), and CDI names go to
+ * the `cdi` driver, which takes nothing but the names. Undefined for none.
+ */
+export function gpuDeviceRequests(spec: ServiceSpec): Docker.DeviceRequest[] | undefined {
+  const { gpus } = spec.advanced
+  const request = (r: { Count: number; DeviceIDs?: string[] }): Docker.DeviceRequest => ({
+    Driver: '',
+    ...r,
+    Capabilities: [['gpu']],
+  })
+  switch (gpus.type) {
+    case 'off':
+      return undefined
+    case 'all':
+      return [request({ Count: -1 })]
+    case 'count':
+      return [request({ Count: gpus.count })]
+    case 'ids': {
+      const cdi = gpus.ids.filter(isCdiName)
+      const ids = gpus.ids.filter((id) => !isCdiName(id))
+      return [
+        ...(ids.length ? [request({ Count: 0, DeviceIDs: ids })] : []),
+        ...(cdi.length ? [{ Driver: 'cdi', DeviceIDs: cdi }] : []),
+      ]
+    }
+  }
+}
+
 export function containerCreateOptions(i: ContainerInput): Docker.ContainerCreateOptions & { name: string } {
   const { spec } = i
   const bridge = spec.networking.mode === 'bridge'
@@ -204,6 +234,7 @@ export function containerCreateOptions(i: ContainerInput): Docker.ContainerCreat
       PathInContainer: d.containerPath,
       CgroupPermissions: d.permissions,
     })),
+    DeviceRequests: gpuDeviceRequests(spec),
     GroupAdd: spec.advanced.groupAdd.length ? spec.advanced.groupAdd : undefined,
     ExtraHosts: spec.advanced.extraHosts.length ? spec.advanced.extraHosts : undefined,
     Tmpfs: Object.keys(tmpfs).length ? tmpfs : undefined,
@@ -271,8 +302,10 @@ const byKey =
  *   in host network mode they publish nothing. HTTP addresses are not hashed: they only change Caddy's routes.
  * - The hostname follows from the slugs (immutable) and the network mode, which is hashed.
  * - Networks are not hashed: the shared, edge and names networks are joined and left in place.
- * - Ulimits hash as a set, and so do the added and dropped capabilities (`advancedOf`, which diffSpecs and sameSpec
- *   compare too): Docker takes them as sets, and a name unticked and ticked again in a picker goes to the end.
+ * - Ulimits hash as a set, and so do the added and dropped capabilities, the groups and the chosen GPUs (`advancedOf`,
+ *   which diffSpecs and sameSpec compare too): Docker takes them as sets, and a name unticked and ticked again in a
+ *   picker goes to the end.
+ * - A setting added later (`advanced.gpus`) changes no comparison: both specs are parsed, so both have its default.
  */
 export function containerFingerprint(
   spec: ServiceSpec,

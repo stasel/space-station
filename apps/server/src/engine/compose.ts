@@ -24,7 +24,7 @@ import {
   type Service,
 } from '#/core/records.ts'
 import { secretValues } from '#/core/specs.ts'
-import { containerHostname } from '#/engine/spec-to-container.ts'
+import { containerHostname, gpuDeviceRequests } from '#/engine/spec-to-container.ts'
 
 /**
  * "Export as docker-compose.yml": the escape hatch. It renders what runs now, each service's active
@@ -248,6 +248,25 @@ function serviceBody(
   if (a.capAdd.length) s.cap_add = a.capAdd
   if (a.capDrop.length) s.cap_drop = a.capDrop
   if (a.devices.length) s.devices = a.devices.map((x) => `${x.hostPath}:${x.containerPath}:${x.permissions}`)
+  // as a device reservation, which every Compose v2 reads; the shorter `gpus:` needs a newer one
+  const gpus = gpuDeviceRequests(spec)
+  if (gpus)
+    s.deploy = {
+      resources: {
+        reservations: {
+          // Compose refuses a mem_reservation that a reservation next to it does not repeat
+          ...(r.memoryReservationMb !== null ? { memory: mb(r.memoryReservationMb) } : {}),
+          devices: gpus.map((g) => ({
+            ...(g.Driver ? { driver: g.Driver } : {}),
+            ...(g.DeviceIDs
+              ? { device_ids: g.DeviceIDs }
+              : { count: g.Count === -1 ? 'all' : (g.Count ?? 1) }),
+            // Compose wants it for every reservation; Docker ignores it when a driver is named
+            capabilities: ['gpu'],
+          })),
+        },
+      },
+    }
   if (a.groupAdd.length) s.group_add = a.groupAdd
   if (a.extraHosts.length) s.extra_hosts = a.extraHosts
   if (a.tmpfs.length) s.tmpfs = a.tmpfs.map((t) => (t.sizeMb ? `${t.target}:size=${mb(t.sizeMb)}` : t.target))

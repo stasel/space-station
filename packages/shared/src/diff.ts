@@ -1,3 +1,4 @@
+import { describeGpus, hasGpus } from './gpus.ts'
 import { hostnameFor } from './ids.ts'
 import { formatShellWords } from './shell-words.ts'
 import {
@@ -86,6 +87,7 @@ const ADVANCED_LABELS: Record<string, string> = {
   capDrop: 'Dropped capabilities',
   devices: 'Devices',
   groupAdd: 'Supplementary groups',
+  gpus: 'GPUs',
   extraHosts: 'Extra hosts',
   tmpfs: 'tmpfs mounts',
   sysctls: 'Sysctls',
@@ -205,23 +207,28 @@ function byKey<T>(key: (x: T) => string): (a: T, b: T) => number {
 const hasRoute = (spec: ServiceSpec, r: HttpRoute) => spec.routes.some((x) => routeKey(x) === routeKey(r))
 
 /**
- * The advanced settings as they act. Docker takes the added and dropped capabilities and the supplementary groups as
- * sets, so their order is left out: a name unticked and ticked again in a picker, which puts it at the end, is no
- * change. The names stay as they are written (CAP_NET_ADMIN is not NET_ADMIN here), as the stored lists do. The container's fingerprint
- * (`containerFingerprint` on the server) hashes this too, so the review's "no change" and the deploy's never part.
+ * The advanced settings as they act. Docker takes the added and dropped capabilities, the supplementary groups and the
+ * chosen GPUs as sets, so their order is left out: a name unticked and ticked again in a picker, which puts it at the
+ * end, is no change. The names stay as they are written (CAP_NET_ADMIN is not NET_ADMIN here), as the stored lists do.
+ * The container's fingerprint (`containerFingerprint` on the server) hashes this too, so the review's "no change" and
+ * the deploy's never part.
  */
 export const advancedOf = (spec: ServiceSpec): ServiceSpec['advanced'] => ({
   ...spec.advanced,
   capAdd: [...spec.advanced.capAdd].sort(),
   capDrop: [...spec.advanced.capDrop].sort(),
   groupAdd: [...spec.advanced.groupAdd].sort(),
+  gpus:
+    spec.advanced.gpus.type === 'ids'
+      ? { type: 'ids', ids: [...spec.advanced.gpus.ids].sort() }
+      : spec.advanced.gpus,
 })
 
 /**
  * Whether two specs run the same way, so a staged draft that only reorders lists is no change. Port mappings, HTTP
- * addresses, mounts, ulimits, shared networks, the added and dropped capabilities and the services it depends on
- * compare as sets, except that the first HTTP address still counts (primaryRoute). The order of every other list
- * counts (commands, health check commands, devices…). Object keys never do: deepEqual sorts them.
+ * addresses, mounts, ulimits, shared networks, the lists advancedOf sorts and the services it depends on compare as
+ * sets, except that the first HTTP address still counts (primaryRoute). The order of every other list counts
+ * (commands, health check commands, devices…). Object keys never do: deepEqual sorts them.
  */
 export function sameSpec(a: ServiceSpec, b: ServiceSpec): boolean {
   return deepEqual(canonicalSpec(a), canonicalSpec(b))
@@ -506,8 +513,8 @@ export function diffSpecs(
     push({
       section: 'advanced',
       label: ADVANCED_LABELS[key] ?? key,
-      before: fmt(before.advanced[key]),
-      after: fmt(after.advanced[key]),
+      before: key === 'gpus' ? describeGpus(before.advanced.gpus) : fmt(before.advanced[key]),
+      after: key === 'gpus' ? describeGpus(after.advanced.gpus) : fmt(after.advanced[key]),
       impact: 'restart',
     })
   }
@@ -565,10 +572,11 @@ export function describeNewService(spec: ServiceSpec, ctx: DiffContext = {}): Sp
 
 /**
  * Host devices (a USB dongle, a serial port), or every one of them when privileged: an app often claims a device for
- * itself, so a second container cannot open it while the first one runs.
+ * itself, so a second container cannot open it while the first one runs. GPUs too: two containers would share one's
+ * memory, and the new one may not start for want of it.
  */
 const holdsDevices = (spec: ServiceSpec): boolean =>
-  spec.advanced.devices.length > 0 || spec.advanced.privileged
+  spec.advanced.devices.length > 0 || spec.advanced.privileged || hasGpus(spec.advanced.gpus)
 
 /**
  * A new container can start next to the old one only when they would not fight over host ports (it has no port

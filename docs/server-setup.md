@@ -466,6 +466,78 @@ refuses more than `fs.nr_open` (1048576 unless raised on the host). Names withou
   warns about an open-files limit below 1024 or a `memlock` below 64 KB (it counts bytes). The Compose export writes
   them under `ulimits:`, and drift detection compares them with the container's.
 
+## GPUs
+
+**GPUs** on a service's Advanced tab lists the graphics cards Space station finds on the server. To look, it starts a
+small helper container for a moment that reads the server's PCI devices and `/dev`, and changes nothing. A change of the
+setting needs a new container, and the old one stops first, so that the two never share a GPU's memory.
+
+Space station sets up the service, not the server: installing a driver or a toolkit takes root there.
+
+| Card   | On the server, once                              | On the Advanced tab                         |
+| ------ | ------------------------------------------------ | ------------------------------------------- |
+| Intel  | nothing: Linux has the driver                    | **Intel GPU**                               |
+| AMD    | nothing: Linux has the driver                    | **AMD GPU**                                 |
+| NVIDIA | NVIDIA's driver and the NVIDIA Container Toolkit | **All GPUs**, a number, or **Choose GPUs…** |
+
+### Intel and AMD
+
+Choosing the card fills in **Devices** with `/dev/dri`, or with the card's own file (`/dev/dri/renderD129`) when
+`/dev/dri` has another device's too, and **Supplementary groups** with the number of the group that owns it, for images
+that do not run as root. An AMD card also gets `/dev/kfd`, which ROCm needs. To set it by hand,
+`stat -c %g /dev/dri/renderD128` prints the group. A service that has the same already, from an import say, shows the
+card as chosen; one that has only a part of it shows **Set under Devices**, and choosing the card adds the rest.
+
+- **"Linux has no driver for it"**: the card is there, but no driver runs it. Update the kernel, or install the
+  distribution's firmware package for the card.
+- **"missing from /dev/dri"**: Docker runs in an LXC container (on Proxmox, say) that was not given the card.
+  Pass `/dev/dri` through to that container.
+- **Access denied in the container.** The group's number can change with an upgrade of the server: choose the card again,
+  which adds the new one. An image that starts as root and then switches to a user by itself can drop the group; look
+  for a setting of its own. With Docker's user namespaces (`userns-remap`, or rootless Docker) the card's group means
+  nothing in a container, so none is filled in.
+- With several cards, Linux can number the device files another way after a restart of the server or a change of cards.
+  A service keeps the file it has, so check that the drop-down still shows the card you chose.
+
+### NVIDIA
+
+The server needs NVIDIA's driver and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+Once the toolkit is installed, tell Docker about it:
+
+```bash
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo systemctl restart docker
+```
+
+The restart stops every container on the server for a moment. Then check that a container sees the GPU:
+
+```bash
+sudo docker run --rm --gpus all ubuntu nvidia-smi
+```
+
+- **Choose GPUs…** lists the server's NVIDIA cards by model and stores the UUID of the one you pick, as NVIDIA does not
+  promise that a GPU keeps its number when the server restarts. Anything else can be typed: a number or a UUID
+  (`nvidia-smi -L` shows them), or a name from a CDI file, such as `nvidia.com/gpu=0:1` for a part of a GPU (MIG).
+- **CDI names.** `docker info` lists the ones the server has. Docker 28.1 and older take them only with
+  `"features": {"cdi": true}` in `/etc/docker/daemon.json`. Toolkit 1.18 and newer keep the CDI file up to date by
+  themselves (the `nvidia-cdi-refresh` service); with an older one, run
+  `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` after each driver update.
+- **A number of GPUs** is always the first ones: two services with 1 GPU each share GPU 0. To give each its own, use
+  **Choose GPUs…**.
+- **Video encoding and other extras.** A container gets computing and `nvidia-smi`. For more, set the variable
+  `NVIDIA_DRIVER_CAPABILITIES`, e.g. to `compute,utility,video`.
+- **NVIDIA Jetson.** Leave GPUs at None: its toolkit refuses what `--gpus` asks for. NVIDIA's guide makes its runtime
+  Docker's default there, which gives the GPU to a container that has the variable `NVIDIA_VISIBLE_DEVICES`.
+
+### When it doesn't work
+
+The review and the Advanced tab warn when Docker shows no GPU it could give, and say what the server lacks for the card
+it has. It is only a warning: Docker doesn't say which GPUs it can give, and Space station only finds PCI cards, so not an
+NVIDIA Jetson, a Raspberry Pi's graphics or a GPU under WSL. A deploy that fails for it says so in its error, with
+Docker's own message ("could not select device driver", "failed to discover GPU vendor" or "CDI device injection
+failed"), and the service goes back to its previous container.
+
 ## Drift detection
 
 Every minute, and once after Space station starts, Space station compares each service's running container with its
@@ -476,6 +548,9 @@ active deployment. It only reads: it never pulls, changes, restarts or removes a
 - the variables Space station set (the image's own are left out) and Space station's labels;
 - the restart policy, CPU, memory and process limits, shared memory and the ulimits Space station set;
 - published host ports, mounts, the networks with their DNS aliases (the names networks included) and the hostname.
+
+It does not compare devices, GPUs, supplementary groups or extra hosts: Docker cannot change those on a container that
+exists.
 
 A difference shows as **Drifted** on the service card. The service sheet lists what differs, with **Redeploy to fix**
 (a normal redeploy: a new container from the service's settings) and **Check again**. When the container of a stopped

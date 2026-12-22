@@ -142,7 +142,9 @@ a draft and no spec. Nothing touches Docker until an apply.
   Docker refuses (`resourceChecks`; a memory limit or reservation above the server's memory is a warning, as Docker
   takes it). The server's size is `docker/host.ts` `hostResources()`: `docker info`'s CPUs and memory, kept per
   connection for 30 s, null while Docker does not answer (the check is then skipped; a failure is not kept, so a
-  review asks once for all its services); the System page and `system.host` read it too. A service whose resolved
+  review asks once for all its services); the System page and `system.host` read it too. A service that asks for GPUs
+  Docker shows no sign of gets a warning (`gpuWarnings`, from `hostGpus()`: the same answer of `docker info`, and the
+  server's cards), never an error: Docker does not say which GPUs it can give, so only the deploy can tell. A service whose resolved
   variables change because of staged edits elsewhere (a shared variable, a service it refers to) gets a staged
   redeploy (`derivedRedeploys`).
 - `applyStaged()` holds the project's lock (`withProjectLocks` in `engine/locks.ts`, which `rollbackTo()` and the
@@ -263,7 +265,8 @@ steps, each recorded in `deployment_steps` and logged (`engine/logger.ts`):
    container fingerprint, `spec-to-container.ts`, which hashes the lists Docker takes as sets in a fixed order, as
    `diffSpecs` compares them); `start-first` when `canStartFirst(spec, prevSpec)` in
    `packages/shared/src/diff.ts` allows it and the old container runs; else `recreate`. Start-first needs bridge
-   networking, no port mappings, no mounts, and no devices or privileged mode on the new spec or the previous one.
+   networking, no port mappings, no mounts, and no devices, GPUs or privileged mode on the new spec or the previous
+   one.
    A change to the port mappings needs a new container (in host network mode they publish nothing, so there it is
    live); a change to the HTTP addresses is live, as Caddy applies it.
 4. **update** (live), or **stop-previous** (recreate only), **create**, **start** and **health**: the health gate
@@ -1121,6 +1124,39 @@ name proved to be this instance's (or there is none).
 - Supplementary groups (Advanced tab, `AdvancedSection`, `advanced.groupAdd`): one group name or number per line,
   checked as typed (`GROUP_RE`), compared as a set (`advancedOf`), and given to Docker as `HostConfig.GroupAdd` (and
   `group_add` in the compose export). Drift does not check them, as it does not check extra hosts.
+- GPUs (Advanced tab, `features/gpu-field.tsx`): a drop-down with None, the server's Intel and AMD cards, and the GPUs
+  Docker gives (`advanced.gpus`): All GPUs, a number of them, or Choose GPUs…, which adds a list to pick from. The
+  choices and what each sets are in `lib/gpus.ts` (web); the rules, words and warnings in
+  `packages/shared/src/gpus.ts`; the chosen ids are compared as a set (`advancedOf`).
+  - The cards come from `gpuCards()` (`docker/gpu-cards.ts`): a folder helper with `/dev` mounted read-only reads the
+    PCI devices of `/sys`, which every container sees: vendor, driver, render node (only when `/dev` has it, and whether
+    it is the only one there) and that node's group, and an NVIDIA card's model and UUID from its driver's files in
+    `/proc`. The helper runs without SELinux's confinement, whose older policies hide files under `/dev`. Kept for 5 minutes per
+    connection, a failure (`null`, not "no card") for 30 seconds. Callers wait for at most 6 seconds from the start of a
+    lookup, the page asks again for a minute while the cards are not known, and a lookup that hangs for 2 minutes is
+    started again. A GPU that is no PCI card is not found, so finding none never hides a choice.
+  - An Intel or AMD card is no setting of its own: choosing it writes `advanced.devices` and `advanced.groupAdd`
+    (`chooseGpus`), and the drop-down reads the card back from them (`gpuChoiceOf`), so an import or a hand-set
+    `/dev/dri` with its group shows as the card, and anything else with a card's device as Set under Devices. Choosing the
+    card then adds what is missing. Going back to an earlier choice brings back the text it had (`GpuMemory`), until the
+    user edits the fields.
+  - The container gets them as `HostConfig.DeviceRequests` (`gpuDeviceRequests` in `spec-to-container.ts`), what
+    `docker run --gpus` sends: a count (-1 for all) or ids for the driver Docker picks, and CDI names
+    (`nvidia.com/gpu=0`) in a request of their own for the `cdi` driver, which takes only names.
+  - `hostGpus()` (`docker/host.ts`, `system.gpus`) adds the runtimes and CDI devices of `docker info`. Docker lists
+    GPUs only as CDI devices (API 1.50), so the list has the NVIDIA cards found, by model and stored by UUID (a number
+    can become another card's when the server restarts), and an id can be typed. A
+    sign that Docker can give a GPU is the runtime or a CDI device of NVIDIA or AMD, not any CDI device: Docker Desktop
+    lists `docker.com/gpu=webgpu`, and `--gpus all` fails there. Without a sign, `gpuWarnings` says what the server
+    lacks for the card it has (`noGpuReason`), and for an NVIDIA card that only lacks the toolkit the field shows the
+    commands (`toolkitCommands`).
+  - Docker resolves the request when the container starts. When it can't, the deploy fails at that step with Docker's
+    message and what to fix (`gpuHint`, through `withDockerHint` in `engine.ts`), and the old container is started
+    again, as after any failed recreate.
+  - The compose export writes `deploy.resources.reservations.devices`. The imports read that, `gpus:`, `--gpus`, CDI
+    names under `devices:` or `--device`, and the older `runtime: nvidia` with `NVIDIA_VISIBLE_DEVICES`.
+  - Drift does not check them: Docker cannot change them on a container that exists, so they differ only in a container
+    that was replaced, which the other checks see.
 - Capabilities (Advanced tab, `AdvancedSection`): Add capabilities and Drop capabilities are pickers
   (`features/capability-picker.tsx`): the chosen ones as chips (what each allows in a tooltip, on hover, focus or a
   tap; a cross to remove it, which hands the focus to the next chip's cross or the button) and a button that opens the

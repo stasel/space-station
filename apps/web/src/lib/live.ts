@@ -139,7 +139,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // Settings → Updates
   updates: () => [trpc.projects.pathKey(), trpc.services.pathKey(), trpc.updates.pathKey()],
   cleanup: () => [trpc.system.cleanupPreview.queryKey(), trpc.system.diskUsage.queryKey(), ['audit-log']],
-  // Docker connected: the System page, and system.host, the server's size the resource sliders end at
+  // Docker connected: the System page, system.host, the server's size the resource sliders end at, and system.gpus
   system: () => [trpc.system.pathKey()],
 }
 

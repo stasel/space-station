@@ -4,16 +4,20 @@
  * Other Docker commands (`docker pull`, `docker volume create`) are skipped with a note. Nothing is expanded: a shell
  * would have, so `$HOME` stays as written, and so do the values of `-e`.
  */
-import { looksSecret, parseShellWords, type Variables } from '@space-station/shared'
+import { isCdiName, looksSecret, parseShellWords, type Variables } from '@space-station/shared'
 import {
   anonVolume,
   capability,
+  cdiRequest,
   type DraftMount,
   type DraftService,
   device,
   durationSeconds,
   emptySpec,
   extraHost,
+  type GpuRequest,
+  gpusFlag,
+  gpusFromRequests,
   groupName,
   type ImportDraft,
   type ImportNote,
@@ -21,6 +25,7 @@ import {
   Interpolator,
   imageServiceName,
   mountFromSource,
+  nvidiaRuntimeGpus,
   restartPolicy,
   shortPort,
   shortVolume,
@@ -322,6 +327,9 @@ function translateCommand(
   let healthCmd: string | null = null
   let healthInterval: number | null = null
   let swap: string | null = null
+  /** What asks for GPUs: `--gpus`, and CDI names under `--device`. */
+  const gpuRequests: GpuRequest[] = []
+  let nvidiaRuntime = false
   for (const { name, value } of flags) {
     switch (name) {
       case 'env': {
@@ -395,11 +403,22 @@ function translateCommand(
         }
         break
       case 'device': {
+        if (isCdiName(value)) {
+          gpuRequests.push(cdiRequest(value))
+          break
+        }
         const d = device(value)
         if (d) spec.advanced.devices.push(d)
         else note('skip', `Device ${value} could not be read`)
         break
       }
+      case 'gpus':
+        gpuRequests.push(gpusFlag(value))
+        break
+      case 'runtime':
+        if (value === 'nvidia') nvidiaRuntime = true
+        else note('skip', '--runtime is left out')
+        break
       case 'group-add': {
         const g = groupName(value)
         if (g) spec.advanced.groupAdd.push(g)
@@ -508,6 +527,16 @@ function translateCommand(
       default:
         if (!QUIET.has(name)) note('skip', `--${name.replace(/^-/, '')} is left out`)
     }
+  }
+  if (nvidiaRuntime && !gpuRequests.length) {
+    const visible = variables.NVIDIA_VISIBLE_DEVICES?.value
+    const old = nvidiaRuntimeGpus(visible === undefined ? visible : interp.written(visible))
+    spec.advanced.gpus = old.gpus
+    notes.push(old.note)
+  } else {
+    const gpus = gpusFromRequests(gpuRequests)
+    spec.advanced.gpus = gpus.gpus
+    notes.push(...gpus.notes)
   }
   if (healthCmd)
     spec.deploy.healthcheck = {

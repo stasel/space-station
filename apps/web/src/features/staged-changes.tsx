@@ -41,7 +41,7 @@ const STRATEGY: Record<
   },
   recreate: {
     label: 'Recreate',
-    hint: 'The old container stops before the new one starts: brief downtime. Host ports, mounts, devices, privileged mode or host networking rule out running both, as does an old one that is not running',
+    hint: 'The old container stops before the new one starts: brief downtime. Host ports, mounts, devices, GPUs, privileged mode or host networking rule out running both, as does an old one that is not running',
     tone: 'warning',
   },
 }

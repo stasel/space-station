@@ -7,7 +7,7 @@ import type { App } from '#/app.ts'
 import { volumeSizes } from '#/core/volume-sizes.ts'
 import { audit, listAudit } from '#/db/audit.ts'
 import { BackupRunningError, listBackups, manualBackup, NIGHTLY_KEEP } from '#/db/migrate.ts'
-import { hostResources } from '#/docker/host.ts'
+import { hostGpus, hostResources } from '#/docker/host.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
 import { CleanupRunningError, cleanUpNow, cleanupPreview, DaemonCleanupOffError } from '#/engine/cleanup.ts'
 import { run } from '#/security/spawn.ts'
@@ -102,6 +102,13 @@ export const systemRouter = router({
    * refreshes it.
    */
   host: protectedProcedure.query(({ ctx }) => hostResources(ctx.app)),
+
+  /**
+   * The server's graphics cards and what Docker says about its GPUs, or null while Docker cannot be asked: the GPUs
+   * field of a service's Advanced tab offers what is there (features/gpu-field.tsx). The cards are looked up by a
+   * short-lived helper container that only reads (docker/gpu-cards.ts), so it is not audited.
+   */
+  gpus: protectedProcedure.query(({ ctx }) => hostGpus(ctx.app)),
 
   /**
    * Disk used on the Docker host (`docker system df`), with the folders of Space station's volumes added to Docker's

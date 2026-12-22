@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { CAP_NAME_RE } from './capabilities.ts'
+import { GPU_ID_HINT, isGpuId, MAX_GPU_COUNT, MAX_GPU_IDS } from './gpus.ts'
 import { envKeySchema, idSchema, SLUG_HINT, SLUG_RE, slugSchema, subdomainSchema } from './ids.ts'
 import { ABS_PATH_MAX, cleanAbsPath, pathStandIn } from './paths.ts'
 import { hasReferences, REFERENCE_RE } from './variables.ts'
@@ -513,6 +514,24 @@ const capName = z
 /** A supplementary group as Docker takes it: a name in the image's /etc/group, or a number. */
 export const GROUP_RE = /^[A-Za-z0-9._-]{1,32}$/
 
+/**
+ * The GPUs a container gets through Docker's device requests, as `docker run --gpus` asks for them (gpus.ts): none, all
+ * of them, a number (Docker's NVIDIA driver takes the first ones), or the ones named.
+ */
+export const gpusSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('off') }),
+  z.object({ type: z.literal('all') }),
+  z.object({ type: z.literal('count'), count: z.number().int().min(1).max(MAX_GPU_COUNT) }),
+  z.object({
+    type: z.literal('ids'),
+    ids: z
+      .array(z.string().refine(isGpuId, GPU_ID_HINT))
+      .min(1, 'Choose at least one GPU')
+      .max(MAX_GPU_IDS)
+      .refine((ids) => new Set(ids).size === ids.length, 'A GPU is listed twice'),
+  }),
+])
+
 export const advancedSchema = z.object({
   privileged: z.boolean().default(false),
   capAdd: z.array(capName).max(64).default([]),
@@ -535,6 +554,8 @@ export const advancedSchema = z.object({
    * e.g. dialout to open a USB serial device as a non-root user, or the host's render group id for /dev/dri.
    */
   groupAdd: z.array(z.string().regex(GROUP_RE, 'Use a group name or number')).max(32).default([]),
+  /** GPUs Docker hands out (NVIDIA, CDI). Specs stored before it parse as off. */
+  gpus: gpusSchema.default({ type: 'off' }),
   /** "name:ip" lines, e.g. host.docker.internal:host-gateway */
   extraHosts: z
     .array(z.string().regex(/^[A-Za-z0-9._-]+:[A-Za-z0-9.:_-]+$/, 'Use name:ip'))
@@ -696,6 +717,7 @@ export type PortProtocol = z.output<typeof portProtocolSchema>
 export type Mount = z.output<typeof mountSchema>
 export type Networking = z.output<typeof networkingSchema>
 export type Advanced = z.output<typeof advancedSchema>
+export type Gpus = z.output<typeof gpusSchema>
 export type Healthcheck = z.output<typeof healthcheckSchema>
 
 /** One settings section of a service, edited and staged independently from the UI. */

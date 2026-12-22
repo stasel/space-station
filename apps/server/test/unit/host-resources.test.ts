@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
-import { HOST_RESOURCES_TTL_MS, hostResources } from '#/docker/host.ts'
+import { HOST_RESOURCES_TTL_MS, hostGpus, hostResources } from '#/docker/host.ts'
 import { appRouter } from '#/trpc/router.ts'
 
 // The Docker host's CPUs and memory (apps/server/src/docker/host.ts), which the review's CPU check, the resource
-// sliders (system.host, through the router here) and the System page share. Docker is a stub that only answers
+// sliders (system.host, through the router here) and the System page share, and what Docker says about its GPUs. Docker is a stub that only answers
 // `docker info`.
 
 const GB = 1024 ** 3
@@ -79,6 +79,54 @@ describe('hostResources', () => {
     expect(await hostResources(appWith(async () => ({ NCPU: 8 })))).toBeNull()
     expect(await hostResources(appWith(async () => ({ NCPU: 0, MemTotal: 16 * GB })))).toBeNull()
     expect(await hostResources(appWith(async () => ({ NCPU: '8', MemTotal: 'lots' })))).toBeNull()
+  })
+})
+
+describe('hostGpus', () => {
+  /** An app whose connection speaks `apiVersion`. */
+  const speaking = (apiVersion: string, info: () => Promise<unknown>): App =>
+    ({ docker: { conn: { apiVersion, docker: { info } } } }) as unknown as App
+
+  it('reads the runtimes and the CDI devices from the answer hostResources keeps', async () => {
+    const info = vi.fn(async () => ({
+      NCPU: 8,
+      MemTotal: 16 * GB,
+      Runtimes: { nvidia: { path: 'nvidia-container-runtime' }, runc: { path: 'runc' } },
+      DiscoveredDevices: [
+        { Source: 'cdi', ID: 'nvidia.com/gpu=0' },
+        // the daemon can leave the source out; another source's device is not a CDI name
+        { ID: 'nvidia.com/gpu=1' },
+        { Source: 'other', ID: 'x' },
+      ],
+    }))
+    const app = speaking('1.52', info)
+    expect((await hostResources(app))?.cpus).toBe(8)
+    expect(await hostGpus(app)).toEqual({
+      runtimes: ['nvidia', 'runc'],
+      cdiDevices: ['nvidia.com/gpu=0', 'nvidia.com/gpu=1'],
+      // this stub runs no helper: not known (gpu-cards.test.ts has the cards)
+      cards: null,
+    })
+    expect(info).toHaveBeenCalledTimes(1)
+  })
+
+  it('tells an Engine that found no CDI device from one too old to list them', async () => {
+    const info = async () => ({ Runtimes: { runc: {} } })
+    expect(await hostGpus(speaking('1.52', info))).toEqual({
+      runtimes: ['runc'],
+      cdiDevices: [],
+      cards: null,
+    })
+    expect(await hostGpus(speaking('1.49', info))).toEqual({
+      runtimes: ['runc'],
+      cdiDevices: null,
+      cards: null,
+    })
+  })
+
+  it('is null while Docker is not connected or does not answer', async () => {
+    expect(await hostGpus({ docker: { conn: null } } as unknown as App)).toBeNull()
+    expect(await hostGpus(speaking('1.52', () => Promise.reject(new Error('no answer'))))).toBeNull()
   })
 })
 

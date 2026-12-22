@@ -25,6 +25,11 @@ export interface FolderHelperOptions {
    * removing what a container wrote as another user needs DAC_OVERRIDE (and FOWNER in sticky folders).
    */
   capAdd?: string[]
+  /**
+   * Without SELinux's confinement of containers, on a server that has it: its older policies hide files under /dev.
+   * Only for a look at what is there, with `readOnly`; the other limits of a helper stay.
+   */
+  noSelinux?: boolean
   timeoutMs?: number
 }
 
@@ -37,7 +42,7 @@ export type FolderHelperResult = Omit<ExecResult, 'stdoutBytes'> & { stdoutBytes
 /**
  * Runs a shell script in a throwaway busybox helper (PROBE_IMAGE) that bind-mounts one folder of the Docker host: to
  * read what Docker sees there (the storage check of core/volume-storage.ts, the host folder suggestions of
- * docker/host-folders.ts), and to remove files Space station's own process may not (a container wrote them as root or
+ * docker/host-folders.ts, the graphics cards of docker/gpu-cards.ts), and to remove files Space station's own process may not (a container wrote them as root or
  * another user). The mount is a `Mounts` entry without CreateMountpoint, so Docker refuses a folder that is not there
  * ("bind source path does not exist") rather than create it as root, as `Binds` would. Like the port probe
  * (docker/probe.ts): no network, no capabilities beyond those asked for, a read-only root, labelled with the instance
@@ -65,6 +70,7 @@ export async function runFolderHelper(
       NetworkMode: 'none',
       CapDrop: ['ALL'],
       CapAdd: o.capAdd?.length ? o.capAdd : undefined,
+      SecurityOpt: o.noSelinux && o.readOnly ? ['label=disable'] : undefined,
       ReadonlyRootfs: true,
       AutoRemove: true,
       LogConfig: { Type: 'none', Config: {} },

@@ -7,6 +7,8 @@ import {
   describeNewService,
   diffSpecs,
   diffVariables,
+  gpuWarnings,
+  hasGpus,
   hasReferences,
   hostnameFor,
   mountHasTemplates,
@@ -41,7 +43,7 @@ import {
 import { storeVars } from '#/core/specs.ts'
 import { type ResourceUse, usage } from '#/core/usage.ts'
 import { audit } from '#/db/audit.ts'
-import { type HostResources, hostResources } from '#/docker/host.ts'
+import { type HostResources, hostGpus, hostResources } from '#/docker/host.ts'
 import { withProjectLocks } from './locks.ts'
 import { hostPortConflicts, type PortCheck } from './ports.ts'
 
@@ -656,6 +658,7 @@ async function summarize(
     const deleted = new Set(items.filter((i) => i.kind === 'delete').map((i) => i.serviceId))
     // the server's size for the resource checks below: asked once for all of them, while the next checks run
     const host = planned.some((p) => hasSizedLimits(p.spec)) ? hostResources(app) : null
+    const gpus = planned.some((p) => hasGpus(p.spec.advanced.gpus)) ? hostGpus(app) : null
     const check = await crossServiceProblems(app, project, planned, {
       removed: deleted,
       strict: opts.forApply,
@@ -668,8 +671,9 @@ async function summarize(
       )
     handoffs = check.handoffs
 
-    // more CPUs (an error) or memory (a warning) than this server has
+    // more CPUs (an error) or memory (a warning) than this server has, or GPUs it does not seem to have (a warning)
     const size = await host
+    const offered = await gpus
     for (const { service: s, spec } of planned) {
       const item = itemOf(s.id)
       if (!item) continue
@@ -677,6 +681,11 @@ async function summarize(
       item.errors.push(...checked.errors)
       item.warnings.push(
         ...checked.warnings.map((message) => ({ level: 'warning' as const, path: 'resources', message })),
+        ...gpuWarnings(spec.advanced.gpus, offered).map((message) => ({
+          level: 'warning' as const,
+          path: 'advanced.gpus',
+          message,
+        })),
       )
     }
 
@@ -881,7 +890,7 @@ export class ApplyError extends Error {
 /**
  * What an apply would refuse in a rollback of `svc` to `spec` (an earlier deployment's snapshot), the only change it
  * makes: the rules a spec must pass now, and the host ports, hostnames, shared networks and CPUs it needs (memory
- * above the server's is a warning). Every other service keeps its applied spec, its running deployment and its
+ * above the server's and GPUs it does not list are warnings). Every other service keeps its applied spec, its running deployment and its
  * staged edit, and this project's staged deletes do not run. `strict`: what could not be checked (Docker did not
  * answer) is a problem, as for an apply.
  */
@@ -895,10 +904,18 @@ export async function rollbackProblems(
   const parsed = serviceSpecSchema.safeParse(spec)
   const problems = parsed.success ? [] : parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
   const host = hasSizedLimits(spec) ? hostResources(app) : null
+  const gpus = hasGpus(spec.advanced.gpus) ? hostGpus(app) : null
   const check = await crossServiceProblems(app, project, [{ service: svc, spec }], { strict: opts.strict })
   const resources = resourceChecks(spec, await host)
   problems.push(...(check.problems.get(svc.id) ?? []), ...resources.errors)
-  return { problems, warnings: [...(check.warnings.get(svc.id) ?? []), ...resources.warnings] }
+  return {
+    problems,
+    warnings: [
+      ...(check.warnings.get(svc.id) ?? []),
+      ...resources.warnings,
+      ...gpuWarnings(spec.advanced.gpus, await gpus),
+    ],
+  }
 }
 
 /**

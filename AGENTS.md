@@ -112,6 +112,8 @@ before changing it.
 | the tabs' contents, settings sections     | `apps/web/src/features/service-tabs.tsx`, `service-settings.tsx`         |
 | resource limit sliders, the server's size | `features/limit-field.tsx`, `lib/limits.ts` (web), `docker/host.ts`      |
 | Linux capabilities: catalog, warnings     | `packages/shared/src/capabilities.ts`                                    |
+| GPUs: rules, warnings, the Advanced field | `shared/src/gpus.ts`, `docker/host.ts`, `features/gpu-field.tsx` (web)   |
+| the server's graphics cards, their choice | `docker/gpu-cards.ts`, `apps/web/src/lib/gpus.ts`                        |
 | the capability pickers (Advanced)         | `features/capability-picker.tsx`, `lib/capabilities.ts` (web)            |
 | port mappings, HTTP addresses             | `apps/web/src/features/port-forwarding.tsx`, `http-addresses.tsx`        |
 | the exposed ports, port editing rules     | `apps/web/src/features/exposed-ports.tsx`, `lib/port-drafts.ts`          |
@@ -209,6 +211,6 @@ These protect the developer's machine and data. Follow them even when a task see
 - On Docker Desktop, `docker volume ls` gives a bind volume's folder under `/host_mnt/…` (the VM's path), while
   `docker volume inspect` gives it as created. Compare a listed volume's `Options.device` with a path only through
   `listedVolume()` (`core/volume-storage.ts`), or every volume reads as bound elsewhere.
-- Start-first deploys need bridge networking, no host ports, no mounts, no devices or privileged mode on the new spec
-  or the old, and a running old container (`canStartFirst`); the review sheet's hint and the rollback preview follow
-  the same rule.
+- Start-first deploys need bridge networking, no host ports, no mounts, no devices, GPUs or privileged mode on the new
+  spec or the old, and a running old container (`canStartFirst`); the review sheet's hint and the rollback preview
+  follow the same rule.

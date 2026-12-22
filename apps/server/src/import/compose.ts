@@ -14,6 +14,7 @@
  */
 import {
   type Healthcheck,
+  isCdiName,
   looksSecret,
   parseGithubRepo,
   parseShellWords,
@@ -27,6 +28,7 @@ import { parseDocument } from 'yaml'
 import {
   anonVolume,
   capability,
+  cdiRequest,
   type DraftMount,
   type DraftService,
   device,
@@ -34,12 +36,15 @@ import {
   type ExternalVolume,
   emptySpec,
   extraHost,
+  type GpuRequest,
+  gpusFromRequests,
   groupName,
   type ImportDraft,
   type ImportNote,
   ImportParseError,
   Interpolator,
   mountFromSource,
+  nvidiaRuntimeGpus,
   restartPolicy,
   shortPort,
   shortVolume,
@@ -66,8 +71,6 @@ const LEFT_OUT: Record<string, string> = {
   dns_opt: 'dns_opt is left out',
   extends: 'extends is not followed: copy the settings into the service',
   volumes_from: 'volumes_from is left out: mount the same volumes instead',
-  gpus: 'GPUs are left out',
-  runtime: 'runtime is left out',
   platform: 'platform is left out: Docker pulls the image for this server',
   ipc: 'ipc is left out',
   pid: 'pid is left out',
@@ -283,6 +286,26 @@ export function translateCompose(
   return { format: 'compose', name, services: draft, shared: interp.shared, notes }
 }
 
+/**
+ * One item of `gpus:` or of `deploy.resources.reservations.devices`: Compose gives every GPU when it names neither a
+ * count nor ids. Null for a reservation that is not for GPUs, which `gpus:` items always are.
+ */
+function gpuRequest(item: unknown, str: (v: unknown) => string, reservation: boolean): GpuRequest | null {
+  if (!isObj(item)) return null
+  const capabilities = list(item.capabilities).map(str)
+  const driver = item.driver === undefined || item.driver === null ? '' : str(item.driver)
+  if (reservation && !driver && !capabilities.includes('gpu')) return null
+  const ids = list(item.device_ids).map(str)
+  const count = item.count === undefined || item.count === null ? null : str(item.count)
+  return {
+    driver,
+    count: count === null ? (ids.length ? null : 'all') : count === 'all' ? 'all' : Number(count),
+    ids,
+    capabilities,
+    options: isObj(item.options) && Object.keys(item.options).length > 0,
+  }
+}
+
 interface Context {
   interp: Interpolator
   sub: (s: string) => string
@@ -381,6 +404,9 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
     notes.push(...h.notes)
   }
 
+  /** What asks for GPUs: `gpus`, device reservations, and CDI names under `devices`. */
+  const gpuRequests: GpuRequest[] = []
+
   // ── resources
   const memory = (v: unknown, field: 'memoryMb' | 'memoryReservationMb', label: string) => {
     if (v === undefined || v === null) return
@@ -433,7 +459,11 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
     memory(limits.memory, 'memoryMb', 'The memory limit')
     pids(limits.pids)
     memory(reservations.memory, 'memoryReservationMb', 'The memory reservation')
-    if (reservations.devices !== undefined) note('skip', 'Device reservations (GPUs) are left out')
+    for (const item of list(reservations.devices)) {
+      const r = gpuRequest(item, str, true)
+      if (r) gpuRequests.push(r)
+      else note('skip', 'A device reservation is left out: only GPUs are imported')
+    }
     if (isObj(d.restart_policy) && typeof d.restart_policy.condition === 'string') {
       const c = d.restart_policy.condition
       spec.deploy.restartPolicy = c === 'none' ? 'no' : c === 'on-failure' ? 'on-failure' : 'always'
@@ -535,12 +565,32 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
       else note('skip', `Capability ${String(c)} is not one Docker knows`)
     }
   for (const d of list(def.devices)) {
+    const name = str(isObj(d) ? d.source : d)
+    if (isCdiName(name)) {
+      gpuRequests.push(cdiRequest(name))
+      continue
+    }
     const parsed = isObj(d)
       ? device(`${String(d.source)}:${String(d.target ?? d.source)}:${String(d.permissions ?? 'rwm')}`)
       : device(str(d))
     if (parsed) spec.advanced.devices.push(parsed)
     else note('skip', `Device ${JSON.stringify(d)} could not be read`)
   }
+  for (const item of list(def.gpus)) {
+    const r = gpuRequest(isObj(item) ? item : { count: item }, str, false)
+    if (r) gpuRequests.push(r)
+  }
+  const gpus = gpusFromRequests(gpuRequests)
+  spec.advanced.gpus = gpus.gpus
+  notes.push(...gpus.notes)
+  if (def.runtime === 'nvidia') {
+    if (!gpuRequests.length) {
+      const visible = variables.NVIDIA_VISIBLE_DEVICES?.value
+      const old = nvidiaRuntimeGpus(visible === undefined ? visible : interp.written(visible))
+      spec.advanced.gpus = old.gpus
+      notes.push(old.note)
+    }
+  } else if (def.runtime !== undefined) note('skip', 'runtime is left out')
   for (const g of list(def.group_add)) {
     const name = groupName(g)
     if (name) spec.advanced.groupAdd.push(name)
@@ -621,6 +671,8 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
     'cap_add',
     'cap_drop',
     'devices',
+    'gpus',
+    'runtime',
     'group_add',
     'extra_hosts',
     'sysctls',
