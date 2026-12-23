@@ -9,13 +9,14 @@ import {
   specWarnings,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
-import { domainNames, resolveTexts } from '#/core/env.ts'
+import { domainNames, resolveTexts, secretTexts } from '#/core/env.ts'
 import { privateDomain } from '#/core/naming.ts'
 import {
   type DeploymentRow,
   getDeployment,
   getProject,
   getService,
+  IN_PROGRESS_SQL,
   listServices,
   type Project,
   type Service,
@@ -40,17 +41,30 @@ export function domainSchemes(app: App): Map<string, { name: string; scheme: 'ht
   )
 }
 
-export function deploymentSummary(d: DeploymentRow): DeploymentSummary
-export function deploymentSummary(d: DeploymentRow | null): DeploymentSummary | null
-export function deploymentSummary(d: DeploymentRow | null): DeploymentSummary | null {
+/**
+ * A deployment as the browser gets it. `secret`: which texts of its service reach a secret variable (secretTexts); an
+ * image name that does comes without what it resolved to (`imageRef` null, `repoDigest` its digest alone), so the pages
+ * show `source`, as written.
+ */
+export function deploymentSummary(d: DeploymentRow, secret: (text: string) => boolean): DeploymentSummary
+export function deploymentSummary(
+  d: DeploymentRow | null,
+  secret: (text: string) => boolean,
+): DeploymentSummary | null
+export function deploymentSummary(
+  d: DeploymentRow | null,
+  secret: (text: string) => boolean,
+): DeploymentSummary | null {
   if (!d) return null
   let source = ''
   let sourceType: 'image' | 'github' = 'image'
+  let hidden = false
   try {
     const raw = JSON.parse(d.spec) as { source?: Parameters<typeof describeSource>[0] }
     if (raw.source) {
       source = describeSource(raw.source)
       sourceType = raw.source.type
+      hidden = raw.source.type === 'image' && secret(raw.source.image)
     }
   } catch {
     // unreadable spec: leave the summary empty
@@ -64,9 +78,9 @@ export function deploymentSummary(d: DeploymentRow | null): DeploymentSummary | 
     strategy: d.strategy,
     source,
     sourceType,
-    imageRef: d.image_ref,
+    imageRef: hidden ? null : d.image_ref,
     imageId: d.image_id,
-    repoDigest: d.repo_digest,
+    repoDigest: hidden ? (d.repo_digest?.replace(/^[^@]*/, '') ?? null) : d.repo_digest,
     gitSha: d.git_sha,
     gitMessage: d.git_message,
     gitAuthor: d.git_author,
@@ -89,8 +103,10 @@ export interface DeploymentSummary {
   strategy: DeploymentRow['strategy']
   source: string
   sourceType: 'image' | 'github'
+  /** The image it deployed, its references resolved; null when they reach a secret, and before a build has one. */
   imageRef: string | null
   imageId: string | null
+  /** `nginx@sha256:…`, the image as pulled; only `@sha256:…` when its name reaches a secret. */
   repoDigest: string | null
   gitSha: string | null
   gitMessage: string | null
@@ -102,6 +118,29 @@ export interface DeploymentSummary {
   createdAt: number
   startedAt: number | null
   finishedAt: number | null
+}
+
+/**
+ * The deployment whose container output the Logs tab shows: the active one, and without one the one in progress, else
+ * the newest that started (it failed or was cancelled), or the newest when none did: one cancelled in the queue has no
+ * output to show. Null before the first. The tab opens a new stream when this changes (serviceDetail) and its stream
+ * asks again as it opens (deployments.runtimeLog), so a redeploy of a running service interrupts nothing, and a first
+ * deployment that fails keeps its output on screen.
+ */
+export function loggedDeployment(app: App, svc: Service): DeploymentRow | null {
+  if (svc.activeDeploymentId) return getDeployment(app, svc.activeDeploymentId)
+  return (
+    // a service's deployments run in order: the oldest in progress is the one that runs, or runs next
+    app.db.get<DeploymentRow>(
+      `SELECT * FROM deployments WHERE service_id = :s AND status IN (${IN_PROGRESS_SQL}) ORDER BY seq LIMIT 1`,
+      { s: svc.id },
+    ) ??
+    app.db.get<DeploymentRow>(
+      'SELECT * FROM deployments WHERE service_id = :s ORDER BY started_at IS NULL, seq DESC LIMIT 1',
+      { s: svc.id },
+    ) ??
+    null
+  )
 }
 
 /**
@@ -171,7 +210,6 @@ export function serviceCard(
     source: shown.source,
     /** The image name as written, when `source` is it resolved; null otherwise. */
     sourceTemplate: shown.template,
-    imageRef: active?.image_ref ?? null,
     gitSha: active?.git_sha ?? null,
     deployedAt: active?.finished_at ?? null,
     /** Start, stop and restart act on the active deployment's container. */
@@ -199,7 +237,7 @@ export function serviceCard(
     /** How the running container differs from its deployment (the reconciler's drift check); null when it does not. */
     drift,
     /** What the update checks found (engine/updates.ts); null for a service never applied. */
-    update: serviceUpdate(app, svc, active),
+    update: serviceUpdate(app, svc, active, opts.services && { project, services: opts.services }),
     privateDomain: privateDomain(project.slug, svc.slug),
     /** Its card's place on the project canvas; null until moved or arranged (the page places it then). */
     canvas: svc.canvas,
@@ -216,10 +254,12 @@ export function serviceDetail(app: App, svc: Service, project: Project) {
     ? diffSpecs(svc.spec, svc.draft, { domainName: (id) => domains.get(id) })
     : []
   const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
+  const logged = loggedDeployment(app, svc)
   return {
     ...card,
     createdAt: svc.createdAt,
-    activeDeployment: deploymentSummary(active),
+    activeDeployment: deploymentSummary(active, secretTexts(app, project, svc.slug)),
+    loggedDeployment: logged && { id: logged.id, seq: logged.seq },
     spec: svc.spec ? viewSpec(svc.spec) : null,
     draft: svc.draft ? viewSpec(svc.draft) : null,
     effective: effective ? viewSpec(effective) : null,

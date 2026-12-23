@@ -12,6 +12,7 @@ import { Db } from '#/db/sqlite.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { serviceCard } from '#/trpc/views.ts'
 import {
+  redeployBlocked,
   type ServiceActionInput,
   type ServiceMenuInput,
   type ServiceMenuItem,
@@ -164,9 +165,7 @@ describe('serviceActionState (web app)', () => {
   it('offers Stop for a running service, and everything else', () => {
     expect(serviceActionState(base)).toEqual({
       running: true,
-      busy: false,
       canControl: true,
-      canRedeploy: true,
       redeployLabel: 'Pull and redeploy',
     })
     expect(serviceActionState({ ...base, sourceType: 'github' }).redeployLabel).toBe('Build and redeploy')
@@ -179,14 +178,41 @@ describe('serviceActionState (web app)', () => {
     expect(serviceActionState({ ...base, status: 'crashed' }).running).toBe(true)
   })
 
-  it('controls only an active deployment, and redeploys only an applied service with no deploy under way', () => {
+  it('controls only an active deployment', () => {
     const none = serviceActionState({ ...base, hasActiveDeployment: false })
     expect([none.running, none.canControl]).toEqual([false, false])
-    expect(serviceActionState({ ...base, isNew: true }).canRedeploy).toBe(false)
-    expect(serviceActionState({ ...base, pendingDelete: 1 }).canRedeploy).toBe(false)
-    for (const status of ['deploying', 'recovering'] as const) {
-      const busy = serviceActionState({ ...base, status })
-      expect([busy.busy, busy.canRedeploy], status).toEqual([true, false])
+  })
+})
+
+describe('redeployBlocked (web app)', () => {
+  const base: ServiceActionInput = {
+    status: 'online',
+    desiredState: 'running',
+    hasActiveDeployment: true,
+    isNew: false,
+    pendingDelete: 0,
+    sourceType: 'image',
+  }
+
+  it('says why a redeploy or an update cannot run, the same wherever it is offered', () => {
+    expect(redeployBlocked(base)).toBeNull()
+    // neither an active deployment nor a running container is needed
+    expect(redeployBlocked({ ...base, hasActiveDeployment: false, status: 'missing' })).toBeNull()
+    expect(redeployBlocked({ ...base, status: 'deploying' })).toBe('A deployment is under way')
+    expect(redeployBlocked({ ...base, status: 'recovering' })).toBe(
+      'Recovering after a Space station restart',
+    )
+    expect(redeployBlocked({ ...base, isNew: true, status: 'new' })).toBe(
+      'Not deployed yet: deploy the staged changes first',
+    )
+  })
+
+  it('names a staged deletion first, which still blocks once the deployment under way is done', () => {
+    for (const status of ['online', 'deploying', 'recovering'] as const) {
+      const s = { ...base, status, pendingDelete: 1 }
+      expect(redeployBlocked(s), status).toBe('Deletion staged: keep the service first')
+      const menu = serviceMenu({ ...s, staged: false, urls: [] }).flat()
+      expect(menu.find((i) => i.action === 'redeploy')?.unavailable, status).toBe(redeployBlocked(s))
     }
   })
 })
@@ -229,7 +255,7 @@ describe("serviceMenu (web app): a service card's context menu", () => {
     expect(shown(items)[2]).toEqual(['Open URL', 'Copy private hostname'])
   })
 
-  it('enables each control exactly when the service sheet does (serviceActionState)', () => {
+  it('enables each control exactly when the service sheet does (serviceActionState, redeployBlocked)', () => {
     const cases: ServiceMenuInput[] = [
       base,
       { ...base, status: 'stopped', desiredState: 'stopped' },
@@ -247,7 +273,7 @@ describe("serviceMenu (web app): a service card's context menu", () => {
         state.canControl,
       )
       expect(item(items, 'restart')?.unavailable === null, label).toBe(state.canControl)
-      expect(item(items, 'redeploy')?.unavailable === null, label).toBe(state.canRedeploy)
+      expect(item(items, 'redeploy')?.unavailable === null, label).toBe(redeployBlocked(s) === null)
     }
   })
 

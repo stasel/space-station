@@ -3,15 +3,13 @@ import {
   groupExposedPorts,
   hasReferences,
   type IconColor,
+  IMAGE_TAG_RE,
   imageRefSchema,
   imageTemplateSchema,
   likeliestHttpPort,
   MAX_PORTS,
   MAX_ROUTES,
   type Mount,
-  RESERVED_SERVICE_SLUGS,
-  SLUG_HINT,
-  SLUG_RE,
   shortSha,
   slugify,
   splitImageRef,
@@ -68,6 +66,8 @@ import { ResolvedLine, useResolvedTexts } from '@/features/reference-text'
 import { type FieldReferences, ReferenceInput, useDraftFieldReferences } from '@/features/variable-suggest'
 import { DraftVariablesEditor } from '@/features/variables'
 import { useDebounced } from '@/hooks/use-debounced'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
+import { useLetGoOnClose } from '@/hooks/use-let-go-on-close'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import {
   draftVariablesToCreate,
@@ -77,6 +77,7 @@ import {
 } from '@/lib/draft-variables'
 import { compactCount, plural, timeAgo } from '@/lib/format'
 import { GithubIcon, guessIcon } from '@/lib/icons'
+import { type MountRow, mountRowsFor, serviceSlugProblem } from '@/lib/new-service'
 import {
   type DraftMapping,
   type DraftRoute,
@@ -104,9 +105,6 @@ function portSummary(e: Exposed): string {
   if (e.ports.length === 0) return plural(e.ranges.length, 'port range')
   return `${plural(e.ports.length, 'port')} + ${plural(e.ranges.length, 'range')}`
 }
-
-/** A tag as Docker's reference grammar allows it: what the tag picker takes when typed. */
-const TAG_RE = /^\w[\w.-]{0,127}$/
 
 /** The image with another tag; a digest goes with the old tag. */
 function withTag(image: string, tag: string): string {
@@ -269,7 +267,7 @@ function ImageField({
             searchPlaceholder="Search, or type a tag"
             items={tagItems}
             onChange={(t) => onChange(withTag(value, t))}
-            custom={(t) => (TAG_RE.test(t) ? t : null)}
+            custom={(t) => (IMAGE_TAG_RE.test(t) ? t : null)}
             onOpenChange={setTagsOpen}
             loading={tags.isFetching}
             empty={tags.error ? errorMessage(tags.error) : 'No tag matches'}
@@ -300,12 +298,6 @@ function ImageField({
 function nameFromImage(ref: string): string {
   const repo = splitImageRef(ref.trim()).repository
   return repo.split('/').pop() ?? repo
-}
-
-/** A mount of the dialog; `auto` is the image folder's name while the volume keeps its default name. */
-interface MountRow {
-  mount: Mount
-  auto: string | null
 }
 
 /**
@@ -530,6 +522,8 @@ export function NewServiceDialog({
   /** The registry's message when the pull failed and the copy the server already had was read instead. */
   const [fallback, setFallback] = useState<string | null>(null)
   const [name, setName] = useState('')
+  /** A name the user typed: the next source chosen (after Change) no longer replaces it, nor the slug made of it. */
+  const [nameTouched, setNameTouched] = useState(false)
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
   const [icon, setIcon] = useState('box')
@@ -573,36 +567,32 @@ export function NewServiceDialog({
   // loaded on open, so the default volume names are unique by the time the configure step shows them
   const volumes = useQuery({ ...trpc.volumes.list.queryOptions(), enabled: open })
 
+  /**
+   * To the configure step, with what the source suggests. After Change it holds what was filled in before, and only
+   * what the user left alone is replaced: port mappings and HTTP addresses are always the user's own, never the
+   * image's, so they stay (as the variables do). Except a default mount the user removed or moved to another path,
+   * which comes back with the image's folders (mountRowsFor). `info`: what was read of an image; null when nothing was.
+   */
+  const showConfigure = (suggestedName: string, iconSource: string, info: Inspected | null) => {
+    setInspected(info)
+    if (!nameTouched) setName(suggestedName)
+    if (!iconPicked) setIcon(guessIcon(iconSource))
+    setMountRows((rows) => mountRowsFor(info?.volumes ?? [], rows, inspected?.volumes ?? []))
+    setStep('configure')
+  }
+
   /** A repository has no image to inspect before its first build: ports are entered by hand. */
   const configureGithub = () => {
-    const repoName = gh.repo.split('/')[1] ?? gh.repo
-    setInspected(null)
     setFallback(null)
-    setName(repoName)
-    if (!iconPicked) setIcon(guessIcon(gh.repo))
-    setMappings([])
-    setRoutes([])
-    setMountRows([])
-    setStep('configure')
+    showConfigure(gh.repo.split('/')[1] ?? gh.repo, gh.repo, null)
   }
 
   const configure = ({ image: info, fallback: why }: Pulled) => {
     // a name with references stays as written: the deploy resolves it again, pulling what it resolves to then
     if (!hasReferences(image)) setImage(info.ref)
-    setInspected(info)
     setFallback(why)
-    setName(nameFromImage(info.ref))
-    if (!iconPicked) setIcon(guessIcon(info.ref))
     // the image's ports are listed for reference; the user chooses which to map or give an HTTP address
-    setMappings([])
-    setRoutes([])
-    setMountRows(
-      info.volumes.map((target): MountRow => {
-        const folder = slugify(target.split('/').filter(Boolean).pop() ?? 'data') || 'data'
-        return { mount: { type: 'volume', volume: folder, target, readOnly: false }, auto: folder }
-      }),
-    )
-    setStep('configure')
+    showConfigure(nameFromImage(info.ref), info.ref, info)
   }
 
   // opened by a plain button or the command palette, not a trigger of its own: closing gives the focus back to it
@@ -617,23 +607,12 @@ export function NewServiceDialog({
 
   const variablesProblem = rawProblem(variables)
   const effectiveSlug = slugTouched ? slug : slugify(name)
-  const slugReserved = RESERVED_SERVICE_SLUGS.has(effectiveSlug)
-  const slugOk = SLUG_RE.test(effectiveSlug) && !existingSlugs.includes(effectiveSlug) && !slugReserved
-  /**
-   * Why the slug cannot be used, said under the row while it holds. An empty slug says the rule once there is a name
-   * (a name in a script slugify drops gives none) or the field was cleared, so a disabled Stage has its reason.
-   */
-  const slugProblem = !effectiveSlug
-    ? name.trim() || slugTouched
-      ? `${SLUG_HINT}.`
-      : null
-    : existingSlugs.includes(effectiveSlug)
-      ? `This project already has a service called ${effectiveSlug}.`
-      : slugReserved
-        ? `"${effectiveSlug}" is reserved for \${{${effectiveSlug}.KEY}} references.`
-        : !SLUG_RE.test(effectiveSlug)
-          ? `${SLUG_HINT}.`
-          : null
+  const slugProblem = serviceSlugProblem(effectiveSlug, {
+    taken: existingSlugs.includes(effectiveSlug),
+    project: 'This project',
+    required: name.trim() !== '' || slugTouched,
+  })
+  const slugOk = effectiveSlug !== '' && slugProblem === null
   // Default volume names follow the slug until the user edits them, and never name a volume that exists or is staged
   // anywhere on the server (volumes are the server's), nor another row's: sharing one is chosen in the volume field.
   const taken = new Set([
@@ -660,8 +639,21 @@ export function NewServiceDialog({
         return { mount: m, auto: row && row.auto !== null && sameName ? row.auto : null }
       }),
     )
-  const create = useMutation(trpc.services.create.mutationOptions())
+  const create = useMutation(
+    trpc.services.create.mutationOptions({
+      // the sheet that opens on it says it is not deployed yet
+      onSuccess: (_r, vars) => toast.success(`${vars.name} staged`),
+    }),
+  )
+  // closed while it saves, the service is still staged, but its sheet does not open
+  useLetGoOnClose(open, create)
   const { reset: resetCreate } = create
+  // what the configure step edits, not what is made of it: default volume names follow the server's volumes
+  useForgetOnEdit(
+    resetCreate,
+    [name, effectiveSlug, icon, iconColor, mappings, routes, mountRows, variables],
+    create.isPending,
+  )
 
   // the image name and the mounts may have references, which resolve as in the draft's variables' values
   const fieldTexts = [image, ...mounts.flatMap((m) => [m.type === 'volume' ? m.volume : m.source, m.target])]
@@ -687,14 +679,8 @@ export function NewServiceDialog({
   const canContinue = imageOk && (pullRef !== null || unreadable)
   /** Without reading the image (its name reaches a secret): its ports and folders are entered by hand. */
   const configureUnread = () => {
-    setInspected(null)
     setFallback(null)
-    setName(nameFromImage(image))
-    if (!iconPicked) setIcon(guessIcon(image))
-    setMappings([])
-    setRoutes([])
-    setMountRows([])
-    setStep('configure')
+    showConfigure(nameFromImage(image), image, null)
   }
   const startPull = () => {
     if (!canContinue || pulling) return
@@ -713,6 +699,7 @@ export function NewServiceDialog({
     setInspected(null)
     setFallback(null)
     setName('')
+    setNameTouched(false)
     setSlug('')
     setSlugTouched(false)
     setIcon('box')
@@ -738,11 +725,10 @@ export function NewServiceDialog({
     variablesProblem === null
   const submit = () => {
     if (!valid || create.isPending) return
-    const staged = name.trim()
     create.mutate(
       {
         projectId,
-        name: staged,
+        name: name.trim(),
         slug: effectiveSlug,
         icon,
         iconColor,
@@ -755,8 +741,6 @@ export function NewServiceDialog({
       },
       {
         onSuccess: (r) => {
-          // the sheet that opens on it says it is not deployed yet
-          toast.success(`${staged} staged`)
           onOpenChange(false)
           onCreated(r.slug)
         },
@@ -899,6 +883,8 @@ export function NewServiceDialog({
                 onClick={() => {
                   setFocusSource(kind)
                   setStep('source')
+                  // the error was about the source before; one still being sent keeps its answer
+                  if (create.error) resetCreate()
                 }}
               >
                 Change
@@ -929,7 +915,15 @@ export function NewServiceDialog({
               />
               <Field className="w-56">
                 <FieldLabel htmlFor="ns-name">Name</FieldLabel>
-                <Input id="ns-name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+                <Input
+                  id="ns-name"
+                  value={name}
+                  maxLength={64}
+                  onChange={(e) => {
+                    setNameTouched(true)
+                    setName(e.target.value)
+                  }}
+                />
               </Field>
               <Field className="w-56" data-invalid={!!slugProblem}>
                 <LabelInfo

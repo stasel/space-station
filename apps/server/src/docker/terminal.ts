@@ -9,6 +9,7 @@
  */
 import { PassThrough } from 'node:stream'
 import type Docker from 'dockerode'
+import { sleep } from '#/engine/locks.ts'
 import { CALL_TIMEOUT_MS, isNotFound } from './client.ts'
 import { execCollect } from './exec.ts'
 
@@ -84,7 +85,30 @@ export interface Terminal {
   end(): Promise<void>
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+/** How long Docker may take to record that a container stopped after it killed the shells in it. */
+const STOP_WAIT_MS = 1000
+
+/**
+ * Whether the container stopped with the shell that ended in it with `code`. One that stopped and runs again since
+ * (`startedAt` was its start when the shell opened) did too, and so did one that is gone. Docker kills the shells of a
+ * container that stops a moment before it records the stop: after a killed shell (137, or no code) it is asked again
+ * for a while, or a stop would read as a shell that failed.
+ */
+export async function containerStopped(
+  container: Docker.Container,
+  startedAt: string,
+  code: number | null,
+): Promise<boolean> {
+  const killed = code === 137 || code === null
+  for (let waited = 0; ; waited += POLL_MS) {
+    const stopped = await container.inspect({ abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS) }).then(
+      ({ State }) => !State.Running || State.StartedAt !== startedAt,
+      () => true,
+    )
+    if (stopped || !killed || waited >= STOP_WAIT_MS) return stopped
+    await sleep(POLL_MS)
+  }
+}
 
 /** Opens a shell in a running container. NoShellError or TerminalStartError when it cannot start. */
 export async function openTerminal(
@@ -166,6 +190,9 @@ export async function openTerminal(
   const output = new PassThrough()
   if (first.rest.length) output.write(first.rest)
   stream.pipe(output)
+  // pipe() ends the output when the stream ends, but not when its connection fails: the terminal would stay open,
+  // showing nothing, on a shell that nothing reaches any more
+  stream.once('close', () => output.end())
 
   // Docker may close the stream a moment before it records that the exec ended: wait for that, briefly
   const exited = new Promise<number | null>((resolve) => {

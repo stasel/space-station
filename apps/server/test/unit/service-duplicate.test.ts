@@ -244,6 +244,23 @@ describe('services.duplicate', () => {
     expect(listAudit(app.db, 10).filter((e) => e.action === 'service.stage_duplicate')).toEqual([])
   })
 
+  it('counts the slug of a service whose settings cannot be read as taken', async () => {
+    const p = addProject('shop')
+    const db = addService(p, 'db', { spec: full({ routes: [], ports: [] }) })
+    const broken = addService(p, 'cache', { spec: full({ routes: [], ports: [] }) })
+    const other = addProject('shop-db')
+    const copy = addService(other, 'copy', { spec: full({ routes: [], ports: [] }) })
+    for (const id of [broken, copy])
+      app.db.run("UPDATE services SET spec = 'not json' WHERE id = :id", { id })
+    expect(slugsOf(p)).toEqual(['db'])
+    await expect(api.services.duplicate({ id: db, name: 'Cache', slug: 'cache' })).rejects.toThrow(
+      'This project already has a service called "cache"',
+    )
+    await expect(api.services.duplicate({ id: db, name: 'DB copy', slug: 'db-copy' })).rejects.toThrow(
+      'would clash with service copy of project shop-db',
+    )
+  })
+
   it('mounts the same volumes, or renamed ones; host folders stay as they are', async () => {
     const p = addProject('shop')
     const db = addService(p, 'db', { spec: full() })

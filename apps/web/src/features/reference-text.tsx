@@ -16,12 +16,12 @@ import { useMemo } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import {
   type ResolvedTextView,
-  referenceNameOf,
   referenceNames,
   referenceText,
   resolvedTextView,
+  splitReferences,
 } from '@/lib/resolved-references'
-import { type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
+import { errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
 export type ResolveTarget = RouterInputs['variables']['resolve']['target']
@@ -32,14 +32,11 @@ export type Resolutions = ReadonlyMap<string, Resolution>
 /** The longest value a tooltip shows; the rest is cut. */
 const SHOWN_MAX = 300
 
-/**
- * What the references in `values` resolve to, by name; undefined until known. `target` null: nothing to ask (the
- * editor is not shown).
- */
-export function useResolvedReferences(
+/** What the references in `values` resolve to, by name, or why that is not known: the query failed. */
+function useResolutions(
   target: ResolveTarget | null,
   values: readonly (string | null | undefined)[],
-): Resolutions | undefined {
+): { resolved: Resolutions | undefined; error: string | null } {
   const names = referenceNames(values)
   const texts = names.map(referenceText)
   const q = useQuery({
@@ -51,10 +48,22 @@ export function useResolvedReferences(
   })
   const key = names.join('\n')
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for `names`, a new array each render
-  return useMemo(
+  const resolved = useMemo(
     () => (q.data ? new Map(names.map((n, i) => [n, q.data[i] as Resolution])) : undefined),
     [q.data, key],
   )
+  return { resolved, error: q.error ? errorMessage(q.error) : null }
+}
+
+/**
+ * What the references in `values` resolve to, by name; undefined until known. `target` null: nothing to ask (the
+ * editor is not shown).
+ */
+export function useResolvedReferences(
+  target: ResolveTarget | null,
+  values: readonly (string | null | undefined)[],
+): Resolutions | undefined {
+  return useResolutions(target, values).resolved
 }
 
 /** A resolution in words: the value (cut when long), "empty", "Secret", or why it does not resolve. */
@@ -99,24 +108,22 @@ function WrittenAs({ reference }: { reference: string }) {
  * and one not known yet (loading) stays as written. The written text belongs to the field that edits it.
  */
 export function ReferenceText({ value, resolved }: { value: string; resolved?: Resolutions }) {
-  const parts = value.split(/(\$\{\{\s*[A-Za-z0-9_.-]+\s*\}\})/g)
   return (
     <>
-      {parts.map((p, i) => {
-        const name = p.startsWith('${{') ? referenceNameOf(p) : null
-        if (name === null) return p
+      {splitReferences(value).map(({ text, name }, i) => {
+        if (name === null) return text
         const r = resolved?.get(name)
         if (!r)
           return (
             // biome-ignore lint/suspicious/noArrayIndexKey: static split of one value
             <span key={i} className="rounded bg-primary/15 px-0.5 text-primary">
-              {p}
+              {text}
             </span>
           )
         const focusable = 'cursor-help outline-none focus-visible:ring-2'
         const shown =
           r.errors.length > 0 ? (
-            <span className={cn(focusable, 'rounded bg-destructive/10 px-0.5 text-destructive')}>{p}</span>
+            <span className={cn(focusable, 'rounded bg-destructive/10 px-0.5 text-destructive')}>{text}</span>
           ) : r.secret ? (
             <span
               className={cn(
@@ -147,7 +154,7 @@ export function ReferenceText({ value, resolved }: { value: string; resolved?: R
               {shown}
             </TooltipTrigger>
             <TooltipContent className="flex max-w-sm flex-col gap-0.5">
-              <WrittenAs reference={p} />
+              <WrittenAs reference={text} />
               {(r.errors.length > 0 || r.secret) && <ResolutionText r={r} />}
             </TooltipContent>
           </Tooltip>
@@ -162,26 +169,24 @@ export function ReferenceText({ value, resolved }: { value: string; resolved?: R
  * text. Each reference is a chip, and one `resolved` knows shows what it resolves to on hover and focus.
  */
 export function WrittenText({ value, resolved }: { value: string; resolved?: Resolutions }) {
-  const parts = value.split(/(\$\{\{\s*[A-Za-z0-9_.-]+\s*\}\})/g)
   return (
     <>
-      {parts.map((p, i) => {
-        const name = p.startsWith('${{') ? referenceNameOf(p) : null
-        if (name === null) return p
+      {splitReferences(value).map(({ text, name }, i) => {
+        if (name === null) return text
         const r = resolved?.get(name)
         const chip = 'rounded bg-primary/15 px-0.5 text-primary [text-decoration:inherit]'
         if (!r)
           return (
             // biome-ignore lint/suspicious/noArrayIndexKey: static split of one value
             <span key={i} className={chip}>
-              {p}
+              {text}
             </span>
           )
         return (
           // biome-ignore lint/suspicious/noArrayIndexKey: static split of one value
           <Tooltip key={i}>
             <TooltipTrigger asChild tabIndex={0}>
-              <span className={cn(chip, 'cursor-help outline-none focus-visible:ring-2')}>{p}</span>
+              <span className={cn(chip, 'cursor-help outline-none focus-visible:ring-2')}>{text}</span>
             </TooltipTrigger>
             <TooltipContent className="max-w-sm">
               <ResolutionText r={r} />
@@ -222,8 +227,8 @@ export function ShownSource({
 
 /** What each text resolves to, with its references in place (resolvedTextView); one query for them all. */
 export function useResolvedTexts(target: ResolveTarget | null, texts: readonly string[]): ResolvedTextView[] {
-  const resolved = useResolvedReferences(texts.some(hasReferences) ? target : null, texts)
-  return texts.map((t) => resolvedTextView(t, resolved))
+  const { resolved, error } = useResolutions(texts.some(hasReferences) ? target : null, texts)
+  return texts.map((t) => resolvedTextView(t, resolved, error))
 }
 
 /**

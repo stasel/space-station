@@ -5,8 +5,11 @@
  * image field's suggestions with their pull counts, which the daemon's own search (`docker search`) does not give.
  * One tag's page says when it was last pushed, which the update checks ask (docker/registry.ts) because reading the
  * image from the registry would count as a pull.
+ *
+ * Also the rules of image names that concern Docker Hub: which names start with a registry (registryHostOf), Docker
+ * Hub's own names (HUB_HOSTS), and a reference as Docker lists it (canonicalRef).
  */
-import { splitImageRef } from '@space-station/shared'
+import { IMAGE_TAG_RE, normalizeImageRef, splitImageRef } from '@space-station/shared'
 import { z } from 'zod'
 
 const HUB = 'https://hub.docker.com'
@@ -18,11 +21,13 @@ export const HUB_SEARCH_LIMIT = 12
 /** Short: the suggestions follow typing, and the daemon's search is the fallback when Docker Hub is slow. */
 const SEARCH_TIMEOUT_MS = 2_500
 /** Names of Docker Hub's own registry that an image reference may start with. */
-const HUB_HOSTS = new Set(['docker.io', 'index.docker.io', 'registry-1.docker.io'])
+export const HUB_HOSTS: ReadonlySet<string> = new Set([
+  'docker.io',
+  'index.docker.io',
+  'registry-1.docker.io',
+])
 /** One path component of a repository name, as Docker's reference grammar allows it. */
 const COMPONENT_RE = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/
-/** A tag, as Docker's reference grammar allows it. */
-const TAG_RE = /^\w[\w.-]{0,127}$/
 const FALLBACK = 'type the tag yourself'
 
 export class HubError extends Error {
@@ -75,6 +80,28 @@ const searchSchema = z.object({
 })
 
 /**
+ * The registry an image name starts with, null when it names none (Docker Hub's): Docker's own rule, a first
+ * component with a dot or a port, or "localhost".
+ */
+export function registryHostOf(name: string): string | null {
+  const [first = '', ...rest] = name.split('/')
+  return rest.length > 0 && (first.includes('.') || first.includes(':') || first === 'localhost')
+    ? first
+    : null
+}
+
+/**
+ * A reference as Docker lists it among an image's tags: `docker.io/library/nginx` is listed as `nginx`, and a
+ * reference without a tag means `:latest`.
+ */
+export function canonicalRef(ref: string): string {
+  const full = normalizeImageRef(ref)
+  const host = registryHostOf(full)
+  const name = host !== null && HUB_HOSTS.has(host) ? full.slice(host.length + 1) : full
+  return name.startsWith('library/') ? name.slice('library/'.length) : name
+}
+
+/**
  * Where an image lives on Docker Hub; a tag or digest is ignored. "nginx" → library/nginx, "user/app:1" →
  * user/app, "docker.io/user/app" → user/app. Throws a HubError for another registry ("ghcr.io/owner/app",
  * "localhost:5000/app") and for names Docker Hub cannot have.
@@ -82,11 +109,10 @@ const searchSchema = z.object({
 export function hubRepository(image: string): { namespace: string; repository: string } {
   const name = splitImageRef(image.trim()).repository
   const parts = name.split('/')
-  const first = parts[0] ?? ''
-  // Docker's own rule: a first component with a dot or a port, or "localhost", names a registry
-  if (parts.length > 1 && (first.includes('.') || first.includes(':') || first === 'localhost')) {
-    if (!HUB_HOSTS.has(first))
-      throw new HubError(`Tags are listed for Docker Hub images only, not ${first}: ${FALLBACK}`)
+  const host = registryHostOf(name)
+  if (host !== null) {
+    if (!HUB_HOSTS.has(host))
+      throw new HubError(`Tags are listed for Docker Hub images only, not ${host}: ${FALLBACK}`)
     parts.shift()
   }
   if (parts.length === 1) parts.unshift('library')
@@ -171,7 +197,7 @@ export async function listHubTags(
   const page = pageSchema.safeParse(body)
   if (!page.success) throw new HubError(`Docker Hub sent an unexpected answer: ${FALLBACK}`)
   return page.data.results
-    .filter((t) => TAG_RE.test(t.name))
+    .filter((t) => IMAGE_TAG_RE.test(t.name))
     .map((t) => ({ name: t.name, updatedAt: pushedAt(t) }))
 }
 
@@ -186,7 +212,7 @@ export async function hubTagPushedAt(
   opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<number | null> {
   const [namespace = '', name = '', ...rest] = repository.split('/')
-  if (rest.length || !COMPONENT_RE.test(namespace) || !COMPONENT_RE.test(name) || !TAG_RE.test(tag))
+  if (rest.length || !COMPONENT_RE.test(namespace) || !COMPONENT_RE.test(name) || !IMAGE_TAG_RE.test(tag))
     return null
   const url = `${HUB}/v2/namespaces/${namespace}/repositories/${name}/tags/${encodeURIComponent(tag)}`
   const { status, body } = await hubJson(url, {

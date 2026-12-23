@@ -334,7 +334,9 @@ test('the highlight follows the first entry as the services arrive, until it is 
   // deployed: until the services arrive the projects are all "golf" finds, then the service ranks first
   const mini = { name: `E2E ${RUN} mini golf`, slug: `e2e-${RUN}-mini-golf` }
   const crazy = { name: `E2E ${RUN} crazy golf`, slug: `e2e-${RUN}-crazy-golf` }
-  const GOLF_PROJECT = new RegExp(`^E2E ${RUN} (mini|crazy) golf$`)
+  // the first has a service staged, which its entry says
+  const entryOf = (p: typeof mini) => (p === mini ? `${p.name} (staged changes)` : p.name)
+  const GOLF_PROJECT = new RegExp(`^E2E ${RUN} (mini golf \\(staged changes\\)|crazy golf)$`)
   const ids: string[] = []
   let service = ''
   try {
@@ -394,7 +396,7 @@ test('the highlight follows the first entry as the services arrive, until it is 
     release()
     await expect(found.options.first()).toHaveAccessibleName(new RegExp(`^golf ${mini.name}\\b`))
     await expect(found.golf).toHaveAttribute('aria-selected', 'false')
-    await expect(palette(page).getByRole('option', { selected: true })).toHaveAccessibleName(chosen.name)
+    await expect(palette(page).getByRole('option', { selected: true })).toHaveAccessibleName(entryOf(chosen))
     await page.keyboard.press('Enter')
     await expect(page).toHaveURL(new RegExp(`/projects/${chosen.slug}$`))
   } finally {

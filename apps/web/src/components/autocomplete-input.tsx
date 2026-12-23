@@ -176,7 +176,10 @@ export function AutocompleteInput({
   listLabel: string
   enabled?: boolean
   autoHighlight?: boolean
-  /** Shows the suggestions on focus, before anything is typed. */
+  /**
+   * Shows the suggestions on focus, before anything is typed. When it only turns true while the field has the focus
+   * (what it depends on was still loading), they show then, unless the user typed or pressed a key meanwhile.
+   */
   openOnFocus?: boolean
   /**
    * A line shown in place of the suggestions when there are none (a hint or an error); omit for no list. Plain text
@@ -220,6 +223,14 @@ export function AutocompleteInput({
       else ac.close()
     },
   })
+  /** The field got the focus while openOnFocus was false, and nothing was done in it since. */
+  const waiting = useRef(false)
+  const { show } = ac
+  useEffect(() => {
+    if (!openOnFocus || !waiting.current) return
+    waiting.current = false
+    show()
+  }, [openOnFocus, show])
   return (
     <Popover open={ac.shown} onOpenChange={(o) => !o && ac.close()}>
       <PopoverAnchor asChild>
@@ -232,18 +243,22 @@ export function AutocompleteInput({
             id={id}
             value={value}
             onChange={(e) => {
+              waiting.current = false
               onValueChange(e.target.value)
               ac.show()
             }}
             onFocus={(e) => {
               inputProps?.onFocus?.(e)
               if (openOnFocus) ac.show()
+              else waiting.current = true
             }}
             onBlur={(e) => {
               inputProps?.onBlur?.(e)
+              waiting.current = false
               ac.close()
             }}
             onKeyDown={(e) => {
+              waiting.current = false
               inputProps?.onKeyDown?.(e)
               if (!e.defaultPrevented) ac.onKeyDown(e)
               // ac.onKeyDown prevents the default of an Enter that picks a suggestion

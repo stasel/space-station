@@ -72,6 +72,12 @@ function signIn(ctx: Context, userId: string): string | null {
   return key
 }
 
+function passwordHash(ctx: Context, userId: string): string | undefined {
+  return ctx.app.db.get<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = :id', {
+    id: userId,
+  })?.password_hash
+}
+
 function userCount(ctx: Context): number {
   return ctx.app.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM users')?.n ?? 0
 }
@@ -128,7 +134,9 @@ export const authRouter = router({
         { priority: known },
       )
       if (ok === null) fail('Too many sign-ins at once. Try again in a few seconds', 'TOO_MANY_REQUESTS')
-      if (!user || !ok) {
+      // The check takes a while and may have waited in line: a password changed meanwhile signed every other session
+      // out, so the old one must not start a new session now. Nothing is awaited from here to signIn.
+      if (!user || !ok || passwordHash(ctx, user.id) !== user.password_hash) {
         audit(ctx.app.db, { actor: input.username.slice(0, 64), action: 'auth.login_failed', ip: ctx.ip })
         fail('Wrong username or password', 'UNAUTHORIZED')
       }
@@ -152,17 +160,16 @@ export const authRouter = router({
     .input(z.object({ current: z.string().max(512), next: passwordSchema }))
     .mutation(async ({ ctx, input }) => {
       refuseIf(attemptsBySession.hit(ctx.user.tokenHash))
-      const row = ctx.app.db.get<{ password_hash: string }>(
-        'SELECT password_hash FROM users WHERE id = :id',
-        { id: ctx.user.userId },
-      )
-      if (!row || !(await verifyPassword(input.current, row.password_hash)))
+      const checked = passwordHash(ctx, ctx.user.userId)
+      if (!checked || !(await verifyPassword(input.current, checked)))
         fail('The current password is wrong', 'FORBIDDEN')
-      ctx.app.db.run('UPDATE users SET password_hash = :h, updated_at = :t WHERE id = :id', {
-        h: await hashPassword(input.next),
-        t: now(),
-        id: ctx.user.userId,
-      })
+      // Checking and hashing take a while: another change may have landed meanwhile, and `current` was not checked
+      // against what it set. Only the password that was checked is replaced.
+      const { changes } = ctx.app.db.run(
+        'UPDATE users SET password_hash = :h, updated_at = :t WHERE id = :id AND password_hash = :checked',
+        { h: await hashPassword(input.next), t: now(), id: ctx.user.userId, checked },
+      )
+      if (changes === 0) fail('The password was changed meanwhile, so this change was not made', 'CONFLICT')
       const revoked = deleteOtherSessions(ctx.app.db, ctx.user.userId, ctx.user.tokenHash)
       closeEndedSessionSockets(ctx.app)
       audit(ctx.app.db, {

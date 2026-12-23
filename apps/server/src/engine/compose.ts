@@ -1,6 +1,7 @@
 import { posix } from 'node:path'
 import {
   ENV_KEY_RE,
+  hasReferences,
   hostnameFor,
   routeOptionsText,
   type ServiceSpec,
@@ -10,7 +11,7 @@ import {
 } from '@space-station/shared'
 import { Document, isMap, isScalar, parse, visit } from 'yaml'
 import type { App } from '#/app.ts'
-import { domainNames, resolvedSecrets, resolveEnv, secretsFor } from '#/core/env.ts'
+import { domainNames, resolvedSecrets, resolveEnv, secretsFor, secretTexts } from '#/core/env.ts'
 import { globalSecrets } from '#/core/global-vars.ts'
 import { privateDomain, sharedNetwork, volumeName } from '#/core/naming.ts'
 import {
@@ -25,6 +26,7 @@ import {
 } from '#/core/records.ts'
 import { secretValues } from '#/core/specs.ts'
 import { containerHostname, gpuDeviceRequests } from '#/engine/spec-to-container.ts'
+import { createRedactor } from '#/security/redact.ts'
 
 /**
  * "Export as docker-compose.yml": the escape hatch. It renders what runs now, each service's active
@@ -33,7 +35,9 @@ import { containerHostname, gpuDeviceRequests } from '#/engine/spec-to-container
  *
  * - Every `$` in a value becomes `$$`, so Compose's interpolation can't change any value.
  * - Secret values are left out by default: the file asks for them as ${NAME} from a .env file next to it (see
- *   envNames for NAME).
+ *   envNames for NAME). An image name or a mount that reaches one is asked for as a whole, but for the digest Docker
+ *   pulled; of the command, the entrypoint, the health check, the labels and the extra hosts only the secret in them
+ *   is, and the rest of the text stays (textsOf, cutSecrets). Only the name of a volume stays, and the header says so.
  * - Volumes point at the panel's existing Docker volumes (external), so the data comes along; a comment above each
  *   names its folder.
  * - Each Compose service is named by its private name (web.shop.internal), not its slug: Compose makes the service
@@ -147,6 +151,117 @@ function envNames(asked: readonly Asked[]): Map<string, string> {
     for (const id of w.ids) names.set(id, name)
   }
   return names
+}
+
+/** A text of a service's body outside its variables that can hold a secret's value. */
+interface BodyText {
+  /** Where it is in the body; null for the name of a volume, which the file needs as it is. */
+  path: (string | number)[] | null
+  /** What it is asked for as. With a space, so it is never the key of a variable (askedId). */
+  key: string
+  value: string
+  /** The text as written, of one that can have references; what it resolved to when deployed is `value`. */
+  written?: string
+  /** What follows `value` there and stays in the file: the digest of an image. */
+  after?: string
+}
+
+/**
+ * The texts outside the variables that can hold a secret's value: the image name and the mounts through their
+ * references, the others when it was typed into them (`redis-server --requirepass …`). `spec` is what runs, `written`
+ * the same settings as written, `ref` the image as the file names it.
+ */
+function textsOf(spec: ServiceSpec, written: ServiceSpec, ref: string): BodyText[] {
+  // the digest of the pull is no secret, and without it the file would not say which image runs; one in the name
+  // itself may come from a reference too
+  const pulled = spec.source.type === 'image' && !spec.source.image.includes('@') ? ref.indexOf('@') : -1
+  const nameEnd = pulled < 0 ? ref.length : pulled
+  const words = (
+    at: (string | number)[],
+    key: string,
+    list: readonly string[] | null,
+    skip = 0,
+  ): BodyText[] =>
+    (list ?? []).map((value, i) => ({ path: [...at, i + skip], key: `${key} ${i + 1}`, value }))
+  const hc = spec.deploy.healthcheck
+  return [
+    ...(written.source.type === 'image'
+      ? [
+          {
+            path: ['image'],
+            key: 'IMAGE NAME',
+            value: ref.slice(0, nameEnd),
+            after: ref.slice(nameEnd),
+            written: written.source.image,
+          },
+        ]
+      : []),
+    ...words(['entrypoint'], 'ENTRYPOINT', spec.deploy.entrypoint),
+    ...words(['command'], 'COMMAND', spec.deploy.command),
+    // after its 'CMD'
+    ...(hc.type === 'command' ? words(['healthcheck', 'test'], 'HEALTHCHECK', hc.command, 1) : []),
+    ...spec.mounts.flatMap((m, i): BodyText[] => {
+      const w = written.mounts[i]
+      const source = (x: ServiceSpec['mounts'][number]) => (x.type === 'volume' ? x.volume : x.source)
+      return [
+        {
+          path: m.type === 'volume' ? null : ['volumes', i, 'source'],
+          key: `MOUNT ${i + 1} SOURCE`,
+          value: source(m),
+          written: w ? source(w) : '',
+        },
+        {
+          path: ['volumes', i, 'target'],
+          key: `MOUNT ${i + 1} TARGET`,
+          value: m.target,
+          written: w?.target ?? '',
+        },
+      ]
+    }),
+    ...Object.entries(spec.advanced.labels).map(([k, value]) => ({
+      path: ['labels', k],
+      key: `LABEL ${k}`,
+      value,
+    })),
+    ...words(['extra_hosts'], 'EXTRA HOST', spec.advanced.extraHosts),
+  ]
+}
+
+/**
+ * A typed text cut at the secrets in it, so that only those are asked for and the rest of the text stays in the file: a
+ * script, or a flag such as `--requirepass=`. Secrets that overlap are one piece. A short one (80) would match ordinary
+ * words, as in createRedactor.
+ */
+function cutSecrets(text: string, secrets: readonly string[]): { text: string; secret: boolean }[] {
+  const found: { start: number; end: number }[] = []
+  for (const s of secrets) {
+    if (s.length < 4) continue
+    for (let i = text.indexOf(s); i >= 0; i = text.indexOf(s, i + s.length))
+      found.push({ start: i, end: i + s.length })
+  }
+  const cuts: typeof found = []
+  for (const f of found.sort((a, b) => a.start - b.start)) {
+    const last = cuts.at(-1)
+    if (last && f.start < last.end) last.end = Math.max(last.end, f.end)
+    else cuts.push(f)
+  }
+  const pieces: { text: string; secret: boolean }[] = []
+  let done = 0
+  for (const { start, end } of cuts) {
+    pieces.push(
+      { text: text.slice(done, start), secret: false },
+      { text: text.slice(start, end), secret: true },
+    )
+    done = end
+  }
+  return [...pieces, { text: text.slice(done), secret: false }]
+}
+
+/** Replaces the value at `path` in a service's body. */
+function setAt(body: { [k: string]: Json }, path: readonly (string | number)[], value: string): void {
+  let at = body as Record<string | number, Json>
+  for (const k of path.slice(0, -1)) at = at[k] as Record<string | number, Json>
+  at[path[path.length - 1] as string | number] = value
 }
 
 /** `ref` is what runs: the pinned image of an image source, the commit of a GitHub one. */
@@ -331,7 +446,19 @@ export function exportCompose(
   const behind: string[] = []
   // values asked for from .env, inserted after escaping, because these references must keep their single $
   const asked: Asked[] = []
-  const refs: { service: string; key: string; env: string[]; args: string[]; secrets: string[] }[] = []
+  const refs: {
+    service: string
+    key: string
+    env: string[]
+    args: string[]
+    secrets: string[]
+    /** `parts`: the text as it stays in the file, and the keys of what is asked for in it. */
+    texts: { path: (string | number)[]; parts: (string | { key: string })[] }[]
+  }[] = []
+  // for the header, which quotes free texts too
+  const redact = createRedactor(secrets)
+  /** Services with a volume whose name contains a secret value: the file has to name the volume. */
+  const secretVolumes = new Set<string>()
 
   for (const { svc, dep, spec, env } of running) {
     const key = privateDomain(project.slug, svc.slug)
@@ -349,7 +476,7 @@ export function exportCompose(
         [v, ...current.map((c) => (Object.hasOwn(c, k) ? (c[k] ?? '') : ''))].some((x) =>
           secrets.some((sv) => x.includes(sv)),
         ))
-    const r = { service: svc.slug, key, env: [] as string[], args: [] as string[], secrets: [] as string[] }
+    const r: (typeof refs)[number] = { service: svc.slug, key, env: [], args: [], secrets: [], texts: [] }
     const kept: Record<string, string> = {}
     for (const [k, v] of Object.entries(env)) {
       if (hidden(k, v)) {
@@ -387,10 +514,46 @@ export function exportCompose(
       ref = dep.git_sha ?? src.commit ?? src.branch
       if (dep.git_sha && !src.commit) commits.push(`${svc.slug} (${shortSha(dep.git_sha)} of ${src.branch})`)
     }
+    const written = deploymentSettings(app, dep)
+    if (!opts.includeSecrets) {
+      const reachesSecret = secretTexts(app, project, svc.slug, services)
+      // under the key this service already asks for the same value with (its own variable, mostly), else one of its own
+      const askFor = (value: string, base: string): { key: string } => {
+        const mine = asked.filter((a) => a.service === svc.slug)
+        const same = mine.find((a) => a.value === value)
+        if (same) return { key: same.key }
+        let key = base
+        for (let n = 2; mine.some((a) => a.key === key); n++) key = `${base} ${n}`
+        asked.push({ service: svc.slug, key, value })
+        return { key }
+      }
+      for (const t of textsOf(spec, written, ref)) {
+        if (t.written === undefined) {
+          const pieces = cutSecrets(t.value, secrets)
+          if (t.path && pieces.some((x) => x.secret))
+            r.texts.push({
+              path: t.path,
+              parts: pieces.map((x) => (x.secret ? askFor(x.text, t.key) : x.text)),
+            })
+          continue
+        }
+        // a name or path without references is no secret's: `postgres:17` stays, whatever the password is
+        if (
+          !hasReferences(t.written) ||
+          !(reachesSecret(t.written) || secrets.some((sv) => t.value.includes(sv)))
+        )
+          continue
+        if (t.path) r.texts.push({ path: t.path, parts: [askFor(t.value, t.key), t.after ?? ''] })
+        else secretVolumes.add(svc.slug)
+      }
+    }
     const body = serviceBody(spec, project, svc.slug, kept, buildArgs, lanIp, ref)
     // what it depends on, of the services exported: a stopped one is in the `stopped` profile, which a running service
-    // cannot depend on (Compose refuses a dependency its profiles leave out)
+    // cannot depend on (Compose refuses a dependency its profiles leave out). Without what the applied settings no
+    // longer have: a rollback leaves out what would close a loop, which Compose refuses too, but its deployment keeps
+    // the list as it was.
     const dependsOn = spec.dependsOn
+      .filter((slug) => svc.spec?.dependsOn.includes(slug) ?? true)
       .map((slug) => running.find((r) => r.svc.slug === slug)?.svc)
       .filter((d): d is Service => !!d && (d.desiredState !== 'stopped' || svc.desiredState === 'stopped'))
       .map((d) => privateDomain(project.slug, d.slug))
@@ -400,8 +563,7 @@ export function exportCompose(
     // as the review compares them (sameSpec): settings that only list the same ports or capabilities in another
     // order run the same, so they are not behind
     // (as written: `spec` has what references in the image name and mounts resolved to when deployed)
-    if (svc.spec && !sameSpec(svc.spec, deploymentSettings(app, dep)))
-      behind.push(`${svc.slug} (#${dep.seq})`)
+    if (svc.spec && !sameSpec(svc.spec, written)) behind.push(`${svc.slug} (#${dep.seq})`)
     for (const m of spec.mounts) if (m.type === 'volume') volumes.add(m.volume)
     for (const n of spec.networking.shared) shared.add(n)
     for (const route of spec.routes) {
@@ -414,7 +576,9 @@ export function exportCompose(
         )
     }
     if (spec.deploy.healthcheck.type === 'http')
-      httpChecks.push(`${svc.slug} (GET :${spec.deploy.healthcheck.port}${spec.deploy.healthcheck.path})`)
+      httpChecks.push(
+        `${svc.slug} (GET :${spec.deploy.healthcheck.port}${redact(spec.deploy.healthcheck.path)})`,
+      )
   }
 
   const names = envNames(asked)
@@ -432,6 +596,14 @@ export function exportCompose(
       for (const k of r.env) env[k] = ask(nameOf(r.service, k))
       s.environment = env
     }
+    for (const t of r.texts)
+      setAt(
+        s,
+        t.path,
+        t.parts
+          .map((x) => (typeof x === 'string' ? escapeDollars(x) : ask(nameOf(r.service, x.key))))
+          .join(''),
+      )
     const build = s.build as { [k: string]: Json } | undefined
     if (!build) continue
     if (r.args.length) {
@@ -497,6 +669,12 @@ export function exportCompose(
       }),
       ' Keep the single quotes: without them Compose expands $ and cuts the value at " #". Write a \'',
       " inside a value as \\'.",
+    )
+  if (secretVolumes.size)
+    header.push(
+      '',
+      ` A volume name of ${[...secretVolumes].join(', ')} contains a secret value, and is in this file: Compose finds the`,
+      ' volume by it.',
     )
   if (opts.includeSecrets)
     header.push('', ' This file contains secret values in plain text. Store it like a password.')

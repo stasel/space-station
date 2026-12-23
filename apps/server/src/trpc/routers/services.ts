@@ -23,6 +23,7 @@ import {
   getDeployment,
   getProject,
   getService,
+  insertService,
   listServices,
   type Project,
   type Service,
@@ -34,7 +35,6 @@ import { ApplyError, rollbackTo } from '#/engine/apply.ts'
 import { cascadePlan, startWithDependencies, stopWithDependents } from '#/engine/dependencies.ts'
 import { DeployError } from '#/engine/engine.ts'
 import { serviceAddresses } from '#/engine/networks.ts'
-import { newId } from '#/ids.ts'
 import { fail, notFound, protectedProcedure, router } from '../init.ts'
 import { requireProject, requireService, serviceDetail } from '../views.ts'
 
@@ -78,6 +78,11 @@ function notStagedForDeletion(svc: Service): void {
   if (svc.pendingDelete) fail('This service is staged for deletion')
 }
 
+/** Its delete runs already (an apply, or the project's): a step that takes it back would not hold. */
+function notBeingDeleted(app: App, svc: Service): void {
+  if (app.engine.deleting(svc.id)) fail('This service is being deleted')
+}
+
 /** Refuses a slug a new service of the project cannot have (core/slugs.ts). */
 function checkNewSlug(app: App, project: Project, slug: string): void {
   const problem = newServiceSlugProblem(app, project, slug)
@@ -117,6 +122,7 @@ export const servicesRouter = router({
     return serviceDetail(ctx.app, svc, project)
   }),
 
+  /** `get` by the slugs. Only tests use it (e2e/home-parity.spec.ts, test/docker/deploy.test.ts). */
   bySlug: protectedProcedure
     .input(z.object({ project: z.string(), service: z.string() }))
     .query(({ ctx, input }) => {
@@ -169,28 +175,21 @@ export const servicesRouter = router({
           input.variables.map((v) => [v.key, { value: v.value, secret: v.secret, buildArg: v.buildArg }]),
         ),
       })
-      const id = newId()
-      const t = Date.now()
       const position =
         app.db.get<{ n: number }>(
           'SELECT COALESCE(MAX(position), 0) + 1 AS n FROM services WHERE project_id = :p',
           { p: project.id },
         )?.n ?? 1
-      app.db.run(
-        `INSERT INTO services (id, project_id, slug, name, icon, icon_color, position, created_at, updated_at)
-         VALUES (:id, :p, :slug, :name, :icon, :color, :pos, :t, :t)`,
-        {
-          id,
-          p: project.id,
-          slug,
-          name: input.name,
-          icon: input.icon,
-          color: input.iconColor,
-          pos: position,
-          t,
-        },
-      )
-      saveDraft(app, id, spec)
+      const id = insertService(app, {
+        projectId: project.id,
+        slug,
+        name: input.name,
+        icon: input.icon,
+        iconColor: input.iconColor,
+        position,
+        canvas: null,
+        draft: spec,
+      })
       audit(app.db, {
         actor: ctx.user.username,
         action: 'service.stage_create',
@@ -255,28 +254,21 @@ export const servicesRouter = router({
             : m,
         ),
       })
-      const id = newId()
-      const t = Date.now()
-      app.db.tx(() => {
+      const id = app.db.tx(() => {
         // on the canvas, a little below and right of the original, when it has a place there; on another project's
         // canvas the page places it
         const near = !elsewhere && src.canvas
-        app.db.run(
-          `INSERT INTO services (id, project_id, slug, name, icon, icon_color, canvas_x, canvas_y, created_at, updated_at)
-           VALUES (:id, :p, :slug, :name, :icon, :color, :x, :y, :t, :t)`,
-          {
-            id,
-            p: project.id,
-            slug,
-            name: input.name,
-            icon: src.icon,
-            color: src.iconColor,
-            x: near ? near.x + DUPLICATE_OFFSET : null,
-            y: near ? near.y + DUPLICATE_OFFSET : null,
-            t,
-          },
-        )
-        saveDraft(app, id, spec)
+        const id = insertService(app, {
+          projectId: project.id,
+          slug,
+          name: input.name,
+          icon: src.icon,
+          iconColor: src.iconColor,
+          // numbered below, with the others
+          position: 0,
+          canvas: near ? { x: near.x + DUPLICATE_OFFSET, y: near.y + DUPLICATE_OFFSET } : null,
+          draft: spec,
+        })
         // the project's services are numbered again in their order (positions may tie: the page orders those by
         // creation), the copy put right after the original, or last in another project
         const order = app.db
@@ -288,6 +280,7 @@ export const servicesRouter = router({
         order.splice(elsewhere ? order.length : order.indexOf(src.id) + 1, 0, id)
         for (const [i, sid] of order.entries())
           app.db.run('UPDATE services SET position = :pos WHERE id = :id', { pos: i + 1, id: sid })
+        return id
       })
       audit(app.db, {
         actor: ctx.user.username,
@@ -403,6 +396,7 @@ export const servicesRouter = router({
    */
   discard: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
     const svc = requireService(ctx.app, input.id)
+    notBeingDeleted(ctx.app, svc)
     if (svc.spec === null) ctx.app.db.run('DELETE FROM services WHERE id = :id', { id: svc.id })
     else ctx.app.db.run('UPDATE services SET draft = NULL, pending_delete = 0 WHERE id = :id', { id: svc.id })
     auditService(ctx, svc, svc.spec === null ? 'service.remove' : 'service.discard')
@@ -416,6 +410,7 @@ export const servicesRouter = router({
     .mutation(({ ctx, input }) => {
       const svc = requireService(ctx.app, input.id)
       if (input.confirm !== svc.slug) fail(`Type ${svc.slug} to confirm`)
+      notBeingDeleted(ctx.app, svc)
       if (svc.spec === null) {
         ctx.app.db.run('DELETE FROM services WHERE id = :id', { id: svc.id })
         auditService(ctx, svc, 'service.remove')
@@ -431,9 +426,13 @@ export const servicesRouter = router({
       return { ok: true }
     }),
 
-  /** Takes back a staged deletion (Keep service). */
+  /**
+   * Takes back a staged deletion (Keep service), also while an apply that deletes the service has not come to it yet;
+   * refused once its delete runs.
+   */
   unstageDelete: protectedProcedure.input(z.object({ id: idSchema })).mutation(({ ctx, input }) => {
     const svc = requireService(ctx.app, input.id)
+    notBeingDeleted(ctx.app, svc)
     ctx.app.db.run('UPDATE services SET pending_delete = 0 WHERE id = :id', { id: svc.id })
     auditService(ctx, svc, 'service.unstage_delete')
     ctx.app.bus.change({ kind: 'project', projectId: svc.projectId })

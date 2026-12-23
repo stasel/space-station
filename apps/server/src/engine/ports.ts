@@ -100,7 +100,10 @@ export async function hostPortConflicts(
       unchecked = `Could not check the host ports against the running containers: ${err instanceof Error ? err.message : String(err)}`
     }
     for (const c of containers) {
-      const svcId = c.Labels?.[LABEL.serviceId]
+      // Only a service container (role service) belongs to the service it names: one started by hand from an image
+      // Space station built carries that image's labels (role image, the service's id) and keeps its ports, whatever
+      // is deployed or deleted.
+      const svcId = c.Labels?.[LABEL.role] === 'service' ? c.Labels?.[LABEL.serviceId] : undefined
       const ours = c.Labels?.[LABEL.instance] === app.instanceId
       // Caddy's ports are listed above. Our other service containers count too: one keeps its ports while its
       // service has a staged delete or edit that is not applied, or after a failed deploy of a new spec.

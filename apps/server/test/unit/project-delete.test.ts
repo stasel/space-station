@@ -521,6 +521,13 @@ describe('projects.delete with its services', () => {
     await expect(api.projects.delete({ id, deleteServices: true, confirm: 'down' })).rejects.toThrow(
       /Docker is unavailable/,
     )
+    // connected once, and gone since
+    docker.conn = { docker: fake } as never
+    docker.unreachable = 'connect ENOENT /var/run/docker.sock'
+    await expect(api.projects.delete({ id, deleteServices: true, confirm: 'down' })).rejects.toThrow(
+      'Docker is unavailable: connect ENOENT /var/run/docker.sock',
+    )
+    docker.unreachable = null
     expect(serviceSlugs(id)).toEqual(['web'])
   })
 

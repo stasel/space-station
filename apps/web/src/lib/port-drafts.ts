@@ -70,6 +70,15 @@ export function newMapping(
   return { containerPort, protocol, hostPort: containerPort, hostIp: '' }
 }
 
+/**
+ * The mapping with another container port. The host port follows it while the two are the same, as a new mapping
+ * starts; in host network mode always. Object.is: text that is no number is NaN on both sides, which `===` tells apart.
+ */
+export function withContainerPort(m: DraftMapping, port: number | null, hostMode: boolean): DraftMapping {
+  const follows = hostMode || Object.is(m.hostPort, m.containerPort)
+  return { ...m, containerPort: port, hostPort: follows ? port : m.hostPort }
+}
+
 export function ipModeOf(m: Pick<DraftMapping, 'hostIp' | 'ipMode'>): IpMode {
   return m.ipMode ?? (m.hostIp === '' ? 'lan' : m.hostIp === '0.0.0.0' ? 'all' : 'custom')
 }
@@ -79,22 +88,18 @@ export function hostIpValid(m: Pick<DraftMapping, 'hostIp' | 'ipMode'>): boolean
   return hostIpSchema.safeParse(m.hostIp).success && (ipModeOf(m) !== 'custom' || m.hostIp !== '')
 }
 
-/** The host side as the server compares it: in host network mode the address is not used. */
-const hostKey = (m: DraftMapping, hostMode: boolean) =>
-  hostMode ? `${m.containerPort}/${m.protocol}` : `${m.hostIp}|${m.hostPort}/${m.protocol}`
-
 /**
  * Why mapping `i` cannot be staged beside the others, or null: a host port (per address and protocol) that an earlier
- * row already uses. Numbers that are not ports yet show on their fields instead.
+ * row already uses, as the server says it (portMappingIssues; its other rule, a host port other than the container
+ * port in host network mode, cannot come up on what stagedMappings gives). Numbers that are not ports yet show on
+ * their fields instead.
  */
 export function mappingProblem(list: readonly DraftMapping[], i: number, hostMode: boolean): string | null {
   const m = list[i]
   const port = hostMode ? m?.containerPort : m?.hostPort
   if (!m || !isPortNumber(port)) return null
-  const key = hostKey(m, hostMode)
-  if (list.slice(0, i).some((x) => hostKey(x, hostMode) === key))
-    return `Host port ${port}/${m.protocol} is used twice`
-  return null
+  const issues = portMappingIssues(stagedMappings(list, hostMode), hostMode)
+  return issues.find((x) => x.index === i)?.message ?? null
 }
 
 /**

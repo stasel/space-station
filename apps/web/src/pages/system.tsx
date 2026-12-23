@@ -3,7 +3,7 @@ import { type QueryKey, useInfiniteQuery, useMutation, useQuery, useQueryClient 
 import { CircleAlert, DatabaseBackup, TriangleAlert } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { toast } from 'sonner'
-import { Code, InfoTip, Loading } from '@/components/common'
+import { Code, InfoTip, LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -29,8 +29,9 @@ export function SystemPage() {
         <PageTitle title="System" />
         {info.isPending ? (
           <Loading />
-        ) : info.error ? (
-          <p className="text-destructive text-sm">{errorMessage(info.error)}</p>
+        ) : !info.data ? (
+          // failed before it ever loaded; a failed refetch keeps the page, and an open clean-up dialog
+          <LoadError error={info.error} retrying={info.isFetching} onRetry={() => void info.refetch()} />
         ) : (
           <>
             {info.data.dockerError && (
@@ -104,33 +105,42 @@ export function SystemPage() {
               title="Disk usage"
               info="Space used on the Docker host by everything, not only by Space station's objects."
             >
-              <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                <Stat
-                  label="Images"
-                  value={disk.data ? formatBytes(disk.data.layers) : null}
-                  hint={disk.data ? `${disk.data.images} images` : undefined}
+              {/* Docker is away, or `docker system df` failed: the tiles would look as if they were still loading */}
+              {disk.error && !disk.data ? (
+                <LoadError
+                  error={disk.error}
+                  retrying={disk.isFetching}
+                  onRetry={() => void disk.refetch()}
                 />
-                {/* Docker's volumes and the folders of Space station's volumes, which Docker does not size */}
-                <Stat
-                  label="Volumes"
-                  value={
-                    disk.data
-                      ? `${disk.data.volumesComplete ? '' : 'at least '}${formatBytes(disk.data.volumes)}`
-                      : null
-                  }
-                  hint={
-                    disk.data
-                      ? `${formatBytes(disk.data.volumeFolders)} in volume folders${disk.data.volumesComplete ? '' : ', measured in part'}`
-                      : undefined
-                  }
-                />
-                <Stat
-                  label="Container layers"
-                  value={disk.data ? formatBytes(disk.data.containersSize) : null}
-                  hint={disk.data ? `${disk.data.managedContainers} managed containers` : undefined}
-                />
-                <Stat label="Build cache" value={disk.data ? formatBytes(disk.data.buildCache) : null} />
-              </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+                  <Stat
+                    label="Images"
+                    value={disk.data ? formatBytes(disk.data.layers) : null}
+                    hint={disk.data ? `${disk.data.images} images` : undefined}
+                  />
+                  {/* Docker's volumes and the folders of Space station's volumes, which Docker does not size */}
+                  <Stat
+                    label="Volumes"
+                    value={
+                      disk.data
+                        ? `${disk.data.volumesComplete ? '' : 'at least '}${formatBytes(disk.data.volumes)}`
+                        : null
+                    }
+                    hint={
+                      disk.data
+                        ? `${formatBytes(disk.data.volumeFolders)} in volume folders${disk.data.volumesComplete ? '' : ', measured in part'}`
+                        : undefined
+                    }
+                  />
+                  <Stat
+                    label="Container layers"
+                    value={disk.data ? formatBytes(disk.data.containersSize) : null}
+                    hint={disk.data ? `${disk.data.managedContainers} managed containers` : undefined}
+                  />
+                  <Stat label="Build cache" value={disk.data ? formatBytes(disk.data.buildCache) : null} />
+                </div>
+              )}
             </Section>
             <Section
               title="Clean up"
@@ -327,36 +337,43 @@ function AuditLog() {
   const rows = log.data?.pages.flat() ?? []
   return (
     <Section title="Audit log" info="Sign-ins, deploys, reveals of secrets and deletions.">
-      <div className="overflow-hidden rounded-lg border">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="w-44">When</TableHead>
-              <TableHead>Action</TableHead>
-              <TableHead>Target</TableHead>
-              <TableHead>Who</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((r) => (
-              <TableRow key={r.id}>
-                <TableCell className="text-muted-foreground text-xs">{dateTime(r.at)}</TableCell>
-                <TableCell>
-                  <span className="font-mono text-xs">{r.action}</span>
-                  {r.detail && (
-                    <div className="max-w-md truncate text-muted-foreground text-xs">{r.detail}</div>
-                  )}
-                </TableCell>
-                <TableCell className="font-mono text-xs">{r.target}</TableCell>
-                <TableCell className="text-xs">
-                  {r.actor}
-                  {r.ip && <span className="text-muted-foreground"> · {r.ip}</span>}
-                </TableCell>
+      {log.isPending ? (
+        <Loading />
+      ) : !log.data ? (
+        // an empty table would read as "nothing was logged"
+        <LoadError error={log.error} retrying={log.isFetching} onRetry={() => void log.refetch()} />
+      ) : (
+        <div className="overflow-hidden rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-44">When</TableHead>
+                <TableHead>Action</TableHead>
+                <TableHead>Target</TableHead>
+                <TableHead>Who</TableHead>
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </div>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.id}>
+                  <TableCell className="text-muted-foreground text-xs">{dateTime(r.at)}</TableCell>
+                  <TableCell>
+                    <span className="font-mono text-xs">{r.action}</span>
+                    {r.detail && (
+                      <div className="max-w-md truncate text-muted-foreground text-xs">{r.detail}</div>
+                    )}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">{r.target}</TableCell>
+                  <TableCell className="text-xs">
+                    {r.actor}
+                    {r.ip && <span className="text-muted-foreground"> · {r.ip}</span>}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
       {log.hasNextPage && (
         <div className="mt-3 flex justify-center">
           <Button

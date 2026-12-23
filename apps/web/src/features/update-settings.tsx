@@ -3,7 +3,7 @@
  * hour at which services that update automatically are updated, and the last check with Check now. The hour is saved
  * with the browser's time zone, so 04:00 is 04:00 where the admin is, not in the server's zone (UTC in a container).
  */
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { Loading } from '@/components/common'
@@ -21,10 +21,19 @@ import { CHECK_INTERVALS, hourLabel, lastCheckText } from '@/lib/updates'
 const HOURS = Array.from({ length: 24 }, (_, h) => h)
 
 export function UpdateSettingsSection() {
+  const qc = useQueryClient()
   const settings = useQuery(trpc.updates.settings.queryOptions())
   const save = useMutation(
     trpc.updates.setSettings.mutationOptions({
-      onSuccess: () => toast.success('Saved'),
+      onSuccess: (_r, vars) => {
+        // at once, so the selects show what was saved rather than the old value until the live refetch comes (later,
+        // or not at all while the live connection is down)
+        qc.setQueryData(
+          trpc.updates.settings.queryKey(),
+          (s) => s && { ...s, ...vars, savedTimeZone: vars.timeZone ?? s.savedTimeZone },
+        )
+        toast.success('Saved')
+      },
       onError: (e) => toastError(e),
     }),
   )

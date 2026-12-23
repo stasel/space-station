@@ -7,7 +7,7 @@
  */
 import { SLUG_HINT, SLUG_RE } from './ids.ts'
 import { absPathProblem, cleanAbsPath } from './paths.ts'
-import { imageRefSchema, type Mount, type ServiceSpec } from './spec.ts'
+import { imageRefSchema, type Mount, ROOT_TARGET_MESSAGE, type ServiceSpec } from './spec.ts'
 import {
   hasReferences,
   type ResolvedEnv,
@@ -62,12 +62,12 @@ export interface ResolvedTemplates {
   dependsOn: ResolvedEnv['dependsOn']
 }
 
-const quoted = (v: string) => JSON.stringify(v)
-
 /**
  * The spec's image name and mounts with their references resolved as values of the service `slug` would resolve
  * (`input` as for resolveServiceEnv), and checked: an image reference Docker can pull, a volume name that is a slug,
- * absolute paths, no container path mounted twice. A text without references is the spec's own.
+ * absolute paths, no container path mounted twice. A text without references is the spec's own. The errors go to the
+ * browser and are stored with a deployment: what a text that reached a secret (`input.isSecret`) resolves to is never
+ * in them.
  */
 export function resolveSpecTemplates(
   spec: Pick<ServiceSpec, 'source' | 'mounts' | 'advanced'>,
@@ -76,10 +76,16 @@ export function resolveSpecTemplates(
 ): ResolvedTemplates {
   const errors: ResolveError[] = []
   const dependsOn = { shared: new Set<string>(), global: new Set<string>(), services: new Set<string>() }
+  /** The texts that reached a secret. */
+  const secret = new Set<string>()
+  /** What a text resolved to, as an error names it. */
+  const shown = (text: string, resolved: string) =>
+    secret.has(text) ? 'a secret value' : JSON.stringify(resolved)
   /** The text resolved, or null when a reference in it does not resolve (its errors are said). */
   const resolve = (text: string, label: string): string | null => {
     if (!hasReferences(text)) return text
     const r = resolveText(text, { kind: 'service', slug }, input, label)
+    if (input.isSecret && r.reached.some(input.isSecret)) secret.add(text)
     for (const k of ['shared', 'global', 'services'] as const)
       for (const v of r.dependsOn[k]) dependsOn[k].add(v)
     errors.push(...r.errors)
@@ -89,7 +95,7 @@ export function resolveSpecTemplates(
     const p = resolve(text, label)
     if (p === null) return text
     const problem = p === text ? null : absPathProblem(p)
-    if (problem) errors.push({ key: label, message: `${text} resolves to ${quoted(p)}: ${problem}` })
+    if (problem) errors.push({ key: label, message: `${text} resolves to ${shown(text, p)}: ${problem}` })
     return p
   }
 
@@ -101,33 +107,47 @@ export function resolveSpecTemplates(
     if (resolved !== null && resolved !== written && !imageRefSchema.safeParse(resolved).success)
       errors.push({
         key: 'Image',
-        message: `${written} resolves to ${quoted(resolved)}, which is not an image Docker can pull`,
+        message: `${written} resolves to ${shown(written, resolved)}, which is not an image Docker can pull`,
       })
   }
 
   const mounts = spec.mounts.map((m): Mount => {
     const label = mountLabel(m)
     const target = path(m.target, label)
+    // of a written path serviceSpecSchema has said it already
+    if (target !== m.target && cleanAbsPath(target) === '/')
+      errors.push({
+        key: label,
+        message: `${m.target} resolves to ${shown(m.target, target)}: ${ROOT_TARGET_MESSAGE}`,
+      })
     if (m.type === 'bind') return { ...m, source: path(m.source, label), target }
     const volume = resolve(m.volume, label)
     if (volume !== null && volume !== m.volume && !SLUG_RE.test(volume))
       errors.push({
         key: label,
-        message: `${m.volume} resolves to ${quoted(volume)}, which is not a volume name: ${SLUG_HINT}`,
+        message: `${m.volume} resolves to ${shown(m.volume, volume)}, which is not a volume name: ${SLUG_HINT}`,
       })
     return { ...m, volume: volume ?? m.volume, target }
   })
 
   // as serviceSpecSchema checks the written paths: Docker refuses a path mounted twice, and a tmpfs on a mount's path
-  // silently takes its place
+  // silently takes its place. Of two written paths it has said so already: here one of the two has references
   if (spec.mounts.some((m) => hasReferences(m.target))) {
-    const seen = new Set(spec.advanced.tmpfs.map((t) => cleanAbsPath(t.target)))
+    /** The paths so far, and whether one of the mounts there was written with references. */
+    const seen = new Map(spec.advanced.tmpfs.map((t) => [cleanAbsPath(t.target), false]))
     for (const [i, m] of mounts.entries()) {
       const t = cleanAbsPath(m.target)
       const written = spec.mounts[i]?.target ?? m.target
-      if (seen.has(t) && hasReferences(written))
-        errors.push({ key: mountLabel({ type: m.type, target: written }), message: `${t} is mounted twice` })
-      seen.add(t)
+      const templated = hasReferences(written)
+      const other = seen.get(t)
+      if (other !== undefined && (templated || other))
+        errors.push({
+          key: mountLabel({ type: m.type, target: written }),
+          message: secret.has(written)
+            ? `${written} resolves to a path that is mounted already`
+            : `${t} is mounted twice`,
+        })
+      seen.set(t, templated || !!other)
     }
   }
   return { image, mounts, errors, dependsOn }

@@ -53,3 +53,16 @@ test('a wrong password shows an error', async ({ page }) => {
   await expect(page.getByRole('alert')).toHaveText('Wrong username or password')
   await expect(page).toHaveURL(/\/login$/)
 })
+
+test('a sign-in that the browser does not keep says so', async ({ page }) => {
+  // site data blocked for the address: the session key of a session over plain HTTP has nowhere to go
+  await page.addInitScript({
+    content: `Storage.prototype.setItem = () => { throw new DOMException('Blocked', 'SecurityError') }`,
+  })
+  await page.goto('/login')
+  await page.getByLabel('Username').fill(ADMIN.username)
+  await page.getByLabel('Password').fill(ADMIN.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await expect(page.getByRole('alert')).toHaveText(/^This browser did not keep the sign-in\. Allow cookies/)
+  await expect(page).toHaveURL(/\/login$/)
+})

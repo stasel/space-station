@@ -7,6 +7,7 @@
  * - `VariablesEditor`, for variables the server keeps (a service's, a project's shared ones, the server-wide ones):
  *   each change is a call (staged, or saved at once for the server-wide ones), a secret's value is never in the
  *   browser unless revealed (an audited call), and the raw editor saves its text against the snapshot it loaded.
+ *   Text not saved yet holds the Table button back: Cancel is what drops it.
  * - `DraftVariablesEditor`, for the New service dialog: nothing is stored until the service is staged, so every value
  *   is in the browser and the raw view is live (lib/draft-variables.ts has its rules).
  */
@@ -25,7 +26,7 @@ import {
   Undo2,
   WandSparkles,
 } from 'lucide-react'
-import { type ReactNode, type Ref, useEffect, useId, useRef, useState } from 'react'
+import { type ReactNode, type Ref, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   BlockedButton,
@@ -60,6 +61,7 @@ import {
   useVariableSuggestions,
   VariableNameInput,
 } from '@/features/variable-suggest'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import {
   closeRaw,
@@ -458,6 +460,8 @@ export function VariableDialog({
   load.current = loadSecret
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<unknown>(null)
+  const forgetError = useCallback(() => setError(null), [])
+  useForgetOnEdit(forgetError, [key, value, secret, buildArg], pending)
   // the name last saved, for returnFocusTo
   const saved = useRef<string | null>(null)
   // opened by plain buttons (New variable, a row's edit), not a trigger: closing it sends the focus back to that one.
@@ -790,6 +794,8 @@ export function VariablesEditor({
     (list.data ?? []).map((r) => r.value),
   )
   const [raw, setRaw] = useState(false)
+  // the raw editor holds edits: the table must not take its place and drop them
+  const [rawEdited, setRawEdited] = useState(false)
   // the row stays set while the dialog closes, so its exit animation keeps the title and fields it had
   const [editing, setEditing] = useState<Row | 'new' | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -800,8 +806,10 @@ export function VariablesEditor({
   }
 
   if (disabled) return <EmptyHint>{disabled}</EmptyHint>
-  if (list.isPending) return <Loading />
-  if (list.error) return <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
+  const loadError = list.error && <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
+  // only while nothing is loaded: a refetch that fails (the server restarts) keeps the rows it had, and replacing the
+  // panel would throw away the raw text and the open dialog. The error shows above them instead.
+  if (!list.data) return loadError ?? <Loading />
 
   const rows = list.data
   const global = target.kind === 'global'
@@ -820,11 +828,18 @@ export function VariablesEditor({
       count={live}
       scope={target.kind}
       raw={raw}
+      rawBlocked={rawEdited ? `${global ? 'Save' : 'Stage'} or cancel your edits first.` : null}
       onToggleRaw={() => setRaw((r) => !r)}
       onNew={() => edit('new')}
     >
+      {loadError}
       {raw ? (
-        <RawEditor target={target} suggest={suggest} onDone={() => setRaw(false)} />
+        <RawEditor
+          target={target}
+          suggest={suggest}
+          onEditedChange={setRawEdited}
+          onDone={() => setRaw(false)}
+        />
       ) : (
         <VariablesTable empty={rows.length === 0}>
           {rows.map((r) => (
@@ -954,10 +969,13 @@ function ServerVariableRow({
 function RawEditor({
   target,
   suggest,
+  onEditedChange,
   onDone,
 }: {
   target: VariableTarget
   suggest: SuggestContext
+  /** Whether the text differs from what was loaded; false once the editor closes. The same function each render. */
+  onEditedChange: (edited: boolean) => void
   onDone: () => void
 }) {
   const raw = useQuery({
@@ -969,9 +987,14 @@ function RawEditor({
   // the snapshot the text was loaded from: saving sends its base, and the server refuses a stale one
   const [loaded, setLoaded] = useState<RawSnapshot | null>(null)
   const [text, setText] = useState<string | null>(null)
+  const edited = loaded !== null && text !== null && text !== loaded.text
   // in the service sheet, a pasted .env file not staged yet marks the Environment tab and is asked about before the
   // sheet closes and throws it away
-  useReportUnstaged('Raw editor', loaded !== null && text !== null && text !== loaded.text)
+  useReportUnstaged('Raw editor', edited)
+  useEffect(() => {
+    onEditedChange(edited)
+    return () => onEditedChange(false)
+  }, [onEditedChange, edited])
   const save = useMutation(
     trpc.variables.saveRaw.mutationOptions({
       onSuccess: (r) => {
@@ -984,6 +1007,7 @@ function RawEditor({
       },
     }),
   )
+  useForgetOnEdit(save.reset, text, save.isPending)
   const reload = (data: RawSnapshot) => {
     setLoaded(data)
     setText(data.text)
@@ -996,6 +1020,9 @@ function RawEditor({
       setText(raw.data.text)
     }
   }, [raw.data, loaded, text])
+  // a later refetch that fails keeps the text being edited
+  if (raw.error && loaded === null)
+    return <p className="text-destructive text-sm">{errorMessage(raw.error)}</p>
   if (raw.isPending || loaded === null || text === null) return <Loading />
   const parsed = parseDotenv(text)
   const changedElsewhere = raw.data !== undefined && raw.data.base !== loaded.base
@@ -1053,7 +1080,7 @@ function RawEditor({
           {plural(parsed.entries.length, 'variable')}
           <InfoTip
             label="About the raw editor"
-            text="One `KEY=value` per line, as in a .env file; a line without = is an error. Removing a line removes the variable."
+            text="One `KEY=value` per line, as in a .env file; a line without = is an error. Removing a line removes the variable. A new name that looks like a secret's, such as `DB_PASSWORD`, is saved as a secret."
           />
         </span>
         <Button variant="outline" size="sm" onClick={onDone}>

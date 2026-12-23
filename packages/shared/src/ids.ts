@@ -31,17 +31,18 @@ export function slugify(input: string, max = 32): string {
     .replace(/-+$/, '')
 }
 
-/**
- * `base`, or, when it is taken, the first free `base-2`, `base-3`, …, shortened to stay a slug of at most 32
- * characters.
- */
+/** The `n`th name to try for `base`: itself, then `base-2`, `base-3`, …, shortened to stay a slug of at most 32 characters. */
+export function numberedSlug(base: string, n: number): string {
+  if (n < 2) return base
+  const suffix = `-${n}`
+  return `${base.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
+}
+
+/** `base`, or, when it is taken, the first free `base-2`, `base-3`, … (numberedSlug). */
 export function uniqueSlug(base: string, taken: ReadonlySet<string>): string {
-  if (!taken.has(base)) return base
-  for (let n = 2; ; n++) {
-    const suffix = `-${n}`
-    const name = `${base.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
-    if (!taken.has(name)) return name
-  }
+  let n = 1
+  while (taken.has(numberedSlug(base, n))) n++
+  return numberedSlug(base, n)
 }
 
 /**

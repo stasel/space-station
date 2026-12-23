@@ -3,6 +3,7 @@ import {
   type DeployStrategy,
   hasReferences,
   type IconColor,
+  IN_PROGRESS_DEPLOYMENT,
   mountSchema,
   parseIconColor,
   type ServiceSpec,
@@ -10,6 +11,7 @@ import {
 } from '@space-station/shared'
 import { ZodError, z } from 'zod'
 import type { App } from '#/app.ts'
+import { newId } from '#/ids.ts'
 import { loadSpec, loadVars, storeSpec, storeVars } from './specs.ts'
 
 // ── Projects ──────────────────────────────────────────────────────────────────
@@ -174,6 +176,15 @@ export function getService(app: App, id: string): Service | null {
   return r ? toService(app, r) : null
 }
 
+/** `project/service` of a service; `gone` (its id, unless given) once it is deleted. */
+export function serviceLabel(app: App, id: string, gone = id): string {
+  const row = app.db.get<{ p: string; s: string }>(
+    'SELECT p.slug AS p, s.slug AS s FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = :id',
+    { id },
+  )
+  return row ? `${row.p}/${row.s}` : gone
+}
+
 export interface ListOptions {
   /**
    * Throw on a service whose applied settings cannot be read instead of leaving it out: for checks that must see
@@ -239,6 +250,38 @@ export function effectiveSpec(s: Service): ServiceSpec {
   return spec
 }
 
+/**
+ * Adds a staged service: its row with its settings as the draft, in one write, so none is ever there without settings.
+ * The caller checks the slug (core/slugs.ts) and picks the position. Returns its id.
+ */
+export function insertService(
+  app: App,
+  s: Pick<Service, 'projectId' | 'slug' | 'name' | 'icon' | 'iconColor' | 'position' | 'canvas'> & {
+    draft: ServiceSpec
+  },
+): string {
+  const id = newId()
+  app.db.run(
+    `INSERT INTO services
+       (id, project_id, slug, name, icon, icon_color, position, canvas_x, canvas_y, draft, created_at, updated_at)
+     VALUES (:id, :p, :slug, :name, :icon, :color, :pos, :x, :y, :draft, :t, :t)`,
+    {
+      id,
+      p: s.projectId,
+      slug: s.slug,
+      name: s.name,
+      icon: s.icon,
+      color: s.iconColor,
+      pos: s.position,
+      x: s.canvas?.x ?? null,
+      y: s.canvas?.y ?? null,
+      draft: storeSpec(app.box, s.draft),
+      t: Date.now(),
+    },
+  )
+  return id
+}
+
 export function saveDraft(app: App, serviceId: string, draft: ServiceSpec | null): void {
   app.db.run('UPDATE services SET draft = :d, updated_at = :t WHERE id = :id', {
     d: draft ? storeSpec(app.box, draft) : null,
@@ -258,7 +301,13 @@ export function saveSpec(app: App, serviceId: string, spec: ServiceSpec): void {
 // ── Deployments ───────────────────────────────────────────────────────────────
 
 /** `update`: the Update button or an automatic update (engine/updates.ts), which pulls or builds as a redeploy does. */
-export type DeployTrigger = 'apply' | 'redeploy' | 'rollback' | 'restart' | 'commit' | 'update'
+export type DeployTrigger = 'apply' | 'redeploy' | 'rollback' | 'commit' | 'update'
+
+/** IN_PROGRESS_DEPLOYMENT for a query: `status IN (${IN_PROGRESS_SQL})`. */
+export const IN_PROGRESS_SQL = [...IN_PROGRESS_DEPLOYMENT].map((s) => `'${s}'`).join(', ')
+
+/** The error of a deployment that was in progress when Space station stopped, which the next start fails. */
+export const INTERRUPTED_ERROR = 'Interrupted by a Space station restart'
 
 export interface DeploymentRow {
   id: string

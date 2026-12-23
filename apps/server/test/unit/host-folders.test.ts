@@ -3,6 +3,7 @@ import type Docker from 'dockerode'
 import { describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import { DockerUnavailableError } from '#/app.ts'
+import { CALL_TIMEOUT_MS } from '#/docker/client.ts'
 import { ExecTimeoutError } from '#/docker/exec.ts'
 import type { FolderHelperOptions, FolderHelperResult, runFolderHelper } from '#/docker/folder-helper.ts'
 import {
@@ -153,7 +154,15 @@ describe('listHostFolders', () => {
       truncated: false,
       problem: null,
     })
-    expect(calls).toEqual([{ hostPath: '/srv', readOnly: true, script: LIST_SCRIPT, timeoutMs: 5_000 }])
+    expect(calls).toEqual([
+      {
+        hostPath: '/srv',
+        readOnly: true,
+        script: LIST_SCRIPT,
+        timeoutMs: 5_000,
+        callTimeoutMs: CALL_TIMEOUT_MS,
+      },
+    ])
     // no capabilities and no user: root held to the folder's permissions
     expect(calls[0]?.capAdd).toBeUndefined()
     expect(LIST_SCRIPT).toContain('find /folder -mindepth 1 -maxdepth 1 -type d -print0')
@@ -302,6 +311,36 @@ describe('listHostFolders', () => {
       problem: 'Listing the folders of /slow took too long',
     })
     await expect(listHostFolders(fakeApp(), '/srv', { run })).rejects.toThrow('TLS handshake timed out')
+  })
+})
+
+describe('a folder on a network mount that is down', () => {
+  it('answers that Docker did not answer in time, and frees its helper for the next lookup', async () => {
+    const app = fakeApp()
+    // Docker never answers for it: the calls end at their deadline, as dockerode ends them
+    let deadline = () => {}
+    const passed = new Promise<void>((r) => (deadline = r))
+    const run: Run = async (_docker, _id, o) => {
+      if (!o.hostPath.startsWith('/mnt/nas')) return ok(findOutput('www'))
+      await passed
+      throw Object.assign(new Error('The operation was aborted'), {
+        name: 'AbortError',
+        cause: new DOMException('The operation timed out.', 'TimeoutError'),
+      })
+    }
+    const dead = Array.from({ length: HOST_FOLDER_HELPERS }, (_, i) =>
+      listHostFolders(app, `/mnt/nas/${i}`, { run }),
+    )
+    const next = listHostFolders(app, '/srv', { run })
+    deadline()
+    expect(await Promise.all(dead)).toMatchObject(
+      Array.from({ length: HOST_FOLDER_HELPERS }, (_, i) => ({
+        state: 'unavailable',
+        exists: true,
+        problem: `Docker did not answer in time for /mnt/nas/${i}: is it on a network mount that is down?`,
+      })),
+    )
+    expect(await next).toMatchObject({ state: 'folder', folders: ['www'] })
   })
 })
 

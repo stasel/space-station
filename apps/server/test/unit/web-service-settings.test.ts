@@ -41,6 +41,7 @@ const app = {
   instanceId: 'web-service-settings',
   engine: {
     status: () => ({ status: 'online', active: null, container: null }),
+    deleting: () => false,
     enqueue(serviceId: string, opts: { trigger: string }) {
       queued.push({ serviceId, trigger: opts.trigger })
       return `dep_wss_queued_${queued.length}`

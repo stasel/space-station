@@ -130,13 +130,13 @@ describe('DeploymentLogger', () => {
     ])
   })
 
-  it('redacts build lines like deploy lines, also with a redactor set later', () => {
+  it('redacts build lines like deploy lines', () => {
     const id = newId()
     const published: string[] = []
     const off = bus.onDeploymentLog(id, (l) => published.push(l.m))
-    const log = new DeploymentLogger(app, id, createRedactor(['npm-token-value-123']))
+    const redact = createRedactor(['npm-token-value-123', 'rotated-secret-456'])
+    const log = new DeploymentLogger(app, id, redact)
     log.build.out('#7 RUN echo npm-token-value-123')
-    log.setRedactor(createRedactor(['npm-token-value-123', 'rotated-secret-456']))
     log.build.err('auth with rotated-secret-456 failed')
     log.close()
     off()

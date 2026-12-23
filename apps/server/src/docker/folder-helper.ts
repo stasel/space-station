@@ -30,7 +30,14 @@ export interface FolderHelperOptions {
    * Only for a look at what is there, with `readOnly`; the other limits of a helper stay.
    */
   noSelinux?: boolean
+  /** How long the script may run (SCRIPT_TIMEOUT_MS when left out). */
   timeoutMs?: number
+  /**
+   * How long Docker may take to create the helper, to start it and to remove it, each; no limit when left out. Docker
+   * looks at the folder as it creates the helper and mounts it as it starts it, and either may hang on a network mount
+   * that is down. A deadline that passes is a timeout error (isTimeout).
+   */
+  callTimeoutMs?: number
 }
 
 /**
@@ -58,6 +65,8 @@ export async function runFolderHelper(
   o: FolderHelperOptions,
 ): Promise<FolderHelperResult> {
   const timeoutMs = o.timeoutMs ?? SCRIPT_TIMEOUT_MS
+  /** A new deadline for each call; nothing without one, as dockerode would send an undefined option to Docker. */
+  const deadline = () => (o.callTimeoutMs ? { abortSignal: AbortSignal.timeout(o.callTimeoutMs) } : {})
   await ensureImage(docker, PROBE_IMAGE)
   const helper = await docker.createContainer({
     Image: PROBE_IMAGE,
@@ -76,13 +85,15 @@ export async function runFolderHelper(
       LogConfig: { Type: 'none', Config: {} },
       Mounts: [{ Type: 'bind', Source: o.hostPath, Target: HELPER_FOLDER, ReadOnly: o.readOnly }],
     },
+    ...deadline(),
   })
   try {
-    await helper.start()
+    await helper.start(deadline())
     return await execCollect(docker, helper, ['sh', '-c', o.script], { timeoutMs, user: o.user ?? '0:0' })
   } finally {
-    // AutoRemove may be removing it already; one that is left exits and removes itself after its sleep
-    await helper.remove({ force: true }).catch(() => {})
+    // AutoRemove may be removing it already; one that is left exits and removes itself after its sleep. The remove waits
+    // for a start that hangs, so it needs its deadline too
+    await helper.remove({ force: true, ...deadline() }).catch(() => {})
   }
 }
 

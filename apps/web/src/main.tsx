@@ -36,7 +36,10 @@ createRoot(root).render(
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={300}>
         <RouterProvider router={router} />
-        <Toaster position="bottom-right" />
+        {/* above the staged changes bar (features/staged-changes.tsx), which floats at the bottom of a project page and
+            reaches this corner in a narrow window: a toast there would cover Review & deploy. On a phone the bar's
+            text can take two lines */}
+        <Toaster position="bottom-right" offset={{ bottom: 88 }} mobileOffset={{ bottom: 108 }} />
       </TooltipProvider>
     </QueryClientProvider>
   </StrictMode>,

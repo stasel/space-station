@@ -1,11 +1,18 @@
 import { createHash } from 'node:crypto'
-import { hostnameFor } from '@space-station/shared'
+import { hostnameFor, type ServiceSpec } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { type CredentialRow, type DomainRow, listDomains } from '#/core/domains.ts'
+import {
+  type CredentialRow,
+  type DomainRow,
+  dnsTokenRedactor,
+  listDomains,
+  liveDeployment,
+  UnreadableDeploymentError,
+} from '#/core/domains.ts'
 import { listExternalRoutes } from '#/core/external-routes.ts'
 import { CADDY_CONFIG_VOLUME, CADDY_DATA_VOLUME, EDGE_NETWORK, INTERNAL_NETWORK } from '#/core/naming.ts'
-import { deploymentSpec, getDeployment, listAllServices } from '#/core/records.ts'
+import { listAllServices } from '#/core/records.ts'
 import { dnsProvider } from '#/dns/providers.ts'
 import { putFile } from '#/docker/archive.ts'
 import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
@@ -14,16 +21,24 @@ import { baseLabels, isOurs, LABEL } from '#/docker/labels.ts'
 import { tailContainerLogs } from '#/docker/logs.ts'
 import { findSelfContainer } from '#/docker/self.ts'
 import { ensureNetwork } from '#/engine/infra.ts'
+import { sleep } from '#/engine/locks.ts'
 import {
   caddyErrorText,
   certErrorFrom,
   certFor,
+  type OpenCertErrors,
   parseStoredCert,
   type StoredCert,
   storageName,
 } from './certs.ts'
 import { DNS_IMAGE, imageExists, prepareImage, STOCK_IMAGE } from './image.ts'
-import { acmeIssuerKey, type RenderDomain, type RenderRoute, renderCaddyConfig } from './render.ts'
+import {
+  acmeIssuerKey,
+  certificateSubjects,
+  type RenderDomain,
+  type RenderRoute,
+  renderCaddyConfig,
+} from './render.ts'
 
 const CONFIG_DIR = '/config'
 const CONFIG_FILE = 'space-station.json'
@@ -43,6 +58,11 @@ const RETRY_LIMIT = 8
 const STOP_WAIT_MS = 3_000
 const NO_LAN_IP_WARNING =
   'No server LAN IP is set, so ports 80 and 443 are published on every interface of the server, past ufw. Set it in Settings.'
+/** What check() reports when a Caddy that was running no longer does. */
+const NOT_RUNNING =
+  "The proxy's container is not running, so its hostnames do not answer. Press Retry to start it."
+const RESTARTING =
+  "The proxy's container keeps restarting, so its hostnames do not answer. The Caddy log on the proxy card says why. Press Retry to start it afresh with the current config."
 
 /**
  * What an apply achieved. live: Caddy now routes by the database, or serves nothing at all; false while a running
@@ -83,7 +103,6 @@ export interface CaddyStatus {
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 const preparing = (image: string) =>
   image === DNS_IMAGE ? 'Building the Caddy image with DNS modules' : `Pulling ${image}`
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 /** A new Caddy (image, address or ports) did not start, and the old one is back and serves again (see #kept). */
 class PreviousKept extends Error {}
@@ -116,6 +135,18 @@ export class CaddyManager {
    * instead of stopping it again for the same failure. A change of image, address or ports, or Retry, tries again.
    */
   #kept: { fingerprint: string; containerId: string; error: string } | null = null
+  /** Retry was pressed: the next apply reloads Caddy even with the config it has (see apply()). */
+  #force = false
+  /** The check of the container that is queued or runs now, if any. */
+  #checking: Promise<void> | null = null
+  /**
+   * Per domain id, what the certificate checks saw since its settings or key last changed (`since`): the errors no
+   * success replaced, and each name's latest expiry. In memory only: after a restart of Space station the log says.
+   */
+  readonly #certsSeen = new Map<
+    string,
+    { since: number; open: OpenCertErrors; notAfter: Map<string, number> }
+  >()
   #closed = false
   /** The panel's own container when it runs in Docker (null on the host, as in development). */
   #self: { id: string; name: string } | null | undefined
@@ -149,20 +180,35 @@ export class CaddyManager {
    * Brings Caddy in line with the database. Calls made while an apply runs fold into one more run, which starts
    * after it and reads the latest state. Never throws: problems end up in the status, and a failed apply is tried
    * again a few times, waiting longer each time. Resolves to whether the routes went live (see ApplyResult).
-   * `recreate` (the Retry button): a new Caddy that did not start before is tried again (see #kept).
+   * `recreate` (the Retry button): a new Caddy that did not start before is tried again (see #kept), one that crashes
+   * in a loop is stopped and started with the current config, and a running one reloads its config even when nothing
+   * in it changed. That makes Caddy request the certificates it does not have yet at once, instead of after its own
+   * wait between tries. A renewal that fails is not hurried by a reload, only by a restart.
    */
   apply(opts: { recreate?: boolean } = {}): Promise<ApplyResult> {
     // a change or a Retry: the automatic tries start over
     this.#retries = 0
-    if (opts.recreate) this.#kept = null
+    if (opts.recreate) {
+      this.#kept = null
+      this.#force = true
+    }
     return this.#apply()
   }
 
   #apply(): Promise<ApplyResult> {
     if (this.#pending) return this.#pending
-    const pending = this.#queue('applying the Caddy config failed', () => {
+    const pending = this.#queue('applying the Caddy config failed', async () => {
       this.#pending = null
-      return this.#sync()
+      // taken here: a Retry pressed from now on counts for the run it queues
+      const force = this.#force
+      this.#force = false
+      try {
+        return await this.#sync(force)
+      } catch (err) {
+        // the automatic try that follows still owes the reload
+        this.#force ||= force
+        throw err
+      }
     }).then((result) => result ?? this.#failed())
     this.#pending = pending
     return pending
@@ -215,6 +261,48 @@ export class CaddyManager {
     })
   }
 
+  /**
+   * Looks whether the Caddy that was running still does (bootstrap.ts, every minute): between applies nothing else
+   * notices that its container was stopped, removed or crashes in a loop. It then only says so in the status, and
+   * does not start it: someone may have stopped it on purpose. Once it runs again, an apply brings the status back.
+   * In turn with the applies and restarts, which stop Caddy themselves. Never throws.
+   */
+  check(): Promise<void> {
+    this.#checking ??= this.#queue('checking the Caddy container failed', () => this.#checkContainer()).then(
+      () => {
+        this.#checking = null
+      },
+    )
+    return this.#checking
+  }
+
+  async #checkContainer(): Promise<void> {
+    const app = this.#app
+    const { state, error } = this.#status
+    const down = state === 'error' && (error === NOT_RUNNING || error === RESTARTING)
+    if (!app.docker.conn || (state !== 'running' && !down)) return
+    let info: Docker.ContainerInspectInfo | null = null
+    try {
+      info = await app.docker.get().docker.getContainer(app.cfg.caddyContainer).inspect()
+    } catch (err) {
+      // Docker did not answer, which says nothing about the container
+      if (!isNotFound(err)) return
+    }
+    const problem =
+      !info?.State.Running || !isOurs(info.Config.Labels, app.instanceId)
+        ? NOT_RUNNING
+        : info.State.Restarting
+          ? RESTARTING
+          : null
+    if (problem) {
+      if (problem !== error) this.#set({ state: 'error', error: problem, activity: this.#activity() })
+      return
+    }
+    // started again by Docker or by hand, it may have another address on the internal network
+    if (info) this.#trustProxies(info)
+    if (down) void this.#apply()
+  }
+
   /** The internal CA's root certificate (PEM), for browsers and devices to trust. Null until Caddy made one. */
   async rootCertificate(): Promise<string | null> {
     const container = await this.#runningContainer()
@@ -231,6 +319,8 @@ export class CaddyManager {
    * the earliest expiry) once every certificate the domain needs is valid, the wildcard and, when a route of the
    * domain uses it, the bare name; else 'error' or 'pending'. A valid one keeps 'issued' while its renewal fails,
    * with the error. Errors from before the domain's certificate settings or its DNS key last changed do not count.
+   * An error stays until Caddy got the certificate, also when its log line is out of reach by then: Caddy tries a
+   * failing certificate hours apart, and a busy proxy logs thousands of lines meanwhile (see #certsSeen).
    */
   async refreshCertificates(): Promise<void> {
     const app = this.#app
@@ -273,18 +363,8 @@ export class CaddyManager {
         '-name',
         '*.crt',
       ])
-      // the routes #sync renders, the first one for a hostname winning as there: a domain's own route on its bare
-      // name gets that name a certificate of its own
-      const owner = new Map<string, string>()
-      for (const r of this.#routes(domains, '')) {
-        const host = r.hostname.toLowerCase()
-        if (!owner.has(host)) owner.set(host, r.domainId)
-      }
-      const subjects = new Map(
-        tls.map(
-          (d) => [d.id, owner.get(d.name) === d.id ? [`*.${d.name}`, d.name] : [`*.${d.name}`]] as const,
-        ),
-      )
+      // from the routes #sync renders, so these are the names its config asks Caddy for
+      const subjects = certificateSubjects(tls, this.#routes(domains, ''))
       const wanted = new Set([...subjects.values()].flat().map(storageName))
       const certs: StoredCert[] = []
       for (const path of found.stdout.split('\n').filter(Boolean)) {
@@ -293,7 +373,10 @@ export class CaddyManager {
         const cert = pem.code === 0 ? parseStoredCert(path, pem.stdout) : null
         if (cert) certs.push(cert)
       }
-      const logs = (await tailContainerLogs(docker, container.id, 3000).catch(() => [])).map((l) => l.m)
+      const redact = dnsTokenRedactor(app)
+      const logs = (await tailContainerLogs(docker, container.id, 3000).catch(() => [])).map((l) =>
+        redact(l.m),
+      )
       // a new token: errors from the old one are not this key's
       const keyChanged = new Map(
         app.db
@@ -301,6 +384,7 @@ export class CaddyManager {
           .map((c) => [c.id, c.updated_at] as const),
       )
       const now = Date.now()
+      for (const id of this.#certsSeen.keys()) if (!subjects.has(id)) this.#certsSeen.delete(id)
       for (const d of tls) {
         if (d.cert_mode === 'dns01' && !d.credential_id) {
           update(d.id, d, { status: 'error', expiresAt: null, error: 'No DNS API key is selected' })
@@ -310,7 +394,20 @@ export class CaddyManager {
         const issuerKey = d.cert_mode === 'internal' ? 'local' : acmeIssuerKey(app.cfg.acmeCa)
         const held = names.map((n) => certFor(certs, n, issuerKey)?.notAfter ?? 0)
         const since = Math.max(d.updated_at, (d.credential_id && keyChanged.get(d.credential_id)) || 0)
-        const err = certErrorFrom(logs, names, since)
+        let seen = this.#certsSeen.get(d.id)
+        if (seen?.since !== since) {
+          seen = { since, open: new Map(), notAfter: new Map() }
+          this.#certsSeen.set(d.id, seen)
+        }
+        for (const [i, name] of names.entries()) {
+          const before = seen.notAfter.get(name)
+          const notAfter = held[i] ?? 0
+          // a newer certificate than at the last check: Caddy got it, even if the line that says so is gone already
+          if (before !== undefined && notAfter > before) seen.open.delete(name)
+          // the latest, so a file that could not be read once does not make the same certificate look new
+          seen.notAfter.set(name, Math.max(before ?? 0, notAfter))
+        }
+        const err = certErrorFrom(logs, names, since, seen.open)
         if (held.every((notAfter) => notAfter > now))
           // still valid while a renewal fails: 'issued' and its date stay, and the error shows next to them
           update(d.id, d, { status: 'issued', expiresAt: Math.min(...held), error: err?.message ?? null })
@@ -339,9 +436,9 @@ export class CaddyManager {
       try {
         return await step()
       } catch (err) {
-        const message = err instanceof Error ? err.message : dockerErrorMessage(err)
         this.#app.log.error({ err }, failure)
-        this.#set({ state: 'error', error: message, activity: null })
+        // an image pull or build goes on meanwhile: the clean-up keeps the build cache while the activity says so
+        this.#set({ state: 'error', error: dockerErrorMessage(err), activity: this.#activity() })
         this.#scheduleRetry()
         return null
       }
@@ -491,6 +588,7 @@ export class CaddyManager {
     }
   }
 
+  /** What the config is rendered from; `warnings`: what could not be read for it. */
   #renderInput(panelUpstream: string) {
     const app = this.#app
     const domains = listDomains(app)
@@ -506,19 +604,23 @@ export class CaddyManager {
         dnsProvider: cred ? dnsProvider(cred.provider).caddyProvider(app.box.open(cred.token)) : null,
       }
     })
+    const warnings: string[] = []
     return {
       domains: renderDomains,
-      routes: this.#routes(domains, panelUpstream),
+      routes: this.#routes(domains, panelUpstream, warnings),
       acmeCa: app.cfg.acmeCa,
       publicHttpsPort: app.cfg.caddyHttpsPort,
+      warnings,
     }
   }
 
   /**
    * Every hostname Caddy routes: the panel's own first (it wins a clash), then the LAN hosts, then those of the
    * running deployments. Clashes are refused where routes are made; this order only decides one that slipped through.
+   * A service whose running deployment cannot be read gets the routes of its applied settings and a line in
+   * `warnings`, so that it does not keep every other service's routes from going live.
    */
-  #routes(domains: DomainRow[], panelUpstream: string): RenderRoute[] {
+  #routes(domains: DomainRow[], panelUpstream: string, warnings: string[] = []): RenderRoute[] {
     const app = this.#app
     const names = new Map(domains.map((d) => [d.id, d.name]))
     const routes: RenderRoute[] = []
@@ -540,9 +642,18 @@ export class CaddyManager {
         })
     // what is running: the active deployment's snapshot, not a newer spec whose deploy failed
     for (const svc of listAllServices(app)) {
-      const dep = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
-      if (!dep?.container_name) continue
-      const spec = deploymentSpec(app, dep)
+      let live: { containerName: string; spec: ServiceSpec } | null
+      try {
+        live = liveDeployment(app, svc)
+      } catch (err) {
+        if (!(err instanceof UnreadableDeploymentError)) throw err
+        live = svc.spec ? { containerName: err.containerName, spec: svc.spec } : null
+        warnings.push(
+          `The current deployment of ${err.label} cannot be read, so the proxy serves the HTTP addresses of its settings instead.`,
+        )
+      }
+      if (!live) continue
+      const { containerName, spec } = live
       for (const r of spec.routes) {
         const domain = names.get(r.domainId)
         if (!domain) continue
@@ -552,7 +663,7 @@ export class CaddyManager {
           upstream:
             spec.networking.mode === 'host'
               ? `host.docker.internal:${r.containerPort}`
-              : `${dep.container_name}:${r.containerPort}`,
+              : `${containerName}:${r.containerPort}`,
           bufferRequests: r.bufferRequests,
           http3: r.http3,
         })
@@ -608,14 +719,14 @@ export class CaddyManager {
       .catch((err: unknown) => {
         this.#preparing = null
         if (this.#closed) return
-        const message = err instanceof Error ? err.message : String(err)
         this.#app.log.error({ err }, 'preparing the Caddy image failed')
-        this.#set({ state: 'error', activity: null, error: message })
+        this.#set({ state: 'error', activity: null, error: dockerErrorMessage(err) })
         this.#scheduleRetry()
       })
   }
 
-  async #sync(): Promise<ApplyResult> {
+  /** One apply. `force`: a running Caddy reloads the config even when it has it already (see apply()). */
+  async #sync(force = false): Promise<ApplyResult> {
     const app = this.#app
     if (!app.docker.conn) return { live: false, error: app.docker.error ?? 'Docker is not connected' }
     const { docker } = app.docker.get()
@@ -662,7 +773,7 @@ export class CaddyManager {
         if (this.#preparing) this.#set({ state: 'preparing', activity: this.#activity(), error: null })
         return { live: true }
       }
-      return this.#syncInterim(docker, container, info)
+      return this.#syncInterim(docker, container, info, { force })
     }
 
     await ensureNetwork(app, EDGE_NETWORK)
@@ -674,6 +785,7 @@ export class CaddyManager {
     const hash = sha(json)
 
     const hostIp = app.settings.get('serverLanIp')
+    warnings.push(...input.warnings)
     if (!hostIp) warnings.push(NO_LAN_IP_WARNING)
     const fingerprint = sha(
       JSON.stringify({
@@ -691,7 +803,7 @@ export class CaddyManager {
       // the same new Caddy failed before, and the old one serves on: only its routes, not another stop for nothing
       if (kept?.fingerprint === fingerprint && kept.containerId === info.Id && info.State.Running) {
         this.#kept = kept
-        return this.#syncInterim(docker, container, info, kept.error)
+        return this.#syncInterim(docker, container, info, { kept: kept.error })
       }
       const oldId = info.Id
       try {
@@ -700,16 +812,22 @@ export class CaddyManager {
         if (!(err instanceof PreviousKept)) throw err
         // routine applies (deploys, retries, domain changes) only reload it from now on
         this.#kept = { fingerprint, containerId: oldId, error: err.message }
-        return this.#syncInterim(docker, container, await container.inspect(), err.message)
+        return this.#syncInterim(docker, container, await container.inspect(), { kept: err.message })
       }
     } else if (!info) {
       await this.#ensureVolumes(docker)
       await docker.createContainer(this.#createOptions(image, hostIp, fingerprint))
       info = await this.#startFresh(docker, container, json)
-    } else if (!info.State.Running) {
+    } else if (!info.State.Running || (force && info.State.Restarting)) {
+      // Retry on one that crashes in a loop: only once it is stopped does Docker start it with the current config
+      if (info.State.Restarting) await container.stop({ t: 1 }).catch(() => {})
       info = await this.#startFresh(docker, container, json)
-    } else if (this.#applied?.hash !== hash || this.#applied.containerId !== info.Id) {
-      await this.#reload(docker, container, json)
+    } else if (info.State.Restarting) {
+      // Docker calls a container that crashes in a loop running, also while it waits to start it again. A routine
+      // apply leaves it to Docker, whose next start may go well (after a lack of memory, say).
+      throw new Error(RESTARTING)
+    } else if (force || this.#applied?.hash !== hash || this.#applied.containerId !== info.Id) {
+      await this.#reload(docker, container, json, force)
     }
 
     this.#applied = { hash, containerId: info.Id }
@@ -735,13 +853,13 @@ export class CaddyManager {
    * DNS-01 policies, so those domains have no certificate until the new image is ready. The image or address
    * changes wait for that: #prepare applies again when it is done, which recreates Caddy.
    * The same while a new Caddy could not be started (`kept`: why): the old one serves on its old address and ports,
-   * and the status keeps the error until a change or Retry starts the new one (see #kept).
+   * and the status keeps the error until a change or Retry starts the new one (see #kept). `force`: as in #sync.
    */
   async #syncInterim(
     docker: Docker,
     container: Docker.Container,
     info: Docker.ContainerInspectInfo,
-    kept: string | null = null,
+    { kept = null, force = false }: { kept?: string | null; force?: boolean },
   ): Promise<ApplyResult> {
     const running = info.Config.Image
     const input = this.#renderInput(await this.#panelUpstream(docker))
@@ -756,6 +874,7 @@ export class CaddyManager {
     const warnings = rendered.warnings.filter(
       (w) => !names.some((n) => w.startsWith(`${n} has no DNS API key`)),
     )
+    warnings.push(...input.warnings)
     if (!this.#app.settings.get('serverLanIp')) warnings.push(NO_LAN_IP_WARNING)
     if (names.length)
       warnings.push(
@@ -765,13 +884,13 @@ export class CaddyManager {
       )
     const json = `${JSON.stringify(rendered.config, null, 2)}\n`
     const hash = sha(json)
-    if (this.#applied?.hash !== hash || this.#applied.containerId !== info.Id)
-      await this.#reload(docker, container, json)
+    if (force || this.#applied?.hash !== hash || this.#applied.containerId !== info.Id)
+      await this.#reload(docker, container, json, force)
     this.#applied = { hash, containerId: info.Id }
     this.#trustProxies(info)
     // the state is what preparing the image says: back to that after a failed apply, not over a failed pull or build
     const state = kept
-      ? { state: 'error' as const, activity: null, error: kept }
+      ? { state: 'error' as const, activity: this.#activity(), error: kept }
       : this.#preparing
         ? { state: 'preparing' as const, activity: this.#activity(), error: null }
         : {}
@@ -790,8 +909,19 @@ export class CaddyManager {
     return { live: true }
   }
 
-  /** Checks a config with the running Caddy, then has it reload it (without dropping its listeners). */
-  async #reload(docker: Docker, container: Docker.Container, json: string): Promise<void> {
+  /**
+   * What went wrong in Caddy's output. The DNS keys are masked before the text is cut to its useful part: the error
+   * goes into the status and Space station's log, and a DNS module may quote the token it does not like.
+   */
+  #errorText(output: string): string {
+    return caddyErrorText(dnsTokenRedactor(this.#app)(output))
+  }
+
+  /**
+   * Checks a config with the running Caddy, then has it reload it (without dropping its listeners). Caddy skips a
+   * config it already runs, unless `force`.
+   */
+  async #reload(docker: Docker, container: Docker.Container, json: string, force: boolean): Promise<void> {
     await putFile(container, CONFIG_DIR, NEXT_FILE, json, 0o600)
     const next = `${CONFIG_DIR}/${NEXT_FILE}`
     const check = await execCollect(docker, container, ['caddy', 'validate', '--config', next], {
@@ -799,14 +929,17 @@ export class CaddyManager {
     })
     if (check.code !== 0)
       throw new Error(
-        `The new proxy config is invalid: ${caddyErrorText(`${check.stderr}\n${check.stdout}`)}`,
+        `The new proxy config is invalid: ${this.#errorText(`${check.stderr}\n${check.stdout}`)}`,
       )
-    const reload = await execCollect(docker, container, ['caddy', 'reload', '--config', next], {
-      timeoutMs: 60_000,
-    })
+    const reload = await execCollect(
+      docker,
+      container,
+      ['caddy', 'reload', '--config', next, ...(force ? ['--force'] : [])],
+      { timeoutMs: 60_000 },
+    )
     if (reload.code !== 0)
       throw new Error(
-        `Caddy did not take the new config: ${caddyErrorText(`${reload.stderr}\n${reload.stdout}`)}`,
+        `Caddy did not take the new config: ${this.#errorText(`${reload.stderr}\n${reload.stdout}`)}`,
       )
     // the file Caddy starts from after a restart or reboot
     await execCollect(docker, container, ['mv', '-f', next, `${CONFIG_DIR}/${CONFIG_FILE}`])
@@ -846,7 +979,7 @@ export class CaddyManager {
     if (!after.State.Running || after.State.Restarting) {
       const logs = await tailContainerLogs(docker, after.Id, 40).catch(() => [])
       await container.stop({ t: 1 }).catch(() => {})
-      throw new Error(`Caddy did not start: ${caddyErrorText(logs.map((l) => l.m).join('\n'))}`)
+      throw new Error(`Caddy did not start: ${this.#errorText(logs.map((l) => l.m).join('\n'))}`)
     }
     return after
   }
@@ -979,7 +1112,9 @@ export class CaddyManager {
       if (!done) throw new Error('Checking the new proxy config timed out')
       if (done.StatusCode !== 0) {
         const logs = await tailContainerLogs(docker, probe.id, 40).catch(() => [])
-        throw new Error(`The new proxy config is invalid: ${caddyErrorText(logs.map((l) => l.m).join('\n'))}`)
+        throw new Error(
+          `The new proxy config is invalid: ${this.#errorText(logs.map((l) => l.m).join('\n'))}`,
+        )
       }
     } finally {
       clearTimeout(timer)

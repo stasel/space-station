@@ -18,6 +18,12 @@ export function parseShellWords(input: string): string[] {
       i++
       continue
     }
+    // a line continued on the next one: a shell drops the backslash and the line break, so they start no word. One at
+    // the end of the text continues nothing.
+    if (ch === '\\' && (input[i + 1] ?? '\n') === '\n') {
+      i += 2
+      continue
+    }
     inWord = true
     if (ch === "'") {
       const end = input.indexOf("'", i + 1)
@@ -48,12 +54,8 @@ export function parseShellWords(input: string): string[] {
       continue
     }
     if (ch === '\\') {
-      if (i + 1 < input.length) {
-        if (input[i + 1] !== '\n') current += input[i + 1]
-        i += 2
-      } else {
-        i++
-      }
+      current += input[i + 1]
+      i += 2
       continue
     }
     current += ch

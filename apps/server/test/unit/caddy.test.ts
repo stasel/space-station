@@ -4,7 +4,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { caddyErrorText, certErrorFrom, certFor, type StoredCert, storageName } from '#/caddy/certs.ts'
+import {
+  caddyErrorText,
+  certErrorFrom,
+  certFor,
+  type OpenCertErrors,
+  type StoredCert,
+  storageName,
+} from '#/caddy/certs.ts'
 import { acmeIssuerKey, type RenderInput, renderCaddyConfig } from '#/caddy/render.ts'
 import { tarFile } from '#/docker/archive.ts'
 
@@ -367,6 +374,23 @@ describe('certificate status', () => {
     expect(certErrorFrom([bare, wildcardOk], ['*.example.com', 'example.com'])?.message).toBe(
       'could not get certificate from issuer: failed at 1700000070',
     )
+  })
+
+  it('carries errors over to the next read of the log, for the names still asked for', () => {
+    const line = (ts: number, name: string, o: object) =>
+      JSON.stringify({ ts, logger: 'tls.obtain', identifier: name, ...o })
+    const failed = (ts: number, name: string) =>
+      line(ts, name, { level: 'error', msg: 'could not get certificate from issuer', error: `at ${ts}` })
+    const ok = (ts: number, name: string) =>
+      line(ts, name, { level: 'info', msg: 'certificate obtained successfully' })
+    const names = ['*.example.com', 'example.com']
+    const open: OpenCertErrors = new Map()
+    certErrorFrom([failed(1, 'example.com'), failed(2, '*.example.com')], names, 0, open)
+    // both lines are gone from the log by now
+    expect(certErrorFrom([], names, 0, open)?.message).toContain('at 2')
+    expect(certErrorFrom([ok(3, '*.example.com')], names, 0, open)?.message).toContain('at 1')
+    expect(certErrorFrom([], ['*.example.com'], 0, open)).toBeNull()
+    expect(certErrorFrom([], names, 0, open)).toBeNull()
   })
 
   it('pulls the useful line out of caddy validate output', () => {

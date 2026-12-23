@@ -1,12 +1,21 @@
 import { describeUlimit } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
+import { secretTexts } from '#/core/env.ts'
 import { isNamesNetwork } from '#/core/naming.ts'
-import { type DeploymentRow, deploymentEnv, deploymentSpec } from '#/core/records.ts'
-import { isNotFound } from '#/docker/client.ts'
+import {
+  type DeploymentRow,
+  deploymentEnv,
+  deploymentSettings,
+  deploymentSpec,
+  getProject,
+} from '#/core/records.ts'
+import { CALL_TIMEOUT_MS, isNotFound, noAnswerInTime, shortId } from '#/docker/client.ts'
+import { type HostLimits, hostLimits } from '#/docker/host.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
 import type { ContainerStates } from '#/docker/state.ts'
 import type { Engine } from './engine.ts'
+import { sleep } from './locks.ts'
 import { type DockerNetworkInfo, dockerAddresses, networkSettingsFor } from './networks.ts'
 import { containerCreateOptions, desiredNetworksForActive } from './spec-to-container.ts'
 
@@ -26,7 +35,7 @@ export type DriftField =
   | 'networks'
   | 'hostname'
 
-/** One way a service's running container differs from its deployment. Never holds a variable's value. */
+/** One way a service's running container differs from its deployment. Never holds a secret variable's value. */
 export interface DriftItem {
   field: DriftField
   /** What the deployment says. */
@@ -133,21 +142,37 @@ const sameSet = (a: Iterable<string>, b: Iterable<string>): boolean => {
 }
 
 const list = (values: Iterable<string>): string => [...values].sort().join(', ') || 'none'
-const shortId = (id: string): string => id.replace(/^sha256:/, '').slice(0, 12)
 const size = (bytes: number): string => (bytes % MB === 0 ? `${bytes / MB} MB` : `${bytes} bytes`)
 
-/** The limits `docker update` can change, how Docker reports "no limit" for each, and how to show them. */
+/**
+ * The limits `docker update` can change, how Docker reports "no limit" for each, how to show them, and what the kernel
+ * must have for one (`needs`): without it Docker creates the container without the limit. A CPU limit it refuses.
+ */
 const LIMITS = [
-  { key: 'NanoCpus', label: 'CPU limit', show: (n: number) => (n ? `${n / 1e9} CPUs` : 'none') },
-  { key: 'Memory', label: 'Memory limit', show: (n: number) => (n ? size(n) : 'none') },
+  {
+    key: 'NanoCpus',
+    label: 'CPU limit',
+    show: (n: number) => (n ? `${n / 1e9} CPUs` : 'none'),
+    needs: null,
+  },
+  { key: 'Memory', label: 'Memory limit', show: (n: number) => (n ? size(n) : 'none'), needs: 'memory' },
   {
     key: 'MemorySwap',
     label: 'Memory + swap limit',
     show: (n: number) => (n === -1 ? 'unlimited swap' : n ? size(n) : 'none'),
+    needs: 'swap',
   },
-  { key: 'MemoryReservation', label: 'Memory reservation', show: (n: number) => (n ? size(n) : 'none') },
-  { key: 'PidsLimit', label: 'Process limit', show: (n: number) => (n ? String(n) : 'none') },
+  {
+    key: 'MemoryReservation',
+    label: 'Memory reservation',
+    show: (n: number) => (n ? size(n) : 'none'),
+    needs: 'memory',
+  },
+  { key: 'PidsLimit', label: 'Process limit', show: (n: number) => (n ? String(n) : 'none'), needs: 'pids' },
 ] as const
+
+/** What the kernel limits, in the words of the messages. */
+const LIMIT_KINDS: Record<keyof HostLimits, string> = { memory: 'memory', swap: 'swap', pids: 'process' }
 
 type Limit = (typeof LIMITS)[number]['key']
 
@@ -196,13 +221,15 @@ const restartPolicy = (p: Docker.HostRestartPolicy | undefined): string =>
  * this install created, by name, with the subnet Docker gave each (null when unknown): a names network that is not
  * among them could not be created, which a redeploy does not change. The message names the addresses it was created
  * with when the settings gave them, which is when the other network of its pair has the settings' lower half or is
- * not there (createSettingsFor; otherwise Docker picked them, as without settings).
+ * not there (createSettingsFor; otherwise Docker picked them, as without settings). `kernel`: the limits this server's
+ * kernel has (null when unknown): one it lacks is missing from every container, which a redeploy does not change.
  */
 export function detectDrift(
   expected: ExpectedContainer,
   inspect: Docker.ContainerInspectInfo | null,
   imageEnv: readonly string[] | null,
   ownNetworks: ReadonlyMap<string, string | null> | null = null,
+  kernel: HostLimits | null = null,
 ): DriftItem[] {
   if (!inspect)
     return [
@@ -269,12 +296,22 @@ export function detectDrift(
   } else if (rp !== rpNow)
     add('restart-policy', rp, rpNow, `Restart policy is ${rpNow}; the deployment says ${rp}`)
 
-  for (const { key, label, show } of LIMITS) {
+  for (const { key, label, show, needs } of LIMITS) {
     const a = limit(wantHc, key)
     const b = limit(hc, key)
     // swap only counts under the memory limit it belongs to
     if (key === 'MemorySwap' && (!a || limit(wantHc, 'Memory') !== limit(hc, 'Memory'))) continue
-    if (a !== b) add('resources', show(a), show(b), `${label} is ${show(b)}; the deployment says ${show(a)}`)
+    if (a === b) continue
+    // a limit the deployment sets (0 and -1 are none), not one it leaves out: a redeploy does remove that
+    if (needs && kernel && !kernel[needs] && a > 0)
+      add(
+        'resources',
+        show(a),
+        show(b),
+        `${label} is ${show(b)}: this server's kernel does not support ${LIMIT_KINDS[needs]} limits`,
+        false,
+      )
+    else add('resources', show(a), show(b), `${label} is ${show(b)}; the deployment says ${show(a)}`)
   }
   if (wantHc?.ShmSize !== undefined && hc.ShmSize !== wantHc.ShmSize)
     add(
@@ -380,6 +417,35 @@ export function detectDrift(
   return items
 }
 
+/** The items as browsers may get them: without the paths of the mounts when one of them reaches a secret. */
+function hideSecretMounts(app: App, row: ActiveDeployment, items: DriftItem[]): DriftItem[] {
+  const project = items.some((i) => i.field === 'mounts') ? getProject(app, row.project_id) : null
+  if (!project) return items
+  const secret = secretTexts(app, project, row.service_slug)
+  const hidden = deploymentSettings(app, row).mounts.some(
+    (m) => secret(m.type === 'volume' ? m.volume : m.source) || secret(m.target),
+  )
+  if (!hidden) return items
+  return items.map((i) =>
+    i.field === 'mounts'
+      ? {
+          ...i,
+          expected: 'as deployed',
+          actual: 'other mounts',
+          message: 'Mounts differ from the deployment',
+        }
+      : i,
+  )
+}
+
+/** What one pass of the drift check shares between the services it checks. */
+interface Pass {
+  /** The images seen, so the variables of the others can be forgotten. */
+  images?: Set<string>
+  networks: ReadonlyMap<string, string | null> | null
+  kernel: HostLimits | null
+}
+
 /** What the drift check shows of a report: compared to tell browsers only of a change. */
 const shown = (r: DriftReport | undefined): string =>
   r?.items.length ? JSON.stringify([r.deploymentId, r.items]) : ''
@@ -439,7 +505,13 @@ export class DriftChecker {
       this.forget(serviceId)
       return true
     }
-    return this.#checkOne(row, performance.now(), { networks: await this.#ownNetworks() })
+    return this.#checkOne(row, performance.now(), await this.#server())
+  }
+
+  /** What a pass needs to know of the server, asked once for all its services. */
+  async #server(): Promise<Pick<Pass, 'networks' | 'kernel'>> {
+    const [networks, kernel] = await Promise.all([this.#ownNetworks(), hostLimits(this.#app)])
+    return { networks, kernel }
   }
 
   /**
@@ -449,7 +521,11 @@ export class DriftChecker {
   async #ownNetworks(): Promise<Map<string, string | null> | null> {
     const app = this.#app
     try {
-      const list = await app.docker.get().docker.listNetworks({ filters: instanceFilter(app.instanceId) })
+      const list = await app.docker.get().docker.listNetworks({
+        filters: instanceFilter(app.instanceId),
+        // every later pass waits for this one
+        abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+      })
       return new Map(
         list
           .filter((n) => isOurs(n.Labels, app.instanceId))
@@ -476,20 +552,16 @@ export class DriftChecker {
     // deleted, or never deployed
     for (const id of [...this.#reports.keys()]) if (!deployed.has(id)) this.#reports.delete(id)
     const images = new Set<string>()
-    const networks = rows.length ? await this.#ownNetworks() : null
+    const server = rows.length ? await this.#server() : { networks: null, kernel: null }
     // one after another: 20 inspects a minute stay light on the daemon
     for (const row of rows)
-      await this.#checkOne(row, since, { images, networks }).catch((err) =>
+      await this.#checkOne(row, since, { images, ...server }).catch((err) =>
         this.#app.log.warn({ err, service: row.service_id }, 'the drift check of a service failed'),
       )
     for (const id of [...this.#imageEnv.keys()]) if (!images.has(id)) this.#imageEnv.delete(id)
   }
 
-  async #checkOne(
-    row: ActiveDeployment,
-    since: number,
-    pass: { images?: Set<string>; networks: ReadonlyMap<string, string | null> | null },
-  ): Promise<boolean> {
+  async #checkOne(row: ActiveDeployment, since: number, pass: Pass): Promise<boolean> {
     const app = this.#app
     const report = await this.#engine.whenIdle(row.service_id, async () => {
       // a deploy may have finished, or the service been stopped, between the list and the lock
@@ -505,7 +577,11 @@ export class DriftChecker {
       return {
         deploymentId: row.id,
         checkedAt: Date.now(),
-        items: detectDrift(expected, inspect, imageEnv, pass.networks),
+        items: hideSecretMounts(
+          app,
+          row,
+          detectDrift(expected, inspect, imageEnv, pass.networks, pass.kernel),
+        ),
       }
     })
     if (report === undefined) return false
@@ -521,14 +597,23 @@ export class DriftChecker {
   async #imageEnvOf(imageId: string): Promise<string[] | null> {
     const known = this.#imageEnv.get(imageId)
     if (known) return known
+    const answered = new AbortController()
     try {
-      const info = await this.#app.docker.get().docker.getImage(imageId).inspect()
+      // every later pass waits for this one, and dockerode passes no abortSignal on for an image: a race instead, which
+      // also takes the error of an answer that comes too late
+      const info = await Promise.race([
+        this.#app.docker.get().docker.getImage(imageId).inspect(),
+        sleep(CALL_TIMEOUT_MS, answered.signal),
+      ])
+      if (!info) throw new Error(noAnswerInTime)
       const env = info.Config?.Env ?? []
       this.#imageEnv.set(imageId, env)
       return env
     } catch (err) {
       if (isNotFound(err)) return null
       throw err
+    } finally {
+      answered.abort()
     }
   }
 }

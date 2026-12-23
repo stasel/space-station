@@ -32,6 +32,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { NetworkAddressFields, SharedNetworkSettings, useNetworkCheck } from '@/features/network-settings'
 import { NewProjectDialog } from '@/features/new-project-dialog'
 import { AddressPointer } from '@/features/space-station-address'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
+import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { timeAgo } from '@/lib/format'
 import {
@@ -56,7 +58,9 @@ export function NetworksPage() {
   const projects = useQuery(trpc.networks.projects.queryOptions())
   const [creating, setCreating] = useState(false)
   const [creatingProject, setCreatingProject] = useState(false)
+  // the network stays set while its dialog animates closed, so the dialog's title does not lose its name
   const [deleting, setDeleting] = useState<Net | null>(null)
+  const [deleteOpen, setDeleteOpen] = useState(false)
   // by id, so the sheet shows the network as the list has it now (live updates refetch it); the id stays once the
   // sheet closes, so it keeps its content while it slides out
   const [editing, setEditing] = useState<string | null>(null)
@@ -67,7 +71,7 @@ export function NetworksPage() {
     trpc.networks.delete.mutationOptions({
       onSuccess: () => {
         toast.success('Network deleted')
-        setDeleting(null)
+        setDeleteOpen(false)
       },
       onError: (e) => toastError(e),
     }),
@@ -158,7 +162,10 @@ export function NetworksPage() {
                           <RowAction
                             label={`Delete network ${n.slug}`}
                             blocked={n.services.length ? 'Detach its services first' : null}
-                            onClick={() => setDeleting(n)}
+                            onClick={() => {
+                              setDeleting(n)
+                              setDeleteOpen(true)
+                            }}
                           >
                             <Trash2 />
                           </RowAction>
@@ -252,8 +259,8 @@ export function NetworksPage() {
         </SheetContent>
       </Sheet>
       <ConfirmDialog
-        open={deleting !== null}
-        onOpenChange={(o) => !o && setDeleting(null)}
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
         title={`Delete network ${deleting?.slug}?`}
         description="No service uses it. The Docker network is removed too."
         confirmLabel="Delete"
@@ -361,7 +368,8 @@ const NO_ADDRESSES = draftOf({})
 /**
  * A shared network's record: its name, a description and its addresses (Automatic unless the user picks Custom),
  * checked as typed like the edit sheet's (features/network-settings.tsx), with "Suggest a block" asking the server for
- * a free one under the name typed. The Docker networks come with the first deploy of a service that joins it.
+ * a free one under the name typed. The Docker networks come with the first deploy of a service that joins it. Each
+ * opening starts empty.
  */
 function NewNetworkDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const [slug, setSlug] = useState('')
@@ -373,13 +381,19 @@ function NewNetworkDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
         toast.success('Network created', {
           description: toastLines(['Attach services to it on their Networking tab.', ...r.warnings]),
         })
-        setSlug('')
-        setDescription('')
-        setAddresses(NO_ADDRESSES)
-        onOpenChange(false)
       },
     }),
   )
+  useOnOpen(open, () => {
+    setSlug('')
+    setDescription('')
+    setAddresses(NO_ADDRESSES)
+    // also lets go of a save the last opening was closed on, whose answer would otherwise close this one
+    create.reset()
+  })
+  useForgetOnEdit(create.reset, [slug, description, addresses], create.isPending)
+  // opened by a plain button, not a Trigger
+  const returnFocus = useReturnFocus()
   const checked = useNetworkCheck({ kind: 'shared', slug }, addresses, open)
   const problems = draftProblems(addresses, 'shared', checked)
   const slugOk = SLUG_RE.test(slug)
@@ -387,11 +401,15 @@ function NewNetworkDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* with Custom addresses it is taller than a small window: it scrolls, as Add a domain does */}
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+      <DialogContent {...returnFocus} className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            if (ok) create.mutate({ slug, description, settings: settingsOf(addresses, 'shared') })
+            if (!ok) return
+            create.mutate(
+              { slug, description, settings: settingsOf(addresses, 'shared') },
+              { onSuccess: () => onOpenChange(false) },
+            )
           }}
         >
           <DialogHeader>

@@ -38,8 +38,14 @@ export interface Config {
   autoCleanup: boolean
 }
 
+/**
+ * A variable's value, or undefined when it is not set. Empty or blank counts as not set: that is what `NAME=` in an
+ * .env file and `${NAME:-}` in a compose file give, and as a value it would mean port 0 or a data dir of ''.
+ */
+const setting = (value: string | undefined): string | undefined => value?.trim() || undefined
+
 function portFrom(name: string, value: string | undefined, fallback: number, allowZero = false): number {
-  const port = Number(value ?? fallback)
+  const port = Number(setting(value) ?? fallback)
   if (!Number.isInteger(port) || port < (allowZero ? 0 : 1) || port > 65535)
     throw new Error(`${name} must be a port number, got ${value}`)
   return port
@@ -49,13 +55,13 @@ const here = (rel: string) => fileURLToPath(new URL(rel, import.meta.url))
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const production = env.NODE_ENV === 'production'
-  const dataDir = env.SPACE_STATION_DATA_DIR ?? (production ? '/data' : here('../data'))
+  const dataDir = setting(env.SPACE_STATION_DATA_DIR) ?? (production ? '/data' : here('../data'))
   const webDistDefault = here('../../web/dist')
   const webDist =
-    env.SPACE_STATION_WEB_DIST ?? (existsSync(webDistDefault) && production ? webDistDefault : null)
+    setting(env.SPACE_STATION_WEB_DIST) ?? (existsSync(webDistDefault) && production ? webDistDefault : null)
   const port = portFrom('SPACE_STATION_PORT', env.SPACE_STATION_PORT, 3000, true)
-  const acmeCa = env.SPACE_STATION_ACME_CA?.trim() || null
-  const hostDataDir = env.SPACE_STATION_HOST_DATA_DIR?.trim() || null
+  const acmeCa = setting(env.SPACE_STATION_ACME_CA) ?? null
+  const hostDataDir = setting(env.SPACE_STATION_HOST_DATA_DIR) ?? null
   if (hostDataDir && !isAbsolute(hostDataDir))
     throw new Error(`SPACE_STATION_HOST_DATA_DIR must be an absolute path, got ${hostDataDir}`)
   if (acmeCa && !/^https:\/\/[^\s]+$/.test(acmeCa))
@@ -64,17 +70,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     production,
     dataDir,
     hostDataDir: hostDataDir && resolve(hostDataDir),
-    masterKeyFile: env.SPACE_STATION_MASTER_KEY_FILE ?? `${dataDir}/master.key`,
-    host: env.SPACE_STATION_HOST ?? (production ? '0.0.0.0' : '127.0.0.1'),
+    masterKeyFile: setting(env.SPACE_STATION_MASTER_KEY_FILE) ?? `${dataDir}/master.key`,
+    host: setting(env.SPACE_STATION_HOST) ?? (production ? '0.0.0.0' : '127.0.0.1'),
     port,
     webDist,
     allowedHosts: (env.SPACE_STATION_ALLOWED_HOSTS ?? '')
       .split(',')
       .map((h) => h.trim().toLowerCase())
       .filter(Boolean),
-    logLevel: env.SPACE_STATION_LOG_LEVEL ?? (production ? 'info' : 'debug'),
-    dockerHost: env.SPACE_STATION_DOCKER_HOST ?? env.DOCKER_HOST,
-    caddyContainer: env.SPACE_STATION_CADDY_CONTAINER ?? `${DOCKER_PREFIX}-caddy`,
+    logLevel: setting(env.SPACE_STATION_LOG_LEVEL) ?? (production ? 'info' : 'debug'),
+    dockerHost: setting(env.SPACE_STATION_DOCKER_HOST) ?? setting(env.DOCKER_HOST),
+    caddyContainer: setting(env.SPACE_STATION_CADDY_CONTAINER) ?? `${DOCKER_PREFIX}-caddy`,
     caddyHttpPort: portFrom('SPACE_STATION_CADDY_HTTP_PORT', env.SPACE_STATION_CADDY_HTTP_PORT, 80),
     caddyHttpsPort: portFrom('SPACE_STATION_CADDY_HTTPS_PORT', env.SPACE_STATION_CADDY_HTTPS_PORT, 443),
     acmeCa,

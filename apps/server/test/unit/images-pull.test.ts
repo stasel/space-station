@@ -9,7 +9,7 @@ import { createSession, validateSession } from '#/auth/sessions.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
 import { imageWorkRunning } from '#/engine/image-tracking.ts'
-import { PullError, type PullLayer, pullImage, pullOrLocal } from '#/engine/images.ts'
+import { inspectImage, PullError, type PullLayer, pullImage, pullOrLocal } from '#/engine/images.ts'
 import { REDACTED, redactUrls } from '#/security/redact.ts'
 import { appRouter } from '#/trpc/router.ts'
 import { PULL_PROGRESS_MS, type PullUpdate } from '#/trpc/routers/infra.ts'
@@ -352,6 +352,23 @@ describe('images.pull', () => {
     fake.finish('connection reset')
     await settle()
     expect(sub.items.some((i) => i.type === 'done')).toBe(false)
+  })
+})
+
+describe('the digest of a local image (inspectImage)', () => {
+  it("is its own repository's, also when the reference spells out Docker Hub", async () => {
+    // one image pulled from two registries: Docker lists a digest for each, by its short name for Docker Hub
+    const RepoDigests = ['ghcr.io/acme/app@sha256:1', 'acme/app@sha256:2', 'nginx@sha256:3']
+    const digestOf = async (ref: string) => {
+      fake.images.set(ref, { ...image('sha256:app'), RepoDigests })
+      return (await inspectImage(fake as never, ref))?.repoDigest
+    }
+    expect(await digestOf('acme/app:1')).toBe('acme/app@sha256:2')
+    expect(await digestOf('docker.io/acme/app:1')).toBe('acme/app@sha256:2')
+    expect(await digestOf('docker.io/library/nginx:1')).toBe('nginx@sha256:3')
+    expect(await digestOf('ghcr.io/acme/app:1')).toBe('ghcr.io/acme/app@sha256:1')
+    // under no name of its own (one tagged by hand): the first, as before
+    expect(await digestOf('mine:1')).toBe('ghcr.io/acme/app@sha256:1')
   })
 })
 

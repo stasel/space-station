@@ -53,7 +53,7 @@ const textField = (dialog: Locator) => dialog.getByRole('textbox', { name: /^(Co
 type ProjectView = {
   id: string
   services: { id: string; slug: string }[]
-  references: { from: string; to: string; staged: boolean }[]
+  references: { from: string; to: string; staged: boolean; dependsOn: boolean; references: boolean }[]
 }
 
 test.afterAll(async ({ browser }) => {
@@ -101,10 +101,16 @@ test('a Compose file shows its preview and is staged as a new project', async ({
   await expect(serviceCard(page, 'db')).toBeVisible()
   await expect(serviceCard(page, 'app')).toBeVisible()
 
-  // app's password is a reference to db's (the canvas's arrow), staged, never deployed:
+  // app depends on db, and its password is a reference to db's (one arrow on the canvas), staged, never deployed:
   const project = await query<ProjectView>(page, 'projects.get', { slug: PROJECT.slug })
   const id = (slug: string) => project.services.find((s) => s.slug === slug)?.id
-  expect(project.references).toContainEqual({ from: id('app'), to: id('db'), staged: true })
+  expect(project.references).toContainEqual({
+    from: id('app'),
+    to: id('db'),
+    staged: true,
+    dependsOn: true,
+    references: true,
+  })
   await expect(page.getByRole('button', { name: /^Review \d+ staged changes$/ })).toBeVisible()
 })
 

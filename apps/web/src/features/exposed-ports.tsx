@@ -29,7 +29,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import type { ScannedPort } from '@/lib/exposed-ports'
-import { plural } from '@/lib/format'
+import { listText, plural } from '@/lib/format'
 import type { DraftMapping, DraftRoute } from '@/lib/port-drafts'
 import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
@@ -37,12 +37,11 @@ import { cn } from '@/lib/utils'
 /** Ranges named under the list before the rest is only counted. */
 const NAMED_RANGES = 6
 
-/** The ranges the image exposes, e.g. "49152-65535/udp and 2 more ranges"; null if none. */
-function rangesText(ranges: readonly ExposedRange[]): string | null {
+/** The ranges the image exposes, e.g. "49152-65535/udp and 2 more ranges"; '' if none. */
+function rangesText(ranges: readonly ExposedRange[]): string {
   const parts = ranges.slice(0, NAMED_RANGES).map((r) => `${r.start}-${r.end}/${r.protocol}`)
   if (ranges.length > NAMED_RANGES) parts.push(plural(ranges.length - NAMED_RANGES, 'more range'))
-  const last = parts.pop()
-  return last === undefined ? null : parts.length > 0 ? `${parts.join(', ')} and ${last}` : last
+  return listText(parts)
 }
 
 type Scan = RouterOutputs['ports']['detect']

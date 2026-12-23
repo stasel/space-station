@@ -11,10 +11,11 @@ import {
   Network,
   Settings,
 } from 'lucide-react'
+import type { MouseEvent } from 'react'
 import { BrandTile } from '@/components/brand'
 import { CommandPalette, type PaletteLink } from '@/components/command-palette'
 import { LanIpBanner } from '@/components/lan-ip-banner'
-import { Dot } from '@/components/status'
+import { Dot, StagedMark } from '@/components/status'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -40,6 +41,7 @@ import {
   SidebarMenuSubItem,
   SidebarProvider,
   SidebarRail,
+  useSidebar,
 } from '@/components/ui/sidebar'
 import { type LiveStatus, useLiveUpdates } from '@/lib/live'
 import { storeSessionKey } from '@/lib/session-key'
@@ -70,7 +72,7 @@ function within(pathname: string, path: string): boolean {
 }
 
 export function AppLayout() {
-  const live = useLiveUpdates(true)
+  const live = useLiveUpdates()
   const signOut = useSignOut()
   return (
     <SidebarProvider>
@@ -86,6 +88,11 @@ export function AppLayout() {
   )
 }
 
+/**
+ * Signs out and forgets everything the pages loaded. auth.state is emptied and asked for again rather than removed:
+ * ThemeSync, mounted once for the whole app, goes on watching the query it started with, so with a new one it would
+ * miss a change of the accent colour after signing in again in this tab.
+ */
 function useSignOut(): () => void {
   const qc = useQueryClient()
   const navigate = useNavigate()
@@ -94,7 +101,10 @@ function useSignOut(): () => void {
       onSettled: async () => {
         storeSessionKey(null)
         resetRealtime()
-        qc.clear()
+        const auth = qc.getQueryCache().find({ queryKey: trpc.auth.state.queryKey() })
+        qc.removeQueries({ predicate: (q) => q !== auth })
+        qc.getMutationCache().clear()
+        void qc.resetQueries({ queryKey: trpc.auth.state.queryKey() })
         await navigate({ to: '/login' })
       },
     }),
@@ -105,9 +115,16 @@ function useSignOut(): () => void {
 function AppSidebar({ live }: { live: LiveStatus }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const projects = useQuery(trpc.projects.list.queryOptions())
+  const { setOpenMobile } = useSidebar()
+  // On a phone the sidebar is a sheet over the page: a click on any link in it closes it, on the open page's own too,
+  // which changes no address. The user menu's Settings counts: React passes its click up to the footer, though the
+  // menu is drawn outside the sidebar
+  const closeOnLink = (e: MouseEvent) => {
+    if (e.target instanceof Element && e.target.closest('a')) setOpenMobile(false)
+  }
   return (
     <Sidebar collapsible="icon">
-      <SidebarHeader>
+      <SidebarHeader onClick={closeOnLink}>
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton size="lg" asChild>
@@ -125,7 +142,7 @@ function AppSidebar({ live }: { live: LiveStatus }) {
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
-      <SidebarContent>
+      <SidebarContent onClick={closeOnLink}>
         <SidebarGroup>
           <SidebarGroupLabel>Workspace</SidebarGroupLabel>
           <SidebarGroupContent>
@@ -144,7 +161,7 @@ function AppSidebar({ live }: { live: LiveStatus }) {
                         <SidebarMenuSubButton asChild isActive={within(pathname, `/projects/${p.slug}`)}>
                           <Link to="/projects/$projectSlug" params={{ projectSlug: p.slug }}>
                             <span className="truncate">{p.name}</span>
-                            {p.staged > 0 && <span className="ml-auto size-1.5 rounded-full bg-staged" />}
+                            {p.staged > 0 && <StagedMark />}
                           </Link>
                         </SidebarMenuSubButton>
                       </SidebarMenuSubItem>
@@ -166,7 +183,7 @@ function AppSidebar({ live }: { live: LiveStatus }) {
           </SidebarGroupContent>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter>
+      <SidebarFooter onClick={closeOnLink}>
         <UserMenu />
       </SidebarFooter>
       <SidebarRail />

@@ -7,7 +7,7 @@
  * hands the focus on (to the next line's button, or the one that opens the list), as the capability pickers do.
  */
 import { Plus, Trash2 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { EmptyHint } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import {
@@ -19,6 +19,7 @@ import {
   CommandList,
 } from '@/components/ui/command'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { useRowFocus } from '@/hooks/use-row-focus'
 import { dependencyChoices, type ProjectService, type ServiceLink } from '@/lib/dependencies'
 
 const NO_MATCH = 'No service of this project matches'
@@ -44,15 +45,10 @@ export function DependsOnPicker({
   const [search, setSearch] = useState('')
   const listRef = useRef<HTMLUListElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
-  /** After a remove, the line whose button takes the focus (-1: the button that opens the list). */
-  const [focusLine, setFocusLine] = useState<number | null>(null)
-  useEffect(() => {
-    if (focusLine === null) return
-    const remove =
-      focusLine >= 0 ? listRef.current?.querySelectorAll<HTMLElement>('[data-line-remove]')[focusLine] : null
-    ;(remove ?? buttonRef.current)?.focus()
-    setFocusLine(null)
-  }, [focusLine])
+  const { removed } = useRowFocus(
+    (i) => listRef.current?.querySelectorAll<HTMLElement>('[data-line-remove]')[i],
+    buttonRef,
+  )
   const others = services.filter((s) => s.id !== self.id)
   const nameOf = new Map(services.map((s) => [s.slug, s.name]))
   const choices = open ? dependencyChoices({ self, services, links, chosen: value, search }) : []
@@ -60,7 +56,7 @@ export function DependsOnPicker({
     onChange(value.includes(slug) ? value.filter((s) => s !== slug) : [...value, slug])
   const remove = (index: number) => {
     onChange(value.filter((_, i) => i !== index))
-    setFocusLine(value.length > 1 ? Math.min(index, value.length - 2) : -1)
+    removed(index, value.length)
   }
   return (
     <div className="space-y-2">

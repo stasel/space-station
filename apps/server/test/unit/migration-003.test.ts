@@ -49,7 +49,15 @@ describe('migration 003: tracked images', () => {
 
     const db = new DatabaseSync(file)
     expect(db.prepare('SELECT * FROM tracked_images').all()).toEqual([
-      { image_id: 'sha256:aaa', ref: 'nginx:1.27', kind: 'backfill', first_seen_at: 100, unused_since: null },
+      {
+        image_id: 'sha256:aaa',
+        ref: 'nginx:1.27',
+        kind: 'backfill',
+        first_seen_at: 100,
+        unused_since: null,
+        // added by 008
+        written: null,
+      },
     ])
     // applied, whatever later migrations ran after it
     expect(db.prepare('SELECT version FROM schema_migrations WHERE version = 3').get()).toEqual({

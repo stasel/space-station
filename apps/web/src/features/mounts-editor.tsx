@@ -4,12 +4,13 @@
  * (a path on the server itself, with its folders suggested). The short captions under a row say what it mounts and
  * what to know about it (new or existing, shared, missing); "How volumes work" explains both, and where the folders
  * are. Each field may hold `${{…}}` references, resolved when deploying: completed as typed, with what they resolve
- * to under the row, and the captions say what the resolved name or folder is.
+ * to under the row, and the captions say what the resolved name or folder is. A path in the container that an earlier
+ * row mounts already is said under the later one (lib/mount-drafts.ts).
  */
 import { hasReferences, type Mount, pathTemplateProblem, volumeTemplateProblem } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
 import { FolderOpen, HardDrive, Info, Plus, Trash2 } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { EmptyHint } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -19,7 +20,10 @@ import { HostFolderInput, useHostFolderCheck } from '@/features/host-folder-inpu
 import { ResolvedLine, useResolvedTexts } from '@/features/reference-text'
 import { type FieldReferences, ReferenceInput } from '@/features/variable-suggest'
 import { VolumePicker } from '@/features/volume-picker'
+import { useRowFocus } from '@/hooks/use-row-focus'
+import { useRowKeys } from '@/hooks/use-row-keys'
 import { folderCaption } from '@/lib/host-folders'
+import { mountProblem } from '@/lib/mount-drafts'
 import type { ResolvedTextView } from '@/lib/resolved-references'
 import { errorMessage, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
@@ -49,7 +53,10 @@ const volumeName = (name: string) => volumeTemplateProblem(name) === null
 
 export function mountsValid(mounts: Mount[]): boolean {
   return mounts.every(
-    (m) => absolute(m.target) && (m.type === 'volume' ? volumeName(m.volume) : absolute(m.source)),
+    (m, i) =>
+      absolute(m.target) &&
+      (m.type === 'volume' ? volumeName(m.volume) : absolute(m.source)) &&
+      mountProblem(mounts, i) === null,
   )
 }
 
@@ -73,9 +80,24 @@ export function MountsEditor({
 }) {
   // per editor: the new-service dialog's editor can be open over a service sheet's, and a label finds the first id
   const id = useId()
+  const listRef = useRef<HTMLDivElement>(null)
+  const addVolume = useRef<HTMLButtonElement>(null)
   const update = (i: number, m: Mount) => onChange(mounts.map((x, j) => (j === i ? m : x)))
-  // the server's volumes, any project's: to pick from, and to tell a new volume from one that exists
-  const volumes = useQuery(trpc.volumes.list.queryOptions())
+  // after a remove: the row's Remove button, not its first field as in the port mappings, as a volume's opens its
+  // list when it takes the focus
+  const { removed } = useRowFocus(
+    (i) => listRef.current?.querySelectorAll<HTMLElement>('[data-remove-mount]')[i],
+    addVolume,
+  )
+  const { keys, removeKey } = useRowKeys(mounts.length)
+  const remove = (i: number) => {
+    removeKey(i)
+    onChange(mounts.filter((_, j) => j !== i))
+    removed(i, mounts.length)
+  }
+  // the server's volumes, any project's: to pick from, and to tell a new volume from one that exists. It asks Docker,
+  // which may be slow to answer: the sheet's other queries don't wait for it
+  const volumes = useQuery(trpc.volumes.list.queryOptions(undefined, UNBATCHED))
   // a walk of every volume's folder: only once a volume list was opened
   const [sizesWanted, setSizesWanted] = useState(false)
   const sizes = useQuery({ ...trpc.volumes.sizes.queryOptions(undefined, UNBATCHED), enabled: sizesWanted })
@@ -87,7 +109,7 @@ export function MountsEditor({
   )
   return (
     // @container: the editor sits in the service sheet and in the new-service dialog, which differ in width
-    <div className="@container space-y-2">
+    <div ref={listRef} className="@container space-y-2">
       {/* a loss to know of, so it is said while there is no mount */}
       {mounts.length === 0 && (
         <EmptyHint>Nothing is mounted: files the container writes are lost on the next deploy.</EmptyHint>
@@ -102,12 +124,12 @@ export function MountsEditor({
       )}
       {mounts.map((m, i) => (
         <MountRow
-          // biome-ignore lint/suspicious/noArrayIndexKey: editable list without ids
-          key={i}
+          key={keys[i]}
           id={`${id}-${i}`}
           mount={m}
+          problem={mountProblem(mounts, i)}
           onChange={(next) => update(i, next)}
-          onRemove={() => onChange(mounts.filter((_, j) => j !== i))}
+          onRemove={() => remove(i)}
           volumes={volumes.data}
           volumesLoading={volumes.isPending}
           volumesError={volumes.error ? errorMessage(volumes.error) : null}
@@ -121,6 +143,7 @@ export function MountsEditor({
       ))}
       <div className="flex flex-wrap items-center gap-2">
         <Button
+          ref={addVolume}
           type="button"
           variant="outline"
           size="sm"
@@ -147,6 +170,7 @@ export function MountsEditor({
 function MountRow({
   id,
   mount: m,
+  problem,
   onChange,
   onRemove,
   volumes,
@@ -161,6 +185,8 @@ function MountRow({
 }: {
   id: string
   mount: Mount
+  /** Why it cannot be staged beside the others (a path in the container mounted twice), or null. */
+  problem: string | null
   onChange: (m: Mount) => void
   onRemove: () => void
   volumes: readonly PickerVolume[] | undefined
@@ -188,6 +214,7 @@ function MountRow({
   const captionId = (n: number) => `${id}-caption-${n}`
   const sourceLine = `${id}-source-resolved`
   const targetLine = `${id}-target-resolved`
+  const problemLine = `${id}-target-problem`
   const describedBy =
     [...(hasReferences(text) ? [sourceLine] : []), ...captions.map((_, n) => captionId(n))].join(' ') ||
     undefined
@@ -239,8 +266,10 @@ function MountRow({
           className: 'font-mono',
           'aria-label': 'Path in the container',
           placeholder: '/var/lib/app',
-          'aria-invalid': m.target !== '' && !absolute(m.target),
-          'aria-describedby': hasReferences(m.target) ? targetLine : undefined,
+          'aria-invalid': (m.target !== '' && !absolute(m.target)) || !!problem,
+          'aria-describedby':
+            [...(problem ? [problemLine] : []), ...(hasReferences(m.target) ? [targetLine] : [])].join(' ') ||
+            undefined,
         }}
       />
       <div className="col-start-3 row-start-1 flex items-center gap-1.5 @xl:col-start-5">
@@ -255,6 +284,7 @@ function MountRow({
       </div>
       <Button
         type="button"
+        data-remove-mount
         size="icon-sm"
         variant="ghost"
         className="col-start-4 row-start-1 text-muted-foreground @xl:col-start-6"
@@ -263,6 +293,11 @@ function MountRow({
       >
         <Trash2 />
       </Button>
+      {problem && (
+        <span id={problemLine} className="col-[2/-1] text-[11px] text-destructive">
+          {problem}
+        </span>
+      )}
       {sourceView && <ResolvedLine id={sourceLine} className="col-[2/-1]" text={text} view={sourceView} />}
       {targetView && (
         <ResolvedLine

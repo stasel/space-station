@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   cascadeText,
   dependencyChoices,
-  listText,
   loopText,
   neededBy,
   type ProjectService,
   type ServiceLink,
 } from '../../../web/src/lib/dependencies.ts'
+import { listText } from '../../../web/src/lib/format.ts'
 
 // The Depends on picker's choices and the cascade dialogs' words (apps/web/src/lib/dependencies.ts).
 
@@ -129,6 +129,8 @@ describe('cascadeText', () => {
 
   it('joins names', () => {
     expect(listText([])).toBe('')
+    expect(listText(['a'])).toBe('a')
     expect(listText(['a', 'b'])).toBe('a and b')
+    expect(listText(['a', 'b', 'c'])).toBe('a, b and c')
   })
 })

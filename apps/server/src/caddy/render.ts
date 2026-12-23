@@ -165,6 +165,26 @@ export function acmeIssuerKey(ca: string | null): string {
   return storageName(key)
 }
 
+/**
+ * The names each of these domains gets certificates for, by its id: the wildcard, and the bare name when the route
+ * served there is one of its own (a route of example.com named app.example.com is not the domain app.example.com's).
+ * `domains`: those with HTTPS. `routes`: every route, those of plain HTTP domains too, as the first for a hostname
+ * wins (renderCaddyConfig).
+ */
+export function certificateSubjects(
+  domains: readonly Pick<RenderDomain, 'id' | 'name'>[],
+  routes: readonly Pick<RenderRoute, 'hostname' | 'domainId'>[],
+): Map<string, string[]> {
+  const owner = new Map<string, string>()
+  for (const r of routes) {
+    const host = r.hostname.toLowerCase()
+    if (!owner.has(host)) owner.set(host, r.domainId)
+  }
+  return new Map(
+    domains.map((d) => [d.id, owner.get(d.name) === d.id ? [`*.${d.name}`, d.name] : [`*.${d.name}`]]),
+  )
+}
+
 export function renderCaddyConfig(input: RenderInput): RenderResult {
   const warnings: string[] = []
   const domains = [...input.domains].sort((a, b) => a.name.localeCompare(b.name))
@@ -191,6 +211,7 @@ export function renderCaddyConfig(input: RenderInput): RenderResult {
   const tlsDomains = domains.filter(isTls)
   const httpDomains = domains.filter((d) => !isTls(d))
 
+  const subjects = certificateSubjects(tlsDomains, routes)
   const certificateNames: string[] = []
   const policies: Record<string, unknown>[] = []
   for (const d of tlsDomains) {
@@ -198,9 +219,7 @@ export function renderCaddyConfig(input: RenderInput): RenderResult {
       warnings.push(`${d.name} has no DNS API key, so it gets no certificate`)
       continue
     }
-    const names = [`*.${d.name}`]
-    // its own routes only: a route of example.com named app.example.com is not the domain app.example.com's
-    if (tlsRoutes.some((r) => r.domainId === d.id && r.hostname === d.name)) names.push(d.name)
+    const names = subjects.get(d.id) ?? []
     certificateNames.push(...names)
     const issuer =
       d.certMode === 'internal'

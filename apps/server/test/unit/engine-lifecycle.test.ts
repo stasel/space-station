@@ -38,6 +38,13 @@ import {
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
+// what the engine waits for on purpose (the old container's last requests, the next look at its health) takes no real
+// time
+vi.mock('#/engine/locks.ts', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('#/engine/locks.ts')>()
+  return { ...mod, sleep: (ms: number, signal?: AbortSignal) => mod.sleep(Math.min(ms, 20), signal) }
+})
+
 // The helper container that reads the storage check's file back finds none here, as when Docker does not see the data
 // folder: no root helper may then remove a volume's files. Not in a container, wherever the tests run.
 vi.mock('#/docker/folder-helper.ts', async (importOriginal) => ({
@@ -881,6 +888,58 @@ describe('retention after a deploy', () => {
     expect(removes(s)).toEqual(['remove shop-api-2 force v', 'remove shop-api-1 force v'])
     expect(row(s, d2)).toMatchObject({ container_id: null, status: 'failed' })
     expect(row(s, d1)).toMatchObject({ container_id: null, status: 'removed' })
+  })
+})
+
+describe('a container several deployments ran in (live updates)', () => {
+  it('is cleared from each of them when it is removed, so none names a container that is gone', async () => {
+    const s = setup()
+    // a host port: the redeploy stops this container first, with no drain to wait for
+    const limited = (cpus: number) => {
+      const base = spec({ ports: [{ containerPort: 80, protocol: 'tcp', hostPort: 18080, hostIp: '' }] })
+      return { ...base, resources: { ...base.resources, cpus } }
+    }
+    const ids = service(s, { slug: 'api', history: [{ spec: limited(1) }] })
+    for (const cpus of [2, 3]) {
+      s.app.db.run('UPDATE services SET spec = :spec WHERE id = :id', {
+        spec: storeSpec(s.app.box, limited(cpus)),
+        id: SERVICE,
+      })
+      const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+      await s.engine.whenDone(id)
+      expect(row(s, id)).toMatchObject({ status: 'active', strategy: 'live', container_name: 'shop-api-1' })
+      ids.push(id)
+    }
+    const id = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(id)
+    expect(row(s, id).status).toBe('active')
+    expect(s.docker.calls.filter((c) => c.startsWith('remove'))).toEqual(['remove shop-api-1 force v'])
+    for (const dep of ids) expect(row(s, dep)).toMatchObject({ container_id: null, status: 'removed' })
+    // its last output is kept once, with the latest of them
+    expect(readFileSync(runtimeLogFile(s.app, ids.at(-1) ?? ''), 'utf8')).toContain(
+      'last words of shop-api-1',
+    )
+  })
+})
+
+describe('a change of only a variable’s secret flag', () => {
+  it('is reviewed as the live update it is', async () => {
+    const s = setup()
+    const flagged = (secret: boolean) =>
+      spec({ variables: { TOKEN: { value: 'abc', secret, buildArg: false } } })
+    service(s, { slug: 'api', history: [{ spec: flagged(false) }] })
+    s.app.db.run('UPDATE services SET draft = :d WHERE id = :id', {
+      d: storeSpec(s.app.box, flagged(true)),
+      id: SERVICE,
+    })
+    // the review predicts from the cached state of the container
+    await s.engine.states.inspect(s.docker.byName('shop-api-1').id)
+    const summary = await stagedSummary(s.app, project(s))
+    expect(summary.items.map((i) => [i.strategy, i.changes.map((c) => [c.label, c.impact])])).toEqual([
+      ['live', [['TOKEN', 'live']]],
+    ])
+    const id = (await apply(s)).get(SERVICE) ?? ''
+    expect(row(s, id)).toMatchObject({ status: 'active', strategy: 'live' })
   })
 })
 

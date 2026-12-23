@@ -26,6 +26,7 @@ services:
       # lets Space station find its own container, to connect it to the proxy's network for its own hostname
       SPACE_STATION_SELF_CONTAINER: space-station
       SPACE_STATION_ALLOWED_HOSTS: ${SPACE_STATION_ALLOWED_HOSTS:-}
+      SPACE_STATION_ACME_CA: ${SPACE_STATION_ACME_CA:-}
       SPACE_STATION_CADDY_HTTP_PORT: ${SPACE_STATION_CADDY_HTTP_PORT:-80}
       SPACE_STATION_CADDY_HTTPS_PORT: ${SPACE_STATION_CADDY_HTTPS_PORT:-443}
       SPACE_STATION_LOG_LEVEL: ${SPACE_STATION_LOG_LEVEL:-info}

@@ -18,11 +18,13 @@
  *
  * Each lookup starts a container, so at most HOST_FOLDER_HELPERS run at once for the whole server, HOST_FOLDER_QUEUE
  * more wait their turn and any beyond are refused (the browser's retry asks again a moment later); an answer is kept
- * for HOST_FOLDERS_CACHE_MS per path, and lookups of a path already being looked up share its answer.
+ * for HOST_FOLDERS_CACHE_MS per path, and lookups of a path already being looked up share its answer. Docker's calls
+ * have a deadline (CALL_TIMEOUT_MS each): on a network mount that is down it may never answer, and two such lookups
+ * would keep both helpers, and so every other lookup waiting.
  */
 import { cleanAbsPath } from '@space-station/shared'
 import type { App } from '#/app.ts'
-import { dockerErrorMessage } from './client.ts'
+import { CALL_TIMEOUT_MS, dockerErrorMessage, isTimeout } from './client.ts'
 import { ExecTimeoutError } from './exec.ts'
 import { HELPER_FOLDER, runFolderHelper } from './folder-helper.ts'
 
@@ -51,8 +53,8 @@ const NOT_A_FOLDER = 10
  * - `missing`: nothing is at the path.
  * - `not-a-folder`: a file (or another kind of file system entry), which a mount would mount as it is.
  * - `denied`: a folder the helper may not read.
- * - `unavailable`: Docker cannot mount the path (Docker Desktop's File sharing leaves it out, say); it may or may not
- *   be there.
+ * - `unavailable`: Docker cannot mount the path (Docker Desktop's File sharing leaves it out, say) or does not answer
+ *   in time (a network mount that is down); it may or may not be there.
  */
 export type HostFolderState = 'folder' | 'missing' | 'not-a-folder' | 'denied' | 'unavailable'
 
@@ -265,6 +267,7 @@ async function lookUp(
       readOnly: true,
       script: LIST_SCRIPT,
       timeoutMs: LIST_TIMEOUT_MS,
+      callTimeoutMs: CALL_TIMEOUT_MS,
     })
   } catch (err) {
     if (isMissingSource(err)) return answer('missing')
@@ -272,6 +275,11 @@ async function lookUp(
     // only the script's own time running out: a pull of the helper's image that timed out is an error of the lookup
     if (err instanceof ExecTimeoutError)
       return answer('unavailable', `Listing the folders of ${path} took too long`)
+    if (isTimeout(err))
+      return answer(
+        'unavailable',
+        `Docker did not answer in time for ${path}: is it on a network mount that is down?`,
+      )
     throw err
   }
   if (r.code === NOT_A_FOLDER) return answer('not-a-folder', `${path} is a file, not a folder`)

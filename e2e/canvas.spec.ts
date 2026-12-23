@@ -1,31 +1,20 @@
-import { type Browser, expect, type Locator, type Page, test } from '@playwright/test'
-import { AUTH_FILE, BASE_URL, RUN } from './fixtures.ts'
-import { call, openProject, query, serviceCard, serviceSheet } from './helpers.ts'
+import { expect, type Locator, test } from '@playwright/test'
+import { RUN } from './fixtures.ts'
+import { call, openProject, query, serviceCard, serviceSheet, withSignedInPage } from './helpers.ts'
 
 // The project canvas (features/project-canvas.tsx): an arrow from a service to the service its variables reference,
-// dashed while only staged settings have it; a card dragged stays where it was dropped, after a reload too, and a
-// drag doesn't open its sheet while a click does; the zoom buttons; Arrange puts a service left of the one it
-// references; the canvas menu opens on empty space, not on a card. A project of its own with staged services that are
-// never deployed: nothing of it reaches Docker.
+// dashed while only staged settings have it; a card dragged stays where it was dropped, after a reload too, moves no
+// other card, and a drag doesn't open its sheet while a click does; the zoom buttons; Arrange puts a service left of
+// the one it references; Tab brings a card into sight; the canvas menu opens on empty space, not on a card. A project
+// of its own with staged services that are never deployed: nothing of it reaches Docker.
 
 test.describe.configure({ mode: 'serial' })
 
 const PROJECT = { name: `E2E ${RUN} canvas`, slug: `e2e-${RUN}-canvas` }
 const made: { project?: string; services: string[] } = { services: [] }
 
-async function withPage(browser: Browser, run: (page: Page) => Promise<void>) {
-  const context = await browser.newContext({ baseURL: BASE_URL, storageState: AUTH_FILE })
-  try {
-    const page = await context.newPage()
-    await page.goto('/projects')
-    await run(page)
-  } finally {
-    await context.close()
-  }
-}
-
 test.beforeAll(async ({ browser }) => {
-  await withPage(browser, async (page) => {
+  await withSignedInPage(browser, async (page) => {
     made.project = (await call<{ id: string }>(page, 'projects.create', PROJECT)).id
     for (const [name, variables] of [
       ['db', [{ key: 'URL', value: 'postgres://db' }]],
@@ -43,7 +32,7 @@ test.beforeAll(async ({ browser }) => {
 })
 
 test.afterAll(async ({ browser }) => {
-  await withPage(browser, async (page) => {
+  await withSignedInPage(browser, async (page) => {
     for (const id of made.services) await call(page, 'services.discard', { id })
     if (made.project) await call(page, 'projects.delete', { id: made.project, confirm: PROJECT.slug })
   })
@@ -68,7 +57,15 @@ test('draws a dashed arrow for a staged reference', async ({ page }) => {
 test('a dragged card stays where it was dropped, and the drag opens nothing', async ({ page }) => {
   await openProject(page, PROJECT)
   const card = serviceCard(page, 'api')
+  // never moved: placed by the page, whose grid starts below the saved places
+  const other = serviceCard(page, 'db')
   const before = await box(card)
+  const otherBefore = await box(other)
+  const otherStays = async () => {
+    const now = await box(other)
+    expect(Math.abs(now.x - otherBefore.x)).toBeLessThan(3)
+    expect(Math.abs(now.y - otherBefore.y)).toBeLessThan(3)
+  }
   await page.mouse.move(before.x + 40, before.y + 20)
   await page.mouse.down()
   await page.mouse.move(before.x + 140, before.y + 140, { steps: 10 })
@@ -85,11 +82,13 @@ test('a dragged card stays where it was dropped, and the drag opens nothing', as
       return p.services.find((s) => s.slug === 'api')?.canvas
     })
     .not.toBeNull()
+  await otherStays()
   await page.reload()
   await expect(card).toBeVisible()
   const reloaded = await box(card)
   expect(Math.abs(reloaded.x - after.x)).toBeLessThan(3)
   expect(Math.abs(reloaded.y - after.y)).toBeLessThan(3)
+  await otherStays()
 
   // a click without moving opens the sheet
   await card.click()
@@ -112,6 +111,20 @@ test('zooms with its buttons, and Arrange puts a service left of the one it refe
 
   await page.getByRole('button', { name: /^Arrange/ }).click()
   await expect.poll(async () => (await box(serviceCard(page, 'api'))).x < (await box(card)).x - 50).toBe(true)
+})
+
+test('Tab brings a card that is out of sight into it', async ({ page }) => {
+  await openProject(page, PROJECT)
+  const card = serviceCard(page, 'db')
+  const canvas = await box(page.getByTestId('project-canvas'))
+  await page.mouse.move(canvas.x + canvas.width / 2, canvas.y + 100)
+  await page.mouse.wheel(4000, 0)
+  await expect(card).not.toBeInViewport()
+  // the header's last button comes right before the cards
+  await page.getByRole('link', { name: 'Project settings', exact: true }).focus()
+  await page.keyboard.press('Tab')
+  await expect(card).toBeFocused()
+  await expect(card).toBeInViewport({ ratio: 1 })
 })
 
 test('the canvas menu opens on empty space, a card keeps its own', async ({ page }) => {

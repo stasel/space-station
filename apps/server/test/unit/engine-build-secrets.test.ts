@@ -22,7 +22,8 @@ import { appRouter } from '#/trpc/router.ts'
 // Secrets in what a deployment records (its log, its error, each step's reason), the commit a GitHub build gets as
 // SPACE_STATION_GIT_SHA, which commit an apply builds, the build's work dir, and what a shutdown cancels. GitHub
 // builds run against a fake `git` and `docker` on PATH: git checks out an empty Dockerfile, and docker prints the
-// build values it was given, as a careless RUN step would. The GitHub API is unreachable, as when it is rate limited.
+// build values it was given, as a careless RUN step would (a secret's from the variable its `--secret id=…,env=…`
+// names). The GitHub API is unreachable, as when it is rate limited.
 
 const HEAD = 'abcdef0123456789abcdef0123456789abcdef01'
 const PINNED = '1111111111111111111111111111111111111111'
@@ -54,9 +55,16 @@ esac`,
   )
   script(
     'docker',
-    `echo "#5 [2/2] RUN ./build.sh"
-echo "#5 0.101 token=$NPM_TOKEN"
-echo "#5 0.102 redis=$REDIS_URL"
+    `for a in "$@"; do
+  case "$a" in
+    id=NPM_TOKEN,env=*) npm_token=$(printenv "\${a#*env=}") ;;
+    id=REDIS_URL,env=*) redis_url=$(printenv "\${a#*env=}") ;;
+    id=PATH,env=*) echo "#5 0.100 path=$(printenv "\${a#*env=}")" ;;
+  esac
+done
+echo "#5 [2/2] RUN ./build.sh"
+echo "#5 0.101 token=$npm_token"
+echo "#5 0.102 redis=$redis_url"
 echo "#5 0.103 db=$DATABASE_URL"
 echo "#5 0.104 release=$RELEASE"
 if [ -e "${slowMarker}" ]; then
@@ -64,7 +72,7 @@ if [ -e "${slowMarker}" ]; then
   exec sleep 30
 fi
 if [ -e "${failMarker}" ]; then
-  echo "#5 0.105 + curl -H 'Authorization: Bearer $NPM_TOKEN' $REDIS_URL" >&2
+  echo "#5 0.105 + curl -H 'Authorization: Bearer $npm_token' $redis_url" >&2
   echo "#5 0.106 $DATABASE_URL: connection refused" >&2
   echo "------" >&2
   echo "failed to build" >&2
@@ -380,6 +388,28 @@ describe('a GitHub build', () => {
     expect(steps.find((x) => x.step === 'source')?.detail).toContain(`Bearer ${REDACTED}`)
     expect(leaked([d.error, s.log(d.id), ...steps.map((x) => x.detail)].join('\n'))).toEqual([])
   })
+
+  it('takes a secret of any name, and refuses a build argument that would change the docker command', async () => {
+    const s = setup()
+    // as a secret it reaches the command under another name, and never replaces a build argument
+    const secret = await s.deploy(
+      spec(github(), {
+        PATH: v('/secret/bin/dir', { secret: true, buildArg: true }),
+        SPACE_STATION_SECRET_0: v('an argument', { buildArg: true }),
+      }),
+    )
+    expect(secret.status, secret.error ?? '').toBe('active')
+    expect(s.log(secret.id)).toContain(`path=${REDACTED}`)
+
+    const refused = await s.deploy(spec(github(), { PATH: v('/app/bin', { buildArg: true }) }))
+    expect(refused.status).toBe('failed')
+    expect(refused.error).toBe(
+      'PATH cannot be available at build time: the docker command that builds the image uses that name itself. Give the build another name for it.',
+    )
+    // not at build time, it is the container's own business
+    const runtime = await s.deploy(spec(github(), { PATH: v('/app/bin') }))
+    expect(runtime.status, runtime.error ?? '').toBe('active')
+  }, 30_000)
 
   it('gets the commit it builds as SPACE_STATION_GIT_SHA, in build values and in the container', async () => {
     const s = setup(sharedSecrets)

@@ -130,6 +130,89 @@ describe('resolveSpecTemplates', () => {
     expect(r.image).toBe('nginx:${{global.NOPE}}')
   })
 
+  it('says that a path is mounted twice, whichever of the two mounts has the references', () => {
+    const at = (...targets: string[]) =>
+      resolveSpecTemplates(
+        spec({
+          mounts: targets.map((target) => ({ type: 'bind', source: '/srv', target, readOnly: false })),
+        }),
+        'web',
+        input({ A: '/a', AGAIN: '/a/' }),
+      ).errors
+    expect(at('/a', '${{global.A}}')).toEqual([
+      { key: 'Host folder at ${{global.A}}', message: '/a is mounted twice' },
+    ])
+    expect(at('${{global.A}}', '/a')).toEqual([{ key: 'Host folder at /a', message: '/a is mounted twice' }])
+    expect(at('${{global.A}}', '${{global.AGAIN}}')).toEqual([
+      { key: 'Host folder at ${{global.AGAIN}}', message: '/a is mounted twice' },
+    ])
+    expect(at('${{global.A}}', '/b')).toEqual([])
+    // two written paths: the settings' own check says it
+    expect(at('/b', '/b', '${{global.A}}')).toEqual([])
+  })
+
+  it('never names what a secret resolves to', () => {
+    const resolve = (isSecret?: (r: { key: string }) => boolean) =>
+      resolveSpecTemplates(
+        spec({
+          source: { type: 'image', image: '${{global.PASS}}' },
+          mounts: [
+            { type: 'bind', source: '${{global.VIA}}', target: '/data', readOnly: false },
+            { type: 'volume', volume: '${{global.PASS}}', target: '/a', readOnly: false },
+            { type: 'volume', volume: '${{global.BAD}}', target: '/b', readOnly: false },
+            { type: 'bind', source: '/srv', target: '${{global.DIR}}', readOnly: false },
+          ],
+        }),
+        'web',
+        // VIA is plain, but its value has the secret's in it
+        {
+          ...input({ PASS: 'Hunter2 !', VIA: 'x-${{PASS}}', BAD: 'Not A Slug', DIR: '/data' }),
+          isSecret,
+        },
+      ).errors
+    const errors = resolve((r) => r.key === 'PASS' || r.key === 'DIR')
+    expect(JSON.stringify(errors)).not.toContain('Hunter2')
+    expect(errors).toEqual([
+      {
+        key: 'Image',
+        message: '${{global.PASS}} resolves to a secret value, which is not an image Docker can pull',
+      },
+      {
+        key: 'Host folder at /data',
+        message: '${{global.VIA}} resolves to a secret value: Use an absolute path starting with /',
+      },
+      {
+        key: 'Volume at /a',
+        message: expect.stringMatching(
+          /^\$\{\{global\.PASS\}\} resolves to a secret value, which is not a volume/,
+        ),
+      },
+      // a plain value is named, as before
+      { key: 'Volume at /b', message: expect.stringContaining('resolves to "Not A Slug", which is not') },
+      {
+        key: 'Host folder at ${{global.DIR}}',
+        message: '${{global.DIR}} resolves to a path that is mounted already',
+      },
+    ])
+    expect(resolve()[0]?.message).toContain('resolves to "Hunter2 !"')
+  })
+
+  it('refuses a container path that resolves to /, but not a host folder', () => {
+    const r = resolveSpecTemplates(
+      spec({
+        mounts: [{ type: 'bind', source: '${{global.TOP}}', target: '${{global.TOP}}', readOnly: true }],
+      }),
+      'web',
+      input({ TOP: '/' }),
+    )
+    expect(r.errors).toEqual([
+      {
+        key: 'Host folder at ${{global.TOP}}',
+        message: '${{global.TOP}} resolves to "/": Docker cannot mount on /: use a path below it',
+      },
+    ])
+  })
+
   it('leaves a spec without references as it is', () => {
     const plain = spec({ source: { type: 'image', image: 'nginx:1' } })
     expect(resolveSpecTemplates(plain, 'web', input())).toMatchObject({

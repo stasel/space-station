@@ -23,6 +23,9 @@ const CDI_LIST_API = '1.50'
 interface DockerInfo {
   NCPU?: unknown
   MemTotal?: unknown
+  MemoryLimit?: unknown
+  SwapLimit?: unknown
+  PidsLimit?: unknown
   Runtimes?: Record<string, unknown> | null
   DiscoveredDevices?: { Source?: string; ID?: string }[] | null
 }
@@ -67,6 +70,31 @@ export async function hostResources(app: App): Promise<HostResources | null> {
   const cpus = Number(info?.NCPU)
   const memoryBytes = Number(info?.MemTotal)
   return cpus > 0 && memoryBytes > 0 ? { cpus, memoryBytes } : null
+}
+
+/** Which container limits the server's kernel has, as `docker info` says. */
+export interface HostLimits {
+  /** The memory limit and reservation: off on a Raspberry Pi OS whose memory cgroup is not turned on, say. */
+  memory: boolean
+  /** The limit of memory and swap together, which needs swap accounting. */
+  swap: boolean
+  pids: boolean
+}
+
+/**
+ * The limits Docker can apply here. It does not refuse one the kernel lacks: it creates the container without it, with
+ * a warning in the answer. So the review says it (engine/apply.ts), and the drift check does not offer a redeploy for
+ * it (engine/drift.ts). Only a plain "no" counts as one: a Docker that leaves a flag out says nothing. Null while
+ * Docker cannot be asked.
+ */
+export async function hostLimits(app: App): Promise<HostLimits | null> {
+  const info = await dockerInfo(app)
+  if (!info) return null
+  return {
+    memory: info.MemoryLimit !== false,
+    swap: info.SwapLimit !== false,
+    pids: info.PidsLimit !== false,
+  }
 }
 
 /**

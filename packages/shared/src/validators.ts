@@ -3,6 +3,7 @@ import {
   type ExposedPort,
   type ExposedRange,
   groupExposedPorts,
+  type Mount,
   type PortProtocol,
   type ServiceSpec,
 } from './spec.ts'
@@ -40,7 +41,7 @@ export const HTTP_PORT_PREFERENCE: readonly number[] = [80, 8080, 3000, 8000, 50
 
 /**
  * Ports that usually speak HTTPS (an image's 443 next to its 80). The proxy forwards plain HTTP, so an HTTP address
- * pointed at one of them fails: they are never suggested, only kept when it is the port asked about itself (`own`).
+ * pointed at one of them fails: they are never suggested.
  */
 const TLS_PORTS: ReadonlySet<number> = new Set([443, 8443])
 
@@ -61,14 +62,11 @@ function proxyable(p: ExposedPort): boolean {
 }
 
 /**
- * The port an HTTP address most likely belongs on, or null when there is no good guess. `own` is a port chosen for it
- * already (the port of an exposed-ports entry it is added for): it wins unless it is UDP or a well-known non-HTTP
- * port. Otherwise it is one of `candidates` (the ports the image exposes or the container listens on, those of the
- * port mappings): the only one, or among several the first in HTTP_PORT_PREFERENCE. UDP ports, NON_HTTP_PORTS and
- * the HTTPS ports 443 and 8443 are never suggested.
+ * The port an HTTP address most likely belongs on, or null when there is no good guess: one of `candidates` (the
+ * ports the image exposes or the container listens on, those of the port mappings), the only one, or among several
+ * the first in HTTP_PORT_PREFERENCE. UDP ports, NON_HTTP_PORTS and the HTTPS ports 443 and 8443 are never suggested.
  */
-export function suggestHttpPort(candidates: readonly ExposedPort[], own?: ExposedPort | null): number | null {
-  if (own && proxyable(own)) return own.port
+export function suggestHttpPort(candidates: readonly ExposedPort[]): number | null {
   const ports = new Set(candidates.filter((p) => proxyable(p) && !TLS_PORTS.has(p.port)).map((p) => p.port))
   if (ports.size === 1) return [...ports][0] ?? null
   return HTTP_PORT_PREFERENCE.find((p) => ports.has(p)) ?? null
@@ -250,6 +248,11 @@ export interface SpecWarning {
 export interface WarningContext {
   /** Settings → Server LAN IP. When given, host ports without an IP are checked against it ('' = not set). */
   serverLanIp?: string
+  /**
+   * What the messages call the host folder of a mount of the spec, when that is not its path: the review names one
+   * whose references reach a secret as it is written. A mount that is not in it goes by its path.
+   */
+  mountNames?: ReadonlyMap<Mount, string>
 }
 
 /** The open-files limit Docker 29 starts containers with. */
@@ -287,16 +290,17 @@ export function specWarnings(spec: ServiceSpec, ctx: WarningContext = {}): SpecW
   for (const m of spec.mounts) {
     if (m.type !== 'bind') continue
     const src = m.source.replace(/\/+$/, '') || '/'
+    const name = ctx.mountNames?.get(m) ?? m.source
     if (src.endsWith('docker.sock'))
       out.push({
         level: 'danger',
         path: 'mounts',
-        message: `${m.source} is the Docker socket: the container can control Docker and is root-equivalent on the host`,
+        message: `${name} is the Docker socket: the container can control Docker and is root-equivalent on the host`,
       })
     else if (src === '/')
       out.push({ level: 'danger', path: 'mounts', message: 'Mounts the whole host filesystem' })
     else if (SENSITIVE_BIND_PREFIXES.some((p) => src === p || src.startsWith(`${p}/`)))
-      out.push({ level: 'warning', path: 'mounts', message: `${m.source} is a sensitive host path` })
+      out.push({ level: 'warning', path: 'mounts', message: `${name} is a sensitive host path` })
   }
   const noLanIp = ctx.serverLanIp === ''
   // in host network mode a mapping names a port the app opens itself: the host-network warning above covers it

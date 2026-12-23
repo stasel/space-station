@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defaultSpec, type ServiceSpec } from '@space-station/shared'
 import type Docker from 'dockerode'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { Bus, type Change } from '#/bus.ts'
 import {
@@ -15,10 +15,11 @@ import {
   volumeName,
 } from '#/core/naming.ts'
 import { getService } from '#/core/records.ts'
-import { storeSpec } from '#/core/specs.ts'
+import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
+import { CALL_TIMEOUT_MS } from '#/docker/client.ts'
 import { LABEL } from '#/docker/labels.ts'
 import { ContainerStates } from '#/docker/state.ts'
 import {
@@ -242,6 +243,68 @@ describe('detectDrift', () => {
     r2.HostConfig.Memory = 64 * MB
     expect(detectDrift(none, r2, IMAGE_ENV).map((i) => i.message)).toEqual([
       'Memory limit is 64 MB; the deployment says none',
+    ])
+  })
+
+  it('offers no redeploy for a limit the kernel of the server does not have', () => {
+    const base = defaultSpec({ type: 'image', image: 'x' }).resources
+    const x = expectedFor(
+      webSpec({ resources: { ...base, cpus: 0.5, memoryMb: 512, memoryReservationMb: 256, pidsLimit: 200 } }),
+    )
+    const none = { memory: false, swap: false, pids: false }
+    // without the memory cgroup Docker creates the container without the limits, and with unlimited swap
+    const r = reported(x)
+    Object.assign(r.HostConfig, { Memory: 0, MemoryReservation: 0, MemorySwap: -1, PidsLimit: null })
+    expect(detectDrift(x, r, IMAGE_ENV, null, none)).toEqual([
+      {
+        field: 'resources',
+        expected: '512 MB',
+        actual: 'none',
+        message: "Memory limit is none: this server's kernel does not support memory limits",
+        fixable: false,
+      },
+      {
+        field: 'resources',
+        expected: '256 MB',
+        actual: 'none',
+        message: "Memory reservation is none: this server's kernel does not support memory limits",
+        fixable: false,
+      },
+      {
+        field: 'resources',
+        expected: '200',
+        actual: 'none',
+        message: "Process limit is none: this server's kernel does not support process limits",
+        fixable: false,
+      },
+    ])
+    // where the kernel has them, or Docker did not say, a redeploy sets them again
+    for (const kernel of [{ memory: true, swap: true, pids: true }, null])
+      expect(detectDrift(x, r, IMAGE_ENV, null, kernel).map((i) => [i.message, i.fixable])).toEqual([
+        ['Memory limit is none; the deployment says 512 MB', undefined],
+        ['Memory reservation is none; the deployment says 256 MB', undefined],
+        ['Process limit is none; the deployment says 200', undefined],
+      ])
+
+    // without swap accounting only the swap part is dropped
+    const swap = reported(x)
+    swap.HostConfig.MemorySwap = -1
+    expect(detectDrift(x, swap, IMAGE_ENV, null, { memory: true, swap: false, pids: true })).toEqual([
+      {
+        field: 'resources',
+        expected: '512 MB',
+        actual: 'unlimited swap',
+        message: "Memory + swap limit is unlimited swap: this server's kernel does not support swap limits",
+        fixable: false,
+      },
+    ])
+
+    // a limit the deployment does not have is one a redeploy removes
+    const free = expectedFor(webSpec({ resources: base }))
+    const limited = reported(free)
+    limited.HostConfig.PidsLimit = 50
+    expect(detectDrift(free, limited, IMAGE_ENV, null, none).map((i) => [i.message, i.fixable])).toEqual([
+      ['Process limit is 50; the deployment says none', undefined],
     ])
   })
 
@@ -492,6 +555,16 @@ class FakeDocker {
   /** The networks Docker lists for the instance filter (null: listing fails). */
   networks: { Name: string; Labels: Record<string, string> }[] | null = null
 
+  /** The image inspects wait for this, when set. */
+  imageHold: Promise<void> | null = null
+
+  /** What `docker info` says of the kernel's limits. */
+  kernel = { MemoryLimit: true, SwapLimit: true, PidsLimit: true }
+
+  async info() {
+    return this.kernel
+  }
+
   async listNetworks() {
     if (!this.networks) throw dockerError(500, 'cannot list networks')
     return structuredClone(this.networks)
@@ -529,6 +602,7 @@ class FakeDocker {
     return {
       inspect: async () => {
         this.calls.push(`image ${id}`)
+        await this.imageHold
         return { Id: id, Config: { Env: IMAGE_ENV } }
       },
     }
@@ -669,6 +743,58 @@ describe('the drift check', () => {
     expect(serviceChanges()).toBeGreaterThan(1)
   })
 
+  it('asks Docker which limits the kernel has, for one missing from every container', async () => {
+    const { docker, engine, svc } = setup()
+    docker.kernel = { MemoryLimit: false, SwapLimit: false, PidsLimit: true }
+    const c = docker.containers.get('cid_api1') as Docker.ContainerInspectInfo
+    Object.assign(c.HostConfig, { Memory: 0, MemorySwap: -1 })
+    const report = [expect.objectContaining({ field: 'resources', actual: 'none', fixable: false })]
+    await engine.drift.checkAll()
+    expect(engine.status(svc()).drift?.items).toEqual(report)
+    engine.drift.forget('svc_api0001')
+    await engine.drift.check('svc_api0001')
+    expect(engine.status(svc()).drift?.items).toEqual(report)
+  })
+
+  it('says that mounts differ without their paths when one of them reaches a secret', async () => {
+    const { app, docker, engine, svc } = setup()
+    const spec = webSpec({
+      ports: [],
+      variables: {},
+      mounts: [{ type: 'bind', source: '${{shared.ROOT}}/files', target: '/data', readOnly: false }],
+    })
+    const root = (secret: boolean) =>
+      app.db.run(`UPDATE projects SET shared_vars = :v WHERE id = 'prj_shop'`, {
+        v: storeVars(app.box, { ROOT: { value: '/srv/hidden', secret, buildArg: false } }),
+      })
+    const stored = { s: storeSpec(app.box, spec) }
+    app.db.run(`UPDATE services SET spec = :s WHERE id = 'svc_api0001'`, stored)
+    app.db.run(`UPDATE deployments SET spec = :s, mounts = :m WHERE id = 'dep_api0001'`, {
+      ...stored,
+      m: JSON.stringify([{ type: 'bind', source: '/srv/hidden/files', target: '/data', readOnly: false }]),
+    })
+    const c = docker.containers.get('cid_api1') as Docker.ContainerInspectInfo
+    Object.assign(c.HostConfig, { Mounts: [] })
+    const items = async () => {
+      await engine.drift.checkAll()
+      return engine.status(svc()).drift?.items
+    }
+
+    root(true)
+    expect(await items()).toEqual([
+      {
+        field: 'mounts',
+        expected: 'as deployed',
+        actual: 'other mounts',
+        message: 'Mounts differ from the deployment',
+      },
+    ])
+    root(false)
+    expect((await items())?.map((i) => i.message)).toEqual([
+      'Mounts are none; the deployment says /srv/hidden/files → /data',
+    ])
+  })
+
   it('leaves out a service that is busy, and an action asked for meanwhile waits for the check', async () => {
     const { app, docker, engine, svc } = setup()
     Object.assign((docker.containers.get('cid_api1') as Docker.ContainerInspectInfo).HostConfig, {
@@ -695,6 +821,34 @@ describe('the drift check', () => {
     // only the active deployment's report counts
     app.db.run(`UPDATE services SET active_deployment_id = 'dep_other01' WHERE id = 'svc_api0001'`)
     expect(engine.status(svc()).drift).toBeNull()
+  })
+
+  it('gives up on an image inspect Docker never answers, so the next pass runs', async () => {
+    const { docker, engine, svc } = setup()
+    Object.assign((docker.containers.get('cid_api1') as Docker.ContainerInspectInfo).HostConfig, {
+      NanoCpus: 2e9,
+    })
+    let fail = (_: Error) => {}
+    docker.imageHold = new Promise<void>((_, reject) => (fail = reject))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const pass = engine.drift.checkAll()
+      await settle()
+      expect(docker.calls).toContain(`image ${IMAGE}`)
+      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT_MS)
+      await pass
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(engine.status(svc()).drift).toBeNull()
+    // Docker's answer comes after all, as an error: nobody waits for it, and it must not end the process
+    fail(dockerError(500, 'too late'))
+    await settle()
+
+    docker.imageHold = null
+    await engine.drift.checkAll()
+    expect(engine.status(svc()).drift?.items.map((i) => i.field)).toEqual(['resources'])
   })
 
   it('tells a names network that could not be created from a container taken off it', async () => {

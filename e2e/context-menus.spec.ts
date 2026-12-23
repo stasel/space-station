@@ -1,6 +1,15 @@
 import { expect, type Locator, type Page, type Route, test } from '@playwright/test'
 import { CONTAINER_TIMEOUT, DATA_VOLUME, DEPLOY_TIMEOUT, PROJECT, RUN } from './fixtures.ts'
-import { call, openProject, query, serviceCard, serviceSheet, stubQuery } from './helpers.ts'
+import {
+  call,
+  closeSheet,
+  openProject,
+  query,
+  serviceCard,
+  serviceSheet,
+  stubQuery,
+  toast,
+} from './helpers.ts'
 
 // The context menus of the project page (features/service-card-menu.tsx, features/project-canvas-menu.tsx): a service
 // card's, by a right click and by the keyboard (Shift+F10, the context-menu key; not on the card's link, which keeps
@@ -36,19 +45,6 @@ const cardMenu = (page: Page, name: string) => page.getByRole('menu', { name: `$
 /** The canvas's menu, named after the project. */
 const canvasMenu = (page: Page) => page.getByRole('menu', { name: `${PROJECT.name} actions` })
 const item = (menu: Locator, name: string) => menu.getByRole('menuitem', { name, exact: true })
-
-/** A toast, by its text. */
-const toast = (page: Page, text: string | RegExp) =>
-  page
-    .getByRole('region', { name: /^Notifications/ })
-    .getByRole('listitem')
-    .filter({ hasText: text })
-
-/** Closes the service sheet by its Close button, as a mouse user does. */
-async function closeSheet(sheet: Locator) {
-  await sheet.getByRole('button', { name: 'Close', exact: true }).click()
-  await expect(sheet).toBeHidden()
-}
 
 /** Right-clicks a card and returns its menu. */
 async function openCardMenu(page: Page, name: string): Promise<Locator> {
@@ -299,7 +295,7 @@ test('Stop, Start and Restart from the menu act on the container, as the sheet d
     await expect(card).not.toContainText('Stopping…')
     await expect(card).toBeFocused()
 
-    // stopped: Start in Stop's place; Restart still runs it, as on the sheet's General tab; the redeploy would start it
+    // stopped: Start in Stop's place; Restart still runs it, as in the sheet's header; the redeploy would start it
     menu = await openCardMenu(page, 'busybox')
     await expect(item(menu, 'Stop')).toHaveCount(0)
     await expect(item(menu, 'Restart')).not.toHaveAttribute('aria-disabled')

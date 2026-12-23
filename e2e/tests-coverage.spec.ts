@@ -3,9 +3,9 @@ import { readFileSync } from 'node:fs'
 import { request as httpsRequest } from 'node:https'
 import { connect } from 'node:net'
 import { expect, type Locator, test } from '@playwright/test'
-import { connectDocker, isNotFound } from '../apps/server/src/docker/client.ts'
+import { isNotFound } from '../apps/server/src/docker/client.ts'
 import { LABEL } from '../apps/server/src/docker/labels.ts'
-import { AUTH_FILE, BASE_URL, DEPLOY_TIMEOUT, freePort, RUN } from './fixtures.ts'
+import { DEPLOY_TIMEOUT, freePort, RUN } from './fixtures.ts'
 import {
   caddyPorts,
   call,
@@ -18,8 +18,9 @@ import {
   serviceCard,
   serviceSheet,
   stageImageService,
+  withSignedInPage,
 } from './helpers.ts'
-import { readState } from './instance.ts'
+import { dockerApi, readState } from './instance.ts'
 
 /**
  * The Domains flow and the two kinds of exposure, with no internet: a DNS key whose token the provider refuses, in
@@ -41,10 +42,6 @@ const PG_PASSWORD = randomBytes(12).toString('hex')
 
 let pgPulled = false
 let pgPort = 0
-
-async function dockerApi() {
-  return (await connectDocker(process.env.SPACE_STATION_DOCKER_HOST ?? process.env.DOCKER_HOST)).docker
-}
 
 /** HTTPS to the e2e Caddy on the loopback, with the hostname as SNI and Host, trusting only the given root. */
 function viaCaddy(host: string, ca: string): Promise<string> {
@@ -104,10 +101,7 @@ test.beforeAll(async () => {
 })
 
 test.afterAll(async ({ browser }) => {
-  const context = await browser.newContext({ baseURL: BASE_URL, storageState: AUTH_FILE })
-  try {
-    const page = await context.newPage()
-    await page.goto('/projects')
+  await withSignedInPage(browser, async (page) => {
     type ProjectView = { id: string; services: { id: string; slug: string }[] }
     // no project when the tests stopped before making it
     const project = await query<ProjectView>(page, 'projects.get', { slug: PROJECT.slug }).catch(() => null)
@@ -119,9 +113,7 @@ test.afterAll(async ({ browser }) => {
     }
     for (const d of await query<{ id: string; name: string }[]>(page, 'domains.list'))
       if (d.name === DOMAIN) await call(page, 'domains.delete', { id: d.id })
-  } finally {
-    await context.close()
-  }
+  })
 })
 
 test('with no DNS key, the Add domain dialog asks for one; a token the provider refuses says why there', async ({

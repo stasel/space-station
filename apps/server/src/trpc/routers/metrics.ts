@@ -6,6 +6,7 @@ import {
   type DeploymentRow,
   deploymentSpec,
   getDeployment,
+  IN_PROGRESS_SQL,
   listAllServices,
   type Service,
 } from '#/core/records.ts'
@@ -43,7 +44,7 @@ function queryWeekOfMinutes(db: Db, now: number): Map<string, WeekOfMinutes> {
     `WITH RECURSIVE deploy_windows (service_id, minute, last) AS (
        SELECT service_id, MAX(started_at / 60000, :from), COALESCE(finished_at, :now) / 60000 FROM deployments
        WHERE started_at IS NOT NULL AND COALESCE(finished_at, :now) >= :from * 60000
-         AND (finished_at IS NOT NULL OR status IN ('queued', 'building', 'deploying'))
+         AND (finished_at IS NOT NULL OR status IN (${IN_PROGRESS_SQL}))
        UNION ALL
        SELECT service_id, minute + 1, last FROM deploy_windows WHERE minute < last
      ),
@@ -79,13 +80,13 @@ function weekOfMinutes(app: App, now: number): Map<string, WeekOfMinutes> {
   return rows
 }
 
-/** The limits a service runs with: its active deployment's, as `metrics.service` takes them. Null without any. */
+/** The limits a service runs with: its active deployment's, not those of a newer spec whose deploy failed. */
 function runningLimits(app: App, svc: Service, active: DeploymentRow | null) {
   try {
     const spec = active ? deploymentSpec(app, active) : svc.spec
     return spec ? { cpus: spec.resources.cpus, memoryMb: spec.resources.memoryMb } : null
   } catch {
-    // a deployment whose settings cannot be read: its row shows no limits rather than break the page
+    // a deployment whose settings cannot be read: no limits are shown rather than break the page
     return null
   }
 }
@@ -149,13 +150,11 @@ export const metricsRouter = router({
          WHERE service_id = :s AND COALESCE(started_at, created_at) BETWEEN :from AND :now ORDER BY at, seq`,
         { s: svc.id, from: from * 60_000, now },
       )
-      // what runs: the active deployment's limits, not those of a newer spec whose deploy failed
       const active = svc.activeDeploymentId ? getDeployment(ctx.app, svc.activeDeploymentId) : null
-      const spec = active ? deploymentSpec(ctx.app, active) : svc.spec
       return {
         points,
         current: ctx.app.metrics.current(svc.id),
-        limits: { cpus: spec?.resources.cpus ?? null, memoryMb: spec?.resources.memoryMb ?? null },
+        limits: runningLimits(ctx.app, svc, active) ?? { cpus: null, memoryMb: null },
         intervalSeconds: fromSamples ? INTERVAL_MS / 1000 : group * 60,
         deployments,
       }

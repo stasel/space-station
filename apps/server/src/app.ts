@@ -11,14 +11,28 @@ import type { LiveMetrics } from '#/metrics/live.ts'
 import type { MetricsSampler } from '#/metrics/sampler.ts'
 import type { SecretBox } from '#/security/secretbox.ts'
 
-/** Docker may be down when the panel starts; requests that need it fail with a clear message until it is back. */
+/**
+ * Docker may be down when the panel starts; requests that need it fail with a clear message until it is back. Once
+ * connected, `conn` stays: each call finds out for itself whether Docker answers.
+ */
 export class DockerHolder {
   conn: DockerConnection | null = null
   error: string | null = 'Not connected yet'
+  /** Why Docker, once connected, gives no answer any more; null while it does. ContainerStates keeps it. */
+  unreachable: string | null = null
 
   get(): DockerConnection {
     if (!this.conn) throw new DockerUnavailableError(this.error ?? 'Docker is not connected')
     return this.conn
+  }
+
+  /**
+   * Refuses while Docker is known not to answer, for what must not begin without it (an apply, a project's delete).
+   * get() does not: a deploy calls it many times, and must not fail halfway for a connection that dropped for a moment.
+   */
+  requireReachable(): void {
+    this.get()
+    if (this.unreachable !== null) throw new DockerUnavailableError(this.unreachable)
   }
 }
 
@@ -26,7 +40,7 @@ export class DockerUnavailableError extends Error {
   override name = 'DockerUnavailableError'
 }
 
-/** Everything a request handler or background job needs. Built once in main.ts. */
+/** Everything a request handler or background job needs. Built once in startPanel (bootstrap.ts). */
 export interface App {
   readonly cfg: Config
   readonly log: FastifyBaseLogger

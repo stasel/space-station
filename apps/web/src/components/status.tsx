@@ -48,6 +48,19 @@ export function Dot({ tone, pulse, className }: { tone: Tone; pulse?: boolean; c
   )
 }
 
+/**
+ * The mark of a project with staged changes, at the end of its line in a list of projects (the sidebar, the project
+ * switcher, the command palette): a dot, and the words for screen readers.
+ */
+export function StagedMark() {
+  return (
+    <>
+      <span aria-hidden className="ml-auto size-1.5 shrink-0 rounded-full bg-staged" />
+      <span className="sr-only">(staged changes)</span>
+    </>
+  )
+}
+
 export function ServiceStatusBadge({ status, className }: { status: ServiceStatus; className?: string }) {
   const meta = SERVICE_STATUS_META[status]
   return (
@@ -58,20 +71,13 @@ export function ServiceStatusBadge({ status, className }: { status: ServiceStatu
   )
 }
 
-export function DeploymentStatusPill({
-  status,
-  className,
-}: {
-  status: DeploymentStatus
-  className?: string
-}) {
+export function DeploymentStatusPill({ status }: { status: DeploymentStatus }) {
   const meta = DEPLOYMENT_STATUS_META[status]
   return (
     <span
       className={cn(
         'inline-flex h-5 items-center gap-1.5 rounded-full border px-2 font-medium text-[11px] uppercase tracking-wide',
         PILL[meta.tone],
-        className,
       )}
     >
       {meta.pulse && <Dot tone={meta.tone} pulse className="size-1.5" />}
@@ -103,9 +109,9 @@ export function TonePill({
 }
 
 /** The running container differs from its deployment (the reconciler's drift check); `count` differences. */
-export function DriftBadge({ count, className }: { count: number; className?: string }) {
+export function DriftBadge({ count }: { count: number }) {
   return (
-    <TonePill tone="warning" className={className}>
+    <TonePill tone="warning">
       <GitCompareArrows aria-hidden className="size-3" />
       Drifted
       <span className="sr-only">

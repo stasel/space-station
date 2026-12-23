@@ -29,6 +29,12 @@ export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`
 }
 
+/** "a", "a and b", "a, b and c". */
+export function listText(names: readonly string[]): string {
+  if (names.length <= 1) return names[0] ?? ''
+  return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
+}
+
 const COUNT_UNITS = [
   [1e9, 'B'],
   [1e6, 'M'],

@@ -446,9 +446,10 @@ A service's **Resources** settings hold its limits:
   `docker info` reports them; on Docker Desktop, its VM's), a number field for any other value, and **No limit**.
   Memory moves from 64 MB up in steps (1 GB, 1.5 GB, 2 GB, 3 GB, 4 GB, 6 GB…), CPUs by tenths. Docker refuses more
   CPUs than the server has, so the field and the review do too, and it refuses less than 6 MB of memory or of a
-  memory reservation, so those fields do too. A memory limit above the server's memory is only a warning: Docker
-  takes it, but it holds nothing back. While Docker does not answer, the sliders go up to 8 CPUs and 16 GB and
-  nothing is checked against the server.
+  memory reservation, so those fields do too. A memory limit above the server's memory is only a warning: Docker takes
+  it, but it holds nothing back. So is a memory, swap or process limit the server's kernel does not support: Docker
+  creates the container without it. While Docker does not answer, the sliders go up to 8 CPUs and 16 GB and nothing is
+  checked against the server.
 - **`/dev/shm` size and ulimits** need a new container: the review marks them so, and the deploy starts one.
 
 **Ulimits** are the limits the kernel sets per process (`docker run --ulimit`). Each row names one of Docker's
@@ -554,10 +555,12 @@ exists.
 
 A difference shows as **Drifted** on the service card. The service sheet lists what differs, with **Redeploy to fix**
 (a normal redeploy: a new container from the service's settings) and **Check again**. When the container of a stopped
-service was started by hand, it offers **Stop to fix** instead, as a redeploy would start the service. Typical causes
-are changes by hand (`docker update`, `docker network connect` or `disconnect`, `docker rename`, `docker stop`) and a
-new server LAN IP in Settings: published ports stay on the old address until a redeploy. The list names variables,
-never their values. A service with a deploy, an action or a recovery in progress is checked once that is done.
+service was started by hand, it offers **Stop to fix** instead, as a redeploy would start the service. A limit the
+server's kernel does not support is listed with that reason, and no redeploy is offered for it, as a new container
+would miss it too. Typical causes are changes by hand (`docker update`, `docker network connect` or `disconnect`,
+`docker rename`, `docker stop`) and a new server LAN IP in Settings: published ports stay on the old address until a
+redeploy. The list names variables, never their values. A service with a deploy, an action or a recovery in progress
+is checked once that is done.
 
 ## Image updates
 
@@ -570,27 +573,34 @@ nothing else to configure.
   `postgres:17` or `nginx:1.27-alpine` to each new release of it, so this is how a patch release arrives. The service
   card and the service's sheet show an arrow in the accent colour, and the Source section names the version when a
   more specific tag names it (`17.7` for `17`). **Update** pulls the tag and deploys it like **Pull and redeploy**,
-  health-checked and rolled back when it fails; the deployment history says "Update".
+  health-checked and rolled back when it fails; the deployment history says "Update". When the pull fails, so does the
+  update, and the service keeps running as it is: unlike a redeploy, it does not fall back on the older image the
+  server has.
 - **A newer version beyond the tag**: `18` for `17`, `1.29-alpine` for `1.27-alpine`. Only tags of the same kind
   count: as many numbers, the same `v` prefix and the same variant, so release candidates and betas never do. A tag
   last pushed more than 90 days before yours doesn't either, whatever its number: an image that changed its
   numbering keeps old tags such as `20.04.1` beside `5.3.1`. The card shows a violet arrow (amber when the accent
   colour is violet or periwinkle) and Source lists them; to move, change the tag there and deploy. A major version
   can change the data format, which a rollback does not undo, so this is always your call.
-- **A service built from GitHub** has an update when its branch has a newer commit than the one it runs. Update builds
-  it.
+- **A service built from GitHub** has an update when its branch (or tag) has another commit than the one it runs.
+  Update builds it.
 - An image pinned to a digest (`nginx@sha256:…`) and a pinned commit never change and are not checked. A tag that
   names no version (`latest`, `stable`) has updates within it, never beyond it.
+- When the tag comes from a secret variable, Space station shows that an update within the tag is there, but not its
+  version, and no newer versions beyond the tag: they would give the tag away.
 
 **Update automatically**, a switch under each service's Source on its General tab, installs its updates within the tag
 once a day at the hour set in Settings → Updates (04:00 by default, in the time zone of the browser that set it). The
 services go one at a time, each health-checked. Each new version is tried once: one that fails its health check, or
-that you rolled back, is not tried again; the next new version is. A stopped service is not updated. Services with
-volumes or host ports restart, with a few seconds of downtime; that is why the hour is yours to pick.
+that you rolled back, is not tried again; the next new version is. When its image could not be pulled (the registry is
+down, or its pull limit is used up) or Space station stopped before the image was there, the next days try again,
+three times in all. The arrow and **Update** stay, so you can still install it yourself. A stopped service is not
+updated. Services with volumes or host ports restart, with a few seconds of downtime; that is why the hour is yours to
+pick.
 
 The checks never pull: they read the tag's digest with a request Docker Hub does not count against its anonymous pull
 limit, and the tag list. When a higher version is listed, they also read when it and your tag were pushed: on Docker
-Hub from its own API, on other registries from the image's small config file, never its layers. They send no
+Hub from its own API, on other registries from the image's small config file, never its layers. They send registries no
 credentials, so a private image says it can't be checked. An image built or tagged on the server itself, with no
 registry behind it, says the same.
 
@@ -674,6 +684,7 @@ Everything Space station knows lives in its data folder, `/srv/space-station` (`
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `space-station.db`                        | SQLite database: projects, services, settings, deployment history, encrypted variables and keys.                                           |
 | `master.key`                              | The key that decrypts every stored secret: variables, DNS tokens, the GitHub token.                                                        |
+| `space-station.lock`                      | Empty. Held while Space station runs, so that a second one cannot use the same folder.                                                     |
 | `backups/space-station-<date>.db`         | A consistent copy of the database every day, the newest 7 kept. A day's copy is never replaced.                                            |
 | `backups/space-station-<date>T<time>Z.db` | A copy made with **Back up now** on the System page, e.g. before a risky change. The newest 7 are kept, counted apart from the daily ones. |
 | `backups/pre-migrate-<time>.db`           | A copy made before each database migration (see [Upgrades](#upgrades)). Never removed by Space station.                                    |
@@ -682,7 +693,8 @@ Everything Space station knows lives in its data folder, `/srv/space-station` (`
 
 The System page lists the copies in `backups/`. It shows Space station's own path to them, `/data/backups`, which is
 `/srv/space-station/backups` on the server (the Backups section's info button says so too). To copy them off the server,
-use the archive command below.
+use the archive command below. Space station keeps the database and its copies readable by root only, so a backup job
+that reads them runs as root.
 
 - **Store a copy of `master.key` apart from your backups**, for example in your password manager. The database
   copies contain the secrets encrypted with this key, so a stolen backup without the key reveals no secret values.
@@ -752,17 +764,24 @@ service the copy doesn't know before you add that service again: a deploy of it 
 
 - **The certificate stays "pending" or shows an error.** The Domains page shows Caddy's own error message. Common
   causes: the token lacks the domain scopes, the domain's public DNS isn't at that provider, or Let's Encrypt's rate
-  limits (use staging). **Retry** on the proxy card applies the configuration again. A domain whose bare name is
-  routed (`@`, e.g. Space station on `example.com`) needs a second certificate for that name, which the proxy requests
-  only once a route uses it; the status stays pending until both are issued.
+  limits (use staging). **Re-apply** on the proxy card (**Retry** while it shows an error) makes the proxy request at
+  once a certificate it does not have yet. For a renewal that fails, use **Restart** there: every hostname is down for
+  a few seconds. A domain whose bare name is routed (`@`, e.g. Space station on `example.com`) needs a second
+  certificate for that name, which the proxy requests only once a route uses it; the status stays pending until both
+  are issued.
 - **The proxy card says "The previous proxy was kept and is running again".** A new proxy container, for a new server
   LAN IP, ports or image, did not start, often because something else already listens on port 80 or 443 at that
   address. The old proxy keeps serving on its old address, with the current routes. Fix the cause and press
   **Retry**, or set the old address back. Space station does not stop the working proxy to try again by itself.
+- **The proxy card says "The proxy's container is not running" or "… keeps restarting".** Space station looks at the
+  container every minute, but does not start one that was stopped, as that may be on purpose: press **Retry**. One that
+  keeps restarting crashes right after each start; the Caddy log on the card says why. **Retry** starts it afresh with
+  the current configuration, which mends a configuration file a power cut left empty, for example. When it still does
+  not start, the card shows Caddy's own error: fix the cause and press **Retry** again.
 - **A service's hostname doesn't resolve on the LAN.** Check the wildcard record from section 2, and make sure your
   machine actually uses that DNS server. Browsers with DNS-over-HTTPS bypass it.
-- **"Cannot reach Docker"** on the System page. Check that the socket is mounted (`/var/run/docker.sock`), and that
-  Docker Engine is 29 or newer (API 1.44 is the minimum).
+- **"Docker is not reachable"** on the System page. Check that Docker is running, that the socket is mounted
+  (`/var/run/docker.sock`), and that Docker Engine is 29 or newer (API 1.44 is the minimum).
 - **New networks fail with "could not find an available, non-overlapping IPv4 address pool".** Configure the address
   pools from section 1.
 - **A deploy fails with "Cannot create the network … with the addresses …".** Another network took that block after
@@ -771,10 +790,10 @@ service the copy doesn't know before you add that service again: a deploy of it 
   activated: when that fails, the deploy goes on and the service reads Drifted. When the network was to get the upper
   half of the subnet, the message names those addresses and where the subnet is set: change it there, then recreate
   the network.
-- **Space station doesn't start: "The master key … is missing" or "… does not belong to this database".** At every start
-  Space station checks that `master.key` is the key its database was encrypted with. It refuses to start rather than
-  create a new key, which would leave the stored secrets unreadable. Save your copy of the key (see Backups) as
-  `master.key` in the current directory, put it back and restart Space station:
+- **Space station doesn't start: "The master key … is missing", "… is damaged" or "… does not belong to this
+  database".** At every start Space station checks that `master.key` is the key its database was encrypted with. It
+  refuses to start rather than create a new key, which would leave the stored secrets unreadable. Save your copy of
+  the key (see Backups) as `master.key` in the current directory, put it back and restart Space station:
 
   ```bash
   sudo sh -c 'umask 077 && cat > /srv/space-station/master.key' < master.key
@@ -783,6 +802,13 @@ service the copy doesn't know before you add that service again: a deploy of it 
 
   If `SPACE_STATION_MASTER_KEY_FILE` points elsewhere, copy the key there. If the key is lost, the secrets stored with it are
   lost too: restore a database copy made with a key you still have, or start over with a new data folder.
+
+  A damaged key file is empty or cut short, after a power cut or a bad copy. When the message says that nothing is
+  encrypted with it yet (a first start that was cut short), move the file away: the next start creates a new key.
+- **Space station doesn't start: "Another Space station is running on the data folder …".** Only one can use a data
+  folder: a second one would stop the first one's running deployments. Stop the other one, or give this one a folder of
+  its own: `SPACE_STATION_HOST_DATA_DIR` in the `.env` of a Docker install (the message names the path inside the
+  container), else `SPACE_STATION_DATA_DIR`.
 - **"Volumes cannot be created: Docker finds no check file in …"** (or "another check file"). Docker does not find
   Space station's data folder at the path Space station gives it for volumes. Set `SPACE_STATION_HOST_DATA_DIR` in
   `deploy/.env` to the folder Compose mounts at `/data` (they are the same variable in `deploy/docker-compose.yml`,

@@ -63,20 +63,27 @@ interface CaddyLogEntry {
 /** What certmagic logs when it got a certificate: the first one, or a renewal. Either replaces an earlier error. */
 const SUCCESS = new Set(['certificate obtained successfully', 'certificate renewed successfully'])
 
+/** The latest error of each certificate name that no success replaced yet, the most recent last. */
+export type OpenCertErrors = Map<string, { at: number; message: string }>
+
 /**
  * The latest certificate error Caddy logged for these names (e.g. `*.example.com` and `example.com`) that no later
  * success for the same name replaced, ignoring lines logged before `since` (ms): from before the domain or its DNS
  * key last changed. Caddy logs JSON lines such as {"level":"error","logger":"tls.obtain","msg":"could not get
  * certificate from issuer","identifier":"*.example.com","error":"…"}, or "will retry" with "[*.example.com] Renew: …"
  * in its error.
+ * The lines are only the end of the log, so `open` carries the errors from one call to the next (with the same
+ * `since`): one whose line newer lines have pushed out still counts until a success. It loses the names no longer
+ * asked for.
  */
 export function certErrorFrom(
   lines: string[],
   names: string[],
   since = 0,
+  open: OpenCertErrors = new Map(),
 ): { at: number; message: string } | null {
   const wanted = names.map((n) => n.toLowerCase())
-  const open = new Map<string, { at: number; message: string }>()
+  for (const name of open.keys()) if (!wanted.includes(name)) open.delete(name)
   for (const line of lines) {
     if (!line.startsWith('{')) continue
     let e: CaddyLogEntry

@@ -36,6 +36,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
 import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { CERT_MODES, type CertMode, keyFormReady, pickKey } from '@/lib/dns-keys'
@@ -102,9 +103,16 @@ export function useKeyForm(existing?: Credential) {
   const [provider, setProvider] = useState<ProviderId>(providerOf(existing))
   const [label, setLabel] = useState(existing?.label ?? '')
   const [token, setToken] = useState('')
-  const create = useMutation(trpc.domains.createCredential.mutationOptions())
-  const update = useMutation(trpc.domains.updateCredential.mutationOptions())
+  // said here, not by the caller: a save whose form was closed or opened again meanwhile still saved the key
+  const create = useMutation(
+    trpc.domains.createCredential.mutationOptions({ onSuccess: (key) => toast.success(key.message) }),
+  )
+  const update = useMutation(
+    trpc.domains.updateCredential.mutationOptions({ onSuccess: () => toast.success('Saved') }),
+  )
   const pending = create.isPending || update.isPending
+  useForgetOnEdit(create.reset, [provider, label, token], pending)
+  useForgetOnEdit(update.reset, [provider, label, token], pending)
   const ready = keyFormReady({ label, token, editing: !!existing })
   return {
     existing,
@@ -118,6 +126,7 @@ export function useKeyForm(existing?: Credential) {
     ready,
     pending,
     error: create.error ?? update.error,
+    /** Starts over, letting go of a save still under way: its `onSaved` is not called then. */
     reset: () => {
       setProvider(providerOf(existing))
       setLabel(existing?.label ?? '')
@@ -125,15 +134,19 @@ export function useKeyForm(existing?: Credential) {
       create.reset()
       update.reset()
     },
-    /** Checks and saves the key; `onSaved` gets its id and what the check said. */
-    save: (onSaved: (key: { id: string; message: string }) => void) => {
+    /** Checks and saves the key, and says so; `onSaved` gets its id. */
+    save: (onSaved: (id: string) => void) => {
       if (!ready || pending) return
       if (existing)
         update.mutate(
           { id: existing.id, label: label.trim(), token: token.trim() || undefined },
-          { onSuccess: () => onSaved({ id: existing.id, message: 'Saved' }) },
+          { onSuccess: () => onSaved(existing.id) },
         )
-      else create.mutate({ provider, label: label.trim(), token: token.trim() }, { onSuccess: onSaved })
+      else
+        create.mutate(
+          { provider, label: label.trim(), token: token.trim() },
+          { onSuccess: (key) => onSaved(key.id) },
+        )
     },
   }
 }
@@ -236,10 +249,7 @@ export function KeyDialog({
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            form.save((key) => {
-              toast.success(key.message)
-              onOpenChange(false)
-            })
+            form.save(() => onOpenChange(false))
           }}
         >
           <DialogHeader>
@@ -370,10 +380,9 @@ export function DnsKeyField({
   const save = () => {
     // the button is disabled the same way; Enter in a field comes here too
     if (busy) return
-    form.save((key) => {
-      toast.success(key.message)
-      setSaved(key.id)
-      void awaitList(key.id)
+    form.save((savedId) => {
+      setSaved(savedId)
+      void awaitList(savedId)
     })
   }
   const cancel = () => {

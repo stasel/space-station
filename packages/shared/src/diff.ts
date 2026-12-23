@@ -183,6 +183,26 @@ export function describeMount(m: Mount): string {
   return `${src} → ${m.target}${m.readOnly ? ' (read-only)' : ''}`
 }
 
+/** A device: "/dev/ttyUSB0", "/dev/ttyUSB0 → /dev/ttyACM0", with its permissions when they are not all of them. */
+export function describeDevice(d: ServiceSpec['advanced']['devices'][number]): string {
+  const to = d.containerPath === d.hostPath ? '' : ` → ${d.containerPath}`
+  return `${d.hostPath}${to}${d.permissions === 'rwm' ? '' : ` (${d.permissions})`}`
+}
+
+/** A tmpfs mount: "/tmp", or "/tmp, 64 MB". */
+export function describeTmpfs(t: ServiceSpec['advanced']['tmpfs'][number]): string {
+  return t.sizeMb === null ? t.target : `${t.target}, ${t.sizeMb} MB`
+}
+
+/** An advanced setting's value. */
+function describeAdvanced(key: keyof ServiceSpec['advanced'], a: ServiceSpec['advanced']): string {
+  if (key === 'gpus') return describeGpus(a.gpus)
+  if (key === 'devices') return fmt(a.devices.map(describeDevice))
+  // a size has a comma of its own
+  if (key === 'tmpfs') return a.tmpfs.map(describeTmpfs).join('; ') || '–'
+  return fmt(a[key])
+}
+
 /** A mapping by its host side, which is unique in a spec (serviceSpecSchema): what a diff entry is about. */
 const mappingKey = (m: PortMapping) => `${m.hostIp}|${m.hostPort}/${m.protocol}`
 
@@ -292,7 +312,12 @@ export function diffVariables(before: Variables, after: Variables): SpecChange[]
         kind: 'changed',
         before: bText,
         after: aText,
-        impact: 'restart',
+        // A container gets the resolved value and knows no flags, so a change of only those restarts nothing. Except
+        // for a build: a value becomes a build arg or stops being one, or moves between the args and the secrets.
+        impact:
+          valueChanged || b.buildArg !== a.buildArg || (a.buildArg && b.secret !== a.secret)
+            ? 'restart'
+            : 'live',
         secret,
       })
     }
@@ -513,8 +538,8 @@ export function diffSpecs(
     push({
       section: 'advanced',
       label: ADVANCED_LABELS[key] ?? key,
-      before: key === 'gpus' ? describeGpus(before.advanced.gpus) : fmt(before.advanced[key]),
-      after: key === 'gpus' ? describeGpus(after.advanced.gpus) : fmt(after.advanced[key]),
+      before: describeAdvanced(key, before.advanced),
+      after: describeAdvanced(key, after.advanced),
       impact: 'restart',
     })
   }

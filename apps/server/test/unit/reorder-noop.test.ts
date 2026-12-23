@@ -2,14 +2,13 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec, type Mount, type ServiceSpec } from '@space-station/shared'
+import { defaultSpec, type Mount, type ServiceSpec, sameSpec } from '@space-station/shared'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import { saveDraft } from '#/core/records.ts'
 import { loadSpec, storeSpec } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
-import { isDraftNoop } from '#/engine/apply.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 import { mapping, route } from '../../../../packages/shared/test/fixtures/ports.ts'
@@ -168,10 +167,9 @@ describe('reordering stages nothing', () => {
     expect(storedDraft(f.serviceId)).toBeNull()
   })
 
-  it('isDraftNoop ignores the order of mappings, HTTP addresses, mounts and shared networks', () => {
-    expect(isDraftNoop(applied, reordered)).toBe(true)
-    expect(isDraftNoop(applied, { ...reordered, variables: { LOG_LEVEL: v('debug') } })).toBe(false)
-    expect(isDraftNoop(applied, { ...applied, routes: [...applied.routes].reverse() })).toBe(false)
-    expect(isDraftNoop(null, applied)).toBe(false)
+  it('sameSpec ignores the order of mappings, HTTP addresses, mounts and shared networks', () => {
+    expect(sameSpec(applied, reordered)).toBe(true)
+    expect(sameSpec(applied, { ...reordered, variables: { LOG_LEVEL: v('debug') } })).toBe(false)
+    expect(sameSpec(applied, { ...applied, routes: [...applied.routes].reverse() })).toBe(false)
   })
 })

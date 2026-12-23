@@ -2,7 +2,9 @@ import {
   domainNameSchema,
   externalRouteInputSchema,
   hostnameFor,
+  hostOf,
   idSchema,
+  sameIp,
   subdomainSchema,
 } from '@space-station/shared'
 import { z } from 'zod'
@@ -11,12 +13,15 @@ import {
   type CertMode,
   type CredentialRow,
   checkDomainDns,
+  dnsTokenRedactor,
   getDomain,
   listDomains,
   panelHostname,
+  type RouteUse,
   recordDnsCheck,
   routeUses,
   syncAllowedHosts,
+  UnreadableDeploymentError,
 } from '#/core/domains.ts'
 import { externalHostnames, listExternalRoutes, storedExternalRoutes } from '#/core/external-routes.ts'
 import { audit } from '#/db/audit.ts'
@@ -32,7 +37,6 @@ import { isNotFound } from '#/docker/client.ts'
 import { isOurs } from '#/docker/labels.ts'
 import { type RuntimeLine, tailContainerLogs } from '#/docker/logs.ts'
 import { newId } from '#/ids.ts'
-import { createRedactor } from '#/security/redact.ts'
 import { fail, protectedProcedure, router } from '../init.ts'
 
 /** The certificate modes; the web app's `CERT_MODES` (apps/web/src/lib/dns-keys.ts) describes each. */
@@ -94,13 +98,26 @@ async function checkKey(
 }
 
 /**
+ * The hostnames services use, before one is taken or its domain removed: refused while a service's current deployment
+ * cannot be read, since it may serve that hostname.
+ */
+function knownRouteUses(app: App): RouteUse[] {
+  try {
+    return routeUses(app, { strict: true })
+  } catch (err) {
+    if (err instanceof UnreadableDeploymentError) fail(err.message)
+    throw err
+  }
+}
+
+/**
  * Why a LAN host cannot take this hostname, or null: Space station's own address, a service's HTTP address (live,
  * applied or staged, as the Routes list shows them) or another LAN host already has it. The same name counts however
  * it is split: lan.example.com as @ of lan.example.com or as lan of example.com.
  */
 function externalRouteClash(app: App, hostname: string, exceptId: string | null): string | null {
   if (panelHostname(app) === hostname) return `${hostname} is Space station's own address`
-  const use = routeUses(app).find((u) => u.hostname === hostname)
+  const use = knownRouteUses(app).find((u) => u.hostname === hostname)
   if (use) return `${hostname} is used by ${use.projectSlug}/${use.serviceSlug}`
   const other = listExternalRoutes(app).find((r) => r.hostname === hostname && r.id !== exceptId)
   if (other) return `${hostname} already goes to ${other.target}`
@@ -116,13 +133,14 @@ function saveExternalRoute(
   const d = getDomain(app, input.domainId) ?? fail('Domain not found', 'NOT_FOUND')
   const hostname = hostnameFor(input.subdomain, d.name)
   // the proxy itself, by its container's name or on the ports it publishes: the request would come back to this
-  // route, again and again (loopback addresses the schema refuses already)
-  const [host, port] = [input.target.slice(0, input.target.lastIndexOf(':')), input.target.split(':').pop()]
-  const lanIp = app.settings.get('serverLanIp')
-  const selves = new Set([app.cfg.caddyContainer, 'host.docker.internal', ...(lanIp ? [lanIp] : [])])
+  // route, again and again (loopback addresses the schema refuses already). The LAN host's own name leads to the
+  // proxy too, through the wildcard record; other names under the domain can have records of their own
+  const [host, port] = [hostOf(input.target), input.target.split(':').pop()]
+  const server =
+    host === 'host.docker.internal' || host === hostname || sameIp(host, app.settings.get('serverLanIp'))
   if (
     host === app.cfg.caddyContainer ||
-    (selves.has(host) && [app.cfg.caddyHttpPort, app.cfg.caddyHttpsPort].map(String).includes(port ?? ''))
+    (server && [app.cfg.caddyHttpPort, app.cfg.caddyHttpsPort].map(String).includes(port ?? ''))
   )
     fail(`${input.target} is the proxy itself: point a LAN host at the device's own address and port.`)
   const clash = externalRouteClash(app, hostname, id)
@@ -245,9 +263,9 @@ export const domainsRouter = router({
         })
         reconfigure(ctx.app)
       }
-      ctx.app.db.run('UPDATE dns_credentials SET label = :l, updated_at = :t WHERE id = :id', {
+      // updated_at says when the token changed: certificate errors from before it no longer count (caddy/manager.ts)
+      ctx.app.db.run('UPDATE dns_credentials SET label = :l WHERE id = :id', {
         l: input.label,
-        t: Date.now(),
         id: cred.id,
       })
       ctx.app.bus.change({ kind: 'domains' })
@@ -406,9 +424,12 @@ export const domainsRouter = router({
         },
       )
       audit(app.db, { actor: ctx.user.username, action: 'domain.create', target: input.name, ip: ctx.ip })
-      recordDnsCheck(app, id, await checkDomainDns(app, input.name))
       app.bus.change({ kind: 'domains' })
       reconfigure(app)
+      // last: a LAN DNS that does not answer takes many seconds, and the proxy (its image, on a first setup) need
+      // not wait for it
+      recordDnsCheck(app, id, await checkDomainDns(app, input.name))
+      app.bus.change({ kind: 'domains' })
       return { id }
     }),
 
@@ -426,8 +447,12 @@ export const domainsRouter = router({
       if (input.certMode === 'dns01' && !input.credentialId)
         fail('Choose the DNS key that can edit this domain')
       const cred = input.credentialId ? getCredential(app, input.credentialId) : null
+      const credentialId = input.certMode === 'dns01' ? input.credentialId : null
+      // Nothing changed: the proxy would have nothing to reload, so the status (and the error of a failing
+      // certificate) stays as it is. Trying again is the proxy card's Re-apply.
+      if (d.cert_mode === input.certMode && d.credential_id === credentialId) return { ok: true }
       // switching to a key: it must manage this domain, or the certificate fails only at the next issue or renewal
-      if (cred && input.certMode === 'dns01' && (d.cert_mode !== 'dns01' || d.credential_id !== cred.id)) {
+      if (cred && input.certMode === 'dns01') {
         const who = `the key ${cred.label}`
         const problem = await coverage(cred.provider, app.box.open(cred.token), [d.name], who, signal)
         if (problem) fail(problem.message)
@@ -436,7 +461,7 @@ export const domainsRouter = router({
         `UPDATE domains SET cert_mode = :m, credential_id = :c, cert_status = 'pending', cert_error = NULL, updated_at = :t WHERE id = :id`,
         {
           m: input.certMode satisfies CertMode,
-          c: input.certMode === 'dns01' ? input.credentialId : null,
+          c: credentialId,
           t: Date.now(),
           id: d.id,
         },
@@ -451,7 +476,7 @@ export const domainsRouter = router({
     const { app } = ctx
     const d = getDomain(app, input.id) ?? fail('Domain not found', 'NOT_FOUND')
     // live routes count too: after a failed deploy the running deployment can serve a hostname its spec dropped
-    const users = routeUses(app).filter((u) => u.domainId === d.id)
+    const users = knownRouteUses(app).filter((u) => u.domainId === d.id)
     if (users.length) {
       const services = [...new Set(users.map((u) => `${u.projectSlug}/${u.serviceSlug}`))].join(', ')
       const stillLive = [...new Set(users.filter((u) => u.live && !u.applied).map((u) => u.hostname))]
@@ -501,9 +526,10 @@ export const domainsRouter = router({
   }),
 
   /**
-   * Re-applies the config (e.g. after a failed build) and re-reads the certificates. When the image is missing this
-   * only starts its pull or build ('preparing'). A new Caddy (address, image or ports) that did not start before is
-   * tried again, though that stops the one that serves for a moment.
+   * Re-applies the config (e.g. after a failed build) and re-reads the certificates. A running Caddy reloads it even
+   * when nothing changed, and then requests the certificates it does not have yet at once. When the image is missing
+   * this only starts its pull or build ('preparing'). A new Caddy (address, image or ports) that did not start before
+   * is tried again, though that stops the one that serves for a moment.
    */
   retryCaddy: protectedProcedure.mutation(async ({ ctx }) => {
     await ctx.app.caddy.apply({ recreate: true })
@@ -534,15 +560,7 @@ export const domainsRouter = router({
           lines: [],
           note: `${app.cfg.caddyContainer} was not created by this Space station; its log is not shown`,
         }
-      const tokens: string[] = []
-      for (const c of app.db.all<{ token: string }>('SELECT token FROM dns_credentials')) {
-        try {
-          tokens.push(app.box.open(c.token))
-        } catch {
-          // unreadable with this key: Caddy cannot have it either
-        }
-      }
-      const redact = createRedactor(tokens)
+      const redact = dnsTokenRedactor(app)
       const lines = await tailContainerLogs(docker, info.Id, input.tail)
       return { lines: lines.map((l) => ({ ...l, m: redact(l.m) })), note: null }
     }),
@@ -568,7 +586,7 @@ export const domainsRouter = router({
             `${d.name} is plain HTTP, and Space station's address needs HTTPS: its password and session would cross the network in the clear. Pick a domain with Let's Encrypt or the local CA, or switch ${d.name} to one of them in its certificate settings.`,
           )
         const host = hostnameFor(input.route.subdomain, d.name)
-        const clash = routeUses(app).find((u) => u.hostname === host)
+        const clash = knownRouteUses(app).find((u) => u.hostname === host)
         if (clash) fail(`${host} is used by ${clash.projectSlug}/${clash.serviceSlug}`)
         const lan = externalHostnames(app).get(host)
         if (lan) fail(`${host} is a LAN host that goes to ${lan}`)

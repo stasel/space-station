@@ -34,6 +34,8 @@ const dir = mkdtempSync(join(tmpdir(), 'panel-service-stage-audit-'))
 migrate(join(dir, 'space-station.db'), join(dir, 'backups'), quiet as never)
 const db = new Db(join(dir, 'space-station.db'))
 const box = new SecretBox(randomBytes(32))
+/** Services whose delete runs (Engine.deleting). */
+const deleting = new Set<string>()
 const app = {
   cfg: { port: 3000, caddyHttpPort: 80, caddyHttpsPort: 443 },
   log: quiet,
@@ -43,7 +45,10 @@ const app = {
   settings: { get: () => null },
   docker: { conn: null },
   instanceId: 'service-stage-audit',
-  engine: { status: () => ({ status: 'online', active: null, container: null }) },
+  engine: {
+    status: () => ({ status: 'online', active: null, container: null }),
+    deleting: (id: string) => deleting.has(id),
+  },
 } as unknown as App
 const api = appRouter.createCaller({
   app,
@@ -133,6 +138,41 @@ describe("a service's staging steps", () => {
       'Type worker to confirm',
     )
     expect(listAudit(db, 1)[0]?.id).toBe(before)
+  })
+})
+
+describe('a service whose delete runs already', () => {
+  it('refuses to take the deletion back, or to change it, and writes nothing', async () => {
+    const id = service('svc_audit0010', 'old', true)
+    await api.services.stageDelete({ id, withVolumes: true, confirm: 'old' })
+    const before = listAudit(db, 1)[0]?.id
+    deleting.add(id)
+    const refused = 'This service is being deleted'
+    await expect(api.services.unstageDelete({ id })).rejects.toThrow(refused)
+    await expect(api.services.discard({ id })).rejects.toThrow(refused)
+    await expect(api.services.stageDelete({ id, withVolumes: false, confirm: 'old' })).rejects.toThrow(
+      refused,
+    )
+    expect(getService(app, id)?.pendingDelete).toBe(2)
+    expect(listAudit(db, 1)[0]?.id).toBe(before)
+    // a delete that failed leaves the service staged: it can be kept again
+    deleting.delete(id)
+    await api.services.unstageDelete({ id })
+    expect(getService(app, id)?.pendingDelete).toBe(0)
+  })
+
+  it('is left alone when all staged changes are discarded', async () => {
+    const going = service('svc_audit0011', 'going', true)
+    const waiting = service('svc_audit0012', 'waiting', true)
+    const fresh = service('svc_audit0013', 'fresh', false)
+    await api.services.stageDelete({ id: going, withVolumes: false, confirm: 'going' })
+    await api.services.stageDelete({ id: waiting, withVolumes: false, confirm: 'waiting' })
+    deleting.add(going)
+    await api.changes.discard({ projectId: 'prj_audit0001' })
+    deleting.delete(going)
+    expect(getService(app, going)?.pendingDelete).toBe(1)
+    expect(getService(app, waiting)?.pendingDelete).toBe(0)
+    expect(getService(app, fresh)).toBeNull()
   })
 })
 

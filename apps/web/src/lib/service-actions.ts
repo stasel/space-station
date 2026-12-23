@@ -1,7 +1,6 @@
 /**
  * What a service's actions may do now, from what the service card and the service sheet both carry. One rule for
- * the controls on the sheet's General tab and the cards' context menus (serviceMenu). Pure, so the unit tests import
- * it.
+ * the controls in the sheet's header and the cards' context menus (serviceMenu). Pure, so the unit tests import it.
  */
 import type { ServiceStatus } from '@space-station/shared'
 
@@ -17,27 +16,38 @@ export interface ServiceActionInput {
 export interface ServiceActionState {
   /** The active deployment's container should run and does: Stop rather than Start. */
   running: boolean
-  /** A deploy or a recovery is under way. */
-  busy: boolean
   /** Start, stop and restart act on the active deployment, so there must be one. */
   canControl: boolean
-  /** Redeploying needs an applied spec, no deploy under way and no staged deletion. */
-  canRedeploy: boolean
   redeployLabel: 'Pull and redeploy' | 'Build and redeploy'
 }
 
+const NOT_DEPLOYED = 'Not deployed yet: deploy the staged changes first'
+
+/** Why Stop, Start and Restart cannot run (`canControl`). */
+export const NO_DEPLOYMENT = 'No deployment is active'
+
+/**
+ * Why a redeploy, or an update, which is one, cannot run now; null when it can. The one text for it, on the card's
+ * menu and in the sheet (its controls, Updates, the drift banner). A staged deletion comes first: it still blocks
+ * once what is under way is done, and only the user can take it back.
+ */
+export function redeployBlocked(s: ServiceActionInput): string | null {
+  if (s.isNew) return NOT_DEPLOYED
+  if (s.pendingDelete > 0) return 'Deletion staged: keep the service first'
+  if (s.status === 'recovering') return 'Recovering after a Space station restart'
+  if (s.status === 'deploying') return 'A deployment is under way'
+  return null
+}
+
 export function serviceActionState(s: ServiceActionInput): ServiceActionState {
-  const busy = s.status === 'deploying' || s.status === 'recovering'
   return {
     running: s.hasActiveDeployment && s.desiredState === 'running' && s.status !== 'stopped',
-    busy,
     canControl: s.hasActiveDeployment,
-    canRedeploy: !s.isNew && !busy && s.pendingDelete === 0,
     redeployLabel: s.sourceType === 'github' ? 'Build and redeploy' : 'Pull and redeploy',
   }
 }
 
-/** The controls of the sheet's General tab (Update in its Updates section), which the card menu has too. */
+/** The controls in the sheet's header, and Update on its General tab (Updates). The card menu has them all too. */
 export type ServiceControl = 'stop' | 'start' | 'restart' | 'redeploy' | 'update'
 
 export type ServiceMenuAction =
@@ -78,9 +88,6 @@ export interface ServiceMenuInput extends ServiceActionInput {
   update?: { available: boolean; kind: 'image' | 'github'; version: string | null } | null
 }
 
-const NOT_DEPLOYED = 'Not deployed yet: deploy the staged changes first'
-const NO_DEPLOYMENT = 'No deployment is active'
-
 /**
  * What a control running on the service says, whether the card's menu or the sheet started it: on the card, and on
  * the menu's controls.
@@ -95,10 +102,10 @@ export const CONTROL_RUNNING: Record<ServiceControl, string> = {
 
 /**
  * A service card's context menu, in groups (separated in the menu): the tabs to open, the controls, its addresses,
- * and taking back or deleting. The controls are available exactly when the sheet's General tab offers them
- * (serviceActionState): Stop or Start, Restart and the redeploy act on the active deployment, which a new service has
+ * and taking back or deleting. The controls are available exactly when the sheet's header offers them
+ * (serviceActionState, redeployBlocked): Stop or Start and Restart act on the active deployment, which a new service has
  * none of, and a redeploy waits for a deploy under way and refuses a staged deletion, as the server does; it says what
- * it does beyond its name, as the sheet's Controls info does (`note`). `pending` is a control still running
+ * it does beyond its name, as the header's tooltips do (`note`). `pending` is a control still running
  * on the service, started from the menu or the sheet: the controls wait for it. Logs need a container, as the sheet's
  * tab does. Duplicate… stages a copy of any service, a new one or one staged for deletion too, as the General tab's
  * button does. Discard is for a deployed service's staged settings (a new one is removed by Delete…, typed to
@@ -112,13 +119,7 @@ export function serviceMenu(s: ServiceMenuInput, pending: ServiceControl | null 
     unavailable: s.isNew ? NOT_DEPLOYED : pending ? CONTROL_RUNNING[pending] : why,
   })
   const noDeployment = state.canControl ? null : NO_DEPLOYMENT
-  const redeployWhy = state.canRedeploy
-    ? null
-    : s.status === 'recovering'
-      ? 'Recovering after a Space station restart'
-      : state.busy
-        ? 'A deployment is under way'
-        : 'Deletion staged: keep the service first'
+  const redeployWhy = redeployBlocked(s)
   const tabs: ServiceMenuItem[] = [
     { action: 'open', label: 'Open', unavailable: null },
     { action: 'logs', label: 'Logs', unavailable: s.isNew ? NOT_DEPLOYED : null },

@@ -3,6 +3,7 @@ import { Resolver } from 'node:dns/promises'
 import { isIPv6 } from 'node:net'
 import { hostnameFor, type ServiceSpec, sameIp } from '@space-station/shared'
 import type { App } from '#/app.ts'
+import { createRedactor } from '#/security/redact.ts'
 import {
   type DeploymentRow,
   deploymentSpec,
@@ -45,6 +46,22 @@ export function listDomains(app: App): DomainRow[] {
   return app.db.all<DomainRow>('SELECT * FROM domains ORDER BY name')
 }
 
+/**
+ * Masks the tokens of every DNS key. Caddy's config holds them, so what Caddy prints (its log, and the errors made
+ * from it) goes through this before it is shown, stored or logged.
+ */
+export function dnsTokenRedactor(app: App): (text: string) => string {
+  const tokens: string[] = []
+  for (const c of app.db.all<{ token: string }>('SELECT token FROM dns_credentials')) {
+    try {
+      tokens.push(app.box.open(c.token))
+    } catch {
+      // unreadable with this key: Caddy cannot have it either
+    }
+  }
+  return createRedactor(tokens)
+}
+
 export function getDomain(app: App, id: string): DomainRow | null {
   return app.db.get<DomainRow>('SELECT * FROM domains WHERE id = :id', { id }) ?? null
 }
@@ -68,9 +85,27 @@ export interface RouteUse {
   removing: boolean
 }
 
+/** The stored settings of a service's current deployment cannot be read. The message names the service. */
+export class UnreadableDeploymentError extends Error {
+  override name = 'UnreadableDeploymentError'
+  /** `project/service`. */
+  readonly label: string
+  /** The container that deployment runs in. */
+  readonly containerName: string
+
+  constructor(label: string, containerName: string, cause: unknown) {
+    super(`The current deployment of ${label} cannot be read, so Space station cannot tell what it uses`, {
+      cause,
+    })
+    this.label = label
+    this.containerName = containerName
+  }
+}
+
 /**
  * The deployment the proxy serves a service from: the active one, once it has a container. Its snapshot, not the
- * applied spec, says what runs: a newer spec whose deploy failed (or still runs) is not live.
+ * applied spec, says what runs: a newer spec whose deploy failed (or still runs) is not live. Throws
+ * UnreadableDeploymentError when that snapshot cannot be read.
  */
 export function liveDeployment(
   app: App,
@@ -78,11 +113,25 @@ export function liveDeployment(
 ): { deployment: DeploymentRow; containerName: string; spec: ServiceSpec } | null {
   const deployment = s.activeDeploymentId ? getDeployment(app, s.activeDeploymentId) : null
   if (!deployment?.container_name) return null
-  return { deployment, containerName: deployment.container_name, spec: deploymentSpec(app, deployment) }
+  const containerName = deployment.container_name
+  try {
+    return { deployment, containerName, spec: deploymentSpec(app, deployment) }
+  } catch (err) {
+    const project = app.db.get<{ slug: string }>('SELECT slug FROM projects WHERE id = :id', {
+      id: s.projectId,
+    })
+    throw new UnreadableDeploymentError(`${project?.slug ?? '?'}/${s.slug}`, containerName, err)
+  }
 }
 
-/** Every hostname that services use (live, applied or staged), grouped by domain. */
-export function routeUses(app: App): RouteUse[] {
+/**
+ * Every hostname that services use (live, applied or staged), sorted by hostname.
+ *
+ * `strict`, before a hostname is taken or its domain removed: a service whose current deployment cannot be read
+ * throws UnreadableDeploymentError, since it may serve that hostname. Otherwise such a service is listed by its
+ * settings alone, so one broken row cannot break the Domains page.
+ */
+export function routeUses(app: App, opts: { strict?: boolean } = {}): RouteUse[] {
   const names = new Map(listDomains(app).map((d) => [d.id, d.name]))
   const out: RouteUse[] = []
   const key = (port: number, domainId: string, sub: string) => `${port}|${domainId}|${sub}`
@@ -91,7 +140,12 @@ export function routeUses(app: App): RouteUse[] {
   for (const s of listAllServices(app)) {
     const project = getProject(app, s.projectId)
     if (!project) continue
-    const liveSpec = liveDeployment(app, s)?.spec ?? null
+    let liveSpec: ServiceSpec | null = null
+    try {
+      liveSpec = liveDeployment(app, s)?.spec ?? null
+    } catch (err) {
+      if (opts.strict || !(err instanceof UnreadableDeploymentError)) throw err
+    }
     const next = s.pendingDelete ? null : (s.draft ?? s.spec)
     const live = keys(liveSpec)
     const applied = keys(s.spec)

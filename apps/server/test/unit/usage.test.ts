@@ -55,6 +55,7 @@ const app = {
     conn: null,
     // volumes.list asks Docker for the volumes that exist: dockerVolumes, and it lists those services use
     get: () => ({ docker: { listVolumes: async () => ({ Volumes: dockerVolumes }) } }),
+    requireReachable: () => {},
   },
   instanceId: 'usage-test',
 } as unknown as App

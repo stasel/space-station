@@ -18,9 +18,11 @@ import {
   arrange,
   CARD_HEIGHT,
   CARD_WIDTH,
+  dropPlaces,
   floatingEdgePoints,
   inView,
   loadViewport,
+  type Point,
   placeNodes,
   saveViewport,
 } from '../../../web/src/lib/canvas.ts'
@@ -185,6 +187,35 @@ describe('canvas geometry', () => {
     expect(placeNodes([{ id: 'x', canvas: null }]).get('x')).toEqual({ x: 0, y: 0 })
   })
 
+  it('saves the places shown with the first drop, so no other card moves', () => {
+    const services: { id: string; canvas: Point | null }[] = ['a', 'b', 'c', 'd', 'e'].map((id) => ({
+      id,
+      canvas: null,
+    }))
+    const before = placeNodes(services)
+    const shown = [...before].map(([id, position]) => ({ id, position }))
+    const saved = dropPlaces(services, shown, [{ id: 'c', position: { x: 620.4, y: 19.6 } }])
+    expect(saved.find((p) => p.id === 'c')).toEqual({ id: 'c', x: 620, y: 20 })
+    const at = new Map(saved.map(({ id, x, y }) => [id, { x, y }]))
+    const after = placeNodes(services.map((s) => ({ ...s, canvas: at.get(s.id) ?? s.canvas })))
+    expect(after).toEqual(new Map(before).set('c', { x: 620, y: 20 }))
+  })
+
+  it('saves only the moved card once every card has a place, and none of a service that is gone', () => {
+    const services = [
+      { id: 'a', canvas: { x: 0, y: 0 } },
+      { id: 'b', canvas: { x: 304, y: 0 } },
+    ]
+    const shown = [
+      { id: 'a', position: { x: 0, y: 0 } },
+      { id: 'b', position: { x: 304, y: 0 } },
+      { id: 'gone', position: { x: 608, y: 0 } },
+    ]
+    const moved = { id: 'b', position: { x: 400, y: 50 } }
+    expect(dropPlaces(services, shown, [moved])).toEqual([{ id: 'b', x: 400, y: 50 }])
+    expect(dropPlaces(services, shown, [{ id: 'gone', position: { x: 1, y: 1 } }])).toEqual([])
+  })
+
   it('arranges in columns so every arrow points right, cutting cycles', () => {
     const services = ['web', 'api', 'db', 'cache', 'lone'].map((id) => ({ id, canvas: null }))
     const places = arrange(services, [
@@ -208,6 +239,18 @@ describe('canvas geometry', () => {
       ],
     )
     expect(cyclic.size).toBe(2)
+  })
+
+  it('arranges in even rows, with more room below a card too tall for its row', () => {
+    const services = ['a', 'b', 'c', 'd'].map((id) => ({ id, canvas: null }))
+    const heights: Record<string, number> = { a: 120, b: 229.5, c: 151 }
+    const places = arrange(services, [], (id) => heights[id])
+    const y = (id: string) => places.get(id)?.y as number
+    expect(y('b')).toBe(CARD_HEIGHT + 48)
+    // clear of the tall card, and of the badge above its own
+    expect(y('c') - (y('b') + 229.5)).toBeGreaterThanOrEqual(20)
+    // back to the even rows, a card that was not measured included
+    expect(y('d') - y('c')).toBe(CARD_HEIGHT + 48)
   })
 
   it('meets each card at the border facing the other', () => {

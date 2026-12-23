@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defaultSpec, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { Bus } from '#/bus.ts'
 import { resolveEnv } from '#/core/env.ts'
 import { type DeploymentRow, getProject, getService, listServices } from '#/core/records.ts'
-import { storeSpec } from '#/core/specs.ts'
+import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
@@ -17,6 +17,13 @@ import { Engine, type RoutesResult } from '#/engine/engine.ts'
 import { imageWorkRunning } from '#/engine/image-tracking.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
 import { SecretBox } from '#/security/secretbox.ts'
+
+// what the engine waits for on purpose (the old container's last requests, the next look at its health) takes no real
+// time
+vi.mock('#/engine/locks.ts', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('#/engine/locks.ts')>()
+  return { ...mod, sleep: (ms: number, signal?: AbortSignal) => mod.sleep(Math.min(ms, 20), signal) }
+})
 
 // The deploy pipeline (Engine #run) against an in-memory Docker: where a cancel takes effect, which step a failed
 // health check is recorded on, what a failed deploy does to the previous container, what happens when the proxy does
@@ -62,6 +69,8 @@ class FakeDocker {
   fetches: string | null = null
   /** Image ids by reference, where a pull put another image than the default. */
   readonly imageIds = new Map<string, string>()
+  /** RepoDigests by image id, where an image has any. */
+  readonly repoDigests = new Map<string, string[]>()
   readonly modem = {
     followProgress: (_stream: unknown, onFinished: (err: Error | null, output: unknown[]) => void) =>
       queueMicrotask(() => onFinished(null, [])),
@@ -171,7 +180,7 @@ class FakeDocker {
         this.imageCalls.push(`inspect ${ref}`)
         if (this.missingImages.has(ref)) throw dockerError(404, `No such image: ${ref}`)
         const id = ref.startsWith('sha256:') ? ref : (this.imageIds.get(ref) ?? 'sha256:img')
-        return { Id: id, RepoDigests: [], Config: {} }
+        return { Id: id, RepoDigests: this.repoDigests.get(id) ?? [], Config: {} }
       },
     }
   }
@@ -459,6 +468,7 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
       kind: string
       first_seen_at: number
       unused_since: number | null
+      written: string | null
     }>('SELECT * FROM tracked_images')
 
   it('records an image a pull fetched as one Space station pulled, for the cleanup', async () => {
@@ -481,6 +491,7 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
         kind: 'pulled',
         first_seen_at: expect.any(Number),
         unused_since: null,
+        written: null,
       },
     ])
   })
@@ -506,7 +517,14 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
     s.docker.fetches = 'sha256:new'
     await deploy(s).done
     expect(tracked(s)).toEqual([
-      { image_id: 'sha256:new', ref: 'nginx:alpine', kind: 'pulled', first_seen_at: 5, unused_since: null },
+      {
+        image_id: 'sha256:new',
+        ref: 'nginx:alpine',
+        kind: 'pulled',
+        first_seen_at: 5,
+        unused_since: null,
+        written: null,
+      },
     ])
   })
 
@@ -529,8 +547,61 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
     await s.engine.whenDone(again)
     expect(s.docker.imageCalls.filter((c) => c === 'pull nginx:alpine')).toHaveLength(2)
     expect(tracked(s)).toEqual([
-      { image_id: 'sha256:img', ref: 'nginx:alpine', kind: 'backfill', first_seen_at: 5, unused_since: null },
+      {
+        image_id: 'sha256:img',
+        ref: 'nginx:alpine',
+        kind: 'backfill',
+        first_seen_at: 5,
+        unused_since: null,
+        written: null,
+      },
     ])
+  })
+
+  it('keeps the name as written with an image whose name reaches a secret, for the cleanup', async () => {
+    const s = setup()
+    const share = (secret: boolean) =>
+      s.app.db.run("UPDATE projects SET shared_vars = :v WHERE id = 'prj_shop'", {
+        v: storeVars(s.app.box, { TAG: { value: 'alpine', secret, buildArg: false } }),
+      })
+    share(false)
+    fresh(s, spec({ source: { type: 'image', image: 'nginx:${{shared.TAG}}' } }))
+    s.docker.pullOk = true
+    s.docker.fetches = 'sha256:new'
+    await deploy(s).done
+    expect(tracked(s)).toMatchObject([{ image_id: 'sha256:new', ref: 'nginx:alpine', written: null }])
+    share(true)
+    const again = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(again)
+    expect(tracked(s)).toMatchObject([{ ref: 'nginx:alpine', written: 'nginx:${{shared.TAG}}' }])
+    // a later deployment that names the image without the secret does not bring its tag back into view
+    s.app.db.run('UPDATE services SET spec = :spec WHERE id = :id', {
+      spec: storeSpec(s.app.box, spec()),
+      id: SERVICE,
+    })
+    const plain = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(plain)
+    expect(row(s, plain).status).toBe('active')
+    expect(tracked(s)).toMatchObject([{ written: 'nginx:${{shared.TAG}}' }])
+  })
+
+  it('keeps that name also when an apply takes the variable away during the pull', async () => {
+    const s = setup()
+    const written = 'nginx:${{TAG}}'
+    const variables = { TAG: { value: 'alpine', secret: true, buildArg: false } }
+    fresh(s, spec({ source: { type: 'image', image: written }, variables }))
+    s.docker.pullOk = true
+    s.docker.fetches = 'sha256:new'
+    s.docker.hooks.pull = () => {
+      s.app.db.run('UPDATE services SET spec = :spec WHERE id = :id', {
+        spec: storeSpec(s.app.box, spec({ source: { type: 'image', image: 'nginx:1.29' } })),
+        id: SERVICE,
+      })
+    }
+    const { id, done } = deploy(s)
+    await done
+    expect(row(s, id).status).toBe('active')
+    expect(tracked(s)).toMatchObject([{ ref: 'nginx:alpine', written }])
   })
 
   it('starts the week of a tracked image again when a deployment uses it without a pull', async () => {
@@ -545,7 +616,14 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
     await done
     expect(row(s, id).status).toBe('active')
     expect(tracked(s)).toEqual([
-      { image_id: 'sha256:img', ref: 'nginx:alpine', kind: 'pulled', first_seen_at: 5, unused_since: null },
+      {
+        image_id: 'sha256:img',
+        ref: 'nginx:alpine',
+        kind: 'pulled',
+        first_seen_at: 5,
+        unused_since: null,
+        written: null,
+      },
     ])
   })
 
@@ -567,6 +645,69 @@ describe('the pull at the start of a deploy (pullOrLocal, the rule images.pull f
     expect(calls).toContain('pull nginx:alpine')
     expect(calls.slice(calls.indexOf('pull nginx:alpine'))).not.toContain('inspect nginx:alpine')
     expect(s.docker.calls.filter((c) => c.startsWith('create'))).toEqual([])
+  })
+})
+
+describe('the pull of an update', () => {
+  // with a host port, so a deploy stops the running container first (and no test waits for the drain of a start-first)
+  const OLD = 'sha256:img'
+  const NEW = 'sha256:new'
+  /** Queues an update to the image with the digest `digest`, as startUpdate does. */
+  const update = (s: Setup, digest?: string) => {
+    const id = s.engine.enqueue(SERVICE, { trigger: 'update', actor: 'test', digest })
+    return { id, done: s.engine.whenDone(id) }
+  }
+
+  it('fails when it does not go through, and leaves the running container alone', async () => {
+    const s = setup()
+    deployed(s, spec(hostPort), spec(hostPort))
+    const { id, done } = update(s, NEW)
+    await done
+    // no image: the automatic pass takes the version as not tried (engine/updates.ts)
+    expect(row(s, id)).toMatchObject({ status: 'failed', error: 'Pull failed: offline', image_id: null })
+    expect(stepsOf(s, id)).toEqual([{ step: 'source', status: 'failed', detail: 'Pull failed: offline' }])
+    expect(s.docker.calls.filter((c) => /^(stop|create|start|update) /.test(c))).toEqual([])
+    expect(getService(s.app, SERVICE)?.activeDeploymentId).toBe('dep_0000000001')
+  })
+
+  it('never installs another local image in its place, as the tag still names one a rollback undid', async () => {
+    const s = setup()
+    deployed(s, spec(hostPort), spec(hostPort))
+    s.docker.imageIds.set('nginx:alpine', 'sha256:undone')
+    const { id, done } = update(s, NEW)
+    await done
+    expect(row(s, id)).toMatchObject({ status: 'failed', error: 'Pull failed: offline' })
+    // nor when no check said what the update is for
+    const unknown = update(s)
+    await unknown.done
+    expect(row(s, unknown.id).status).toBe('failed')
+  })
+
+  it('goes on with a local copy that is the image it is for, which another service pulled', async () => {
+    const s = setup()
+    deployed(s, spec(hostPort), spec(hostPort))
+    s.docker.imageIds.set('nginx:alpine', NEW)
+    const { id, done } = update(s, NEW)
+    await done
+    expect(row(s, id)).toMatchObject({ status: 'active', image_id: NEW })
+    expect(logOf(s, id)).toContain('Pull failed (offline); using the local image new')
+
+    // known by the digest it was pulled with, on the classic image store
+    const s2 = setup()
+    deployed(s2, spec(hostPort), spec(hostPort))
+    s2.docker.imageIds.set('nginx:alpine', NEW)
+    s2.docker.repoDigests.set(NEW, ['nginx@sha256:index'])
+    const second = update(s2, 'sha256:index')
+    await second.done
+    expect(row(s2, second.id)).toMatchObject({ status: 'active', repo_digest: 'nginx@sha256:index' })
+  })
+
+  it('is no matter for a redeploy, which goes on with the image that runs', async () => {
+    const s = setup()
+    deployed(s, spec(hostPort), spec(hostPort))
+    const id = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(id)
+    expect(row(s, id)).toMatchObject({ status: 'active', image_id: OLD })
   })
 })
 

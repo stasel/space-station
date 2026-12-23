@@ -44,6 +44,11 @@ export interface ResolveInput {
   global?: Record<string, string>
   /** Every service of the project by slug. */
   services: ReadonlyMap<string, ResolveScope>
+  /**
+   * Whether a variable is a secret, for errors that name what a text resolved to (templates.ts): none is when left
+   * out.
+   */
+  isSecret?: (r: ReachedVariable) => boolean
 }
 
 export interface ResolveError {

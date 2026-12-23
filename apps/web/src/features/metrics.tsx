@@ -14,15 +14,19 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { Loading } from '@/components/common'
+import { LoadError, Loading } from '@/components/common'
 import { Dot } from '@/components/status'
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { triggerLabel } from '@/lib/deployments'
+import { dateTime } from '@/lib/format'
 import { type RouterOutputs, trpc } from '@/lib/trpc'
 import {
+  bytesTick,
   LIVE_SECONDS,
   liveWindow,
   type MetricsRange,
+  percentTick,
   timeTickFormatter,
   withGaps,
   withLive,
@@ -40,15 +44,6 @@ const RANGES = ['10m', '1h', '6h', '24h', '7d'] as const satisfies readonly Metr
  */
 const LIVE_STALE_MS = 3 * LIVE_SECONDS * 1000
 
-const TRIGGER: Record<Deployment['trigger'], string> = {
-  apply: 'Deploy',
-  redeploy: 'Redeploy',
-  rollback: 'Rollback',
-  restart: 'Restart',
-  commit: 'Deploy commit',
-  update: 'Update',
-}
-
 const cpuConfig = { cpu: { label: 'CPU', color: 'var(--chart-1)' } } satisfies ChartConfig
 const memConfig = { mem: { label: 'Memory', color: 'var(--chart-4)' } } satisfies ChartConfig
 const netConfig = {
@@ -57,10 +52,8 @@ const netConfig = {
 } satisfies ChartConfig
 
 const rate = (bps: number) => `${formatBytes(bps)}/s`
-const dateTime = (t: number) =>
-  new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 const markerText = (d: Deployment) =>
-  `Deployment #${d.seq}: ${DEPLOYMENT_STATUS_META[d.status].label}, ${TRIGGER[d.trigger]}, ${dateTime(d.at)}`
+  `Deployment #${d.seq}: ${DEPLOYMENT_STATUS_META[d.status].label}, ${triggerLabel(d.trigger)}, ${dateTime(d.at)}`
 
 /**
  * The charts of a service's CPU, memory and network over a range. The last 10 minutes are live: the points every
@@ -94,9 +87,39 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
         : 60_000,
     placeholderData: (prev) => prev,
   })
-  if (q.isPending) return <Loading />
+  const rangeToggle = (
+    <ToggleGroup
+      type="single"
+      variant="outline"
+      size="sm"
+      value={range}
+      onValueChange={(v) => {
+        if (!v) return
+        // a later return to the live range starts from the points the server still has
+        if (v !== '10m') setLive([])
+        setRange(v as MetricsRange)
+      }}
+    >
+      {RANGES.map((r) => (
+        <ToggleGroupItem key={r} value={r} className="px-3 text-xs">
+          {r}
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+  )
   const data = q.data
-  if (!data) return null
+  // the first load, or a range that failed to load: the others stay a click away
+  if (!data)
+    return (
+      <div className="space-y-5">
+        <div className="flex justify-end">{rangeToggle}</div>
+        {q.isPending ? (
+          <Loading />
+        ) : (
+          <LoadError error={q.error} retrying={q.isFetching} onRetry={() => void q.refetch()} />
+        )}
+      </div>
+    )
   const streaming =
     liveRange && sub.status === 'pending' && live.length > 0 && Date.now() - liveAt.current < LIVE_STALE_MS
   const points = liveRange ? withLive(data.points, live) : data.points
@@ -138,24 +161,7 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
               Live
             </span>
           )}
-          <ToggleGroup
-            type="single"
-            variant="outline"
-            size="sm"
-            value={range}
-            onValueChange={(v) => {
-              if (!v) return
-              // a later return to the live range starts from the points the server still has
-              if (v !== '10m') setLive([])
-              setRange(v as MetricsRange)
-            }}
-          >
-            {RANGES.map((r) => (
-              <ToggleGroupItem key={r} value={r} className="px-3 text-xs">
-                {r}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
+          {rangeToggle}
         </div>
       </div>
       {empty ? (
@@ -178,12 +184,7 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
                   axisLine={false}
                   minTickGap={40}
                 />
-                <YAxis
-                  width={40}
-                  tickLine={false}
-                  axisLine={false}
-                  tickFormatter={(v: number) => `${Math.round(v)}%`}
-                />
+                <YAxis width={56} tickLine={false} axisLine={false} tickFormatter={percentTick} />
                 <ChartTooltip
                   content={
                     <ChartTooltipContent
@@ -226,12 +227,7 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
                   axisLine={false}
                   minTickGap={40}
                 />
-                <YAxis
-                  width={56}
-                  tickLine={false}
-                  axisLine={false}
-                  tickFormatter={(v: number) => formatBytes(v, 0)}
-                />
+                <YAxis width={56} tickLine={false} axisLine={false} tickFormatter={bytesTick} />
                 <ChartTooltip
                   content={
                     <ChartTooltipContent labelFormatter={label} formatter={(v) => formatBytes(Number(v))} />
@@ -265,7 +261,12 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
                   axisLine={false}
                   minTickGap={40}
                 />
-                <YAxis width={64} tickLine={false} axisLine={false} tickFormatter={(v: number) => rate(v)} />
+                <YAxis
+                  width={64}
+                  tickLine={false}
+                  axisLine={false}
+                  tickFormatter={(v: number) => `${bytesTick(v)}/s`}
+                />
                 <ChartTooltip
                   content={
                     <ChartTooltipContent

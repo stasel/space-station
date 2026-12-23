@@ -8,7 +8,7 @@
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi, Link, useLocation, useNavigate } from '@tanstack/react-router'
 import { ArrowLeft, Download, Save, Trash2, TriangleAlert } from 'lucide-react'
-import { type ReactNode, useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog, LabelInfo, LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section, sectionTitleId } from '@/components/page'
@@ -24,6 +24,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
 import { ProjectNetworkSettings } from '@/features/network-settings'
 import { VariablesEditor } from '@/features/variables'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
 import { plural } from '@/lib/format'
 import { toastLines } from '@/lib/toast-lines'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
@@ -213,6 +214,7 @@ function GeneralForm({ project }: { project: Project }) {
       },
     }),
   )
+  useForgetOnEdit(update.reset, [name, description], update.isPending)
   return (
     <Card>
       <CardContent>
@@ -373,6 +375,15 @@ function DeleteProjectDialog({
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [withVolumes, setWithVolumes] = useState(false)
+  // a delete stops each service first, long enough to leave by Back meanwhile: it must not take the user off the page
+  // they went to
+  const stillHere = useRef(false)
+  useEffect(() => {
+    stillHere.current = true
+    return () => {
+      stillHere.current = false
+    }
+  }, [])
   const del = useMutation(
     trpc.projects.delete.mutationOptions({
       onSuccess: async (r) => {
@@ -383,7 +394,7 @@ function DeleteProjectDialog({
           toast.error(`Could not remove ${plural(r.failedVolumes.length, 'volume')}`, {
             description: toastLines(r.failedVolumes),
           })
-        await navigate({ to: '/projects' })
+        if (stillHere.current) await navigate({ to: '/projects' })
       },
     }),
   )

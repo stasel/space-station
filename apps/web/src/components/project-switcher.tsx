@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { ChevronsUpDown, FolderKanban, LayoutGrid } from 'lucide-react'
+import { StagedMark } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -58,12 +59,7 @@ export function ProjectSwitcher({
               <DropdownMenuRadioItem key={p.id} value={p.slug}>
                 <FolderKanban className="text-muted-foreground" />
                 <span className="truncate">{p.name}</span>
-                {p.staged > 0 && (
-                  <>
-                    <span aria-hidden className="ml-auto size-1.5 shrink-0 rounded-full bg-staged" />
-                    <span className="sr-only">(staged changes)</span>
-                  </>
-                )}
+                {p.staged > 0 && <StagedMark />}
               </DropdownMenuRadioItem>
             ))}
           </DropdownMenuRadioGroup>

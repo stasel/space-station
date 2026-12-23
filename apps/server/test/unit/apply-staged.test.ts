@@ -5,19 +5,20 @@ import { join } from 'node:path'
 import { type ContainerSnapshot, defaultSpec, type ServiceSpec, type Variables } from '@space-station/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
-import { resolveEnv } from '#/core/env.ts'
+import { projectInputs, resolveEnv } from '#/core/env.ts'
+import { saveGlobalVars } from '#/core/global-vars.ts'
 import { getProject, getService, listServices, saveDraft, saveSharedDraft, saveSpec } from '#/core/records.ts'
 import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
-import { stagedSummary } from '#/engine/apply.ts'
+import { ApplyError, applyStaged, derivedRedeploys, stagedSummary } from '#/engine/apply.ts'
 import { Engine } from '#/engine/engine.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 import { mapping, route } from '../../../../packages/shared/test/fixtures/ports.ts'
 
-// Rollbacks checked like an apply, redeploys derived from the resolved env (after a rollback, for a GitHub commit,
+// Edits made while an apply's checks run, rollbacks checked like an apply, redeploys derived from the resolved env (after a rollback, for a GitHub commit,
 // in the projects list and on the cards), the predicted strategy and resource limits Docker refuses. A throwaway
 // database; Docker is never connected (a stub answers `docker info` where a test says so).
 
@@ -200,6 +201,90 @@ async function rollBack(deploymentId: string): Promise<string> {
   await app.engine.whenDone(id)
   return id
 }
+
+describe('an apply whose staged changes change while its checks wait for Docker', () => {
+  /**
+   * web's image and the shared X are staged. `meanwhile` runs while the checks wait for the container list; the apply
+   * is refused, and nothing it checked was promoted or deployed.
+   */
+  async function refusedAfter(
+    meanwhile: (p: { shop: string; web: string; other: string; old: string; fresh: string }) => void,
+  ) {
+    const shop = addProject('shop')
+    const web = addDeployed(shop, 'web', spec())
+    const other = addDeployed(shop, 'other', spec())
+    const old = addDeployed(shop, 'old', spec())
+    const fresh = addStaged(shop, 'fresh', spec())
+    stage(web, (s) => ({ ...s, source: { type: 'image', image: 'nginx:1.28' } }))
+    saveSharedDraft(app, shop, { X: v('1') })
+    app.db.run('UPDATE services SET pending_delete = 2 WHERE id = :id', { id: old })
+    const p = { shop, web, other, old, fresh }
+    app.docker.conn = {
+      docker: {
+        async listContainers() {
+          meanwhile(p)
+          return []
+        },
+      },
+    } as never
+    const deleted = vi.spyOn(app.engine, 'deleteService')
+    const queued = vi.spyOn(app.engine, 'enqueue')
+    const err = await applyStaged(app, shop, 'admin').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApplyError)
+    expect((err as ApplyError).problems).toEqual([
+      'The staged changes changed while they were checked: review them and deploy again',
+    ])
+    expect(deleted).not.toHaveBeenCalled()
+    expect(queued).not.toHaveBeenCalled()
+    expect(must(getService(app, web)).draft?.source).toEqual({ type: 'image', image: 'nginx:1.28' })
+    expect(must(getProject(app, shop)).shared).toEqual({})
+    return p
+  }
+
+  it('is refused for an edit of another service, which stays staged', async () => {
+    const { other } = await refusedAfter((p) =>
+      stage(p.other, (s) => ({ ...s, source: { type: 'image', image: 'nginx:3' } })),
+    )
+    expect(must(getService(app, other)).spec?.source).toEqual({ type: 'image', image: 'nginx:alpine' })
+    expect(must(getService(app, other)).draft?.source).toEqual({ type: 'image', image: 'nginx:3' })
+  })
+
+  it('is refused for a shared variable, which is not lost', async () => {
+    const { shop } = await refusedAfter((p) => saveSharedDraft(app, p.shop, { X: v('1'), Y: v('2') }))
+    expect(must(getProject(app, shop)).sharedDraft).toEqual({ X: v('1'), Y: v('2') })
+  })
+
+  it('is refused when a staged deletion is taken back, and deletes nothing', async () => {
+    const { old } = await refusedAfter((p) =>
+      app.db.run('UPDATE services SET pending_delete = 0 WHERE id = :id', { id: p.old }),
+    )
+    expect(must(getService(app, old)).pendingDelete).toBe(0)
+  })
+
+  it('is refused when a new service is discarded or another one is staged', async () => {
+    await refusedAfter((p) => app.db.run('DELETE FROM services WHERE id = :id', { id: p.fresh }))
+    app.db.run('DELETE FROM services')
+    app.db.run('DELETE FROM projects')
+    await refusedAfter((p) => addStaged(p.shop, 'late', spec()))
+  })
+
+  it('goes ahead when only a name or a place on the canvas changed', async () => {
+    const shop = addProject('shop')
+    const web = addDeployed(shop, 'web', spec())
+    stage(web, (s) => ({ ...s, source: { type: 'image', image: 'nginx:1.28' } }))
+    app.docker.conn = {
+      docker: {
+        async listContainers() {
+          app.db.run("UPDATE services SET name = 'Site', canvas_x = 1, canvas_y = 2, updated_at = 5")
+          return []
+        },
+      },
+    } as never
+    app.engine.enqueue = (serviceId) => `dep-${serviceId}`
+    app.engine.whenDone = async () => {}
+    expect((await applyStaged(app, shop, 'admin')).deploymentIds).toEqual([`dep-${web}`])
+  })
+})
 
 describe('a rollback is checked like an apply', () => {
   /** old-web served app.example.com in deployment #1; the hostname moved to new-web since. */
@@ -456,6 +541,115 @@ describe('a service redeployed for its resolved variables alone', () => {
   })
 })
 
+describe('resolving many services of a project', () => {
+  /** A project where values go through every scope, applied and staged, some of them broken. */
+  function mixed(): string {
+    const secret = (value: string) => ({ ...v(value), secret: true })
+    saveGlobalVars(app, { TZ: v('UTC'), ROOT: secret('/srv/data'), PATH: v('${{ROOT}}/media') })
+    const shop = addProject('shop', {
+      TAG: v('1.27'),
+      WEB: v('${{web.SPACE_STATION_GIT_SHA}}'),
+      A: v('${{B}}'),
+    })
+    addDeployed(
+      shop,
+      'web',
+      github({
+        routes: routes(80, 'www'),
+        variables: {
+          SHA: v('${{SPACE_STATION_GIT_SHA}}'),
+          TZ: v('${{global.TZ}}'),
+          DB: secret('${{db.URL}}'),
+        },
+      }),
+    )
+    record(must(serviceId('web')), 'active', { gitSha: W })
+    addDeployed(
+      shop,
+      'db',
+      spec({
+        source: { type: 'image', image: 'postgres:${{shared.TAG}}' },
+        mounts: [{ type: 'bind', source: '${{global.PATH}}', target: '/data', readOnly: false }],
+        variables: { URL: secret('db://${{SPACE_STATION_PRIVATE_DOMAIN}}'), constructor: v('${{web.SHA}}') },
+      }),
+    )
+    // references to nothing, to itself in a circle, and to a service that is staged for deletion
+    addDeployed(
+      shop,
+      'broken',
+      spec({ variables: { X: v('${{shared.GONE}}'), Y: v('${{Y}}'), Z: v('${{old.X}}') } }),
+    )
+    addDeployed(
+      shop,
+      'old',
+      spec({ variables: { X: v('${{shared.WEB}} ${{web.SPACE_STATION_PUBLIC_DOMAIN}}') } }),
+    )
+    app.db.run('UPDATE services SET pending_delete = 1 WHERE slug = :s', { s: 'old' })
+    addStaged(shop, 'fresh', github({ variables: { A: v('${{shared.A}}'), WEB: v('${{shared.WEB}}') } }))
+    stage(must(serviceId('db')), (s) => ({ ...s, variables: { ...s.variables, URL: v('${{global.TZ}}') } }))
+    saveSharedDraft(app, shop, { TAG: v('17'), WEB: v('${{web.SHA}}'), B: v('${{global.PATH}}') })
+    return shop
+  }
+  const serviceId = (slug: string) =>
+    app.db.get<{ id: string }>('SELECT id FROM services WHERE slug = :s', { s: slug })?.id
+
+  it('gives each the same from an input prepared once as from one of its own', () => {
+    const project = must(getProject(app, mixed()))
+    const services = listServices(app, project.id)
+    const inputs = projectInputs(app, project, services)
+    const resolved = (slug: string, opts: Parameters<typeof resolveEnv>[4]) => {
+      try {
+        return resolveEnv(app, project, services, slug, opts)
+      } catch (err) {
+        return (err as Error).message
+      }
+    }
+    // the prepared one is used for all of them, a commit of one service's own (gitSha) in between
+    for (const staged of [false, true])
+      for (const gitSha of [undefined, X, '', undefined])
+        for (const { slug } of services)
+          expect(resolved(slug, { staged, gitSha, inputs }), `${slug}, staged ${staged}, ${gitSha}`).toEqual(
+            resolved(slug, { staged, gitSha }),
+          )
+    // the values are there, so equal is not equally empty
+    const web = resolveEnv(app, project, services, 'web', { staged: false, inputs })
+    expect(web.env).toMatchObject({ SHA: W, TZ: 'UTC', DB: 'db://db.shop.internal' })
+    const built = resolveEnv(app, project, services, 'web', { staged: false, gitSha: X, inputs })
+    expect(built.env).toMatchObject({ SHA: X, SPACE_STATION_GIT_SHA: X })
+    const db = resolveEnv(app, project, services, 'db', { staged: true, inputs })
+    expect(db.templates).toMatchObject({ image: 'postgres:17', mounts: [{ source: '/srv/data/media' }] })
+    expect(db.env).toMatchObject({ URL: 'UTC', constructor: W })
+    const broken = resolveEnv(app, project, services, 'broken', { staged: true, inputs })
+    expect(broken.errors.map((e) => e.key)).toEqual(['X', 'Y', 'Z'])
+    expect(resolved('old', { staged: true, inputs })).toBe('Service old has no spec to resolve')
+  })
+
+  it('reads the variables of the project once, not once per service', async () => {
+    const project = must(getProject(app, mixed()))
+    const services = listServices(app, project.id)
+    const settings = vi.spyOn(app.settings, 'get')
+    const reads = () => settings.mock.calls.filter(([key]) => key === 'globalVars').length
+    derivedRedeploys(app, project, services)
+    expect(reads()).toBe(1)
+    settings.mockClear()
+    await stagedSummary(app, project)
+    // with everything staged and, for what broke before, as applied; the mounts' own resolver reads its project too
+    expect(reads()).toBeLessThanOrEqual(4)
+  })
+
+  it('says of every service that a server-wide value cannot be opened', async () => {
+    const shop = addProject('shop')
+    for (const slug of ['web', 'api']) addStaged(shop, slug, spec({ variables: { TZ: v('${{global.TZ}}') } }))
+    const other = new SecretBox(randomBytes(32))
+    app.settings.set('globalVars', { TZ: v(other.seal('UTC')) })
+    const { items } = await summaryOf(shop)
+    expect(items.map((i) => i.errors)).toEqual([
+      [expect.stringMatching(/^Cannot resolve the variables: /)],
+      [expect.stringMatching(/^Cannot resolve the variables: /)],
+    ])
+  })
+})
+
 describe('the predicted strategy', () => {
   const strategyOf = async (projectId: string) => (await summaryOf(projectId)).items.map((i) => i.strategy)
 
@@ -486,6 +680,46 @@ describe('the predicted strategy', () => {
     expect(await strategyOf(shop)).toEqual(['live'])
     containers.delete(container)
     expect(await strategyOf(shop)).toEqual(['recreate'])
+  })
+
+  it('compares with what runs, not with the applied settings whose deploy failed', async () => {
+    const shop = addProject('shop')
+    const running = spec({
+      source: { type: 'image', image: 'postgres:17' },
+      mounts: [{ type: 'volume', volume: 'pg', target: '/data', readOnly: false }],
+    })
+    const db = addDeployed(shop, 'db', running)
+    const live = (s: ServiceSpec): ServiceSpec => ({ ...s, resources: { ...s.resources, memoryMb: 512 } })
+    stage(db, live)
+    expect(await strategyOf(shop)).toEqual(['live'])
+
+    // the deploy of another image failed, so the old container still runs: a limit alone brings the new image along
+    saveSpec(app, db, { ...running, source: { type: 'image', image: 'postgres:18' } })
+    record(db, 'failed')
+    stage(db, live)
+    expect(await strategyOf(shop)).toEqual(['recreate'])
+    expect(await kinds(shop)).toEqual([['update', 'db', ['Memory limit']]])
+
+    // and an edit back to what runs needs no new container
+    saveDraft(app, db, live(running))
+    expect(await strategyOf(shop)).toEqual(['live'])
+    expect(await kinds(shop)).toEqual([['update', 'db', ['Source', 'Memory limit']]])
+  })
+
+  it('compares mounts with references as they are written', async () => {
+    const shop = addProject('shop', { ROOT: v('/srv') })
+    const files = addDeployed(
+      shop,
+      'files',
+      spec({
+        mounts: [{ type: 'bind', source: '${{shared.ROOT}}/files', target: '/data', readOnly: false }],
+      }),
+    )
+    app.db.run("UPDATE deployments SET container_name = 'shop-files-1', mounts = :m", {
+      m: JSON.stringify([{ type: 'bind', source: '/srv/files', target: '/data', readOnly: false }]),
+    })
+    stage(files, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512 } }))
+    expect(await strategyOf(shop)).toEqual(['live'])
   })
 })
 
@@ -579,6 +813,35 @@ describe('resource limits Docker refuses', () => {
     // all of it is no more than it has
     stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 4096, memoryReservationMb: null } }))
     expect((await summaryOf(shop)).items[0]?.warnings.filter((w) => w.path === 'resources')).toEqual([])
+  })
+
+  it('warns of limits the kernel of the server does not have, which Docker leaves out', async () => {
+    const shop = addProject('shop')
+    const web = addDeployed(shop, 'web', spec())
+    const kernel = (flags: Record<string, boolean>) =>
+      withInfo(async () => ({ NCPU: 8, MemTotal: 4 * GB, ...flags }))
+    const warned = async () =>
+      (await summaryOf(shop)).items[0]?.warnings.filter((w) => w.path === 'resources').map((w) => w.message)
+    stage(web, (s) => ({
+      ...s,
+      resources: { ...s.resources, memoryMb: 512, memoryReservationMb: 256, pidsLimit: 100 },
+    }))
+    kernel({ MemoryLimit: false, SwapLimit: false, PidsLimit: false })
+    expect(await warned()).toEqual([
+      "Memory limit 512 MB has no effect: this server's kernel does not support memory limits",
+      "Memory reservation 256 MB has no effect: this server's kernel does not support memory limits",
+      "Process limit 100 has no effect: this server's kernel does not support process limits",
+    ])
+    kernel({ MemoryLimit: true, SwapLimit: false, PidsLimit: true })
+    expect(await warned()).toEqual([
+      "The container can use swap on top of its memory limit: this server's kernel does not support swap limits",
+    ])
+    // swap is allowed on purpose
+    stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512, allowSwap: true } }))
+    expect(await warned()).toEqual([])
+    kernel({ MemoryLimit: true, SwapLimit: true, PidsLimit: true })
+    stage(web, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512, pidsLimit: 100 } }))
+    expect(await warned()).toEqual([])
   })
 
   it('asks Docker for the server size once per review, however many services have a limit', async () => {

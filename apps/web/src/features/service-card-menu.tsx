@@ -1,7 +1,7 @@
 /**
  * A service card's context menu: a right click on the card, a long press on a touch screen, or the context-menu key
  * or Shift+F10 on the focused card (openMenuFromKeyboard). It is another way to what the service sheet and the
- * command palette offer: the sheet's tabs, the General tab's controls, the service's address and private hostname,
+ * command palette offer: the sheet's tabs and controls, the service's address and private hostname,
  * and duplicating, discarding or deleting it. serviceMenu (lib/service-actions.ts) says which items it has and which can run now,
  * by the same rule as the sheet's controls; the actions and dialogs are the sheet's own (features/service-actions.tsx),
  * so the confirmations, toasts and audit entries are the same. An item that cannot run stays in its place, dimmed:

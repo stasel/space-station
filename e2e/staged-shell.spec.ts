@@ -1,6 +1,14 @@
-import { type Browser, expect, type Page, test } from '@playwright/test'
-import { AUTH_FILE, BASE_URL, RUN } from './fixtures.ts'
-import { call, openProject, openReview, query, serviceCard, serviceSheet } from './helpers.ts'
+import { expect, type Locator, type Page, test } from '@playwright/test'
+import { RUN } from './fixtures.ts'
+import {
+  call,
+  openProject,
+  openReview,
+  query,
+  serviceCard,
+  serviceSheet,
+  withSignedInPage,
+} from './helpers.ts'
 
 // The top bar of a project page (project switcher, staged-changes pill), the review of staged new services, how
 // the page keeps its place around its sheets and dialogs (history, scroll position, focus, a project switch), the
@@ -18,20 +26,8 @@ const SECRET = `e2e-${RUN}-never-shown`
 
 const made: { projects: string[]; services: string[] } = { projects: [], services: [] }
 
-/** A page of its own, signed in like the tests' pages, to set up and clean up through the API. */
-async function withPage(browser: Browser, run: (page: Page) => Promise<void>) {
-  const context = await browser.newContext({ baseURL: BASE_URL, storageState: AUTH_FILE })
-  try {
-    const page = await context.newPage()
-    await page.goto('/projects')
-    await run(page)
-  } finally {
-    await context.close()
-  }
-}
-
 test.beforeAll(async ({ browser }) => {
-  await withPage(browser, async (page) => {
+  await withSignedInPage(browser, async (page) => {
     for (const p of [ONE, TWO])
       made.projects.push((await call<{ id: string }>(page, 'projects.create', p)).id)
     const [one] = made.projects
@@ -74,11 +70,34 @@ test.beforeAll(async ({ browser }) => {
 })
 
 test.afterAll(async ({ browser }) => {
-  await withPage(browser, async (page) => {
+  await withSignedInPage(browser, async (page) => {
     for (const id of made.services) await call(page, 'services.discard', { id })
     for (const [i, id] of made.projects.entries())
       await call(page, 'projects.delete', { id, confirm: [ONE, TWO][i]?.slug })
   })
+})
+
+/** The sidebar's link to ONE, which says that changes are staged there, as the project switcher does. */
+const sidebarLink = (page: Page) =>
+  page.getByRole('link', { name: `${ONE.name} (staged changes)`, exact: true })
+
+test('on a phone, a link in the sidebar closes it, on the page already open too', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 })
+  await openProject(page, TWO)
+  const sidebar = page.getByRole('dialog', { name: 'Sidebar', exact: true })
+  const follow = async (link: Locator) => {
+    await page.getByRole('button', { name: 'Toggle Sidebar' }).click()
+    await expect(sidebar).toBeVisible()
+    await link.click()
+    await expect(sidebar).toBeHidden()
+  }
+  await follow(sidebar.getByRole('link', { name: 'Domains', exact: true }))
+  await expect(page).toHaveURL(/\/domains$/)
+  await expect(page.getByRole('heading', { level: 1, name: 'Domains' })).toBeVisible()
+  await follow(sidebar.getByRole('link', { name: 'Domains', exact: true }))
+  await expect(page).toHaveURL(/\/domains$/)
+  await follow(sidebarLink(page))
+  await expect(page.getByRole('heading', { level: 1, name: ONE.name })).toBeVisible()
 })
 
 test('the project switcher lists every project with its staged mark and switches by keyboard', async ({
@@ -169,6 +188,28 @@ test('the pill counts what the bottom bar counts and opens the review, which sta
   await expect(pill).toBeFocused()
 })
 
+test('on a phone, the staged changes bar with a problem fits the screen', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await openProject(page, ONE)
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: made.projects[0],
+    name: 'broken',
+    source: { type: 'image', image: 'busybox:1.37' },
+    // no such service: one problem
+    variables: [{ key: 'GONE', value: '${{nowhere.KEY}}' }],
+  })
+  try {
+    const deploy = page.getByRole('button', { name: 'Review & deploy', exact: true })
+    // the innermost element with the counts and the buttons
+    const bar = page.locator('div').filter({ has: deploy }).filter({ hasText: '1 problem' }).last()
+    await expect(bar).toContainText('3 staged changes')
+    await expect(bar).toBeInViewport({ ratio: 1 })
+    await expect(deploy).toBeInViewport({ ratio: 1 })
+  } finally {
+    await call(page, 'services.discard', { id })
+  }
+})
+
 const PALETTE_SEARCH = 'Search projects, services, pages and actions'
 
 /** Stages a busybox service in one of the spec's projects, as another tab would; returns its id. */
@@ -182,8 +223,8 @@ test('a service that goes away closes its sheet in place, so Back goes on to the
 }) => {
   await page.goto('/projects')
   await expect(page.getByRole('heading', { level: 1, name: 'Projects' })).toBeVisible()
-  // the sidebar's link: a navigation inside the app, with history entries of its own
-  await page.getByRole('link', { name: ONE.name, exact: true }).click()
+  // a navigation inside the app, with history entries of its own
+  await sidebarLink(page).click()
   await expect(page.getByRole('heading', { level: 1, name: ONE.name })).toBeVisible()
   const id = await stageService(page, made.projects[0], 'gone')
   let discarded = false
@@ -214,7 +255,7 @@ test('the palette opens the sheet of a service another tab just added to a proje
 }) => {
   await openProject(page, TWO)
   // on to ONE inside the app: TWO's page stays cached
-  await page.getByRole('link', { name: ONE.name, exact: true }).click()
+  await sidebarLink(page).click()
   await expect(page.getByRole('heading', { level: 1, name: ONE.name })).toBeVisible()
   const id = await stageService(page, made.projects[1], 'late')
   try {
@@ -304,7 +345,7 @@ test('a project switch closes the New service dialog instead of staging in the o
     route.fulfill({ json: { result: { data: { tags: [] } } } }),
   )
   await openProject(page, TWO)
-  await page.getByRole('link', { name: ONE.name, exact: true }).click()
+  await sidebarLink(page).click()
   await expect(page.getByRole('heading', { level: 1, name: ONE.name })).toBeVisible()
   await page.getByRole('button', { name: 'New service' }).first().click()
   const dialog = page.getByRole('dialog', { name: 'New service' })
@@ -530,6 +571,10 @@ test('a pasted .env file not staged yet marks the Environment tab and is asked a
   const raw = sheet.getByPlaceholder('# paste a .env file')
   await raw.fill('MAXMEMORY=64mb')
   await expect(environment).toHaveAccessibleName('Environment, unsaved changes')
+  // the table does not take the text's place and drop it: Cancel does that
+  const table = sheet.getByRole('button', { name: 'Table', exact: true })
+  await expect(table).toHaveAttribute('aria-disabled', 'true')
+  await expect(table).toHaveAccessibleDescription('Stage or cancel your edits first.')
   await sheet.getByRole('tab', { name: 'General' }).click()
   await environment.click()
   await expect(raw).toHaveValue('MAXMEMORY=64mb')

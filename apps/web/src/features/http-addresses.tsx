@@ -43,6 +43,8 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
 import { useLeftField } from '@/hooks/use-left-field'
+import { useRowFocus } from '@/hooks/use-row-focus'
+import { useRowKeys } from '@/hooks/use-row-keys'
 import { type DraftRoute, isPortNumber, routeDomainProblem, routeProblem } from '@/lib/port-drafts'
 
 export interface DomainOption {
@@ -117,29 +119,14 @@ export function HttpAddresses({
     const rows = listRef.current?.querySelectorAll<HTMLElement>('[data-route]')
     rows?.[rows.length - 1]?.querySelector<HTMLInputElement>('input')?.focus()
   }, [routes.length])
-  /** After a remove, the address whose subdomain takes the focus (-1: the button under the list). */
-  const [focusRow, setFocusRow] = useState<number | null>(null)
-  useEffect(() => {
-    if (focusRow === null) return
-    const row =
-      focusRow >= 0 ? listRef.current?.querySelectorAll<HTMLElement>('[data-route]')[focusRow] : null
-    ;(row?.querySelector<HTMLElement>('input') ?? addButton.current)?.focus()
-    setFocusRow(null)
-  }, [focusRow])
-  /**
-   * A key per address that stays with it when one above is removed, so that what a line remembers (its subdomain was
-   * left empty, text in its port field that is no number) does not pass to the line that takes its place.
-   */
-  const keys = useRef<number[]>([])
-  const lastKey = useRef(0)
-  while (keys.current.length < routes.length) keys.current.push(++lastKey.current)
-  keys.current.length = routes.length
+  // after a remove: the address's subdomain
+  const { removed } = useRowFocus((i) => lineAt(i)?.querySelector('input'), addButton)
+  const { keys, removeKey } = useRowKeys(routes.length)
   const update = (i: number, r: DraftRoute) => onChange(routes.map((x, j) => (j === i ? r : x)))
   const remove = (i: number) => {
-    keys.current.splice(i, 1)
+    removeKey(i)
     onChange(routes.filter((_, j) => j !== i))
-    // the address that takes its place, or the one before it, or the button under the list
-    setFocusRow(routes.length > 1 ? Math.min(i, routes.length - 2) : -1)
+    removed(i, routes.length)
   }
   const newRoute = (domainId: string, port: number | null): DraftRoute => ({
     domainId,
@@ -161,7 +148,7 @@ export function HttpAddresses({
       )}
       {routes.map((r, i) => (
         <RouteRow
-          key={keys.current[i]}
+          key={keys[i]}
           route={r}
           domains={domains ?? []}
           domainProblem={routeDomainProblem(r, domainIds)}

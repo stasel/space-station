@@ -17,22 +17,35 @@
  * The schedule (`startUpdateSchedule`) checks every service every `updateCheckHours`, and once a day at
  * `autoUpdateHour` (in `updateTimeZone`) updates the services whose "Update automatically" switch is on, one at a time.
  * An automatic update tries each new version once: one that fails its health check (and rolls back) is not tried again
- * every night, nor is one a rollback undid; the Update button still installs it.
+ * every night, nor is one a rollback undid, however it got in; the Update button still installs it. One whose image
+ * could not be pulled, or whose update was cut short before it had an image (a restart of Space station, say), was
+ * never tried: the pass tries it again on the next days, MAX_WITHOUT_IMAGE times in all.
  */
 import { hasReferences, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
 import type { App } from '#/app.ts'
-import { resolveAppliedImage } from '#/core/env.ts'
+import { resolveAppliedImage, secretTexts } from '#/core/env.ts'
 import {
   type DeploymentRow,
+  deploymentSettings,
   deploymentSpec,
   getDeployment,
+  getProject,
   getService,
+  INTERRUPTED_ERROR,
   listAllServices,
+  type Project,
   type Service,
 } from '#/core/records.ts'
-import { RegistryClient, RegistryError, type RegistryTarget, registryTarget } from '#/docker/registry.ts'
+import {
+  RegistryClient,
+  RegistryError,
+  type RegistryErrorKind,
+  type RegistryTarget,
+  registryTarget,
+} from '#/docker/registry.ts'
 import { getCommit } from '#/github/api.ts'
 import { lsRemoteHeads } from '#/github/git.ts'
+import { githubToken } from '#/github/token.ts'
 import { MAX_DATED, MAX_NEWER, newerBeyond, newerByDate, specificTags } from './versions.ts'
 
 /** The intervals the Settings page offers, in hours; 0 = no checks on their own. */
@@ -69,11 +82,23 @@ export interface UpdateDetail {
   message: string | null
 }
 
+/** The `detail` column: what a check found, and whether the active deployment is of the source it checked. */
+interface StoredDetail extends UpdateDetail {
+  /**
+   * False after a failed deploy of another source, which leaves the old one active, and while a variable in the image
+   * name says something else than when it was deployed (it was changed since, or a rollback brought the old image
+   * back). Missing in older rows.
+   */
+  deployed?: boolean
+  /** The registry's error without the image's name, for when that reaches a secret (also one made secret since). */
+  unnamed?: string
+}
+
 const NO_DETAIL: UpdateDetail = { version: null, versionOf: null, running: null, newer: [], message: null }
 
-function readDetail(text: string | undefined): UpdateDetail {
+function readDetail(text: string | undefined): StoredDetail {
   try {
-    return { ...NO_DETAIL, ...(JSON.parse(text ?? '{}') as Partial<UpdateDetail>) }
+    return { ...NO_DETAIL, ...(JSON.parse(text ?? '{}') as Partial<StoredDetail>) }
   } catch {
     return NO_DETAIL
   }
@@ -91,19 +116,60 @@ export function sourceKey(spec: ServiceSpec): string {
   return s.type === 'image' ? normalizeImageRef(s.image) : `${s.repo.toLowerCase()}@${s.branch}`
 }
 
+/** A service's project and its services, when the caller has read them (a list of cards). */
+interface KnownProject {
+  project: Project
+  services: readonly Service[]
+}
+
 /**
  * A service's applied settings as a check reads them: an image name with `${{…}}` references as a deploy of them
  * resolves it (core/env.ts), so the check and its key follow what a variable says now. `error`: why it does not
  * resolve (the settings as written then).
  */
-function checkedSpec(app: App, svc: Service): { spec: ServiceSpec; error: string | null } | null {
+function checkedSpec(
+  app: App,
+  svc: Service,
+  known?: KnownProject,
+): { spec: ServiceSpec; error: string | null } | null {
   const spec = svc.spec
   if (!spec) return null
   if (spec.source.type !== 'image' || !hasReferences(spec.source.image)) return { spec, error: null }
-  const r = resolveAppliedImage(app, svc)
+  const r = resolveAppliedImage(app, svc, known)
   return r.image === null
     ? { spec, error: r.error }
     : { spec: { ...spec, source: { ...spec.source, image: r.image } }, error: null }
+}
+
+/**
+ * The part of an image name, as the settings have it, that says its tag: after the last slash, and there after the
+ * colon. Without a colon a reference in it can still hold one (`${{shared.IMAGE}}`).
+ */
+function tagPart(image: string): string {
+  const last = image.slice(image.lastIndexOf('/') + 1)
+  return last.slice(last.indexOf(':') + 1)
+}
+
+/**
+ * Whether the image name reaches a secret variable, and whether its tag does: what they resolve to never goes to the
+ * browser then, nor, for a tag, the versions found from it.
+ */
+function secretImage(app: App, svc: Service, known?: KnownProject): { name: boolean; tag: boolean } {
+  const source = svc.spec?.source
+  if (source?.type !== 'image' || !hasReferences(source.image)) return { name: false, tag: false }
+  const project = known?.project ?? getProject(app, svc.projectId)
+  if (!project) return { name: false, tag: false }
+  const secret = secretTexts(app, project, svc.slug, known?.services)
+  return { name: secret(source.image), tag: secret(tagPart(source.image)) }
+}
+
+/** Why a check failed, for an image name that reaches a secret: the client's own messages name the image. */
+const UNNAMED_ERRORS: Record<RegistryErrorKind, string> = {
+  'not-found': 'The registry has no such tag',
+  denied: 'The registry has no such public repository: Space station checks public images only',
+  'rate-limited': "The registry's rate limit is used up; the next check tries again",
+  unreachable: 'The registry is unreachable, or sent an unexpected answer',
+  invalid: 'The image name resolves to no image reference a registry can have',
 }
 
 /** Pinned to a digest or a commit: it never changes, so there is nothing to check. */
@@ -121,7 +187,15 @@ export interface ServiceUpdate {
   checkedAt: number | null
   /** The active deployment does not run what the tag (or branch) names now: Update installs it. */
   available: boolean
-  /** What Update installs, when known: a version ("1.2.10"), or a commit (short SHA). */
+  /**
+   * Whether the active deployment is of the source checked: not after a failed deploy of another tag, say. An update is
+   * not looked for then, as Update would deploy what the settings name.
+   */
+  deployed: boolean
+  /**
+   * What Update installs, when known: a version ("1.2.10"), or a commit (short SHA). It, `running` and `newer` are left
+   * out for a tag that reaches a secret: they say what the tag is, or nearly.
+   */
   version: string | null
   /** The newest commit's message, for a service built from GitHub. */
   message: string | null
@@ -131,23 +205,32 @@ export interface ServiceUpdate {
   newer: string[]
   /** Why the last check failed; null when it did not. */
   error: string | null
-  /** The image reference checked, its references resolved; null for a service built from GitHub. */
+  /**
+   * The image reference checked, its references resolved; null for a service built from GitHub, and for a name that
+   * reaches a secret.
+   */
   ref: string | null
 }
 
 /**
  * The service's updates as its last check found them, for the deployment that is active now (`active`); null for a
  * service never applied. Facts about another source (its tag changed since) are not shown, nor, for another deployment
- * (deployed or rolled back since), whether an update is available.
+ * (deployed or rolled back since), whether an update is available. `known`: see resolveAppliedImage.
  */
-export function serviceUpdate(app: App, svc: Service, active: DeploymentRow | null): ServiceUpdate | null {
-  const spec = checkedSpec(app, svc)?.spec
+export function serviceUpdate(
+  app: App,
+  svc: Service,
+  active: DeploymentRow | null,
+  known?: KnownProject,
+): ServiceUpdate | null {
+  const spec = checkedSpec(app, svc, known)?.spec
   if (!spec) return null
   const row = readRow(app, svc.id)
   const pinned = isPinned(spec)
   const same = row !== null && row.source === sourceKey(spec)
   const current = same && row.deployment_id !== null && row.deployment_id === active?.id
-  const d = same ? readDetail(row.detail) : NO_DETAIL
+  const d: StoredDetail = same ? readDetail(row.detail) : NO_DETAIL
+  const secret = secretImage(app, svc, known)
   return {
     kind: spec.source.type,
     pinned,
@@ -155,12 +238,13 @@ export function serviceUpdate(app: App, svc: Service, active: DeploymentRow | nu
     // a check of another deployment says nothing about this one: "Not checked yet" until the check after the deploy
     checkedAt: current ? row.checked_at : null,
     available: !pinned && current && row.installable === 1,
-    version: current ? d.version : null,
+    deployed: !current || d.deployed !== false,
+    version: current && !secret.tag ? d.version : null,
     message: current ? d.message : null,
-    running: current ? d.running : null,
-    newer: pinned ? [] : d.newer,
-    error: same ? row.error : null,
-    ref: spec.source.type === 'image' ? normalizeImageRef(spec.source.image) : null,
+    running: current && !secret.tag ? d.running : null,
+    newer: pinned || secret.tag ? [] : d.newer,
+    error: same ? ((secret.name ? d.unnamed : null) ?? row.error) : null,
+    ref: spec.source.type === 'image' && !secret.name ? normalizeImageRef(spec.source.image) : null,
   }
 }
 
@@ -257,10 +341,13 @@ interface Found {
   detail: UpdateDetail
 }
 
-/** The source of the active deployment's own spec, which a failed deploy of changed settings leaves behind. */
-function deployedSource(app: App, active: DeploymentRow): string | null {
+/**
+ * The source of the active deployment's own spec, which a failed deploy of changed settings leaves behind. `written`:
+ * with its image name as written, to compare with settings whose name does not resolve.
+ */
+function deployedSource(app: App, active: DeploymentRow, written: boolean): string | null {
   try {
-    return sourceKey(deploymentSpec(app, active))
+    return sourceKey(written ? deploymentSettings(app, active) : deploymentSpec(app, active))
   } catch {
     return null
   }
@@ -303,21 +390,27 @@ async function newerReleases(pass: CheckPass, t: RegistryTarget, tags: string[])
   return out
 }
 
-/** The first of `candidates` whose digest is `digest`: the version a floating tag names now. */
+/**
+ * The first of `candidates` whose digest is `digest`: the version a floating tag names now, or null. `complete`: the
+ * answer is final. It is not when nothing matched and a candidate could not be asked (a timeout, a rate limit); a
+ * listed tag that is gone is an answer.
+ */
 async function nameDigest(
   pass: CheckPass,
   t: RegistryTarget,
   digest: string,
   candidates: string[],
-): Promise<string | null> {
+): Promise<{ tag: string | null; complete: boolean }> {
+  let complete = true
   for (const tag of candidates) {
     try {
-      if ((await pass.digest(t, tag)) === digest) return tag
+      if ((await pass.digest(t, tag)) === digest) return { tag, complete: true }
     } catch (err) {
       if (pass.signal?.aborted) throw err
+      if (!(err instanceof RegistryError && err.kind === 'not-found')) complete = false
     }
   }
-  return null
+  return { tag: null, complete }
 }
 
 async function checkImage(
@@ -342,17 +435,21 @@ async function checkImage(
   let version = prev.detail.versionOf === remote ? prev.detail.version : null
   let versionOf = prev.detail.versionOf === remote ? remote : null
   if (versionOf === null && tags) {
-    version = await nameDigest(pass, t, remote, specificTags(t.tag, tags))
-    versionOf = remote
+    const named = await nameDigest(pass, t, remote, specificTags(t.tag, tags))
+    version = named.tag
+    // left open otherwise, so the next check asks again
+    if (named.complete) versionOf = remote
   }
+  // what the tag named while the deployment ran it, kept once the tag moves on. A deployment of another source
+  // (deployedSame) never ran what this tag names.
+  const running = installable ? (prev.sameDeployment ? prev.detail.running : null) : version
   return {
     remote,
     installable,
     detail: {
       version,
       versionOf,
-      // what the tag named while the deployment ran it, kept once the tag moves on
-      running: installable ? (prev.sameDeployment ? prev.detail.running : null) : version,
+      running: deployedSame ? running : null,
       newer: tags ? await newerReleases(pass, t, tags) : prev.detail.newer,
       message: null,
     },
@@ -369,12 +466,13 @@ async function checkGithub(
 ): Promise<Found> {
   if (spec.source.type !== 'github') throw new Error('Not a GitHub source')
   const { repo, branch } = spec.source
-  const sealed = app.settings.get('githubToken')
-  const token = sealed ? app.box.open(sealed) : null
-  // git itself, not the API: it has no hourly quota
-  const heads = await pass.once(`git ${repo.toLowerCase()}`, () => lsRemoteHeads(repo, token, pass.signal))
+  const token = githubToken(app)
+  // git itself, not the API: it has no hourly quota. Tags too, as a deploy takes one in the branch's place
+  const heads = await pass.once(`git ${repo.toLowerCase()}`, () =>
+    lsRemoteHeads(repo, token, pass.signal, { tags: true }),
+  )
   const head = heads.find((h) => h.name === branch)
-  if (!head) throw new Error(`There is no branch ${branch} in ${repo}`)
+  if (!head) throw new Error(`There is no branch or tag ${branch} in ${repo}`)
   const installable = deployedSame && head.sha !== active.git_sha
   let message = prev.detail.versionOf === head.sha ? prev.detail.message : null
   if (installable && message === null) {
@@ -398,8 +496,9 @@ export type CheckOutcome = 'available' | 'current' | 'failed' | 'skipped'
 
 /**
  * Checks one service against its registry or its branch, and stores what it found. Skipped: a service never applied,
- * staged for deletion, or that has no active deployment to compare with. A failed check keeps what the one before it
- * found and stores why. Throws only when the pass's signal aborts.
+ * staged for deletion, or that has no active deployment to compare with, and one deleted or deployed while the check
+ * waited for an answer: nothing is stored then. A failed check keeps what the one before it found and stores why.
+ * Throws only when the pass's signal aborts.
  */
 export async function checkService(
   app: App,
@@ -419,10 +518,12 @@ export async function checkService(
     sameDeployment: row?.source === source && row.deployment_id === active.id,
   }
   // a deploy of changed settings that failed leaves the deployment of the old ones active: Update would not install
-  // the version the check finds, but deploy the new settings
-  const deployedSame = deployedSource(app, active) === source
+  // the version the check finds, but deploy the new settings. A name that does not resolve (after a rollback to
+  // settings whose variable is gone) is compared as written
+  const deployedSame = deployedSource(app, active, !!checked?.error) === source
   let found: Found
   let error: string | null = null
+  let unnamed: string | undefined
   try {
     if (checked?.error) throw new Error(checked.error)
     if (isPinned(spec)) found = { remote: null, installable: false, detail: NO_DETAIL }
@@ -431,16 +532,21 @@ export async function checkService(
     else found = await checkGithub(app, spec, active, deployedSame, pass, prev)
   } catch (err) {
     if (pass.signal?.aborted) throw err
-    error = err instanceof RegistryError || err instanceof Error ? err.message : String(err)
+    if (err instanceof RegistryError) unnamed = UNNAMED_ERRORS[err.kind]
+    error = unnamed && secretImage(app, svc).name ? unnamed : err instanceof Error ? err.message : String(err)
     found = {
       remote: row?.source === source ? row.remote : null,
       installable: prev.sameDeployment && row?.installable === 1,
-      detail: prev.detail,
+      // what an earlier deployment ran says nothing about this one
+      detail: prev.sameDeployment ? prev.detail : { ...prev.detail, running: null },
     }
   }
-  app.db.run(
+  // only while the service is there with the deployment compared with: it may have been deleted meanwhile, or deployed
+  // and checked again, and the newer check's facts stay
+  const stored = app.db.run(
     `INSERT INTO service_updates (service_id, deployment_id, source, checked_at, remote, installable, detail, error)
-     VALUES (:s, :d, :source, :t, :remote, :installable, :detail, :error)
+     SELECT :s, :d, :source, :t, :remote, :installable, :detail, :error
+       FROM services WHERE id = :s AND active_deployment_id = :d
      ON CONFLICT (service_id) DO UPDATE SET deployment_id = excluded.deployment_id, source = excluded.source,
        checked_at = excluded.checked_at, remote = excluded.remote, installable = excluded.installable,
        detail = excluded.detail, error = excluded.error`,
@@ -451,10 +557,11 @@ export async function checkService(
       t: Date.now(),
       remote: found.remote,
       installable: found.installable ? 1 : 0,
-      detail: JSON.stringify(found.detail),
+      detail: JSON.stringify({ ...found.detail, deployed: deployedSame, unnamed } satisfies StoredDetail),
       error,
     },
   )
+  if (stored.changes === 0) return 'skipped'
   if (error) return 'failed'
   return found.installable ? 'available' : 'current'
 }
@@ -531,14 +638,16 @@ export function checkAfterDeploy(app: App, serviceId: string): void {
 
 /**
  * Starts the update of a service: a deployment with trigger 'update', which pulls the tag (or builds the branch head)
- * as a redeploy does. Records what it was started for, so the automatic pass never tries that version again.
+ * as a redeploy does. Records what it was started for, so the automatic pass does not try that version again
+ * (triedBefore).
  */
 export function startUpdate(app: App, serviceId: string, actor: string): string {
+  const digest = readRow(app, serviceId)?.remote ?? undefined
   app.db.run(
     'UPDATE service_updates SET auto_attempted = remote WHERE service_id = :s AND remote IS NOT NULL',
     { s: serviceId },
   )
-  return app.engine.enqueue(serviceId, { trigger: 'update', actor })
+  return app.engine.enqueue(serviceId, { trigger: 'update', actor, digest })
 }
 
 /** Switches a service's automatic updates on or off. */
@@ -550,30 +659,92 @@ export function setAutoUpdate(app: App, serviceId: string, enabled: boolean): vo
   )
 }
 
+/** The statuses of a deployment that was active: a rollback that failed undid nothing. */
+const WAS_ACTIVE: ReadonlySet<string> = new Set(['active', 'superseded', 'removed'])
+
+/**
+ * How many updates in a row may end without an image before the pass leaves the version alone: a rate limit or an
+ * outage is over by the next days, but an image that is not made for this server's platform never comes.
+ */
+const MAX_WITHOUT_IMAGE = 3
+
+/**
+ * Whether an update ended before it had an image to try: its pull failed, or the pull or the build was cancelled (by a
+ * user, or by Space station shutting down) or interrupted (a crash or a power cut: the next start fails it). A build
+ * that failed by itself did try its commit.
+ */
+const endedWithoutImage = (d: Pick<DeploymentRow, 'status' | 'image_id' | 'git_sha' | 'error'>): boolean =>
+  d.image_id === null &&
+  (d.status === 'cancelled' ||
+    (d.status === 'failed' && (d.git_sha === null || d.error === INTERRUPTED_ERROR)))
+
+/**
+ * Whether the automatic pass leaves the version `remote` (a digest or a commit) alone:
+ * - An update was started for it before, whether it went in or failed. One that ended before it had an image
+ *   (endedWithoutImage) did not try the version, until MAX_WITHOUT_IMAGE of them in a row did. A deployment does not
+ *   record the version it was for, so they count across versions: after that many, a new version gets one try, until
+ *   an update has its image again.
+ * - A rollback went from a deployment that ran it to an earlier one that did not, however it got in: an update, a
+ *   redeploy, or a tag that moved between the check and the pull. A version that ran before and that no rollback undid
+ *   is no such one: a publisher who withdraws a release points the tag back at it.
+ */
+function triedBefore(app: App, serviceId: string, remote: string, attempted: string | null): boolean {
+  const deployments = app.db.all<
+    Pick<
+      DeploymentRow,
+      'id' | 'seq' | 'status' | 'trigger' | 'image_id' | 'repo_digest' | 'git_sha' | 'error' | 'rollback_of'
+    >
+  >(
+    `SELECT id, seq, status, trigger, image_id, repo_digest, git_sha, error, rollback_of FROM deployments
+     WHERE service_id = :s ORDER BY seq DESC`,
+    { s: serviceId },
+  )
+  if (remote === attempted) {
+    const updates = deployments.filter((d) => d.trigger === 'update')
+    const tried = updates.findIndex((d) => !endedWithoutImage(d))
+    const missed = tried === -1 ? updates.length : tried
+    if (missed === 0 || missed >= MAX_WITHOUT_IMAGE) return true
+  }
+  // as runningDigests compares: on the containerd image store the image's id is the tag's digest
+  const ran = (d: (typeof deployments)[number]) =>
+    d.git_sha === remote || d.image_id === remote || !!d.repo_digest?.endsWith(`@${remote}`)
+  return deployments.some((back) => {
+    if (back.trigger !== 'rollback' || !WAS_ACTIVE.has(back.status)) return false
+    const target = deployments.find((d) => d.id === back.rollback_of)
+    return (
+      !!target && !ran(target) && deployments.some((d) => d.seq > target.seq && d.seq < back.seq && ran(d))
+    )
+  })
+}
+
 /**
  * The automatic pass: every service checked first, then those whose switch is on and that have an update they did not
- * try yet are updated, one at a time, each awaited before the next. A service that is stopped, busy, staged for
- * deletion or whose last check is about another deployment is left for the next day. Returns how many it started.
+ * try yet (triedBefore) are updated, one at a time, each awaited before the next. A service that is stopped, busy,
+ * staged for deletion, whose check failed or whose last check is about another deployment is left for the next day.
+ * Returns how many it started.
  */
 export async function runAutoUpdates(app: App): Promise<number> {
   const signal = work(app).ac.signal
   await checkAll(app)
-  const rows = app.db.all<UpdateRow>(
-    'SELECT * FROM service_updates WHERE auto_update = 1 AND installable = 1 AND remote IS NOT NULL',
+  const services = app.db.all<{ service_id: string }>(
+    'SELECT service_id FROM service_updates WHERE auto_update = 1 AND installable = 1 AND remote IS NOT NULL',
   )
   let started = 0
-  for (const row of rows) {
+  for (const { service_id: id } of services) {
     if (signal.aborted) break
-    if (row.remote === row.auto_attempted) continue
-    const svc = getService(app, row.service_id)
+    // read now: the updates before this one can take minutes, in which the switch is turned off or Update clicked
+    const row = readRow(app, id)
+    if (row?.auto_update !== 1 || row.remote === null || row.error !== null) continue
+    if (triedBefore(app, id, row.remote, row.auto_attempted)) continue
+    const svc = getService(app, id)
     if (!svc?.spec || svc.pendingDelete || svc.desiredState !== 'running' || app.engine.busy(svc.id)) continue
     const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
     if (!serviceUpdate(app, svc, active)?.available) continue
-    const id = startUpdate(app, svc.id, 'auto-update')
+    const deployment = startUpdate(app, svc.id, 'auto-update')
     started++
-    app.log.info({ serviceId: svc.id, deployment: id }, 'started an automatic update')
+    app.log.info({ serviceId: svc.id, deployment }, 'started an automatic update')
     await Promise.race([
-      app.engine.whenDone(id),
+      app.engine.whenDone(deployment),
       new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true })),
     ])
   }

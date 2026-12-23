@@ -512,6 +512,54 @@ describe('applyStaged', () => {
     expect((await summaryOf(shop)).items).toEqual([])
   })
 
+  /** What applyStaged queues, in order, and whether each waits for others. */
+  function recordQueue() {
+    const queued: string[] = []
+    app.engine.enqueue = (serviceId, opts) => {
+      queued.push(`${must(getService(app, serviceId)).slug}${opts.after ? ' waits' : ''}`)
+      return `dep-${serviceId}`
+    }
+    app.engine.whenDone = async () => {}
+    return queued
+  }
+  const DB_URL = 'postgres://${{db.SPACE_STATION_PRIVATE_DOMAIN}}/app'
+
+  it('deploys a service after the one a staged shared variable makes it refer to', async () => {
+    dockerConnected()
+    const shop = addProject('shop')
+    app.db.run('UPDATE projects SET shared_vars = :v WHERE id = :id', {
+      v: storeVars(app.box, { DB: v('sqlite') }),
+      id: shop,
+    })
+    addDeployed(shop, 'web', spec({ variables: { URL: v('${{shared.DB}}') } }))
+    const db = addDeployed(shop, 'db', spec())
+    stage(db, (s) => ({ ...s, source: { type: 'image', image: 'postgres:18' } }))
+    saveSharedDraft(app, shop, { DB: v(DB_URL) })
+    const queued = recordQueue()
+    await applyStaged(app, shop, 'admin')
+    expect(queued).toEqual(['db', 'web waits'])
+  })
+
+  it('does so in the first deploy of a project too, and not for a reference taken out', async () => {
+    dockerConnected()
+    const shop = addProject('shop')
+    const web = addStaged(shop, 'web', spec({ variables: { URL: v('${{shared.DB}}') } }))
+    const db = addStaged(shop, 'db', spec())
+    saveSharedDraft(app, shop, { DB: v(DB_URL) })
+    const queued = recordQueue()
+    await applyStaged(app, shop, 'admin')
+    expect(queued).toEqual(['db', 'web waits'])
+
+    // both run now; the shared variable names another host
+    activate(web)
+    activate(db)
+    queued.length = 0
+    stage(db, (s) => ({ ...s, source: { type: 'image', image: 'postgres:18' } }))
+    saveSharedDraft(app, shop, { DB: v('postgres://db.example.com/app') })
+    await applyStaged(app, shop, 'admin')
+    expect(queued.sort()).toEqual(['db', 'web'])
+  })
+
   it('refuses while Docker is unavailable, and leaves every change staged', async () => {
     const shop = addProject('shop')
     const api = addDeployed(shop, 'api', spec())
@@ -521,6 +569,11 @@ describe('applyStaged', () => {
     const draft = must(getService(app, api)).draft
 
     await expect(applyStaged(app, shop, 'admin')).rejects.toBeInstanceOf(DockerUnavailableError)
+    // the same once it was connected and went away since
+    dockerConnected()
+    app.docker.unreachable = 'connect ENOENT /var/run/docker.sock'
+    await expect(applyStaged(app, shop, 'admin')).rejects.toBeInstanceOf(DockerUnavailableError)
+    await expect(applyStaged(app, shop, 'admin')).rejects.toThrow('connect ENOENT /var/run/docker.sock')
     expect(deploymentsOf(api)).toHaveLength(1)
     expect(must(getService(app, api)).draft).toEqual(draft)
     expect(must(getService(app, old)).pendingDelete).toBe(1)

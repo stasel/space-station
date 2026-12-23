@@ -42,6 +42,9 @@ export function normalizeImageRef(ref: string): string {
   return lastColon > lastSlash ? trimmed : `${trimmed}:latest`
 }
 
+/** An image tag, as Docker's reference grammar allows it. */
+export const IMAGE_TAG_RE = /^\w[\w.-]{0,127}$/
+
 /** "ghcr.io/org/app:1.2" → { repository: "ghcr.io/org/app", tag: "1.2" } */
 export function splitImageRef(ref: string): {
   repository: string

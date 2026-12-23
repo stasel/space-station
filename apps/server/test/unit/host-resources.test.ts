@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
-import { HOST_RESOURCES_TTL_MS, hostGpus, hostResources } from '#/docker/host.ts'
+import { HOST_RESOURCES_TTL_MS, hostGpus, hostLimits, hostResources } from '#/docker/host.ts'
 import { appRouter } from '#/trpc/router.ts'
 
 // The Docker host's CPUs and memory (apps/server/src/docker/host.ts), which the review's CPU check, the resource
@@ -79,6 +79,33 @@ describe('hostResources', () => {
     expect(await hostResources(appWith(async () => ({ NCPU: 8 })))).toBeNull()
     expect(await hostResources(appWith(async () => ({ NCPU: 0, MemTotal: 16 * GB })))).toBeNull()
     expect(await hostResources(appWith(async () => ({ NCPU: '8', MemTotal: 'lots' })))).toBeNull()
+  })
+})
+
+describe('hostLimits', () => {
+  it('reads which limits the kernel has from the answer hostResources keeps', async () => {
+    const info = vi.fn(async () => ({
+      NCPU: 4,
+      MemTotal: 8 * GB,
+      MemoryLimit: true,
+      SwapLimit: false,
+      PidsLimit: true,
+    }))
+    const app = appWith(info)
+    const [size, limits] = await Promise.all([hostResources(app), hostLimits(app)])
+    expect(size?.cpus).toBe(4)
+    expect(limits).toEqual({ memory: true, swap: false, pids: true })
+    expect(info).toHaveBeenCalledTimes(1)
+  })
+
+  it('takes a flag Docker leaves out as nothing said, and is null while Docker cannot be asked', async () => {
+    expect(await hostLimits(appWith(async () => ({ NCPU: 4 })))).toEqual({
+      memory: true,
+      swap: true,
+      pids: true,
+    })
+    expect(await hostLimits({ docker: { conn: null } } as unknown as App)).toBeNull()
+    expect(await hostLimits(appWith(() => Promise.reject(new Error('no answer'))))).toBeNull()
   })
 })
 

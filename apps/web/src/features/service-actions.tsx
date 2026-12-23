@@ -5,11 +5,11 @@
  * when they act on other services too: useStartStop). serviceActionState
  * and serviceMenu (lib/service-actions.ts) say which of them apply.
  */
-import { hasReferences, RESERVED_SERVICE_SLUGS, SLUG_HINT, SLUG_RE, slugify } from '@space-station/shared'
+import { hasReferences, slugify } from '@space-station/shared'
 import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useId, useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, LabelInfo } from '@/components/common'
+import { ConfirmDialog, LabelInfo, LoadError } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -25,17 +25,20 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { useResolvedTexts } from '@/features/reference-text'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
+import { useLetGoOnClose } from '@/hooks/use-let-go-on-close'
 import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { type CascadeAction, cascadeText } from '@/lib/dependencies'
 import { copyDefaults, copyVolumes } from '@/lib/duplicate-service'
+import { serviceSlugProblem } from '@/lib/new-service'
 import type { ServiceControl } from '@/lib/service-actions'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, trpc } from '@/lib/trpc'
 
 /**
  * The mutation key of a service's control: one per service and control, whichever surface sends it (a card's menu,
- * the sheet's General tab, its drift banner), so each sees one another started (useRunningControl). Without the
+ * the sheet's header, its drift banner), so each sees one another started (useRunningControl). Without the
  * control: all of the service's. The tRPC call does not go by the key: it keeps its own procedure.
  */
 const controlKey = (serviceId: string, control?: ServiceControl): readonly string[] =>
@@ -59,7 +62,7 @@ export function useRunningControl(serviceId: string): ServiceControl | null {
  * A sheet's control button while a control runs on its service (useRunningControl): `aria-disabled` and no click, not
  * `disabled`, which makes the browser drop the focus of the button just pressed (a keyboard user's next Tab would
  * start over at the top of the sheet). The button names what runs in its description (CONTROL_RUNNING: written beside
- * it on the drift banner, an sr-only span on the General tab, where the pressed button's spinner shows it), as the
+ * it on the drift banner, an sr-only span in the header, where the pressed button's spinner shows it), as the
  * card's menu does.
  */
 export function heldControl(held: boolean, onClick: () => void) {
@@ -249,6 +252,10 @@ export function DeleteServiceDialog({
         stageDelete.mutate({ id: service.id, withVolumes: offerVolumes && withVolumes, confirm: typed })
       }
     >
+      {/* confirming waits for the service: without it, say why */}
+      {detail.error && !detail.data && (
+        <LoadError error={detail.error} retrying={detail.isFetching} onRetry={() => void detail.refetch()} />
+      )}
       {offerVolumes && (
         <label className="flex items-start gap-2.5 rounded-lg border border-destructive/30 p-3 text-sm">
           <Checkbox
@@ -323,7 +330,7 @@ export type OnDuplicated = (slug: string, projectSlug: string) => void
  * after its slug and never a volume the server has, which the dialog lists. Host folders are mounted as they are, and
  * so is a volume whose name has references, which cannot be renamed: the dialog says the copy shares it.
  * Edits in the sheet that are not staged yet are not copied (`unstagedEdits`): it says so. The page then opens the
- * copy, in its project (`onDuplicated`).
+ * copy, in its project (`onDuplicated`), unless the dialog was closed while it saved: the copy is staged all the same.
  */
 export function DuplicateServiceDialog({
   service,
@@ -362,15 +369,14 @@ export function DuplicateServiceDialog({
   const [slug, setSlug] = useState<string | null>(null)
   const duplicate = useMutation(
     trpc.services.duplicate.mutationOptions({
-      onSuccess: (r) => {
-        onOpenChange(false)
-        // the copy's sheet opens, and the staged bar is on screen
-        toast.success('Duplicate staged')
-        onDuplicated?.(r.slug, r.projectSlug)
-      },
+      // the copy's sheet opens, and the staged bar is on screen
+      onSuccess: () => toast.success('Duplicate staged'),
     }),
   )
   const { reset } = duplicate
+  useLetGoOnClose(open, duplicate)
+  // what the user chose, not the suggestions, which follow the project's services
+  useForgetOnEdit(reset, [targetSlug, name, slug], duplicate.isPending)
   useOnOpen(
     open,
     useCallback(() => {
@@ -385,24 +391,12 @@ export function DuplicateServiceDialog({
   const suggested = copyDefaults(service, { names: new Set(others.map((s) => s.name)), slugs }, !elsewhere)
   const shownName = name ?? suggested.name
   const shownSlug = slug ?? (name !== null ? slugify(name) : suggested.slug)
-  const slugTaken = slugs.has(shownSlug)
-  const slugReserved = RESERVED_SERVICE_SLUGS.has(shownSlug)
-  const slugOk = SLUG_RE.test(shownSlug) && !slugTaken && !slugReserved
-  /**
-   * Why the slug cannot be used, shown while it holds. An empty slug says the rule once there is a name (a name in a
-   * script slugify drops gives none) or the field was cleared, so a disabled Duplicate has its reason.
-   */
-  const slugProblem = !shownSlug
-    ? shownName.trim() || slug !== null
-      ? `${SLUG_HINT}.`
-      : null
-    : slugTaken
-      ? `${elsewhere ? targetName : 'This project'} already has a service called ${shownSlug}.`
-      : slugReserved
-        ? `"${shownSlug}" is reserved for \${{${shownSlug}.KEY}} references.`
-        : !SLUG_RE.test(shownSlug)
-          ? `${SLUG_HINT}.`
-          : null
+  const slugProblem = serviceSlugProblem(shownSlug, {
+    taken: slugs.has(shownSlug),
+    project: elsewhere ? targetName : 'This project',
+    required: shownName.trim() !== '' || slug !== null,
+  })
+  const slugOk = shownSlug !== '' && slugProblem === null
   const renames = copyVolumes(
     mounted,
     service.slug,
@@ -412,16 +406,26 @@ export function DuplicateServiceDialog({
   const newVolumes = mounted.map((v) => renames[v] ?? v)
   // the new names are checked against the server's volumes before they are staged (unless those cannot be loaded)
   const ready = !!detail.data && !!project.data && !(mounted.length > 0 && volumes.isPending)
+  // what the copy cannot be made without; a query with data keeps it when a refetch fails
+  const failed = [detail, project].filter((q) => q.error && !q.data)
   const canSubmit = ready && shownName.trim() !== '' && slugOk && !duplicate.isPending
   const submit = () => {
     if (!canSubmit) return
-    duplicate.mutate({
-      id: service.id,
-      name: shownName.trim(),
-      slug: shownSlug,
-      volumes: renames,
-      ...(elsewhere && project.data ? { projectId: project.data.id } : {}),
-    })
+    duplicate.mutate(
+      {
+        id: service.id,
+        name: shownName.trim(),
+        slug: shownSlug,
+        volumes: renames,
+        ...(elsewhere && project.data ? { projectId: project.data.id } : {}),
+      },
+      {
+        onSuccess: (r) => {
+          onOpenChange(false)
+          onDuplicated?.(r.slug, r.projectSlug)
+        },
+      },
+    )
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -507,6 +511,15 @@ export function DuplicateServiceDialog({
                 the copy its own.
               </p>
             )}
+            {failed[0] && (
+              <LoadError
+                error={failed[0].error}
+                retrying={failed.some((q) => q.isFetching)}
+                onRetry={() => {
+                  for (const q of failed) void q.refetch()
+                }}
+              />
+            )}
             {duplicate.error && (
               <FieldError className="whitespace-pre-line">{errorMessage(duplicate.error)}</FieldError>
             )}
@@ -516,7 +529,7 @@ export function DuplicateServiceDialog({
               Cancel
             </Button>
             <Button type="submit" disabled={!canSubmit}>
-              {(duplicate.isPending || (open && !ready)) && <Spinner />}
+              {(duplicate.isPending || (open && !ready && failed.length === 0)) && <Spinner />}
               Stage duplicate
             </Button>
           </DialogFooter>

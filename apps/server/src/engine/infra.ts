@@ -11,7 +11,7 @@ import {
   sharedNamesNetwork,
   volumeName,
 } from '#/core/naming.ts'
-import type { DeploymentRow, Project } from '#/core/records.ts'
+import { type DeploymentRow, type Project, serviceLabel } from '#/core/records.ts'
 import { mountedVolumes } from '#/core/usage.ts'
 import {
   boundElsewhereProblem,
@@ -157,15 +157,6 @@ export async function removeProjectNetworks(app: App, project: Pick<Project, 'sl
         app.log.warn({ err, network: name }, 'cannot remove the network of the deleted project')
     }
   }
-}
-
-/** `project/service` of a service, or its id once it is gone. */
-export function serviceLabel(app: App, serviceId: string): string {
-  const row = app.db.get<{ p: string; s: string }>(
-    'SELECT p.slug AS p, s.slug AS s FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = :id',
-    { id: serviceId },
-  )
-  return row ? `${row.p}/${row.s}` : serviceId
 }
 
 /**

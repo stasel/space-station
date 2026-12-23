@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { ConfirmDialog, LabelInfo, Loading } from '@/components/common'
+import { ConfirmDialog, LabelInfo, LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, Section } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -32,6 +32,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { GlobalVariablesSection } from '@/features/global-variables'
 import { AddressSummary } from '@/features/space-station-address'
 import { UpdateSettingsSection } from '@/features/update-settings'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
 import { dateTime, plural, timeAgo } from '@/lib/format'
 import { GithubIcon } from '@/lib/icons'
 import { applyTheme } from '@/lib/theme'
@@ -48,8 +49,13 @@ export function SettingsPage() {
         <PageTitle title="Settings" />
         {settings.isPending ? (
           <Loading />
-        ) : settings.error ? (
-          <p className="text-destructive text-sm">{errorMessage(settings.error)}</p>
+        ) : !settings.data ? (
+          // not on every error: a failed refetch keeps the sections, and what is typed in them
+          <LoadError
+            error={settings.error}
+            retrying={settings.isFetching}
+            onRetry={() => void settings.refetch()}
+          />
         ) : (
           <>
             <AppearanceSection />
@@ -91,6 +97,7 @@ function ServerSection({ lanIp }: { lanIp: string }) {
       },
     }),
   )
+  useForgetOnEdit(update.reset, ip, update.isPending)
   const detect = useMutation(
     trpc.settings.detectLanIp.mutationOptions({
       onSuccess: (r) => editIp(r.ip),
@@ -233,7 +240,7 @@ function StaleHostPortsNotice({ lanIp }: { lanIp: string }) {
         onOpenChange={setConfirm}
         title={`Redeploy ${plural(running.length, 'service')}?`}
         description={
-          // as Pull and redeploy (Build and redeploy) on a service's General tab: a fresh pull or build, and a restart
+          // as Pull and redeploy (Build and redeploy) in a service's sheet: a fresh pull or build, and a restart
           <p>
             Each is pulled or built again and restarts briefly, with its host ports on {target}:{' '}
             {running.map((s) => `${s.projectSlug}/${s.slug}`).join(', ')}.
@@ -340,11 +347,19 @@ function GithubSection() {
       },
     }),
   )
+  useForgetOnEdit(connect.reset, token, connect.isPending)
+  /** Closes Replace token's form: opened again, it starts empty, without the last attempt's error. */
+  const stopReplacing = () => {
+    setToken('')
+    connect.reset()
+    setReplacing(false)
+  }
   const disconnect = useMutation(
     trpc.github.disconnect.mutationOptions({
       onSuccess: () => {
         toast.success('GitHub disconnected')
         setConfirmDisconnect(false)
+        stopReplacing()
       },
       onError: (e) => toastError(e),
     }),
@@ -395,7 +410,7 @@ function GithubSection() {
             Connect
           </Button>
           {replacing && (
-            <Button type="button" variant="ghost" onClick={() => setReplacing(false)}>
+            <Button type="button" variant="ghost" onClick={stopReplacing}>
               Cancel
             </Button>
           )}
@@ -470,6 +485,7 @@ function PasswordSection() {
       },
     }),
   )
+  useForgetOnEdit(change.reset, [current, next, confirm], change.isPending)
   const mismatch = confirm !== '' && next !== confirm
   return (
     <Section title="Password">
@@ -540,6 +556,8 @@ function SessionsSection() {
         toast.success(`${r.revoked} session${r.revoked === 1 ? '' : 's'} signed out`)
         void sessions.refetch()
       },
+      // the others are still signed in: the admin must know
+      onError: (e) => toastError(e),
     }),
   )
   const others = (sessions.data ?? []).filter((s) => !s.current).length
@@ -558,6 +576,15 @@ function SessionsSection() {
       }
     >
       <Card className="py-0">
+        {sessions.isPending && <Loading />}
+        {sessions.error && !sessions.data && (
+          <LoadError
+            className="p-4"
+            error={sessions.error}
+            retrying={sessions.isFetching}
+            onRetry={() => void sessions.refetch()}
+          />
+        )}
         <ul className="divide-y">
           {sessions.data?.map((s, i) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: sessions carry no public id

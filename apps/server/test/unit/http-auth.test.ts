@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defaultSpec, SESSION_KEY_HEADER } from '@space-station/shared'
 import type { CreateFastifyContextOptions } from '@trpc/server/adapters/fastify'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { hashPassword } from '#/auth/password.ts'
 import {
   COOKIE_PLAIN,
@@ -330,6 +330,23 @@ describe('request guard', () => {
     const big = 'a'.repeat(3 * 1024 * 1024)
     const json = await post(p, '/api/trpc/auth.login', { payload: JSON.stringify({ username: big }) })
     expect(json.statusCode).toBe(413)
+  })
+
+  it('takes a query as a POST, for an input too long for a URL, and a change never as a GET', async () => {
+    // the most references variables.resolve takes; as the web app sends them (methodOverride in lib/trpc.ts)
+    const texts = Array.from({ length: 200 }, (_, i) => `\${{global.A_RATHER_LONG_VARIABLE_NAME_${i}}}`)
+    const payload = JSON.stringify({ target: { kind: 'global' }, texts })
+    const long = await post(p, '/api/trpc/variables.resolve', { ...p.session, payload })
+    expect(long.statusCode).toBe(200)
+    expect((long.json() as { result: { data: unknown[] } }).result.data).toHaveLength(200)
+    // under the same guard as a change
+    const foreign = await post(p, '/api/trpc/variables.resolve', { ...p.session, payload, origin: FOREIGN })
+    expect(foreign.statusCode).toBe(403)
+
+    const before = sessionCount(p)
+    newSession(p)
+    expect((await get(p, '/api/trpc/auth.revokeOtherSessions', p.session)).statusCode).toBe(405)
+    expect(sessionCount(p)).toBe(before + 1)
   })
 
   it('gives a WebSocket from another origin no session', () => {
@@ -839,6 +856,57 @@ describe('login limiter', () => {
     expect((await login(device, 'daily', PASSWORD)).statusCode).toBe(200)
     // and its attempts never counted towards that refusal: wrong ones neither
     expect((await login(device, 'daily', 'wrong-password')).statusCode).toBe(401)
+  }, 30_000)
+
+  it('refuses the old password when it changes while a sign-in with it is being checked', async () => {
+    await addUser(p, 'changer')
+    const db = p.panel.app.db
+    const next = await hashPassword('http-auth-password-2')
+    const audited = () =>
+      db
+        .all<{ action: string }>("SELECT action FROM audit_log WHERE actor = 'changer' ORDER BY id")
+        .map((e) => e.action)
+    // right after the sign-in read the account, before its password check is done
+    const get = db.get.bind(db)
+    const reading = vi.spyOn(db, 'get').mockImplementation(((sql, params) => {
+      const row = get(sql, params)
+      if (sql.includes('FROM users WHERE username = :u')) {
+        reading.mockRestore()
+        db.run("UPDATE users SET password_hash = :h WHERE username = 'changer'", { h: next })
+      }
+      return row
+    }) as typeof db.get)
+    const sessions = sessionCount(p)
+    expect((await login('10.1.0.8', 'changer', PASSWORD)).statusCode).toBe(401)
+    expect(sessionCount(p)).toBe(sessions)
+    expect(audited()).toEqual(['auth.login_failed'])
+    expect((await login('10.1.0.8', 'changer', 'http-auth-password-2')).statusCode).toBe(200)
+  }, 30_000)
+
+  it('makes one of two password changes that overlap: the other one checked a password that is gone', async () => {
+    await addUser(p, 'twice')
+    const db = p.panel.app.db
+    const user = db.get<{ id: string }>("SELECT id FROM users WHERE username = 'twice'")
+    const { token, key } = createSession(db, user?.id ?? '', '127.0.0.1', 'test', { bound: true })
+    const change = (next: string) =>
+      post(p, '/api/trpc/auth.changePassword', {
+        cookie: `${COOKIE_PLAIN}=${token}`,
+        key: key ?? '',
+        payload: JSON.stringify({ current: PASSWORD, next }),
+      })
+    const passwords = ['http-auth-password-4', 'http-auth-password-5']
+    const answers = await Promise.all(passwords.map(change))
+    expect(answers.map((r) => r.statusCode).sort()).toEqual([200, 409])
+    const refused = answers.findIndex((r) => r.statusCode === 409)
+    expect(answers[refused]?.body).toContain(
+      'The password was changed meanwhile, so this change was not made',
+    )
+    // the account has the password whose change was answered with success, and the log has that one change
+    expect((await login('10.1.0.9', 'twice', passwords[1 - refused] ?? '')).statusCode).toBe(200)
+    expect((await login('10.1.0.9', 'twice', passwords[refused] ?? '')).statusCode).toBe(401)
+    expect(
+      db.all("SELECT id FROM audit_log WHERE actor = 'twice' AND action = 'auth.password_changed'"),
+    ).toHaveLength(1)
   }, 30_000)
 
   it('counts no attempt the address limit refused against the account', async () => {

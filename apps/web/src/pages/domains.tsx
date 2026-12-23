@@ -1,3 +1,4 @@
+import { publicUrl } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
@@ -15,7 +16,7 @@ import {
   Trash2,
   TriangleAlert,
 } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { StationMark } from '@/components/brand'
 import { ConfirmDialog, EmptyHint, LoadError, Loading } from '@/components/common'
@@ -45,10 +46,12 @@ import { type Credential, DnsKeyField, KeyDialog, ModePicker } from '@/features/
 import { LanHostsSection, lanHostsOf, lanTargetUrl } from '@/features/lan-hosts'
 import { ProxyStatusCard } from '@/features/proxy-status'
 import { AddressSectionLink, SpaceStationAddressSection } from '@/features/space-station-address'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
+import { useMenuActions } from '@/hooks/use-menu-actions'
 import { useOnOpen } from '@/hooks/use-on-open'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { type CertMode, certModeNeedsKey } from '@/lib/dns-keys'
 import { dateTime, timeAgo } from '@/lib/format'
-import { publicUrl } from '@/lib/public-url'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
@@ -262,6 +265,10 @@ export function DomainsPage() {
 function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) {
   const [editing, setEditing] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  // the items that open a dialog do it once the menu has given the focus back to its button, which gets it again when
+  // the dialog closes
+  const menuButton = useRef<HTMLButtonElement>(null)
+  const { later, contentProps } = useMenuActions(() => menuButton.current)
   const check = useMutation(
     trpc.domains.checkDns.mutationOptions({
       onSuccess: (r) => (r.ok ? toast.success(r.message) : toast.error(r.message)),
@@ -296,21 +303,21 @@ function DomainCard({ d, proxy }: { d: Domain; proxy: ProxyState | undefined }) 
         <CertBadge d={d} proxy={proxy} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button size="icon-sm" variant="ghost" aria-label={`Actions for ${d.name}`}>
+            <Button ref={menuButton} size="icon-sm" variant="ghost" aria-label={`Actions for ${d.name}`}>
               <Ellipsis />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-max min-w-40">
+          <DropdownMenuContent align="end" className="w-max min-w-40" {...contentProps}>
             <DropdownMenuItem onSelect={() => check.mutate({ id: d.id })}>
               <RefreshCw />
               Check DNS
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setEditing(true)}>
+            <DropdownMenuItem onSelect={() => later(() => setEditing(true))}>
               <ShieldCheck />
               Certificate settings
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(true)}>
+            <DropdownMenuItem variant="destructive" onSelect={() => later(() => setDeleting(true))}>
               <Trash2 />
               Remove domain
             </DropdownMenuItem>
@@ -423,24 +430,21 @@ function EditDomainDialog({
   const [credentialId, setCredentialId] = useState(d.credentialId ?? '')
   const [addingKey, setAddingKey] = useState(false)
   const [confirm, setConfirm] = useState(false)
+  // opened by a menu item, not a Trigger
+  const returnFocus = useReturnFocus()
   const needsKey = certModeNeedsKey(mode)
   // the direct address, for when the panel's hostname does not load
   const settings = useQuery({ ...trpc.settings.get.queryOptions(), enabled: open && !!d.panel })
-  const update = useMutation(
-    trpc.domains.update.mutationOptions({
-      onSuccess: () => {
-        toast.success('Saved')
-        onOpenChange(false)
-      },
-    }),
-  )
+  const update = useMutation(trpc.domains.update.mutationOptions({ onSuccess: () => toast.success('Saved') }))
   useOnOpen(open, () => {
     setMode(d.certMode)
     setCredentialId(d.credentialId ?? '')
     setAddingKey(false)
     setConfirm(false)
+    // also lets go of a save the last opening was closed on, whose answer would otherwise close this one
     update.reset()
   })
+  useForgetOnEdit(update.reset, [mode, credentialId], update.isPending)
   // Space station's own address needs HTTPS: the server refuses to switch its domain to Plain HTTP, so the option
   // says why up front.
   const keepsHttps = !!d.panel
@@ -453,14 +457,14 @@ function EditDomainDialog({
     update.mutate(
       { id: d.id, certMode: mode, credentialId: needsKey ? credentialId : null },
       // the edit dialog under it shows why it failed
-      { onSettled: () => setConfirm(false) },
+      { onSuccess: () => onOpenChange(false), onSettled: () => setConfirm(false) },
     )
   const localCa =
     "The browser warns about the local CA's certificate until you install its root certificate (Root certificate on the proxy card)."
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
+        <DialogContent {...returnFocus} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Certificates for {d.name}</DialogTitle>
             <DialogDescription className="sr-only">
@@ -532,6 +536,9 @@ function EditDomainDialog({
 function CredentialCard({ c }: { c: Credential }) {
   const [editing, setEditing] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  // as DomainCard's menu does
+  const menuButton = useRef<HTMLButtonElement>(null)
+  const { later, contentProps } = useMenuActions(() => menuButton.current)
   const test = useMutation(
     trpc.domains.testCredential.mutationOptions({
       onSuccess: (r) => (r.ok ? toast.success(r.message) : toast.error(r.message)),
@@ -560,16 +567,16 @@ function CredentialCard({ c }: { c: Credential }) {
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button size="icon-sm" variant="ghost" aria-label={`Actions for ${c.label}`}>
+            <Button ref={menuButton} size="icon-sm" variant="ghost" aria-label={`Actions for ${c.label}`}>
               <Ellipsis />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-max min-w-40">
+          <DropdownMenuContent align="end" className="w-max min-w-40" {...contentProps}>
             <DropdownMenuItem onSelect={() => test.mutate({ id: c.id })}>
               <RefreshCw />
               Test
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setEditing(true)}>
+            <DropdownMenuItem onSelect={() => later(() => setEditing(true))}>
               <KeyRound />
               Rename or rotate
             </DropdownMenuItem>
@@ -584,7 +591,7 @@ function CredentialCard({ c }: { c: Credential }) {
               data-disabled={inUse ? '' : undefined}
               title={inUse ?? undefined}
               className="data-disabled:pointer-events-auto"
-              onSelect={(e) => (inUse ? e.preventDefault() : setDeleting(true))}
+              onSelect={(e) => (inUse ? e.preventDefault() : later(() => setDeleting(true)))}
             >
               <Trash2 />
               <span id={`${id}-label`}>Delete</span>

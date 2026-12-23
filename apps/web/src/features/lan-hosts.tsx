@@ -10,11 +10,12 @@ import {
   hostnameFor,
   LABEL_RE,
   parseExternalTarget,
+  publicUrl,
   subdomainProblem,
 } from '@space-station/shared'
 import { useMutation } from '@tanstack/react-query'
 import { ArrowRight, Ellipsis, ExternalLink, Network, Pencil, Plus, Trash2 } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog, InfoTip, LabelInfo, plainTip } from '@/components/common'
 import { Section } from '@/components/page'
@@ -48,8 +49,12 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
+import { useLeftField } from '@/hooks/use-left-field'
+import { useLetGoOnClose } from '@/hooks/use-let-go-on-close'
+import { useMenuActions } from '@/hooks/use-menu-actions'
 import { useOnOpen } from '@/hooks/use-on-open'
-import { publicUrl } from '@/lib/public-url'
+import { useReturnFocus } from '@/hooks/use-return-focus'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
 
@@ -70,14 +75,21 @@ export const lanTargetUrl = (r: { target: string; upstreamTls: boolean }) =>
 
 /** The Domains page's LAN hosts section. Shown once there is a domain to put one on. */
 export function LanHostsSection({ domains, proxy }: { domains: readonly Domain[]; proxy: Proxy }) {
-  const [editing, setEditing] = useState<LanHost | 'new' | null>(null)
+  // the LAN host being edited (null: a new one) stays set while its dialog animates closed, so the dialog's title and
+  // button do not turn into those of a new one
+  const [editing, setEditing] = useState<LanHost | null>(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const openDialog = (r: LanHost | null) => {
+    setEditing(r)
+    setDialogOpen(true)
+  }
   const hosts = lanHostsOf(domains)
   return (
     <Section
       title="LAN hosts"
       info="Hostnames that the proxy forwards to a device or server outside Docker, such as `dns2.example.com` → `10.0.1.11:80` for a second Pi-hole, or a UniFi controller in a VM. They get the domain's certificate like any service."
       actions={
-        <Button size="sm" variant="outline" onClick={() => setEditing('new')}>
+        <Button size="sm" variant="outline" onClick={() => openDialog(null)}>
           <Plus />
           Add LAN host
         </Button>
@@ -89,23 +101,22 @@ export function LanHostsSection({ domains, proxy }: { domains: readonly Domain[]
         <Card className="py-0">
           <ul className="divide-y">
             {hosts.map((r) => (
-              <LanHostRow key={r.id} r={r} proxy={proxy} onEdit={() => setEditing(r)} />
+              <LanHostRow key={r.id} r={r} proxy={proxy} onEdit={() => openDialog(r)} />
             ))}
           </ul>
         </Card>
       )}
-      <LanHostDialog
-        domains={domains}
-        existing={editing === 'new' ? null : editing}
-        open={editing !== null}
-        onOpenChange={(open) => !open && setEditing(null)}
-      />
+      <LanHostDialog domains={domains} existing={editing} open={dialogOpen} onOpenChange={setDialogOpen} />
     </Section>
   )
 }
 
 function LanHostRow({ r, proxy, onEdit }: { r: LanHost; proxy: Proxy; onEdit: () => void }) {
   const [deleting, setDeleting] = useState(false)
+  // the menu's items open dialogs: they open once the menu has given the focus back to its button, which gets it
+  // again when they close
+  const menuButton = useRef<HTMLButtonElement>(null)
+  const { later, contentProps } = useMenuActions(() => menuButton.current)
   const del = useMutation(
     trpc.domains.deleteExternalRoute.mutationOptions({
       onSuccess: () => {
@@ -131,17 +142,23 @@ function LanHostRow({ r, proxy, onEdit }: { r: LanHost; proxy: Proxy; onEdit: ()
       {r.upstreamTls && <TonePill tone="muted">certificate not checked</TonePill>}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button size="icon-sm" variant="ghost" className="ml-auto" aria-label={`Actions for ${r.hostname}`}>
+          <Button
+            ref={menuButton}
+            size="icon-sm"
+            variant="ghost"
+            className="ml-auto"
+            aria-label={`Actions for ${r.hostname}`}
+          >
             <Ellipsis />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-max min-w-40">
-          <DropdownMenuItem onSelect={onEdit}>
+        <DropdownMenuContent align="end" className="w-max min-w-40" {...contentProps}>
+          <DropdownMenuItem onSelect={() => later(onEdit)}>
             <Pencil />
             Edit
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(true)}>
+          <DropdownMenuItem variant="destructive" onSelect={() => later(() => setDeleting(true))}>
             <Trash2 />
             Remove
           </DropdownMenuItem>
@@ -181,36 +198,44 @@ function LanHostDialog({
   const [domainId, setDomainId] = useState('')
   const [target, setTarget] = useState('')
   const [tls, setTls] = useState(false)
-  const [touched, setTouched] = useState(false)
-  const opts = {
-    onSuccess: (r: { hostname: string }) => {
-      toast.success(
-        existing ? `${r.hostname} saved; the proxy reloads` : `${r.hostname} added; the proxy reloads`,
-      )
-      onOpenChange(false)
-    },
-  }
-  const create = useMutation(trpc.domains.createExternalRoute.mutationOptions(opts))
-  const update = useMutation(trpc.domains.updateExternalRoute.mutationOptions(opts))
+  // each field says what is wrong with it once it was left; left with a click, only once that click is over: the line
+  // would move Cancel and Add away from under the pointer
+  const subLeft = useLeftField()
+  const targetLeft = useLeftField()
+  const create = useMutation(
+    trpc.domains.createExternalRoute.mutationOptions({
+      onSuccess: (r) => toast.success(`${r.hostname} added; the proxy reloads`),
+    }),
+  )
+  const update = useMutation(
+    trpc.domains.updateExternalRoute.mutationOptions({
+      onSuccess: (r) => toast.success(`${r.hostname} saved; the proxy reloads`),
+    }),
+  )
   const save = existing ? update : create
+  useLetGoOnClose(open, save)
+  useForgetOnEdit(save.reset, [sub, domainId, target, tls], save.isPending)
+  // opened by a plain button or a menu item, not a Trigger
+  const returnFocus = useReturnFocus()
   useOnOpen(open, () => {
     setSub(existing?.subdomain ?? '')
     setDomainId(existing?.domainId ?? domains[0]?.id ?? '')
     setTarget(existing ? lanTargetUrl(existing) : '')
     setTls(existing?.upstreamTls ?? false)
-    setTouched(false)
+    subLeft.reset()
+    targetLeft.reset()
     create.reset()
     update.reset()
   })
   const domain = domains.find((d) => d.id === domainId)
   const subOk = sub === APEX || LABEL_RE.test(sub)
-  const subProblem = subdomainProblem(sub, touched)
+  const subProblem = subdomainProblem(sub, subLeft.left)
   const parsed = parseExternalTarget(target)
   // said as soon as it is typed: a loopback address is a mistake whatever comes next
   const ownProblem = parsed ? externalTargetProblem(parsed.target) : null
   const targetProblem =
     ownProblem ??
-    (touched && target.trim() !== '' && !parsed
+    (targetLeft.left && target.trim() !== '' && !parsed
       ? 'Use host:port or a URL, e.g. 10.0.1.11:80 or https://10.0.1.20:8443'
       : null)
   // a URL's scheme says whether the device speaks HTTPS; the switch follows it as it is typed
@@ -221,15 +246,17 @@ function LanHostDialog({
   }
   const ready = !!domain && subOk && !!parsed && !ownProblem
   const submit = () => {
-    setTouched(true)
+    subLeft.mark()
+    targetLeft.mark()
     if (!ready || !parsed) return
     const input = { domainId, subdomain: sub, target: parsed.target, upstreamTls: tls }
-    if (existing) update.mutate({ id: existing.id, ...input })
-    else create.mutate(input)
+    const close = { onSuccess: () => onOpenChange(false) }
+    if (existing) update.mutate({ id: existing.id, ...input }, close)
+    else create.mutate(input, close)
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent {...returnFocus} className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{existing ? `Edit ${existing.hostname}` : 'Add LAN host'}</DialogTitle>
           {/* the dialog's accessible description; on screen the fields say it */}
@@ -261,7 +288,7 @@ function LanHostDialog({
                   aria-describedby={
                     subProblem || (domain && subOk) ? `${id}-sub-state ${id}-sub-hint` : `${id}-sub-hint`
                   }
-                  onBlur={() => sub !== '' && setTouched(true)}
+                  onBlur={() => sub !== '' && subLeft.onBlur()}
                   onChange={(e) => setSub(e.target.value.trim().toLowerCase())}
                 />
                 <span className="text-muted-foreground">.</span>
@@ -306,7 +333,7 @@ function LanHostDialog({
                 aria-describedby={
                   targetProblem ? `${id}-target-problem ${id}-target-hint` : `${id}-target-hint`
                 }
-                onBlur={() => target.trim() !== '' && setTouched(true)}
+                onBlur={() => target.trim() !== '' && targetLeft.onBlur()}
                 onChange={(e) => onTarget(e.target.value)}
               />
               {targetProblem && <FieldError id={`${id}-target-problem`}>{targetProblem}</FieldError>}
@@ -343,7 +370,7 @@ function LanHostDialog({
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={save.isPending || (touched && !ready)}>
+            <Button type="submit" disabled={save.isPending || ((subLeft.left || targetLeft.left) && !ready)}>
               {save.isPending && <Spinner />}
               {existing ? 'Save' : 'Add'}
             </Button>

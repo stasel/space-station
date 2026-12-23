@@ -81,6 +81,7 @@ if (stale) {
 }
 const { startPanel } = await import('../apps/server/src/bootstrap.ts')
 const { loadConfig } = await import('../apps/server/src/config.ts')
+const { IN_PROGRESS_SQL } = await import('../apps/server/src/core/records.ts')
 
 // The specs add a DNS key with a made-up token. The providers' APIs are answered here, refusing every token the way
 // they refuse a wrong one, so the token never leaves this machine and the run needs no internet.
@@ -198,7 +199,7 @@ async function shutdown(signal: string): Promise<void> {
     // a deployment still running would go on creating containers while they are being removed
     const { app } = panel
     const running = app.db.all<{ id: string }>(
-      "SELECT id FROM deployments WHERE status IN ('queued', 'building', 'deploying')",
+      `SELECT id FROM deployments WHERE status IN (${IN_PROGRESS_SQL})`,
     )
     for (const d of running) app.engine.cancel(d.id)
     await Promise.race([

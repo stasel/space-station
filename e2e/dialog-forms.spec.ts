@@ -1,6 +1,15 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
 import { RUN } from './fixtures.ts'
-import { call, failQuery, openProject, query, serviceSheet, stubImagePull, stubQuery } from './helpers.ts'
+import {
+  call,
+  failQuery,
+  openProject,
+  query,
+  serviceSheet,
+  stubImagePull,
+  stubMutation,
+  stubQuery,
+} from './helpers.ts'
 
 /**
  * The forms of the New project and New service dialogs: the dialog's size and tabs, the image combobox (suggestions,
@@ -263,6 +272,21 @@ test('the New project dialog labels and describes its fields', async ({ page }) 
   await expect(slug).toHaveAttribute('aria-invalid', 'false')
   await dialog.getByRole('button', { name: 'Create project' }).click()
   await expect(page.getByRole('heading', { level: 1, name: PROJECT.name })).toBeVisible()
+})
+
+test('why a new project was refused is gone once its fields are edited', async ({ page }) => {
+  await page.goto('/projects')
+  await page.getByRole('button', { name: 'New project' }).first().click()
+  const dialog = page.getByRole('dialog', { name: 'New project' })
+  await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(PROJECT.name)
+  await dialog.getByRole('button', { name: 'Create project' }).click()
+  await expect(dialog.getByRole('alert')).toHaveText(
+    `A project with the slug "${PROJECT.slug}" already exists`,
+  )
+  await dialog.getByRole('textbox', { name: 'Slug', exact: true }).fill(`${PROJECT.slug}-2`)
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(dialog).toBeHidden()
 })
 
 test('the image suggestions are not clipped and are picked with the keyboard', async ({ page }) => {
@@ -1035,6 +1059,93 @@ test("Add a domain… in an address's Domain list gives that address the new dom
   await expect(dialog).toBeHidden()
 })
 
+test('New service cancelled while it saves still stages it, but neither opens its sheet nor closes a dialog opened since', async ({
+  page,
+}) => {
+  let answer = () => {}
+  const held = new Promise<void>((done) => {
+    answer = done
+  })
+  await stubMutation(page, 'services.create', async () => {
+    await held
+    return { id: 'svc_formslate', slug: 'formslate' }
+  })
+  await stubImagePull(page, 'nginx:alpine')
+  const dialog = await openNewService(page)
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('formslate')
+  // 'Loading Stage service' once it saves
+  const submit = dialog.getByRole('button', { name: /Stage service$/ })
+  await submit.click()
+  await expect(submit).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  await page.getByRole('button', { name: 'New service' }).first().click()
+  await expect(dialog).toBeVisible()
+  answer()
+  await expect(page.getByText('formslate staged', { exact: true })).toBeVisible()
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill('still-open')
+  await expect(page).toHaveURL(/\/projects\/[^?]+$/)
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test('Add a domain cancelled while it saves leaves the address as it is, and a dialog opened since stays open', async ({
+  page,
+}) => {
+  await stubDomains(page)
+  const listed = [domainRow('formsdomain', DOMAIN)]
+  let answer = () => {}
+  const held = new Promise<void>((done) => {
+    answer = done
+  })
+  await stubQuery(page, 'domains.list', listed)
+  await stubMutation(page, 'domains.create', async () => {
+    await held
+    listed.push(domainRow('formslate', NEW_DOMAIN))
+    return { id: 'formslate' }
+  })
+  await stubImagePull(page, 'nginx:alpine')
+  const dialog = await openNewService(page)
+  await dialog.getByRole('combobox', { name: 'Docker image' }).fill('nginx:alpine')
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await dialog.getByRole('button', { name: 'Add HTTP address' }).click()
+  await dialog
+    .getByRole('group', { name: 'New HTTP address' })
+    .getByRole('textbox', { name: 'Subdomain' })
+    .fill('one')
+  const one = dialog.getByRole('group', { name: `HTTP address one.${DOMAIN}` })
+  const domain = one.getByRole('combobox', { name: 'Domain' })
+
+  await domain.click()
+  await page.getByRole('option', { name: 'Add a domain…' }).click()
+  const add = page.getByRole('dialog', { name: 'Add a domain' })
+  await add.getByRole('radio', { name: /^Local certificate authority/ }).click()
+  await add.getByRole('textbox', { name: 'Domain', exact: true }).fill(NEW_DOMAIN)
+  // 'Loading Add domain' once it saves
+  const submit = add.getByRole('button', { name: /Add domain$/ })
+  await submit.click()
+  await expect(submit).toBeDisabled()
+  await add.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(add).toBeHidden()
+
+  // opened again before the server answers: the first one's answer adds the domain, and nothing else
+  await domain.click()
+  await page.getByRole('option', { name: 'Add a domain…' }).click()
+  await expect(add).toBeVisible()
+  answer()
+  await expect(page.getByText(`${NEW_DOMAIN} added`, { exact: true })).toBeVisible()
+  await add.getByRole('textbox', { name: 'Domain', exact: true }).fill('still.open')
+  await add.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(add).toBeHidden()
+  await expect(domain).toHaveText(DOMAIN)
+  await expect(dialog.getByRole('group', { name: /HTTP address/ })).toHaveCount(1)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+})
+
 test('the New service dialog edits its variables as the sheet does, and the rows name their buttons after them', async ({
   page,
 }) => {
@@ -1118,6 +1229,42 @@ test('the New service dialog edits its variables as the sheet does, and the rows
   await expect(token.getByRole('button', { name: 'Reveal API_TOKEN', exact: true })).toBeVisible()
   await greeting.getByRole('button', { name: 'Edit GREETING', exact: true }).click()
   await expect(page.getByRole('dialog', { name: 'Edit GREETING' })).toBeVisible()
+})
+
+test('Change keeps the name, the port mapping and the volume the user set for the next tag', async ({
+  page,
+}) => {
+  const volumes = ['/var/lib/postgresql/data']
+  await stubImagePull(page, 'postgres:17', { image: { volumes } })
+  await stubImagePull(page, 'postgres:16', { image: { volumes } })
+  const dialog = await openNewService(page)
+  const image = dialog.getByRole('combobox', { name: 'Docker image' })
+  await image.fill('postgres:17')
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  const name = dialog.getByRole('textbox', { name: 'Name', exact: true })
+  await expect(name).toHaveValue('postgres')
+  await name.fill('Main database')
+  await dialog.getByRole('button', { name: 'Add port mapping' }).click()
+  await dialog
+    .getByRole('group', { name: 'New port mapping' })
+    .getByRole('textbox', { name: 'Container port' })
+    .fill('5432')
+  const readOnly = dialog.getByRole('switch', { name: 'read-only' })
+  await readOnly.click()
+
+  await dialog.getByRole('button', { name: 'Change', exact: true }).click()
+  await image.fill('postgres:16')
+  await dialog.getByRole('button', { name: 'Continue' }).click()
+  await expect(dialog.getByText('postgres:16', { exact: true })).toBeVisible()
+  await expect(name).toHaveValue('Main database')
+  // the slug, which cannot change once the service is staged, still follows the typed name
+  await expect(dialog.getByRole('textbox', { name: 'Slug', exact: true })).toHaveValue('main-database')
+  await expect(dialog.getByRole('group', { name: 'Port mapping 5432 to 5432/tcp' })).toBeVisible()
+  // one mount for the image's folder, still read-only
+  await expect(readOnly).toHaveCount(1)
+  await expect(readOnly).toBeChecked()
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(dialog).toBeHidden()
 })
 
 test('a Port mappings edit that only reorders the mappings is no change, so the section stays clean', async ({
@@ -1327,7 +1474,12 @@ test('with a token, the Repository field lists its repositories on focus, adds t
   page,
 }) => {
   const asked = await stubGithub(page)
-  await stubQuery(page, 'github.status', { connected: true, login: GH_OWNER })
+  // whether a token is connected is only known once the field has the focus
+  const focused = Promise.withResolvers<void>()
+  await stubQuery(page, 'github.status', async () => {
+    await focused.promise
+    return { connected: true, login: GH_OWNER }
+  })
   await stubQuery(page, 'github.repos', TOKEN_REPOS)
   const dialog = await openNewService(page)
   await dialog.getByRole('tab', { name: 'GitHub repository' }).click()
@@ -1339,6 +1491,9 @@ test('with a token, the Repository field lists its repositories on focus, adds t
 
   // the token's repositories before anything is typed, the most recently pushed first, and the first highlighted
   await repo.focus()
+  await expect(repo).toBeFocused()
+  await expect(options).toHaveCount(0)
+  focused.resolve()
   await expect(options).toHaveText([
     /^octo-e2e\/secret, private, pushed /,
     /^Octo-E2E\/Website, pushed /,

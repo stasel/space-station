@@ -394,7 +394,11 @@ export const volumesRouter = router({
    * volume's name, and the services that use it, with their project and service slugs for links, and whether each is
    * applied, staged or leaving.
    */
-  list: protectedProcedure.query(({ ctx }) => listVolumes(ctx.app)),
+  list: protectedProcedure.query(({ ctx }) => {
+    // with Docker gone, say so instead of its bare connection error (PRECONDITION_FAILED)
+    ctx.app.docker.requireReachable()
+    return listVolumes(ctx.app)
+  }),
 
   /**
    * How much disk each volume's folder takes, by volume name (core/volume-sizes.ts): measured in this process within
@@ -412,7 +416,7 @@ export const volumesRouter = router({
   storage: protectedProcedure.query(async ({ ctx }) => {
     const { app } = ctx
     // a check without Docker would blame the folder: say Docker is unavailable instead (PRECONDITION_FAILED)
-    app.docker.get()
+    app.docker.requireReachable()
     const [check, host] = await Promise.all([checkedStorage(app), hostDataDir(app).catch(() => null)])
     return {
       folder: check.hostRoot,

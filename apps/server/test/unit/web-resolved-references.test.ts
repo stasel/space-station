@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   draftResolveTarget,
   type ReferenceResolution,
-  referenceNameOf,
   referenceNames,
   referenceText,
   resolvedTextView,
+  splitReferences,
 } from '../../../web/src/lib/resolved-references.ts'
 
 const known = (entries: Record<string, ReferenceResolution>) => new Map(Object.entries(entries))
@@ -17,8 +17,20 @@ describe('references the browser resolves', () => {
       'X',
     ])
     expect(referenceText('global.TZ')).toBe('${{global.TZ}}')
-    expect(referenceNameOf('${{ shared.REGION }}')).toBe('shared.REGION')
-    expect(referenceNameOf('${{a}} ${{b}}')).toBeNull()
+  })
+
+  it('cuts a text at its references, every piece as written', () => {
+    expect(splitReferences('http://${{ shared.HOST }}:${{PORT}}${{a.B-c}}/x')).toEqual([
+      { text: 'http://', name: null },
+      { text: '${{ shared.HOST }}', name: 'shared.HOST' },
+      { text: ':', name: null },
+      { text: '${{PORT}}', name: 'PORT' },
+      { text: '${{a.B-c}}', name: 'a.B-c' },
+      { text: '/x', name: null },
+    ])
+    // not a reference: text like the rest
+    expect(splitReferences('${{not one}} ${{}}')).toEqual([{ text: '${{not one}} ${{}}', name: null }])
+    expect(splitReferences('')).toEqual([])
   })
 
   it('sends the draft values a text reaches, through other values too, and secrets by name only', () => {
@@ -65,6 +77,12 @@ describe('references the browser resolves', () => {
       { kind: 'text', text: '/app:' },
       { kind: 'unknown', text: '${{ TAG }}' },
     ])
+
+    // the query failed: an error, not a text that seems to load for good
+    const failed = resolvedTextView(text, undefined, 'Failed to fetch')
+    expect(failed.value).toBeNull()
+    expect(failed.errors).toEqual(['The references could not be resolved: Failed to fetch'])
+    expect(resolvedTextView('nginx:1.27', undefined, 'Failed to fetch').errors).toEqual([])
 
     const secretAndError = resolvedTextView(
       text,

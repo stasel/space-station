@@ -6,21 +6,13 @@ import { Button } from '@/components/ui/button'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { shownDropped } from '@/lib/log-lines'
 import { cn } from '@/lib/utils'
 
 export interface ViewLine {
   t: number
   s: 'out' | 'err' | 'sys'
   m: string
-}
-
-const MAX_LINES = 20_000
-
-/** Appends lines, keeping at most MAX_LINES (the oldest drop off). */
-export function appendLines<T>(prev: T[], next: T[]): T[] {
-  if (next.length === 0) return prev
-  const all = prev.concat(next)
-  return all.length > MAX_LINES ? all.slice(all.length - MAX_LINES) : all
 }
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching ANSI escape sequences is the point
@@ -58,8 +50,19 @@ const time = new Intl.DateTimeFormat(undefined, {
   hour12: false,
 })
 
+/**
+ * The height of a line that does not wrap, as Virtuoso rounds it (12px × 1.55). Without it, Virtuoso takes the first
+ * line it measures for the height of all it has not: a long one that wraps then makes the text drift away under someone
+ * who scrolled up in a full log.
+ */
+const LINE_PX = 19
+
+/** How long after an input that scrolls up the view may still be on its way: a smooth scroll starts a few frames later. */
+const SCROLLING_MS = 300
+
 export function LogViewer({
   lines,
+  dropped = 0,
   status,
   emptyText = 'No output yet',
   fileName = 'log.txt',
@@ -67,6 +70,8 @@ export function LogViewer({
   toolbar,
 }: {
   lines: ViewLine[]
+  /** How many lines dropped off the front of `lines` so far (lib/log-lines.ts), for a log that is capped. */
+  dropped?: number
   /** Shown at the end of the toolbar, e.g. "Following" or a note. */
   status?: ReactNode
   emptyText?: string
@@ -79,16 +84,41 @@ export function LogViewer({
   const [stream, setStream] = useState<'all' | 'out' | 'err'>('all')
   const [wrap, setWrap] = useState(true)
   const [atBottom, setAtBottom] = useState(true)
+  /** The user's own scrolling took the view up from the newest line, and it has not been back there since. */
+  const [left, setLeft] = useState(false)
+  /** Until when a view that goes up does so because of the user (performance.now(), in ms). */
+  const scrolling = useRef(0)
+  const scrollsUp = () => {
+    scrolling.current = performance.now() + SCROLLING_MS
+    // off the end already, on its own: from here on it is the user's
+    if (!atBottom) setLeft(true)
+  }
 
-  const shown = useMemo(() => {
+  const letGo = () => {
+    if (scrolling.current === Number.POSITIVE_INFINITY) scrolling.current = performance.now() + SCROLLING_MS
+  }
+
+  const matches = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q && stream === 'all') return lines
-    return lines.filter(
-      (l) =>
-        (stream === 'all' || l.s === stream || l.s === 'sys') &&
-        (!q || l.m.replace(ANSI_RE, '').toLowerCase().includes(q)),
-    )
-  }, [lines, query, stream])
+    if (!q && stream === 'all') return null
+    return (l: ViewLine) =>
+      (stream === 'all' || l.s === stream || l.s === 'sys') &&
+      (!q || l.m.replace(ANSI_RE, '').toLowerCase().includes(q))
+  }, [query, stream])
+  const shown = useMemo(() => (matches ? lines.filter(matches) : lines), [lines, matches])
+
+  // Once the log is full, old lines drop off the front as new ones come. Virtuoso places the lines by their index, so
+  // it is told how many of the shown ones went (firstItemIndex), or the text would move away under someone who
+  // scrolled up to read it. Only how much the number grows counts, so another filter or a log that starts over goes
+  // on from it. While the view follows the newest line it stays as it is, or that would hold it on the lines it shows.
+  // `atBottom` alone does not tell: a long line that wraps takes the view off the bottom until it is measured.
+  const [seen, setSeen] = useState({ lines, dropped, first: 0 })
+  if (seen.lines !== lines || seen.dropped !== dropped)
+    setSeen({
+      lines,
+      dropped,
+      first: seen.first + (atBottom || !left ? 0 : shownDropped(seen, { lines, dropped }, matches)),
+    })
 
   const download = () => {
     const text = lines
@@ -110,6 +140,7 @@ export function LogViewer({
             <Search />
           </InputGroupAddon>
           <InputGroupInput
+            aria-label="Filter lines"
             placeholder="Filter"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -142,6 +173,8 @@ export function LogViewer({
               <Button
                 size="icon-sm"
                 variant={wrap ? 'secondary' : 'ghost'}
+                aria-label="Wrap lines"
+                aria-pressed={wrap}
                 onClick={() => setWrap((w) => !w)}
               >
                 <WrapText />
@@ -151,7 +184,13 @@ export function LogViewer({
           </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button size="icon-sm" variant="ghost" onClick={download} disabled={lines.length === 0}>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Download"
+                onClick={download}
+                disabled={lines.length === 0}
+              >
                 <Download />
               </Button>
             </TooltipTrigger>
@@ -168,8 +207,26 @@ export function LogViewer({
           <Virtuoso
             ref={ref}
             data={shown}
+            firstItemIndex={seen.first}
+            defaultItemHeight={LINE_PX}
             followOutput={(bottom) => (bottom ? 'auto' : false)}
-            atBottomStateChange={setAtBottom}
+            atBottomStateChange={(bottom) => {
+              setAtBottom(bottom)
+              setLeft(!bottom && performance.now() < scrolling.current)
+            }}
+            onWheel={(e) => e.deltaY < 0 && scrollsUp()}
+            onTouchMove={scrollsUp}
+            onKeyDown={(e) =>
+              (['ArrowUp', 'PageUp', 'Home'].includes(e.key) || (e.key === ' ' && e.shiftKey)) && scrollsUp()
+            }
+            // held down, the pointer may drag the scrollbar, or a selection past the top
+            onPointerDown={() => {
+              scrolling.current = Number.POSITIVE_INFINITY
+            }}
+            // not every browser says when a scrollbar is let go
+            onPointerMove={(e) => e.buttons === 0 && letGo()}
+            onPointerUp={letGo}
+            onPointerCancel={letGo}
             atBottomThreshold={40}
             initialTopMostItemIndex={shown.length - 1}
             increaseViewportBy={400}
@@ -199,7 +256,11 @@ export function LogViewer({
             size="sm"
             variant="secondary"
             className="absolute right-4 bottom-3 shadow-md"
-            onClick={() => ref.current?.scrollToIndex({ index: shown.length - 1, behavior: 'smooth' })}
+            onClick={() => {
+              setLeft(false)
+              // a jump: a smooth scroll stays behind the end of a busy log, which moves on meanwhile
+              ref.current?.scrollToIndex({ index: 'LAST', align: 'end' })
+            }}
           >
             <ArrowDownToLine />
             Latest

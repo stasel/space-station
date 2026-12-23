@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib'
 import {
   DEFAULT_THEME_COLOR,
   faviconHref,
@@ -22,9 +23,9 @@ import { registerHttp } from '#/http/server.ts'
 import { appRouter } from '#/trpc/router.ts'
 
 // The accent colour: the setting and its fallback, settings.setTheme (audited, live), the public auth.state, the
-// colour written into index.html by the HTTP server, the favicon in that colour, and the presets as
-// apps/web/src/styles.css defines them (contrast, hues, a neutral page). A throwaway database and web folder; no
-// Docker.
+// colour written into index.html by the HTTP server and how it sends the files next to it, the favicon in that
+// colour, and the presets as apps/web/src/styles.css defines them (contrast, hues, a neutral page). A throwaway
+// database and web folder; no Docker.
 
 const quiet = {
   info() {},
@@ -48,6 +49,9 @@ writeFileSync(
 )
 writeFileSync(join(webDist, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>')
 writeFileSync(join(webDist, 'assets', 'app.js'), 'export {}')
+// as the web build writes them next to a script (apps/web/vite.config.ts)
+writeFileSync(join(webDist, 'assets', 'app.js.br'), brotliCompressSync('export {}'))
+writeFileSync(join(webDist, 'assets', 'app.js.gz'), gzipSync('export {}'))
 const change = vi.fn()
 const app = {
   cfg: { webDist, port: 3000 },
@@ -138,6 +142,9 @@ describe('index.html', () => {
       expect([icon.statusCode, icon.headers['content-type']]).toEqual([200, 'image/svg+xml'])
       const asset = await fastify.inject({ url: '/assets/app.js' })
       expect(asset.headers['cache-control']).toBe('public, max-age=31536000, immutable')
+      // an asset that is gone (a tab left open across an upgrade asks for the old version's) is not the page
+      const gone = await fastify.inject({ url: '/assets/app-OLD.js', headers: { 'accept-encoding': 'gzip' } })
+      expect([gone.statusCode, gone.json()]).toEqual([404, { error: 'Not found' }])
       expect((await fastify.inject({ url: '/api/nothing' })).statusCode).toBe(404)
 
       // the favicon in a preset's colours, public, by name or else the stored colour; a value that is no preset reads
@@ -159,6 +166,39 @@ describe('index.html', () => {
       }
     } finally {
       app.settings.set('themeColor', DEFAULT_THEME_COLOR)
+      await fastify.close()
+    }
+  })
+})
+
+describe('the assets', () => {
+  it('are sent compressed to a browser that takes it, as the same script, cached for good', async () => {
+    const fastify = Fastify()
+    await registerHttp(fastify, app, appRouter)
+    try {
+      for (const [accept, encoding, read] of [
+        // over HTTPS, and over plain HTTP, where browsers leave Brotli out
+        ['gzip, deflate, br, zstd', 'br', brotliDecompressSync],
+        ['gzip, deflate', 'gzip', gunzipSync],
+        ['deflate', undefined, (b: Buffer) => b],
+        [undefined, undefined, (b: Buffer) => b],
+      ] as const) {
+        const res = await fastify.inject({
+          url: '/assets/app.js',
+          headers: accept ? { 'accept-encoding': accept } : {},
+        })
+        const label = String(accept)
+        expect([res.statusCode, res.headers['content-encoding']], label).toEqual([200, encoding])
+        expect(res.headers['content-type'], label).toMatch(/javascript; charset=utf-8$/)
+        expect(res.headers['cache-control'], label).toBe('public, max-age=31536000, immutable')
+        expect(res.headers.vary, label).toMatch(/accept-encoding/i)
+        expect(read(res.rawPayload).toString(), label).toBe('export {}')
+      }
+      // the page itself is written per request, never from a file
+      const page = await fastify.inject({ url: '/index.html', headers: { 'accept-encoding': 'br' } })
+      expect([page.statusCode, page.headers['content-encoding']]).toEqual([200, undefined])
+      expect(page.body).toContain('<html data-theme=')
+    } finally {
       await fastify.close()
     }
   })

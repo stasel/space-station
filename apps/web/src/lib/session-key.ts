@@ -24,7 +24,7 @@ export function storeSessionKey(key: string | null): void {
     if (key) localStorage.setItem(STORAGE_KEY, key)
     else localStorage.removeItem(STORAGE_KEY)
   } catch {
-    // storage is off: a plain-HTTP session then cannot sign in, and the sign-in page says so again
+    // storage is off: a session over plain HTTP then does not count, and the sign-in page says so (pages/auth.tsx)
   }
 }
 

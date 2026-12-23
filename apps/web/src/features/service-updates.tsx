@@ -5,7 +5,6 @@
  * newer versions beyond the tag show while they hold. Update is a control like the redeploy (useServiceActions): it
  * waits for one running, and the others wait for it.
  */
-import { normalizeImageRef, splitImageRef } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { CircleArrowUp, RefreshCw } from 'lucide-react'
 import { useId } from 'react'
@@ -18,19 +17,10 @@ import { useRunningControl, useServiceActions } from '@/features/service-actions
 import type { ServiceDetail } from '@/features/service-settings'
 import { UpdateArrow } from '@/features/update-arrows'
 import { timeAgo } from '@/lib/format'
-import { CONTROL_RUNNING, serviceActionState } from '@/lib/service-actions'
+import { CONTROL_RUNNING, redeployBlocked } from '@/lib/service-actions'
 import { toastError } from '@/lib/toast-error'
 import { trpc } from '@/lib/trpc'
-import { autoWhen, CHECK_INTERVALS, newerText, updateState } from '@/lib/updates'
-
-/** Why Update cannot run now, as the card menu says it for the redeploy; null when it can. */
-function blockedReason(s: ServiceDetail, running: ReturnType<typeof useRunningControl>): string | null {
-  if (running) return CONTROL_RUNNING[running]
-  if (s.pendingDelete > 0) return 'Deletion staged: keep the service first'
-  if (s.status === 'recovering') return 'Recovering after a Space station restart'
-  if (!serviceActionState(s).canRedeploy) return 'A deployment is under way'
-  return null
-}
+import { autoWhen, CHECK_INTERVALS, checkedTag, newerText, updateState } from '@/lib/updates'
 
 /** Whether the service has updates to show: it was deployed, with settings the server reports updates for. */
 export function hasUpdates(s: ServiceDetail): boolean {
@@ -55,10 +45,7 @@ export function ServiceUpdates({
   if (!hasUpdates(s) || !u || !source) return null
 
   // an image name with references by the one it resolves to, which is what the registry is asked about
-  const tag =
-    source.type === 'image'
-      ? (splitImageRef(u.ref ?? normalizeImageRef(source.image)).tag ?? 'latest')
-      : source.branch
+  const tag = source.type === 'image' ? checkedTag(u.ref, source.image) : source.branch
   const state = updateState(u, tag)
   const newer = newerText(u)
   const hours = settings.data?.checkHours
@@ -70,9 +57,10 @@ export function ServiceUpdates({
         : ` ${CHECK_INTERVALS.find((i) => i.hours === hours)?.label.toLowerCase() ?? `every ${hours} hours`}`
   const info =
     source.type === 'image'
-      ? `Space station asks the registry${every} whether the tag \`${tag}\` names a newer image, without pulling it. Update pulls it and redeploys, with the health check and rollback of any deploy. A version beyond the tag takes a change of the tag. Private images are not checked.`
+      ? `Space station asks the registry${every} whether ${tag ? `the tag \`${tag}\`` : 'its tag'} names a newer image, without pulling it. Update pulls it and redeploys, with the health check and rollback of any deploy. A version beyond the tag takes a change of the tag. Private images are not checked.`
       : `Space station looks${every} for a newer commit on the branch \`${tag}\`. Update builds it and deploys it, with the health check and rollback of any deploy.`
-  const blocked = blockedReason(s, running)
+  // why Update cannot run now, as the card's menu says it
+  const blocked = running ? CONTROL_RUNNING[running] : redeployBlocked(s)
   const detail = [state.state, state.running, u.checkedAt ? `checked ${timeAgo(u.checkedAt)}` : null].filter(
     Boolean,
   )

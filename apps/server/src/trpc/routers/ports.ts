@@ -11,7 +11,7 @@ import {
 import type Docker from 'dockerode'
 import { z } from 'zod'
 import type { App } from '#/app.ts'
-import { resolveEnv } from '#/core/env.ts'
+import { resolveEnv, secretTexts } from '#/core/env.ts'
 import { type DeploymentRow, getDeployment, getProject, listServices, type Service } from '#/core/records.ts'
 import { isConflict, isNotFound } from '#/docker/client.ts'
 import { isOurs } from '#/docker/labels.ts'
@@ -148,7 +148,8 @@ export const portsRouter = router({
   /**
    * The ports the image of the service EXPOSEs, for the Networking tab's exposed ports list without a scan: read from
    * an image already on the server (`imageToRead`), never pulled; single ports and ranges apart (`groupExposedPorts`:
-   * EXPOSE 49152-65535/udp is one range, not 16384 ports). Docker being unavailable is the usual PRECONDITION_FAILED.
+   * EXPOSE 49152-65535/udp is one range, not 16384 ports). An image name that reaches a secret comes as written. Docker
+   * being unavailable is the usual PRECONDITION_FAILED.
    */
   exposed: protectedProcedure
     .input(z.object({ serviceId: idSchema }))
@@ -158,7 +159,15 @@ export const portsRouter = router({
       const { docker } = app.docker.get()
       const found = await imageToRead(app, docker, svc)
       if (!found.info) return { ports: [], ranges: [], image: null, reason: found.reason }
-      return { ...groupExposedPorts(found.info.exposedPorts), image: found.image, reason: null }
+      const source = (svc.draft ?? svc.spec)?.source
+      const project = getProject(app, svc.projectId)
+      const hidden =
+        source?.type === 'image' && !!project && secretTexts(app, project, svc.slug)(source.image)
+      return {
+        ...groupExposedPorts(found.info.exposedPorts),
+        image: hidden ? { ...found.image, ref: source.image } : found.image,
+        reason: null,
+      }
     }),
 
   /**

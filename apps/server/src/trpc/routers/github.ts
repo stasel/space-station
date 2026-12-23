@@ -1,6 +1,5 @@
 import { githubOwnerSchema, githubSourceSchema } from '@space-station/shared'
 import { z } from 'zod'
-import type { App } from '#/app.ts'
 import { audit } from '#/db/audit.ts'
 import {
   type GhRepo,
@@ -13,15 +12,11 @@ import {
   tokenUser,
 } from '#/github/api.ts'
 import { lsRemoteHeads } from '#/github/git.ts'
+import { githubToken } from '#/github/token.ts'
 import { fail, protectedProcedure, router } from '../init.ts'
 
 const repoSchema = githubSourceSchema.shape.repo
 const branchSchema = githubSourceSchema.shape.branch
-
-function token(app: App): string | null {
-  const sealed = app.settings.get('githubToken')
-  return sealed ? app.box.open(sealed) : null
-}
 
 /** GitHub errors become readable messages for the browser. */
 async function call<T>(fn: () => Promise<T>): Promise<T> {
@@ -81,7 +76,7 @@ export const githubRouter = router({
   }),
 
   repos: protectedProcedure.query(async ({ ctx, signal }) => {
-    const t = token(ctx.app)
+    const t = githubToken(ctx.app)
     if (!t) return []
     const key = ctx.app.settings.get('githubLogin') ?? ''
     if (repoCache && repoCache.key === key && Date.now() - repoCache.at < 60_000) return repoCache.repos
@@ -94,7 +89,7 @@ export const githubRouter = router({
   ownerRepos: protectedProcedure
     .input(z.object({ owner: githubOwnerSchema }))
     .query(async ({ ctx, input, signal }) => {
-      const t = token(ctx.app)
+      const t = githubToken(ctx.app)
       const key = `${input.owner.toLowerCase()}:${t ? 'token' : 'anonymous'}`
       const hit = ownerCache.get(key)
       if (hit && Date.now() - hit.at < OWNER_CACHE_MS) return hit.repos
@@ -111,11 +106,11 @@ export const githubRouter = router({
 
   repo: protectedProcedure
     .input(z.object({ repo: repoSchema }))
-    .query(({ ctx, input, signal }) => call(() => getRepo(input.repo, token(ctx.app), signal))),
+    .query(({ ctx, input, signal }) => call(() => getRepo(input.repo, githubToken(ctx.app), signal))),
 
   /** Branches through the API, or straight from git when the API is unavailable (rate limit, no token). */
   branches: protectedProcedure.input(z.object({ repo: repoSchema })).query(async ({ ctx, input, signal }) => {
-    const t = token(ctx.app)
+    const t = githubToken(ctx.app)
     try {
       return await listBranches(input.repo, t, signal)
     } catch (err) {
@@ -131,6 +126,6 @@ export const githubRouter = router({
   commits: protectedProcedure
     .input(z.object({ repo: repoSchema, branch: branchSchema }))
     .query(({ ctx, input, signal }) =>
-      call(() => listCommits(input.repo, input.branch, token(ctx.app), signal)),
+      call(() => listCommits(input.repo, input.branch, githubToken(ctx.app), signal)),
     ),
 })

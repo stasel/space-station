@@ -13,6 +13,23 @@ import { dnsProvider, uncoveredDomains } from '#/dns/providers.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
+// the LAN DNS: does not answer until the test lets it
+const lanDns = vi.hoisted(() => ({ waiting: [] as (() => void)[] }))
+vi.mock('node:dns/promises', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('node:dns/promises')>()
+  const ask = () =>
+    new Promise<string[]>((resolve) => {
+      lanDns.waiting.push(() => resolve(['10.0.0.5']))
+    })
+  return {
+    ...mod,
+    Resolver: class {
+      resolve4 = ask
+      resolve6 = ask
+    },
+  }
+})
+
 // DNS key tests (a write probe and a zone check), live routes and the HTTPS-only rule of Space station's own address,
 // against a throwaway database and a fake provider API in place of fetch. No network, no Docker.
 
@@ -206,6 +223,56 @@ describe('DNS key test (write probe)', () => {
     expect(writes()).toEqual([])
   })
 
+  it('fails when the answer stops half way, instead of reading it as an account without domains', async () => {
+    const stalled =
+      (path: string, base: typeof fakeFetch) => async (input: string | URL, init?: RequestInit) => {
+        if (!String(input).includes(path)) return base(input, init)
+        // the headers came, and the request ends (its time is up, or the dialog closed) before the body does
+        return new Response(
+          new ReadableStream({
+            pull(c) {
+              ac.abort(new DOMException('The operation timed out', 'TimeoutError'))
+              c.error(init?.signal?.reason)
+            },
+          }),
+          { status: 200 },
+        )
+      }
+    accounts['cf-full-token'] = { zones: ['example.com'], create: true, remove: true }
+    let ac = new AbortController()
+    for (const [provider, path] of [
+      ['digitalocean', '/v2/domains'],
+      ['cloudflare', '/zones?'],
+    ] as const) {
+      vi.stubGlobal('fetch', stalled(path, fakeFetch))
+      ac = new AbortController()
+      expect(await dnsProvider(provider).test('cf-full-token', ac.signal)).toEqual({
+        ok: false,
+        message: 'Could not reach the provider: timed out',
+      })
+      ac = new AbortController()
+      await expect(dnsProvider(provider).listZones('cf-full-token', ac.signal)).rejects.toThrow('timed out')
+    }
+    expect(writes()).toEqual([])
+  })
+
+  it('fails when a 200 is no JSON, such as the page of a captive portal', async () => {
+    accounts['cf-full-token'] = { zones: ['example.com'] }
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) =>
+      String(input).includes('/verify')
+        ? fakeFetch(input, init)
+        : new Response('<html>Sign in to the network</html>', { status: 200 }),
+    )
+    for (const [provider, name] of [
+      ['digitalocean', 'DigitalOcean'],
+      ['cloudflare', 'Cloudflare'],
+    ] as const) {
+      const message = `${name} answered without a readable body`
+      expect(await dnsProvider(provider).test('cf-full-token')).toEqual({ ok: false, message })
+      await expect(dnsProvider(provider).listZones('cf-full-token')).rejects.toThrow(message)
+    }
+  })
+
   it('says writing is unchecked when the account has no domain', async () => {
     accounts['do-empty-token'] = { zones: [], create: true, remove: true }
     const r = await dnsProvider('digitalocean').test('do-empty-token')
@@ -312,6 +379,22 @@ describe('DNS key coverage', () => {
     expect(keyRow(keyId)).toMatchObject({ last_test_ok: 0, last_test_message: r.message })
   })
 
+  it('a new token starts the certificate errors over; a new name does not', async () => {
+    const keyId = addKey('digitalocean', 'Before', 'old-token-rename')
+    const updatedAt = () =>
+      db.get<{ label: string; updated_at: number }>(
+        'SELECT label, updated_at FROM dns_credentials WHERE id = :id',
+        { id: keyId },
+      )
+    await api.domains.updateCredential({ id: keyId, label: 'After' })
+    expect(updatedAt()).toEqual({ label: 'After', updated_at: 1 })
+    expect(caddy.apply).not.toHaveBeenCalled()
+
+    accounts['new-token-rename'] = { zones: ['any.com'], create: true, remove: true }
+    await api.domains.updateCredential({ id: keyId, label: 'After', token: 'new-token-rename' })
+    expect(updatedAt()?.updated_at).toBeGreaterThan(1)
+  })
+
   it('checks the key a domain is switched to, and only then', async () => {
     const keyA = addKey('digitalocean', 'A', 'token-switch-a')
     const keyB = addKey('digitalocean', 'B', 'token-switch-b')
@@ -331,9 +414,44 @@ describe('DNS key coverage', () => {
       credential_id: keyA,
     })
     calls = []
-    // the same key again: nothing to check
+    // the same key again: nothing to check, and nothing for the proxy to do
+    db.run(
+      `UPDATE domains SET cert_status = 'error', cert_error = '401 Unauthorized', updated_at = 5 WHERE id = :id`,
+      { id: domainId },
+    )
+    caddy.apply.mockClear()
     await api.domains.update({ id: domainId, certMode: 'dns01', credentialId: keyA })
     expect(calls).toEqual([])
+    expect(caddy.apply).not.toHaveBeenCalled()
+    const status = () =>
+      db.get('SELECT cert_status, cert_error, updated_at FROM domains WHERE id = :id', { id: domainId })
+    expect(status()).toEqual({ cert_status: 'error', cert_error: '401 Unauthorized', updated_at: 5 })
+
+    // a real change starts over; without a key, one that is passed along does not count as a change
+    await api.domains.update({ id: domainId, certMode: 'internal', credentialId: null })
+    expect(status()).toMatchObject({ cert_status: 'pending', cert_error: null })
+    expect(caddy.apply).toHaveBeenCalledTimes(1)
+    await api.domains.update({ id: domainId, certMode: 'internal', credentialId: keyA })
+    expect(caddy.apply).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('adding a domain', () => {
+  it('sets up the proxy before the LAN DNS has answered', async () => {
+    const changed = vi.spyOn(app.bus, 'change')
+    try {
+      const adding = api.domains.create({ name: 'slow-dns.com', certMode: 'internal', credentialId: null })
+      await vi.waitFor(() => expect(lanDns.waiting.length).toBeGreaterThan(0))
+      expect(caddy.apply).toHaveBeenCalledTimes(1)
+      expect(changed).toHaveBeenCalledTimes(1)
+
+      for (const answer of lanDns.waiting.splice(0)) answer()
+      const { id: domainId } = await adding
+      expect(changed).toHaveBeenCalledTimes(2)
+      expect((await api.domains.list()).find((d) => d.id === domainId)?.dnsCheckOk).toBe(true)
+    } finally {
+      changed.mockRestore()
+    }
   })
 })
 
@@ -405,6 +523,38 @@ describe('live routes', () => {
       api.domains.setPanelRoute({ route: { domainId: oldId, subdomain: 'shop' } }),
     ).rejects.toThrow('shop.old-shop.com is used by shop/web')
     expect(caddy.apply).not.toHaveBeenCalled()
+  })
+
+  it('lists a service whose running deployment cannot be read by its settings, but lets nothing go it may serve', async () => {
+    const oldId = addDomain('maybe-served.com', 'internal')
+    const newId = addDomain('in-settings.com', 'internal')
+    const serviceId = failedMove(
+      'damaged',
+      spec([port(oldId, 'shop')]),
+      spec([port(newId, 'shop')]),
+      'damaged-web-3',
+    )
+    db.run(`UPDATE deployments SET spec = '{broken' WHERE service_id = :s AND status = 'active'`, {
+      s: serviceId,
+    })
+    try {
+      const list = await api.domains.list()
+      expect(list.find((d) => d.id === oldId)?.routes).toEqual([])
+      expect(list.find((d) => d.id === newId)?.routes).toMatchObject([
+        { hostname: 'shop.in-settings.com', live: false, applied: true },
+      ])
+      const refusal = 'The current deployment of damaged/web cannot be read'
+      await expect(api.domains.delete({ id: oldId })).rejects.toThrow(refusal)
+      await expect(
+        api.domains.setPanelRoute({ route: { domainId: oldId, subdomain: 'shop' } }),
+      ).rejects.toThrow(refusal)
+      await expect(
+        api.domains.createExternalRoute({ domainId: oldId, subdomain: 'shop', target: '10.0.1.5:80' }),
+      ).rejects.toThrow(refusal)
+      expect(caddy.apply).not.toHaveBeenCalled()
+    } finally {
+      db.run('DELETE FROM services WHERE id = :s', { s: serviceId })
+    }
   })
 
   it('does not count a deployment that never got a container as live', async () => {
@@ -594,8 +744,16 @@ describe('LAN hosts', () => {
       await expect(create('127.0.0.1:80')).rejects.toThrow("127.0.0.1 is the proxy's own container")
       for (const target of ['space-station-caddy:8080', '10.0.1.10:443', 'host.docker.internal:80'])
         await expect(create(target), target).rejects.toThrow(`${target} is the proxy itself`)
+      // its own name, which the wildcard record points back at the proxy
+      await expect(create('x.self-targets.com:80')).rejects.toThrow('is the proxy itself')
       // the server on another port is an app on the host, which is what a LAN host is for
       await expect(create('10.0.1.10:8123')).resolves.toMatchObject({ hostname: 'x.self-targets.com' })
+      app.settings.set('externalRoutes', [])
+      // an IPv6 server, however its address is written
+      app.settings.set('serverLanIp', 'fd00::10')
+      for (const target of ['[fd00::10]:443', '[fd00:0::10]:80'])
+        await expect(create(target), target).rejects.toThrow(`${target} is the proxy itself`)
+      await expect(create('[fd00::11]:443')).resolves.toMatchObject({ hostname: 'x.self-targets.com' })
     } finally {
       app.settings.set('serverLanIp', '')
       delete (app.cfg as { caddyContainer?: string }).caddyContainer

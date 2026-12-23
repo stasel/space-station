@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import type { GithubSource, Variables } from '@space-station/shared'
@@ -32,6 +33,9 @@ export function tryBuildSlot<T>(fn: () => Promise<T>): Promise<T> | null {
 }
 
 export const BUILD_KEY_LABEL = 'space-station.build-key'
+
+/** The longest a build may take: one that hangs would keep the build slot, and every other build waiting. */
+const BUILD_TIMEOUT_MINUTES = 60
 
 export interface BuildInput {
   app: App
@@ -123,10 +127,29 @@ export function buildValues(variables: Variables, env: Record<string, string>) {
 }
 
 /**
+ * Names the docker CLI reads from its own environment, which find it, its plugins and the Docker it builds on. A build
+ * argument reaches the CLI under its own name, so one of these would change the command rather than the build. Only
+ * exact names: `BUILDKIT_INLINE_CACHE` and the like are real build arguments, and DOCKER_VERSION is a common one.
+ */
+const CLI_ENV: ReadonlySet<string> = new Set([
+  'PATH',
+  'HOME',
+  'DOCKER_HOST',
+  'DOCKER_CONTEXT',
+  'DOCKER_CONFIG',
+  'DOCKER_CERT_PATH',
+  'DOCKER_TLS_VERIFY',
+  'DOCKER_API_VERSION',
+  'BUILDX_BUILDER',
+  'BUILDX_CONFIG',
+])
+
+/**
  * Builds the commit into <prefix>/<project>-<service>:<seq>-<sha7>, or reuses an image this service built from the
- * same commit and settings. Build args and secrets reach the docker CLI through its environment (`--build-arg KEY`,
- * `--secret id=KEY,env=KEY`), so values never appear in the command line. A build also reports the commit's message
- * and author as the checkout has them (null when it reused an image).
+ * same commit and settings. Build args and secrets reach the docker CLI through its environment, so values never
+ * appear in the command line: an argument under its own name (`--build-arg KEY`), which must not be one the CLI uses
+ * itself (CLI_ENV), a secret under a name of Space station's (`--secret id=KEY,env=…`), so any name works. A build
+ * also reports the commit's message and author as the checkout has them (null when it reused an image).
  */
 export async function buildFromGitHub(b: BuildInput): Promise<
   ImageInfo & {
@@ -172,6 +195,11 @@ export async function buildFromGitHub(b: BuildInput): Promise<
     return { ...info, tag, reused: true, commit: null }
   }
 
+  const taken = args.find(([k]) => CLI_ENV.has(k))
+  if (taken)
+    throw new Error(
+      `${taken[0]} cannot be available at build time: the docker command that builds the image uses that name itself. Give the build another name for it.`,
+    )
   if (builds.full) both('Waiting for another build to finish')
   return builds.run(async () => {
     if (signal.aborted) throw new Error('Cancelled')
@@ -227,9 +255,12 @@ export async function buildFromGitHub(b: BuildInput): Promise<
         argv.push('--build-arg', k)
         env[k] = v
       }
-      for (const [k, v] of secrets) {
-        argv.push('--secret', `id=${k},env=${k}`)
-        env[k] = v
+      for (const [i, [k, v]] of secrets.entries()) {
+        // never the name of a build argument, which would then carry the secret
+        let name = `SPACE_STATION_SECRET_${i}`
+        while (name in env) name += '_'
+        argv.push('--secret', `id=${k},env=${name}`)
+        env[name] = v
       }
       argv.push(context)
       if (secrets.length)
@@ -241,10 +272,14 @@ export async function buildFromGitHub(b: BuildInput): Promise<
       const r = await run('docker', argv, {
         env,
         signal,
-        timeoutMs: 60 * 60_000,
+        timeoutMs: BUILD_TIMEOUT_MINUTES * 60_000,
         onLine: (line) => buildLog.out(line),
       })
       if (signal.aborted) throw new Error('Cancelled')
+      if (r.timedOut)
+        throw new Error(
+          `The build was stopped after ${BUILD_TIMEOUT_MINUTES} minutes, the longest a build may take`,
+        )
       if (r.code !== 0) {
         const summary = buildFailureSummary(r.stderr)
         throw new Error(`The build failed (exit ${r.code})${summary ? `:\n${summary}` : ''}`)
@@ -259,7 +294,8 @@ export async function buildFromGitHub(b: BuildInput): Promise<
         buildLog.err(signal.aborted ? 'Build cancelled' : err instanceof Error ? err.message : String(err))
       throw err
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      // not rmSync: a checkout can have tens of thousands of files, and the whole server would wait for it
+      await rm(dir, { recursive: true, force: true })
     }
   }, signal)
 }

@@ -40,7 +40,7 @@ const app = {
   settings: { get: () => null },
   docker: { conn: null },
   instanceId: 'variables-validation',
-  engine: { status: () => ({ status: 'online', active: null, container: null }) },
+  engine: { status: () => ({ status: 'online', active: null, container: null }), deleting: () => false },
 } as unknown as App
 const api = appRouter.createCaller({
   app,
@@ -298,6 +298,44 @@ describe('the raw editor', () => {
       secret: true,
       buildArg: false,
     })
+  })
+
+  it("makes a new name that looks like a secret's a secret, and keeps the flag of one that is there", async () => {
+    const f = fixture({ API_TOKEN: { value: 'plain-on-purpose' }, PLAN: { value: 'gold', secret: true } })
+    const save = async (target: Parameters<typeof api.variables.raw>[0]['target'], text: string) =>
+      api.variables.saveRaw({ target, base: (await api.variables.raw({ target })).base, text })
+    const flags = async (target: Parameters<typeof api.variables.raw>[0]['target']) =>
+      Object.fromEntries((await api.variables.list({ target })).map((r) => [r.key, r.secret]))
+
+    await save(f.target, 'API_TOKEN=plain-on-purpose\nDB_PASSWORD=hunter2\nLOG=1\n')
+    expect(await flags(f.target)).toEqual({ API_TOKEN: false, DB_PASSWORD: true, LOG: false, PLAN: true })
+    // the new secret left the text, and reaches the browser no more
+    expect(await api.variables.raw({ target: f.target })).toMatchObject({
+      text: 'API_TOKEN=plain-on-purpose\nLOG=1\n',
+      secrets: ['DB_PASSWORD', 'PLAN'],
+    })
+
+    // deployed ones staged as removed and pasted again are what they were
+    await save(f.target, 'LOG=1\n')
+    await api.variables.remove({ target: f.target, key: 'PLAN' })
+    await save(f.target, 'LOG=1\nAPI_TOKEN=x\nPLAN=silver\n')
+    expect(await flags(f.target)).toMatchObject({ API_TOKEN: false, PLAN: true })
+
+    const shared = { kind: 'shared' as const, projectId: f.projectId }
+    await save(shared, 'SMTP_PASS=s\nTZ=UTC\n')
+    expect(await flags(shared)).toEqual({ SMTP_PASS: true, TZ: false })
+  })
+})
+
+describe('revealing a secret', () => {
+  it('is audited with the project of its service, as two projects can have a service of the same slug', async () => {
+    const f = fixture({ DB_PASSWORD: { value: 'hunter2', secret: true } })
+    await api.variables.reveal({ target: f.target, key: 'DB_PASSWORD' })
+    expect(
+      db.get<{ target: string }>(
+        "SELECT target FROM audit_log WHERE action = 'variables.reveal' ORDER BY id DESC LIMIT 1",
+      )?.target,
+    ).toBe(`${f.slug}/api:DB_PASSWORD`)
   })
 })
 

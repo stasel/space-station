@@ -68,11 +68,6 @@ export function dependentsOf(graph: DependencyGraph, slug: string): string[] {
   return postOrder(slug, (s) => needs.get(s) ?? [])
 }
 
-/** The services that need `slug` directly. */
-export function directDependents(graph: DependencyGraph, slug: string): string[] {
-  return [...graph].filter(([, deps]) => deps.includes(slug)).map(([s]) => s)
-}
-
 /**
  * The shortest way from `from` to `to` along what each service depends on, both ends included (`['web', 'db']` when
  * web depends on db), or null when `from` does not need `to`.

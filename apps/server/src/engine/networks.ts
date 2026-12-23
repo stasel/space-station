@@ -48,7 +48,7 @@ import {
   sharedNamesNetwork,
   sharedNetwork,
 } from '#/core/naming.ts'
-import { listAllServices, type Service } from '#/core/records.ts'
+import { listAllServices, type Service, serviceLabel } from '#/core/records.ts'
 import { type ResourceUse, type Usage, type UsageVia, usage } from '#/core/usage.ts'
 import { audit } from '#/db/audit.ts'
 import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
@@ -107,6 +107,16 @@ const NAME_RE = /^([ps])-([a-z0-9-]+)(_names)?$/
 const NAMES_SUFFIX = '_names'
 
 /**
+ * The project or shared network a Docker network name belongs to, and whether it is the `_names` twin; null for any
+ * other name, and for Space station's own edge and internal networks (with a prefix such as `s` theirs look like one).
+ */
+export function pairOf(name: string): { kind: NetworkKind; slug: string; names: boolean } | null {
+  const m = name === EDGE_NETWORK || name === INTERNAL_NETWORK ? null : NAME_RE.exec(name)
+  if (!m) return null
+  return { kind: m[1] === 'p' ? 'project' : 'shared', slug: m[2] ?? '', names: m[3] !== undefined }
+}
+
+/**
  * The addresses a Docker network of Space station should be created with: the lower half of the block for
  * `p-<project>` and `s-<network>` (with the gateway and IP range set), the upper half for their `_names` twins, which
  * are always internal; a shared network's Internal applies to the network itself. Nothing (Docker picks) for a
@@ -114,18 +124,16 @@ const NAMES_SUFFIX = '_names'
  * stored settings cannot be read.
  */
 export function networkSettingsFor(app: App, name: string): NetworkCreateSettings {
-  const m = name === EDGE_NETWORK || name === INTERNAL_NETWORK ? null : NAME_RE.exec(name)
-  if (!m) return { ipam: null, internal: false, pair: null }
-  const kind: NetworkKind = m[1] === 'p' ? 'project' : 'shared'
-  const slug = m[2] ?? ''
-  const isNames = m[3] !== undefined
+  const pair = pairOf(name)
+  if (!pair) return { ipam: null, internal: false, pair: null }
+  const { kind, slug } = pair
   const row =
     kind === 'project'
       ? app.db.get<{ s: string }>('SELECT network AS s FROM projects WHERE slug = :slug', { slug })
       : app.db.get<{ s: string }>('SELECT settings AS s FROM networks WHERE slug = :slug', { slug })
   const s = row ? parseNetworkSettings(row.s, kind, targetWords({ kind, slug })) : {}
   const halves = settingsHalves(s)
-  if (isNames)
+  if (pair.names)
     return {
       ipam: halves && { Subnet: halves.names },
       internal: true,
@@ -162,9 +170,9 @@ export function settingsLabels(
 
 /** The other network of a pair (`p-shop` ↔ `p-shop_names`, `s-data` ↔ `s-data_names`); null for any other network. */
 export function pairedNetwork(name: string): string | null {
-  const m = name === EDGE_NETWORK || name === INTERNAL_NETWORK ? null : NAME_RE.exec(name)
-  if (!m) return null
-  return m[3] !== undefined ? name.slice(0, -NAMES_SUFFIX.length) : `${name}${NAMES_SUFFIX}`
+  const pair = pairOf(name)
+  if (!pair) return null
+  return pair.names ? name.slice(0, -NAMES_SUFFIX.length) : `${name}${NAMES_SUFFIX}`
 }
 
 /**
@@ -203,7 +211,7 @@ export interface DockerNetworkInfo {
 export type DockerNetworks = { networks: DockerNetworkInfo[] } | { error: string }
 
 /** Why Docker could not be asked, in words: not connected, or what it answered. */
-const dockerErrorText = (err: unknown): string =>
+export const dockerErrorText = (err: unknown): string =>
   err instanceof DockerUnavailableError ? `Docker is unavailable: ${err.message}` : dockerErrorMessage(err)
 
 export async function listDockerNetworks(app: App): Promise<DockerNetworks> {
@@ -224,15 +232,19 @@ export interface DockerAddresses {
   ours: boolean
 }
 
-const cleanCidr = (text: string | undefined): string | null => {
+/** An IPv4 block as formatCidr writes it, to compare what Docker reports; null for none, and for an IPv6 one. */
+export const cleanCidr = (text: string | null | undefined): string | null => {
   const c = text ? parseCidr(text) : null
   return c ? formatCidr(c) : null
 }
 
+/** The IPv4 entry of a network's IPAM (a network with IPv6 has one more). */
+export const ipv4Config = (info: DockerNetworkInfo) =>
+  (info.IPAM?.Config ?? []).find((c) => cleanCidr(c.Subnet) !== null)
+
 /** A network's IPv4 addresses as Docker has them (its IPv4 IPAM entry), and whether this install created it. */
 export function dockerAddresses(app: App, info: DockerNetworkInfo): DockerAddresses {
-  // the IPv4 entry: a network with IPv6 has one more
-  const v4 = (info.IPAM?.Config ?? []).find((c) => cleanCidr(c.Subnet) !== null)
+  const v4 = ipv4Config(info)
   return {
     subnet: cleanCidr(v4?.Subnet),
     gateway: v4?.Gateway && parseIpv4(v4.Gateway) !== null ? v4.Gateway : null,
@@ -670,20 +682,11 @@ export function networkMembers(
     const why = !ours
       ? 'not created by Space station'
       : serviceId
-        ? `a container of ${labelOf(app, serviceId)}, which no longer uses this network`
+        ? `a container of ${serviceLabel(app, serviceId, 'a deleted service')}, which no longer uses this network`
         : 'a container of Space station'
     others.push({ id: c.Id, name, ip, namesIp, why })
   }
   return { members: members.map((m) => m.member), others }
-}
-
-/** `project/service`, or "a deleted service" (infra.ts serviceLabel, which imports this file). */
-function labelOf(app: App, serviceId: string): string {
-  const row = app.db.get<{ p: string; s: string }>(
-    'SELECT p.slug AS p, s.slug AS s FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = :id',
-    { id: serviceId },
-  )
-  return row ? `${row.p}/${row.s}` : 'a deleted service'
 }
 
 // ── a service's addresses ────────────────────────────────────────────────────
@@ -708,13 +711,6 @@ export interface ServiceNetworkAddress {
 export interface ServiceAddresses {
   unavailable: string | null
   networks: ServiceNetworkAddress[]
-}
-
-/** The project or shared network a Docker network name belongs to, and whether it is the `_names` twin. */
-function pairOf(name: string): { kind: NetworkKind; slug: string; names: boolean } | null {
-  const m = name === EDGE_NETWORK || name === INTERNAL_NETWORK ? null : NAME_RE.exec(name)
-  if (!m) return null
-  return { kind: m[1] === 'p' ? 'project' : 'shared', slug: m[2] ?? '', names: m[3] !== undefined }
 }
 
 /**
@@ -953,14 +949,14 @@ async function inspectBoth(app: App, target: NetworkTarget): Promise<DockerNetwo
   try {
     docker = app.docker.get().docker
   } catch (err) {
-    return { error: err instanceof Error ? err.message : String(err) }
+    return { error: dockerErrorText(err) }
   }
   const networks: DockerNetworkInfo[] = []
   for (const name of Object.values(dockerNamesOf(target)))
     try {
       networks.push((await docker.getNetwork(name).inspect()) as DockerNetworkInfo)
     } catch (err) {
-      if (!isNotFound(err)) return { error: dockerErrorMessage(err) }
+      if (!isNotFound(err)) return { error: dockerErrorText(err) }
     }
   return { networks }
 }

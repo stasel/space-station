@@ -4,6 +4,7 @@ import {
   chooseStrategy,
   defaultSpec,
   diffSpecs,
+  diffVariables,
   externalRouteInputSchema,
   externalTargetProblem,
   formatShellWords,
@@ -37,6 +38,14 @@ describe('dotenv', () => {
         'newline"',
         'F=',
         'G=a#b',
+        // an empty value with a comment, as an example file has them
+        'H= # change me',
+        'I=\t# tab',
+        'J=   # several # blanks',
+        'K=#abc',
+        'L= #abc',
+        'M=  "x" # quoted',
+        'N=  padded  ',
         'discovery.type=single-node',
       ].join('\n'),
     )
@@ -49,8 +58,31 @@ describe('dotenv', () => {
       E: 'real\nnewline',
       F: '',
       G: 'a#b',
+      H: '',
+      I: '',
+      J: '',
+      K: '#abc',
+      L: '',
+      M: 'x',
+      N: 'padded',
       'discovery.type': 'single-node',
     })
+  })
+
+  it('gives every assignment in order, with the $ that is only a $ doubled in its template', () => {
+    const { assignments, entries } = parseDotenv(
+      ['A=${X}', 'B="${X}"', "C='$a ${X}'", 'D="a\\$b\\n${X}"', "E='${X}'", 'A=${A}$$'].join('\n'),
+    )
+    expect(assignments).toEqual([
+      { key: 'A', value: '${X}', template: '${X}' },
+      { key: 'B', value: '${X}', template: '${X}' },
+      { key: 'C', value: '$a ${X}', template: '$$a $${X}' },
+      { key: 'D', value: 'a$b\n${X}', template: 'a$$b\n${X}' },
+      { key: 'E', value: '${X}', template: '$${X}' },
+      { key: 'A', value: '${A}$$', template: '${A}$$' },
+    ])
+    // a name set twice is one entry, with its last value
+    expect(entries.map((e) => e.key)).toEqual(['B', 'C', 'D', 'E', 'A'])
   })
 
   it('reports bad lines with their line number', () => {
@@ -107,9 +139,22 @@ describe('shell words', () => {
     ])
     expect(() => parseShellWords('echo "open')).toThrow()
   })
+  it('joins lines continued with a backslash, without an empty word for the break', () => {
+    expect(
+      parseShellWords('postgres \\\n  -c max_connections=200 \\\n  -c shared_buffers=256MB \\\n'),
+    ).toEqual(['postgres', '-c', 'max_connections=200', '-c', 'shared_buffers=256MB'])
+    expect(parseShellWords('a \\')).toEqual(['a'])
+    // inside a word and in double quotes both are dropped, in single quotes they are the text
+    expect(parseShellWords('ab\\\ncd "e\\\nf" \'g\\\nh\'')).toEqual(['abcd', 'ef', 'g\\\nh'])
+    // an empty word is still one when it is written
+    expect(parseShellWords("a '' \\\n b")).toEqual(['a', '', 'b'])
+  })
   it('formats so that parsing gives the same argv', () => {
     const argv = ['sh', '-c', `echo "hi" && echo 'x' $Y`]
     expect(parseShellWords(formatShellWords(argv))).toEqual(argv)
+    // a script of several lines, which a Compose file's block scalar brings
+    const script = ['/bin/sh', '-c', "mc alias set local http://minio:9000 a b\nmc mb 'local/data'\nexit 0\n"]
+    expect(parseShellWords(formatShellWords(script))).toEqual(script)
   })
 })
 
@@ -217,6 +262,24 @@ describe('spec diff and strategy', () => {
     expect(vc).toHaveLength(1)
     expect(vc[0]?.impact).toBe('restart')
     expect(vc[0]?.after).not.toContain('x')
+  })
+  it('tags a variable whose value stays as a restart only when its flags change a build', () => {
+    const change = (
+      before: { value?: string; secret?: boolean; buildArg?: boolean },
+      after: { value?: string; secret?: boolean; buildArg?: boolean },
+    ) => {
+      const variable = (v: typeof before) => ({ A: { value: 'x', secret: false, buildArg: false, ...v } })
+      return diffVariables(variable(before), variable(after)).map((c) => [c.before, c.after, c.impact])
+    }
+    // the container gets the value and no flags
+    expect(change({}, { secret: true })).toEqual([['plain', 'secret', 'live']])
+    expect(change({ secret: true }, {})).toEqual([['secret', 'plain', 'live']])
+    // a build gets the value, or no longer does; a secret one moves from its args to its secrets
+    expect(change({}, { buildArg: true })).toEqual([['plain', 'build arg', 'restart']])
+    expect(change({ buildArg: true }, { buildArg: true, secret: true })).toEqual([
+      ['build arg', 'secret, build arg', 'restart'],
+    ])
+    expect(change({}, { value: 'y', secret: true })).toEqual([['x', 'new value', 'restart']])
   })
   it('only starts new containers next to old ones without host ports or mounts', () => {
     const a = base()

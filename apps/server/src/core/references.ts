@@ -11,6 +11,7 @@
  */
 import { referencedServices, type ServiceSpec, specTemplateTexts } from '@space-station/shared'
 import type { Project, Service } from './records.ts'
+import { plainValues } from './specs.ts'
 
 export interface ServiceReference {
   /** The service that depends on or references the other one. */
@@ -25,19 +26,12 @@ export interface ServiceReference {
   references: boolean
 }
 
-const values = (vars: Record<string, { value: string }>): Record<string, string> => {
-  // no prototype: a variable name is never mistaken for an Object.prototype member
-  const out: Record<string, string> = Object.create(null)
-  for (const [k, v] of Object.entries(vars)) out[k] = v.value
-  return out
-}
-
 /**
  * The texts of a spec that can reference: its variables' values, and its image name and mounts with references, under
  * names no variable has ('@' is never in one).
  */
 const referencing = (spec: ServiceSpec): Record<string, string> => {
-  const out = values(spec.variables)
+  const out = plainValues(spec.variables)
   for (const [i, t] of specTemplateTexts(spec).entries()) out[`@template${i}`] = t.text
   return out
 }
@@ -45,8 +39,8 @@ const referencing = (spec: ServiceSpec): Record<string, string> => {
 export function serviceReferences(project: Project, services: readonly Service[]): ServiceReference[] {
   const bySlug = new Map(services.map((s) => [s.slug, s.id]))
   const slugs = new Set(bySlug.keys())
-  const applied = values(project.shared)
-  const staged = values(project.sharedDraft ?? project.shared)
+  const applied = plainValues(project.shared)
+  const staged = plainValues(project.sharedDraft ?? project.shared)
   const out: ServiceReference[] = []
   for (const s of services) {
     const refsNow = s.spec

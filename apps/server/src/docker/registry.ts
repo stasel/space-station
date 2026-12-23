@@ -12,9 +12,9 @@
  * and a tag list at most MAX_TAG_PAGES pages deep.
  */
 import { createHash } from 'node:crypto'
-import { normalizeImageRef, splitImageRef } from '@space-station/shared'
+import { IMAGE_TAG_RE, normalizeImageRef, splitImageRef } from '@space-station/shared'
 import { z } from 'zod'
-import { hubTagPushedAt } from './hub.ts'
+import { HUB_HOSTS, hubTagPushedAt, registryHostOf } from './hub.ts'
 
 /** Where an image's tag lives: the registry's host, the repository on it and the tag. */
 export interface RegistryTarget {
@@ -38,11 +38,8 @@ export class RegistryError extends Error {
 }
 
 const HUB_HOST = 'registry-1.docker.io'
-/** Names of Docker Hub's own registry that an image reference may start with. */
-const HUB_NAMES = new Set(['docker.io', 'index.docker.io', HUB_HOST])
 /** A repository path as Docker's reference grammar allows it: lower-case components separated by slashes. */
 const REPOSITORY_RE = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*$/
-const TAG_RE = /^\w[\w.-]{0,127}$/
 /** A registry host: a name or an IPv4 address, with a port or without. */
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/
 
@@ -89,16 +86,15 @@ export function registryTarget(ref: string): RegistryTarget | null {
   const { repository, tag, digest } = splitImageRef(normalizeImageRef(ref))
   if (digest) return null
   const parts = repository.split('/')
-  const first = parts[0] ?? ''
   let host = HUB_HOST
-  // Docker's own rule: a first component with a dot or a port, or "localhost", names a registry
-  if (parts.length > 1 && (first.includes('.') || first.includes(':') || first === 'localhost')) {
+  const named = registryHostOf(repository)?.toLowerCase()
+  if (named !== undefined) {
     parts.shift()
-    if (!HUB_NAMES.has(first.toLowerCase())) host = first.toLowerCase()
+    if (!HUB_HOSTS.has(named)) host = named
   }
   if (host === HUB_HOST && parts.length === 1) parts.unshift('library')
   const path = parts.join('/')
-  if (!tag || !TAG_RE.test(tag) || !REPOSITORY_RE.test(path) || !HOST_RE.test(host))
+  if (!tag || !IMAGE_TAG_RE.test(tag) || !REPOSITORY_RE.test(path) || !HOST_RE.test(host))
     throw new RegistryError(`${ref} is not an image reference a registry can have`, 'invalid')
   return { host, repository: path, tag }
 }
@@ -228,7 +224,7 @@ export class RegistryClient {
       } catch {
         throw new RegistryError(`${registryName(t.host)} sent an unexpected tag list`, 'unreachable')
       }
-      out.push(...(parsed.tags ?? []).filter((tag) => TAG_RE.test(tag)))
+      out.push(...(parsed.tags ?? []).filter((tag) => IMAGE_TAG_RE.test(tag)))
       url = nextPage(res.headers.get('link'), url)
     }
     return { tags: out, complete: url === null }

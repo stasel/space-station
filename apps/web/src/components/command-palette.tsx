@@ -27,7 +27,7 @@ import {
 } from 'react'
 import { StationMark } from '@/components/brand'
 import { pageHeading } from '@/components/page'
-import { ServiceStatusBadge } from '@/components/status'
+import { ServiceStatusBadge, StagedMark } from '@/components/status'
 import { Button } from '@/components/ui/button'
 import {
   Command,
@@ -57,6 +57,7 @@ import { ServiceIcon } from '@/lib/icons'
 import { type PaletteEntry, PROJECT_SETTINGS_WORDS, rankGroups } from '@/lib/palette-score'
 import { ADDRESS_SECTION_ID } from '@/lib/space-station-address'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
+import { IS_MAC } from '@/lib/utils'
 
 /** A page of the app, as the sidebar lists it. */
 export interface PaletteLink {
@@ -64,8 +65,6 @@ export interface PaletteLink {
   label: string
   icon: LucideIcon
 }
-
-const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.userAgent)
 
 /** Cmd+K on a Mac, Ctrl+K elsewhere. `code` covers keyboard layouts whose K key types another letter. */
 function isShortcut(e: KeyboardEvent): boolean {
@@ -114,7 +113,8 @@ async function settleFocus({ origin, path, navigation }: Chosen): Promise<void> 
 
 /**
  * Cmd+K (Ctrl+K elsewhere), from anywhere in the signed-in app, even inside an input: jump to a project, service or
- * page, or run a common action. It wraps the layout so that the top bar's button can open it.
+ * page, or run a common action. It wraps the layout so that the top bar's button can open it. The one exception is a
+ * service's terminal, where Ctrl+K is the shell's (it cuts to the end of the line); Cmd+K opens the palette there too.
  */
 export function CommandPalette({
   pages,
@@ -225,6 +225,8 @@ export function CommandPalette({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isShortcut(e) || e.isComposing) return
+      // left alone, it goes on to the terminal, which keeps it from the browser itself
+      if (!IS_MAC && e.target instanceof Element && e.target.closest('[data-terminal]')) return
       // capture phase: runs before inputs and cmdk (whose Ctrl+K moves the selection up) and keeps the browser's
       // own Ctrl+K (its search bar) from running
       e.preventDefault()
@@ -495,8 +497,11 @@ function PaletteBody({
             <>
               <FolderKanban />
               <span className="truncate">{p.name}</span>
-              {/* the sidebar's mark for staged changes */}
-              {p.staged > 0 && <CommandShortcut className="size-1.5 shrink-0 rounded-full bg-staged" />}
+              {p.staged > 0 && (
+                <CommandShortcut className="flex tracking-normal">
+                  <StagedMark />
+                </CommandShortcut>
+              )}
             </>
           ),
         })),

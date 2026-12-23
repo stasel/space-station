@@ -3,7 +3,13 @@
  * apps/server/src/import/plan.ts): a service's source, ports, variables and limits in a few words, the placeholder
  * count, and why "Stage" cannot run yet. Pure, so the unit tests import it (no imports from the web app).
  */
-import type { PortMapping, Resources, Source, Variables } from '@space-station/shared'
+import {
+  type PortMapping,
+  type Resources,
+  SLUG_HINT,
+  type Source,
+  type Variables,
+} from '@space-station/shared'
 import { formatCpus, formatMemory } from './limits.ts'
 
 /** The parts of a planned service these helpers read; the preview's own type has them all. */
@@ -75,6 +81,17 @@ export function stageBlocked(text: string, plan: PlanLike | null): string | null
   if (chosen.length === 0) return 'Choose at least one service'
   const broken = chosen.find((s) => s.errors.length)
   if (broken) return `${broken.slug} has settings that can’t be staged: untick it or fix the file`
+  return null
+}
+
+/**
+ * Why a new project cannot have the name or slug typed; null when it can. Null for either: not typed, so the server
+ * suggests one from the file. The server cannot tell that from a field that was emptied, and would stage the
+ * suggestion with an empty field on screen.
+ */
+export function emptiedProjectProblem(name: string | null, slug: string | null): string | null {
+  if (name !== null && !name.trim()) return 'Name the project'
+  if (slug !== null && !slug.trim()) return `${SLUG_HINT}.`
   return null
 }
 

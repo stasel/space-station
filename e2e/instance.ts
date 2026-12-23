@@ -47,6 +47,11 @@ export function isAlive(pid: number): boolean {
   }
 }
 
+/** The Docker the e2e panel runs on, for what a spec or the cleanup looks up and changes there itself. */
+export async function dockerApi() {
+  return (await connectDocker(process.env.SPACE_STATION_DOCKER_HOST ?? process.env.DOCKER_HOST)).docker
+}
+
 /**
  * Removes the instance's containers, volumes, built images and networks (in that order, like the Docker test
  * harness), then its data dir with the volumes' folders in it. Only objects labelled space-station.managed=true with
@@ -57,7 +62,7 @@ export function isAlive(pid: number): boolean {
 export async function removeInstance(state: InstanceState): Promise<string[]> {
   const id = state.instanceId
   if (!/^[0-9a-f]{12}$/.test(id)) throw new Error(`Not a panel instance id: ${id}`)
-  const { docker } = await connectDocker(process.env.SPACE_STATION_DOCKER_HOST ?? process.env.DOCKER_HOST)
+  const docker = await dockerApi()
   const filters = { label: [`${LABEL.managed}=true`, `${LABEL.instance}=${id}`] }
   const removed: string[] = []
   const failed: string[] = []

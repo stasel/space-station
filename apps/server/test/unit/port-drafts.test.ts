@@ -15,6 +15,7 @@ import {
   routesValid,
   stagedMappings,
   stagedRoutes,
+  withContainerPort,
 } from '../../../web/src/lib/port-drafts.ts'
 
 // The rules the port mappings and HTTP addresses editors apply while typing (apps/web/src/lib/port-drafts.ts): the
@@ -38,6 +39,19 @@ describe('port mappings while they are edited', () => {
       hostIp: '',
     })
     expect(mappingsValid([newMapping()], false)).toBe(false)
+  })
+
+  it('have a host port that follows the container port while the two are the same, text that is no number included', () => {
+    // as typed: nothing, a letter by mistake (NaN), nothing again, then the port
+    const typed = [Number.NaN, null, 8080].reduce<DraftMapping>(
+      (m, port) => withContainerPort(m, port, false),
+      newMapping(),
+    )
+    expect(typed).toEqual(newMapping(8080))
+    // a host port of its own stays, but not in host network mode, where a mapping has one port
+    const own = { ...newMapping(5432), hostPort: 15432 }
+    expect(withContainerPort(own, 5433, false)).toEqual({ ...own, containerPort: 5433 })
+    expect(withContainerPort(own, 5433, true)).toEqual(newMapping(5433))
   })
 
   it('are ready when the numbers are ports and the address is one, as the server agrees', () => {
@@ -65,6 +79,14 @@ describe('port mappings while they are edited', () => {
     expect(mappingProblem(list, 1, false)).toBe('Host port 80/tcp is used twice')
     expect(mappingsValid(list, false)).toBe(false)
     expect(accepted(list, [])).toBe(false)
+    // also while a line is still being filled in: its host port alone says it, and the lines keep their places
+    const typing = [newMapping(), newMapping(Number.NaN), newMapping(80), { ...newMapping(), hostPort: 80 }]
+    expect(typing.map((_, i) => mappingProblem(typing, i, false))).toEqual([
+      null,
+      null,
+      null,
+      'Host port 80/tcp is used twice',
+    ])
   })
 
   it('in host network mode have one port and no address, whatever the host fields held', () => {

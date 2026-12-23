@@ -2,6 +2,7 @@ import {
   chooseStrategy,
   type DeployStrategy,
   dependencyGraph,
+  dependencyLoop,
   dependencyProblems,
   describeMount,
   describeNewService,
@@ -11,19 +12,30 @@ import {
   hasGpus,
   hasReferences,
   hostnameFor,
+  type Mount,
   mountHasTemplates,
   mountLabel,
   type ResolvedTemplates,
   type ServiceSpec,
   type SpecChange,
   type SpecWarning,
-  sameSpec,
   serviceSpecSchema,
+  specHasTemplates,
   specWarnings,
+  type WarningContext,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { liveDeployment } from '#/core/domains.ts'
-import { domainNames, mountResolver, type ResolvedService, resolvedImageRef, resolveEnv } from '#/core/env.ts'
+import {
+  domainNames,
+  mountResolver,
+  type ProjectInputs,
+  projectInputs,
+  type ResolvedService,
+  resolvedImageRef,
+  resolveEnv,
+  secretTexts,
+} from '#/core/env.ts'
 import { externalHostnames } from '#/core/external-routes.ts'
 import { globalsChangedSince } from '#/core/global-vars.ts'
 import {
@@ -37,13 +49,15 @@ import {
   listAllServices,
   listServices,
   type Project,
+  readServices,
   type Service,
   saveSpec,
 } from '#/core/records.ts'
 import { storeVars } from '#/core/specs.ts'
-import { type ResourceUse, usage } from '#/core/usage.ts'
+import { mountedVolumes, type ResourceUse, usage } from '#/core/usage.ts'
 import { audit } from '#/db/audit.ts'
-import { type HostResources, hostGpus, hostResources } from '#/docker/host.ts'
+import { type HostLimits, type HostResources, hostGpus, hostLimits, hostResources } from '#/docker/host.ts'
+import { recordSecretNames } from './image-tracking.ts'
 import { withProjectLocks } from './locks.ts'
 import { hostPortConflicts, type PortCheck } from './ports.ts'
 
@@ -97,11 +111,15 @@ export function applyAuditDetail(summary: Pick<StagedSummary, 'items' | 'shared'
 /** The commit of a GitHub build is only known when the deploy runs: never a reason to redeploy. */
 const UNTRACKED_ENV = new Set(['SPACE_STATION_GIT_SHA'])
 
-function changedEnvKeys(a: Record<string, string>, b: Record<string, string>): string[] {
+/** The variables whose values differ between two resolved environments, for the review and the rollback preview. */
+export function changedEnvKeys(a: Record<string, string>, b: Record<string, string>): string[] {
   return [...new Set([...Object.keys(a), ...Object.keys(b)])]
     .filter((k) => !UNTRACKED_ENV.has(k) && a[k] !== b[k])
     .sort()
 }
+
+/** What an entry says instead of a value it must not show. */
+const RESOLVED_CHANGES = 'resolved value changes'
 
 /** A variable whose resolved value changes (shared or referenced variables, builtins); the value stays masked. */
 function resolvedChange(key: string): SpecChange {
@@ -110,7 +128,7 @@ function resolvedChange(key: string): SpecChange {
     label: key,
     kind: 'changed',
     before: null,
-    after: 'resolved value changes',
+    after: RESOLVED_CHANGES,
     impact: 'restart',
     secret: true,
   }
@@ -120,14 +138,18 @@ function resolvedChange(key: string): SpecChange {
  * What changes in a service's image name and mounts through their `${{…}}` references, against what deployment `dep`
  * resolved them to: an entry for the image, and one per mount, whose text as written is the deployment's but whose
  * resolved value differs (an edit of the text itself is the settings diff's). `written`: the settings, as written;
- * `templates`: what they resolve to now. What does not resolve is no entry: the service's errors say it.
+ * `templates`: what they resolve to now; `secret`: which texts reach a secret (secretTexts), whose entry has no value,
+ * as a variable's has none. What does not resolve is no entry: the service's errors say it. Settings without
+ * references have none, so the deployment's are not opened then.
  */
 function templateChanges(
   app: App,
   dep: DeploymentRow,
   written: ServiceSpec,
   templates: ResolvedTemplates,
+  secret: (text: string) => boolean,
 ): SpecChange[] {
+  if (!specHasTemplates(written)) return []
   let thenWritten: ServiceSpec
   let then: ServiceSpec
   try {
@@ -137,6 +159,9 @@ function templateChanges(
     return []
   }
   const out: SpecChange[] = []
+  /** What the entry of these written texts shows; asked only for a difference, as it reads the project's variables. */
+  const values = (texts: string[], before: string | null, after: string | null) =>
+    texts.some(secret) ? { before: null, after: RESOLVED_CHANGES, secret: true } : { before, after }
   if (
     written.source.type === 'image' &&
     thenWritten.source.type === 'image' &&
@@ -151,8 +176,7 @@ function templateChanges(
         section: 'source',
         label: 'Image',
         kind: 'changed',
-        before: dep.image_ref,
-        after: next,
+        ...values([written.source.image], dep.image_ref, next),
         impact: 'restart',
       })
   }
@@ -166,20 +190,34 @@ function templateChanges(
       section: 'mounts',
       label: mountLabel(m),
       kind: 'changed',
-      before: describeMount(was),
-      after: describeMount(now),
+      ...values(
+        [m.type === 'volume' ? m.volume : m.source, m.target],
+        describeMount(was),
+        describeMount(now),
+      ),
       impact: 'restart',
     })
   })
   return out
 }
 
-const volumesOf = (spec: ServiceSpec | null): Set<string> =>
-  new Set((spec?.mounts ?? []).flatMap((m) => (m.type === 'volume' ? [m.volume] : [])))
-
 /** The resolved image names and mounts of two resolutions are the same. */
 const sameTemplates = (a: ResolvedTemplates, b: ResolvedTemplates): boolean =>
   a.image === b.image && JSON.stringify(a.mounts) === JSON.stringify(b.mounts)
+
+/**
+ * The settings, as written, that the service's running container was deployed with, which a deploy is compared with to
+ * tell a live update: after a failed deploy they are not the applied ones. The applied ones without a running
+ * deployment, or when its snapshot cannot be read (the engine fails that deploy, and says why).
+ */
+function runningSettings(app: App, s: Service): ServiceSpec | null {
+  const active = s.activeDeploymentId ? getDeployment(app, s.activeDeploymentId) : null
+  try {
+    return active ? deploymentSettings(app, active) : s.spec
+  } catch {
+    return s.spec
+  }
+}
 
 /**
  * The strategy of a deploy of `next`, predicted the way the engine picks it, from the cached state of the running
@@ -219,12 +257,13 @@ function predictStrategy(
  *   redeployed only when the staged edits change what it resolves to, or a server-wide variable it reaches changed
  *   after it ran, and then every value that differs from what the rollback deployed is listed (the redeploy replaces
  *   the restored values too).
+ * `inputs`: the project's resolve inputs, when the caller has them.
  */
 export function derivedRedeploys(
   app: App,
   project: Project,
   services: readonly Service[],
-  domains: ReadonlyMap<string, string> = domainNames(app),
+  inputs: ProjectInputs = projectInputs(app, project, services),
 ): Map<string, SpecChange[]> {
   const out = new Map<string, SpecChange[]>()
   for (const s of services) {
@@ -234,13 +273,14 @@ export function derivedRedeploys(
       { s: s.id },
     )
     if (!latest) continue
-    const deployed = deploymentEnv(app, latest)
-    // the commit that env was resolved with (its git_sha can still be unset): none while it was not known yet
-    const gitSha = s.spec.source.type === 'github' ? (deployed.SPACE_STATION_GIT_SHA ?? '') : undefined
-    const resolve = (staged: boolean) =>
-      resolveEnv(app, project, services, s.slug, { staged, domains, gitSha })
+    const { source } = s.spec
     let changes: SpecChange[]
     try {
+      const deployed = deploymentEnv(app, latest)
+      // the commit that env was resolved with (its git_sha can still be unset): none while it was not known yet
+      const gitSha = source.type === 'github' ? (deployed.SPACE_STATION_GIT_SHA ?? '') : undefined
+      const resolve = (staged: boolean) =>
+        resolveEnv(app, project, services, s.slug, { staged, gitSha, inputs })
       const staged = resolve(true)
       const applied = latest.trigger === 'rollback' ? resolve(false) : null
       // server-wide variables are not staged, so the staged and applied resolutions share them: a rollback is
@@ -253,10 +293,17 @@ export function derivedRedeploys(
           ? []
           : [
               ...changedEnvKeys(deployed, staged.env).map(resolvedChange),
-              ...templateChanges(app, latest, s.spec, staged.templates),
+              ...templateChanges(
+                app,
+                latest,
+                s.spec,
+                staged.templates,
+                secretTexts(app, project, s.slug, services, inputs),
+              ),
             ]
     } catch {
-      // stagedSummary reports what does not resolve
+      // stagedSummary reports what does not resolve; a deployment that cannot be read (one broken row must not break
+      // the projects list) has nothing to compare with
       continue
     }
     if (changes.length) out.set(s.id, changes)
@@ -264,39 +311,65 @@ export function derivedRedeploys(
   return out
 }
 
-/** Whether a spec has a limit that resourceChecks measures against the server's size. */
-function hasSizedLimits(spec: ServiceSpec): boolean {
-  const { cpus, memoryMb, memoryReservationMb } = spec.resources
-  return cpus !== null || memoryMb !== null || memoryReservationMb !== null
+/** What resourceChecks measures limits against; null what Docker does not say. */
+interface HostChecks {
+  size: HostResources | null
+  kernel: HostLimits | null
 }
 
 /**
- * What the server's size (`host`, hostResources) allows in a service's resources; the schema cannot know how big it
- * is. Docker refuses a CPU limit above the server's CPU count, at create and at a live update: an error. It takes a
- * memory limit or reservation above the server's memory, which then holds nothing back: a warning. Neither while
- * Docker does not say how big the server is (`host` null): a check that cannot run is no reason to refuse a change.
- * The callers ask for the size once, not once per service: while Docker does not answer, each asking waits out the
- * deadline (a failure is not kept), under the project's lock in an apply.
+ * The server's size and the limits its kernel has, asked only when one of the specs has a limit they are about, and
+ * once for all of them, not once per service: while Docker does not answer, each asking waits out the deadline (a
+ * failure is not kept), under the project's lock in an apply.
+ */
+async function hostChecks(app: App, specs: readonly ServiceSpec[]): Promise<HostChecks> {
+  const limited = specs.some(
+    ({ resources: r }) =>
+      r.cpus !== null || r.memoryMb !== null || r.memoryReservationMb !== null || r.pidsLimit !== null,
+  )
+  if (!limited) return { size: null, kernel: null }
+  const [size, kernel] = await Promise.all([hostResources(app), hostLimits(app)])
+  return { size, kernel }
+}
+
+/**
+ * What the server (`host`, hostChecks) allows in a service's resources; the schema cannot know how big it is or what
+ * its kernel has. Docker refuses a CPU limit above the server's CPU count, at create and at a live update: an error.
+ * It takes a memory limit or reservation above the server's memory, which then holds nothing back, and leaves out a
+ * limit the kernel does not have: warnings. Nothing while Docker does not say (null): a check that cannot run is no
+ * reason to refuse a change.
  */
 function resourceChecks(
   spec: ServiceSpec,
-  host: HostResources | null,
+  { size, kernel }: HostChecks,
 ): { errors: string[]; warnings: string[] } {
-  const { cpus, memoryMb, memoryReservationMb } = spec.resources
+  const { cpus, memoryMb, memoryReservationMb, allowSwap, pidsLimit } = spec.resources
   const out = { errors: [] as string[], warnings: [] as string[] }
-  if (!host) return out
-  if (cpus !== null && cpus > host.cpus)
-    out.errors.push(`CPU limit ${cpus} is above the ${host.cpus} CPUs of this server`)
+  if (size && cpus !== null && cpus > size.cpus)
+    out.errors.push(`CPU limit ${cpus} is above the ${size.cpus} CPUs of this server`)
+  const missing = (what: string, kind: string) =>
+    out.warnings.push(`${what}: this server's kernel does not support ${kind} limits`)
   // Docker's MB are MiB, as the spec's
-  const hostMb = Math.floor(host.memoryBytes / 2 ** 20)
-  if (memoryMb !== null && memoryMb > hostMb)
-    out.warnings.push(
-      `Memory limit ${memoryMb} MB is above the ${hostMb} MB of memory of this server: the container can use all of it`,
-    )
-  if (memoryReservationMb !== null && memoryReservationMb > hostMb)
-    out.warnings.push(
-      `Memory reservation ${memoryReservationMb} MB is above the ${hostMb} MB of memory of this server`,
-    )
+  const hostMb = size ? Math.floor(size.memoryBytes / 2 ** 20) : Number.POSITIVE_INFINITY
+  if (memoryMb !== null) {
+    if (kernel?.memory === false) missing(`Memory limit ${memoryMb} MB has no effect`, 'memory')
+    else if (memoryMb > hostMb)
+      out.warnings.push(
+        `Memory limit ${memoryMb} MB is above the ${hostMb} MB of memory of this server: the container can use all of it`,
+      )
+    else if (kernel?.swap === false && !allowSwap)
+      missing('The container can use swap on top of its memory limit', 'swap')
+  }
+  if (memoryReservationMb !== null) {
+    if (kernel?.memory === false)
+      missing(`Memory reservation ${memoryReservationMb} MB has no effect`, 'memory')
+    else if (memoryReservationMb > hostMb)
+      out.warnings.push(
+        `Memory reservation ${memoryReservationMb} MB is above the ${hostMb} MB of memory of this server`,
+      )
+  }
+  if (pidsLimit !== null && kernel?.pids === false)
+    missing(`Process limit ${pidsLimit} has no effect`, 'process')
   return out
 }
 
@@ -368,7 +441,16 @@ export async function crossServiceProblems(
     const label = `${projectSlugs.get(s.projectId) ?? '?'}/${s.slug}`
     claim(s, s.spec, label)
     // after a failed deploy of a spec without it
-    claim(s, liveDeployment(app, s)?.spec ?? null, `${label}, whose running deployment still serves it`)
+    let live: ServiceSpec | null = null
+    try {
+      live = liveDeployment(app, s)?.spec ?? null
+    } catch (err) {
+      // one broken row must not block the other services, those of other projects included: what its applied and its
+      // staged settings say still counts. Logged by an apply, not by every look at the review.
+      if (opts.strict)
+        app.log.warn({ err, service: label }, 'checked without the hostnames a service serves now')
+    }
+    claim(s, live, `${label}, whose running deployment still serves it`)
     if (!s.pendingDelete) claim(s, s.draft, `${label} (staged)`)
   }
   const panelRoute = app.settings.get('panelRoute')
@@ -424,6 +506,7 @@ async function summarize(
   const services = listServices(app, project.id)
   const domains = domainNames(app)
   const domainName = (id: string) => domains.get(id)
+  const inputs = projectInputs(app, project, services, domains)
   const items: StagedItem[] = []
   const errors: string[] = []
   const warnings: string[] = []
@@ -438,7 +521,27 @@ async function summarize(
   }
 
   const after = (s: Service): ServiceSpec | null => (s.pendingDelete ? null : (s.draft ?? s.spec))
-  const warnedMounts = mountResolver(app)
+  // by the names and paths Docker sees: one with references as it resolves, applied or with everything staged
+  const resolveMounts = mountResolver(app)
+  /**
+   * The mounts of a service as Docker sees them, each with what a warning calls its volume or host folder: the name
+   * or path, or the text as written when its references reach a secret, as everywhere in the review.
+   */
+  const namedMounts = (s: Service, spec: ServiceSpec, staged: boolean): Map<Mount, string> => {
+    const secret = secretTexts(app, project, s.slug, services, inputs)
+    const source = (m: Mount) => (m.type === 'volume' ? m.volume : m.source)
+    return new Map(
+      spec.mounts.flatMap((written): [Mount, string][] => {
+        const seen = resolveMounts(s, { ...spec, mounts: [written] }, staged)?.mounts[0]
+        return seen ? [[seen, source(secret(source(written)) ? written : seen)]] : []
+      }),
+    )
+  }
+  /** The risky settings, a host folder with references among them as it resolves (the Docker socket, a system folder). */
+  const risks = (s: Service, spec: ServiceSpec, staged: boolean, ctx: WarningContext = {}): SpecWarning[] => {
+    const mounts = namedMounts(s, spec, staged)
+    return specWarnings({ ...spec, mounts: [...mounts.keys()] }, { ...ctx, mountNames: mounts })
+  }
   /** Deployed, then stopped by the user. */
   const stopped = (s: Service): boolean => !!s.activeDeploymentId && s.desiredState === 'stopped'
 
@@ -473,27 +576,23 @@ async function summarize(
         ? diffSpecs(s.spec, s.draft, { domainName })
         : describeNewService(s.draft, { domainName })
       // warnings the applied spec already had are not repeated; those that depend on the settings always are
-      // a host folder with references is warned about as it resolves (the Docker socket, a system folder)
-      const before = new Set(
-        s.spec ? specWarnings(warnedMounts(s, s.spec, false) ?? s.spec).map((w) => w.message) : [],
-      )
+      const before = new Set(s.spec ? risks(s, s.spec, false).map((w) => w.message) : [])
       items.push({
         kind: s.spec ? 'update' : 'create',
         serviceId: s.id,
         slug: s.slug,
         name: s.name,
         changes,
+        // against what runs: the listed changes are against the applied settings, whose deploy may have failed
         strategy: s.spec
           ? predictStrategy(
               app,
               s,
-              changes.some((c) => c.impact === 'restart'),
+              diffSpecs(runningSettings(app, s), s.draft).some((c) => c.impact === 'restart'),
               s.draft,
             )
           : null,
-        warnings: specWarnings(warnedMounts(s, s.draft, true) ?? s.draft, lan).filter(
-          (w) => !before.has(w.message),
-        ),
+        warnings: risks(s, s.draft, true, lan).filter((w) => !before.has(w.message)),
         errors: [],
         ...(stopped(s) ? { stopped: true } : {}),
       })
@@ -504,7 +603,7 @@ async function summarize(
 
   // Variable resolution with everything staged applied: catches missing/circular references, and finds services
   // whose resolved env changes because of shared variables or another service's variables.
-  const redeploys = derivedRedeploys(app, project, services, domains)
+  const redeploys = derivedRedeploys(app, project, services, inputs)
   /**
    * The services of the project each one references or depends on, with everything staged: its deploy waits for
    * theirs.
@@ -533,7 +632,7 @@ async function summarize(
     /** What does not resolve: with everything staged, or (`staged` false) with what is applied. */
     const resolution = (staged: boolean): { r?: ResolvedService; problems: string[] } => {
       try {
-        const r = resolveEnv(app, project, services, s.slug, { staged, domains })
+        const r = resolveEnv(app, project, services, s.slug, { staged, inputs })
         return { r, problems: r.errors.map((e) => `${e.key}: ${e.message}`) }
       } catch (err) {
         return { problems: [`Cannot resolve the variables: ${(err as Error).message}`] }
@@ -563,7 +662,14 @@ async function summarize(
     // service's own edits could be applied live: compare with the active deployment to predict that.
     const active = getDeployment(app, s.activeDeploymentId)
     if (!active) continue
-    const changed = changedEnvKeys(deploymentEnv(app, active), r.env)
+    let deployedEnv: Record<string, string>
+    try {
+      deployedEnv = deploymentEnv(app, active)
+    } catch {
+      // nothing to compare with: the engine fails that deploy, and says why
+      continue
+    }
+    const changed = changedEnvKeys(deployedEnv, r.env)
     const listed = new Set(item.changes.filter((c) => c.section === 'variables').map((c) => c.label))
     for (const k of changed)
       if (!listed.has(k)) {
@@ -572,7 +678,13 @@ async function summarize(
         item.changes.push(c)
       }
     // and an image name or a mount the edits leave as written, whose references resolve to something else
-    const resolvedElsewhere = templateChanges(app, active, spec, r.templates)
+    const resolvedElsewhere = templateChanges(
+      app,
+      active,
+      spec,
+      r.templates,
+      secretTexts(app, project, s.slug, services, inputs),
+    )
     for (const c of resolvedElsewhere) {
       derived.add(c)
       item.changes.push(c)
@@ -617,16 +729,17 @@ async function summarize(
   // project it is said when either side starts mounting it; services of other projects, whose changes are not part of
   // this apply, are named when this service starts mounting it.
   let elsewhere: Map<string, ResourceUse[]> | null = null
-  // by the names Docker sees: a volume name with references as it resolves, applied or with everything staged
-  const resolveMounts = warnedMounts
-  const appliedVolumes = (o: Service) => volumesOf(resolveMounts(o, o.spec, false))
-  const stagedVolumes = (o: Service) => volumesOf(resolveMounts(o, after(o), true))
+  const appliedVolumes = (o: Service) => new Set(mountedVolumes(resolveMounts(o, o.spec, false)))
+  const stagedVolumes = (o: Service) => new Set(mountedVolumes(resolveMounts(o, after(o), true)))
   for (const item of items) {
     if (item.kind !== 'create' && item.kind !== 'update') continue
     const s = services.find((x) => x.id === item.serviceId)
-    if (!s) continue
+    const spec = s && after(s)
+    if (!spec) continue
     const had = appliedVolumes(s)
-    for (const v of stagedVolumes(s)) {
+    const names = new Map<string, string>()
+    for (const [m, name] of namedMounts(s, spec, true)) if (m.type === 'volume') names.set(m.volume, name)
+    for (const [v, name] of names) {
       const users = services
         .filter((o) => o.id !== s.id && stagedVolumes(o).has(v) && !(had.has(v) && appliedVolumes(o).has(v)))
         .map((o) => o.slug)
@@ -640,7 +753,7 @@ async function summarize(
         item.warnings.push({
           level: 'warning',
           path: 'mounts',
-          message: `Volume ${v} is also mounted by ${users.join(', ')}: they read and write the same files`,
+          message: `Volume ${name} is also mounted by ${users.join(', ')}: they read and write the same files`,
         })
     }
   }
@@ -656,8 +769,11 @@ async function summarize(
       .map((s) => ({ service: s, spec: after(s) as ServiceSpec }))
     // This project's staged deletes run before its deploys start, so their ports and hostnames are free by then.
     const deleted = new Set(items.filter((i) => i.kind === 'delete').map((i) => i.serviceId))
-    // the server's size for the resource checks below: asked once for all of them, while the next checks run
-    const host = planned.some((p) => hasSizedLimits(p.spec)) ? hostResources(app) : null
+    // for the resource checks below, while the next checks run
+    const host = hostChecks(
+      app,
+      planned.map((p) => p.spec),
+    )
     const gpus = planned.some((p) => hasGpus(p.spec.advanced.gpus)) ? hostGpus(app) : null
     const check = await crossServiceProblems(app, project, planned, {
       removed: deleted,
@@ -671,13 +787,14 @@ async function summarize(
       )
     handoffs = check.handoffs
 
-    // more CPUs (an error) or memory (a warning) than this server has, or GPUs it does not seem to have (a warning)
-    const size = await host
+    // more CPUs (an error) or memory (a warning) than this server has, limits its kernel lacks, or GPUs it does not
+    // seem to have (warnings)
+    const server = await host
     const offered = await gpus
     for (const { service: s, spec } of planned) {
       const item = itemOf(s.id)
       if (!item) continue
-      const checked = resourceChecks(spec, size)
+      const checked = resourceChecks(spec, server)
       item.errors.push(...checked.errors)
       item.warnings.push(
         ...checked.warnings.map((message) => ({ level: 'warning' as const, path: 'resources', message })),
@@ -744,6 +861,11 @@ export interface ApplyResult {
   deploymentIds: string[]
   /** `<service>: <why>`: a delete that failed; the service is still there. */
   deleteErrors: string[]
+  /**
+   * `<service>: <problem>`: a service whose delete was taken back while the apply ran, and which has a hostname or host
+   * port that the apply gave to another one.
+   */
+  keptClashes: string[]
   /** Volumes a delete with volumes kept, e.g. because another service uses them. The service is gone. */
   keptVolumes: DeletedServiceVolume[]
   /** Volumes a delete with volumes could not remove (Docker or the file system refused). The service is gone. */
@@ -751,14 +873,31 @@ export interface ApplyResult {
 }
 
 /**
+ * What is applied and staged in a project, as stored, to tell whether any of it changed meanwhile. The stored texts,
+ * not updated_at, which a discard leaves as it is.
+ */
+function stagedState(app: App, projectId: string): string {
+  return JSON.stringify([
+    app.db.get('SELECT shared_vars_draft FROM projects WHERE id = :p', { p: projectId }),
+    app.db.all('SELECT id, spec, draft, pending_delete FROM services WHERE project_id = :p ORDER BY id', {
+      p: projectId,
+    }),
+  ])
+}
+
+/**
  * Promotes every staged change of a project and deploys the affected services in dependency order, then runs the
- * staged deletes. A delete that fails is reported in deleteErrors; a deleted service's volumes that were kept or could
- * not be removed are in keptVolumes and volumeErrors. The deployments are queued regardless.
+ * staged deletes. Refused with an ApplyError when something was staged or discarded while the checks waited for
+ * Docker. A staged delete that is taken back before its turn is not run. A delete that fails is reported in
+ * deleteErrors, a service kept that way which now clashes with another in keptClashes; a deleted service's volumes that
+ * were kept or could not be removed are in keptVolumes and volumeErrors. The deployments are queued regardless.
  */
 export async function applyStaged(app: App, projectId: string, actor: string): Promise<ApplyResult> {
   return withProjectLocks(projectId, async () => {
     const project = getProject(app, projectId)
     if (!project) throw new Error('Project not found')
+    // what the summary is made from: it reads everything before it first waits
+    const checked = stagedState(app, project.id)
     const { summary, handoffs } = await summarize(app, project, { forApply: true })
     const problems = [
       ...summary.errors,
@@ -766,14 +905,22 @@ export async function applyStaged(app: App, projectId: string, actor: string): P
     ]
     if (problems.length) throw new ApplyError(problems)
     if (summary.items.length === 0 && summary.shared.length === 0)
-      return { deploymentIds: [], deleteErrors: [], keptVolumes: [], volumeErrors: [] }
+      return { deploymentIds: [], deleteErrors: [], keptClashes: [], keptVolumes: [], volumeErrors: [] }
     // Without Docker every deploy and delete would fail: refuse while the changes are still staged
     // (DockerUnavailableError becomes PRECONDITION_FAILED, "Docker is unavailable: …").
-    app.docker.get()
+    app.docker.requireReachable()
 
     // Nothing is awaited from the promotion to the last enqueue: the queued deployment rows are the record that the
     // promoted specs still have to be deployed, so a failed delete or a panel restart cannot drop them silently.
+    // An edit does not take the project lock, so one may have landed while the checks waited for Docker: it was
+    // neither reviewed nor checked, and the summary does not deploy it.
+    if (stagedState(app, project.id) !== checked)
+      throw new ApplyError([
+        'The staged changes changed while they were checked: review them and deploy again',
+      ])
     const services = listServices(app, project.id)
+    // the variables this takes away may be what makes an old image's name a secret
+    recordSecretNames(app)
     app.db.tx(() => {
       for (const s of services) if (s.draft && !s.pendingDelete) saveSpec(app, s.id, s.draft)
       if (project.sharedDraft)
@@ -801,6 +948,8 @@ export async function applyStaged(app: App, projectId: string, actor: string): P
     // dependency levels: a service starts deploying after the services it references or depends on have finished, and
     // after those whose host ports it takes (computed before the promotion, with what they hold now) have freed them
     const fresh = listServices(app, project.id)
+    // with the shared variables just promoted: a reference can come from one of them
+    const applied = getProject(app, project.id) ?? project
     const toDeploy = summary.items.filter((i) => i.kind !== 'delete').map((i) => i.serviceId)
     /** Redeployed only because of edits elsewhere: one that is stopped when its turn comes stays stopped. */
     const derived = new Set(summary.items.filter((i) => i.kind === 'redeploy').map((i) => i.serviceId))
@@ -810,7 +959,7 @@ export async function applyStaged(app: App, projectId: string, actor: string): P
       if (!s) continue
       let referenced: Iterable<string> = []
       try {
-        referenced = resolveEnv(app, project, fresh, s.slug, { staged: false }).dependsOn.services
+        referenced = resolveEnv(app, applied, fresh, s.slug, { staged: false }).dependsOn.services
       } catch {
         // no order to keep; enqueue records the resolution problem on the deployment itself
       }
@@ -856,26 +1005,44 @@ export async function applyStaged(app: App, projectId: string, actor: string): P
 
     // one failed delete neither stops the others nor the deploys queued above
     const deleteErrors: string[] = []
+    const keptClashes: string[] = []
     const keptVolumes: DeletedServiceVolume[] = []
     const volumeErrors: DeletedServiceVolume[] = []
+    /**
+     * The checks above took the staged deletes as done. A service whose delete was taken back meanwhile may still have
+     * a hostname or host port that another service was given on that basis, which nothing else would say.
+     */
+    const reportClashes = async (item: StagedItem) => {
+      const kept = getService(app, item.serviceId)
+      if (!kept?.spec) return
+      const check = await crossServiceProblems(app, project, [{ service: kept, spec: kept.spec }])
+      for (const p of check.problems.get(kept.id) ?? []) keptClashes.push(`${item.slug}: ${p}`)
+    }
     try {
-      for (const item of deletes)
-        await app.engine.deleteService(item.serviceId, !!item.withVolumes, actor).then(
-          (r) => {
-            for (const volume of r.keptVolumes) keptVolumes.push({ service: item.slug, volume })
-            for (const volume of r.failedVolumes) volumeErrors.push({ service: item.slug, volume })
-          },
-          (err: unknown) => {
-            deleteErrors.push(`${item.slug}: ${err instanceof Error ? err.message : String(err)}`)
-          },
+      for (const item of deletes) {
+        try {
+          const r = await app.engine.deleteService(item.serviceId, !!item.withVolumes, actor, {
+            staged: true,
+          })
+          for (const volume of r.keptVolumes) keptVolumes.push({ service: item.slug, volume })
+          for (const volume of r.failedVolumes) volumeErrors.push({ service: item.slug, volume })
+        } catch (err) {
+          deleteErrors.push(`${item.slug}: ${err instanceof Error ? err.message : String(err)}`)
+          continue
+        }
+        await reportClashes(item).catch((err: unknown) =>
+          app.log.warn({ err, service: item.slug }, 'cannot check a service that was kept during an apply'),
         )
+      }
     } finally {
       deletesRan.resolve()
     }
     if (deleteErrors.length) app.log.warn({ project: project.slug, deleteErrors }, 'staged deletes failed')
+    if (keptClashes.length)
+      app.log.warn({ project: project.slug, keptClashes }, 'services that were kept during an apply clash')
     if (volumeErrors.length)
       app.log.warn({ project: project.slug, volumeErrors }, 'volumes of deleted services were not removed')
-    return { deploymentIds, deleteErrors, keptVolumes, volumeErrors }
+    return { deploymentIds, deleteErrors, keptClashes, keptVolumes, volumeErrors }
   })
 }
 
@@ -888,11 +1055,41 @@ export class ApplyError extends Error {
 }
 
 /**
+ * The Depends on list a rollback of `svc` to a snapshot with `dependsOn` restores: without the names an apply would
+ * refuse now, which are a service the project no longer has and one that would close a loop with what the other
+ * services depend on. `leftOut` says which and why. Refusing the rollback instead would rule out every deployment from
+ * before a dependency was deleted, as that takes the service out of every list first.
+ */
+export function restoredDependsOn(
+  app: App,
+  svc: Service,
+  dependsOn: readonly string[],
+): { dependsOn: string[]; leftOut: string[] } {
+  // those whose settings cannot be read included: they are still there
+  const services = readServices(app, svc.projectId)
+  const slugs = new Set(services.map((s) => s.slug))
+  const graph = dependencyGraph(
+    services.map((s) => ({ slug: s.slug, dependsOn: s.service?.spec?.dependsOn ?? [] })),
+  )
+  const kept: string[] = []
+  const leftOut: string[] = []
+  for (const dep of dependsOn) {
+    const loop = slugs.has(dep) ? dependencyLoop(graph, svc.slug, dep) : null
+    if (!slugs.has(dep))
+      leftOut.push(`Depends on ${dep} is left out: it is not a service of this project any more`)
+    else if (loop) leftOut.push(`Depends on ${dep} is left out: ${loop.join(' → ')} would be a loop`)
+    else kept.push(dep)
+  }
+  return { dependsOn: kept, leftOut }
+}
+
+/**
  * What an apply would refuse in a rollback of `svc` to `spec` (an earlier deployment's snapshot), the only change it
  * makes: the rules a spec must pass now, and the host ports, hostnames, shared networks and CPUs it needs (memory
- * above the server's and GPUs it does not list are warnings). Every other service keeps its applied spec, its running deployment and its
- * staged edit, and this project's staged deletes do not run. `strict`: what could not be checked (Docker did not
- * answer) is a problem, as for an apply.
+ * above the server's, limits its kernel lacks and GPUs it does not list are warnings, and so is what the rollback
+ * leaves out of Depends on). Every other service keeps its applied spec, its running deployment and its staged edit,
+ * and this project's staged deletes do not run. `strict`: what could not be checked (Docker did not answer) is a
+ * problem, as for an apply.
  */
 export async function rollbackProblems(
   app: App,
@@ -903,7 +1100,7 @@ export async function rollbackProblems(
 ): Promise<{ problems: string[]; warnings: string[] }> {
   const parsed = serviceSpecSchema.safeParse(spec)
   const problems = parsed.success ? [] : parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
-  const host = hasSizedLimits(spec) ? hostResources(app) : null
+  const host = hostChecks(app, [spec])
   const gpus = hasGpus(spec.advanced.gpus) ? hostGpus(app) : null
   const check = await crossServiceProblems(app, project, [{ service: svc, spec }], { strict: opts.strict })
   const resources = resourceChecks(spec, await host)
@@ -914,14 +1111,16 @@ export async function rollbackProblems(
       ...(check.warnings.get(svc.id) ?? []),
       ...resources.warnings,
       ...gpuWarnings(spec.advanced.gpus, await gpus),
+      ...restoredDependsOn(app, svc, spec.dependsOn).leftOut,
     ],
   }
 }
 
 /**
- * Deploys an earlier deployment's exact snapshot and makes its settings current again. Checked like an apply, under
- * the project's lock (withProjectLocks: an apply running meanwhile could claim what the snapshot uses): refused with
- * an ApplyError. Returns the rollback deployment's id.
+ * Deploys an earlier deployment's exact snapshot and makes its settings current again, except the services in its
+ * Depends on that it cannot depend on any more (restoredDependsOn). Checked like an apply, under the project's lock
+ * (withProjectLocks: an apply running meanwhile could claim what the snapshot uses): refused with an ApplyError.
+ * Returns the rollback deployment's id.
  */
 export async function rollbackTo(app: App, from: DeploymentRow, actor: string): Promise<string> {
   const projectId = getService(app, from.service_id)?.projectId
@@ -937,35 +1136,41 @@ export async function rollbackTo(app: App, from: DeploymentRow, actor: string): 
     const svc = unstaged(getService(app, from.service_id))
     const project = getProject(app, projectId)
     if (!project) throw new Error('Service not found')
-    const { problems } = await rollbackProblems(app, project, svc, deploymentSettings(app, from), {
-      strict: true,
-    })
+    const settings = deploymentSettings(app, from)
+    const { problems } = await rollbackProblems(app, project, svc, settings, { strict: true })
     if (problems.length) throw new ApplyError(problems)
     // and while the checks waited for Docker; from here to the enqueue nothing is awaited
     unstaged(getService(app, svc.id))
-    app.db.run('UPDATE services SET spec = :s, draft = NULL, updated_at = :t WHERE id = :id', {
-      s: from.spec,
-      t: Date.now(),
-      id: svc.id,
-    })
+    const { dependsOn, leftOut } = restoredDependsOn(app, svc, settings.dependsOn)
+    // as in an apply: the service's own variables are replaced too
+    recordSecretNames(app)
+    if (leftOut.length) saveSpec(app, svc.id, { ...settings, dependsOn })
+    else
+      app.db.run('UPDATE services SET spec = :s, draft = NULL, updated_at = :t WHERE id = :id', {
+        s: from.spec,
+        t: Date.now(),
+        id: svc.id,
+      })
     return app.engine.enqueue(svc.id, { trigger: 'rollback', from, actor })
   })
 }
 
-/** Drops every staged change of a project (staged creates are deleted). */
+/**
+ * Drops every staged change of a project (staged creates are deleted). A service whose delete runs already (an apply)
+ * is left as it is: taking its deletion back would not stop it.
+ */
 export function discardStaged(app: App, project: Project, actor: string): void {
   app.db.tx(() => {
-    app.db.run('DELETE FROM services WHERE project_id = :p AND spec IS NULL', { p: project.id })
-    app.db.run('UPDATE services SET draft = NULL, pending_delete = 0 WHERE project_id = :p', {
+    const services = app.db.all<{ id: string }>('SELECT id FROM services WHERE project_id = :p', {
       p: project.id,
     })
+    for (const { id } of services) {
+      if (app.engine.deleting(id)) continue
+      app.db.run('DELETE FROM services WHERE id = :id AND spec IS NULL', { id })
+      app.db.run('UPDATE services SET draft = NULL, pending_delete = 0 WHERE id = :id', { id })
+    }
     app.db.run('UPDATE projects SET shared_vars_draft = NULL WHERE id = :p', { p: project.id })
   })
   audit(app.db, { actor, action: 'changes.discard', target: project.slug })
   app.bus.change({ kind: 'project', projectId: project.id })
-}
-
-/** A draft that only reorders lists whose order has no effect is no change (see sameSpec). */
-export function isDraftNoop(spec: ServiceSpec | null, draft: ServiceSpec): boolean {
-  return spec !== null && sameSpec(spec, draft)
 }

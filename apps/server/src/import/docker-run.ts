@@ -1,14 +1,24 @@
 /**
  * `docker run` commands as an import draft (common.ts), one service per command: what a README's quick start
- * pastes. Lines ending in a backslash continue; `&&` and `;` separate commands; `sudo` and a `$ ` prompt are dropped.
- * Other Docker commands (`docker pull`, `docker volume create`) are skipped with a note. Nothing is expanded: a shell
- * would have, so `$HOME` stays as written, and so do the values of `-e`.
+ * pastes. Lines ending in a backslash continue; `&&` and `;` separate commands; `sudo`, a `$ ` prompt and redirections
+ * are dropped. Other Docker commands (`docker pull`, `docker volume create`) are skipped with a note. Nothing is
+ * expanded: a shell would have, so `$HOME` stays as written, and so do the values of `-e`. As a mount's source it is a
+ * folder whose place nobody knows (mountFromSource).
  */
-import { isCdiName, looksSecret, parseShellWords, type Variables } from '@space-station/shared'
 import {
+  isCdiName,
+  looksSecret,
+  MAX_MEMORY_MB,
+  MIN_MEMORY_MB,
+  parseShellWords,
+  type Variables,
+} from '@space-station/shared'
+import {
+  addMappings,
   anonVolume,
   capability,
   cdiRequest,
+  commandCheck,
   type DraftMount,
   type DraftService,
   device,
@@ -24,6 +34,7 @@ import {
   ImportParseError,
   Interpolator,
   imageServiceName,
+  int,
   mountFromSource,
   nvidiaRuntimeGpus,
   restartPolicy,
@@ -149,14 +160,74 @@ const VALUE = new Set([
   'volume-driver',
   'detach-keys',
   'annotation',
-  'memory-swappiness',
-  'stop-timeout',
 ])
 
 /** Switches with nothing to import and nothing worth a note: how the command ran in a terminal. */
 const QUIET = new Set(['detach', 'interactive', 'tty', 'rm', 'quiet', 'sig-proxy', 'pull', 'name', 'attach'])
 
-/** The commands of a text: lines joined at a trailing backslash, comment lines dropped, split at && ; || and |. */
+/** A redirection with its target: `> /dev/null`, `2>&1`, `&> run.log`. */
+const REDIRECTION = /(?:\d*|&)>>?(?:&[\d-]+|[ \t]*(?:"[^"]*"|'[^']*'|[^\s;|&]+)?)/y
+
+/**
+ * The commands of one line, still quoted: split at `;`, `&&`, `||`, `|` and a `&` that stands alone, without
+ * redirections and without a comment. It has to run before the quotes are taken off, which tell the `;` that ends a
+ * command from one inside an argument. A `&` inside a word stays (an unquoted URL has them), and so does a `<`, as
+ * READMEs write `<your-token>`.
+ */
+function splitLine(line: string): string[] {
+  const out: string[] = []
+  let current = ''
+  let atWord = true
+  let i = 0
+  const end = () => {
+    if (current.trim()) out.push(current)
+    current = ''
+    atWord = true
+  }
+  while (i < line.length) {
+    const ch = line[i] as string
+    if (ch === '\\') {
+      current += line.slice(i, i + 2)
+      atWord = false
+      i += 2
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      let close = i + 1
+      while (close < line.length && line[close] !== ch) close += ch === '"' && line[close] === '\\' ? 2 : 1
+      current += line.slice(i, close + 1)
+      atWord = false
+      i = close + 1
+      continue
+    }
+    if (atWord) {
+      if (ch === '#') break
+      REDIRECTION.lastIndex = i
+      const redirection = REDIRECTION.exec(line)
+      if (redirection) {
+        i += redirection[0].length
+        continue
+      }
+      if (ch === '&' && !/\S/.test(line[i + 1] ?? '')) {
+        end()
+        i++
+        continue
+      }
+    }
+    if (ch === ';' || ch === '|' || line.startsWith('&&', i)) {
+      end()
+      i += line[i + 1] === ch ? 2 : 1
+      continue
+    }
+    current += ch
+    atWord = /\s/.test(ch)
+    i++
+  }
+  end()
+  return out
+}
+
+/** The commands of a text, in words: lines joined at a trailing backslash, comment lines dropped, split (splitLine). */
 function commands(text: string): string[][] {
   const logical: string[] = []
   let current = ''
@@ -172,25 +243,12 @@ function commands(text: string): string[][] {
   }
   if (current.trim()) logical.push(current)
   const out: string[][] = []
-  for (const line of logical) {
-    let words: string[]
+  for (const line of logical)
     try {
-      words = parseShellWords(line)
+      out.push(...splitLine(line).map(parseShellWords))
     } catch (err) {
       throw new ImportParseError(`${(err as Error).message} in: ${line.trim().slice(0, 80)}`)
     }
-    let cmd: string[] = []
-    for (const w of words) {
-      if (w.startsWith('#') && cmd.length) break
-      if (w === '&&' || w === ';' || w === '||' || w === '|') {
-        if (cmd.length) out.push(cmd)
-        cmd = []
-        continue
-      }
-      cmd.push(w)
-    }
-    if (cmd.length) out.push(cmd)
-  }
   return out
 }
 
@@ -233,6 +291,7 @@ export function translateDockerRun(
 ): ImportDraft {
   const notes: ImportNote[] = []
   const services: DraftService[] = []
+  const keys = new Set<string>()
   const interp = new Interpolator(env)
   for (const words of commands(text)) {
     let w = [...words]
@@ -243,17 +302,19 @@ export function translateDockerRun(
       notes.push({ level: 'skip', text: `Skipped: ${shown.length > 60 ? `${shown.slice(0, 57)}…` : shown}` })
       continue
     }
-    services.push(translateCommand(w.slice(runAt + 1), env, envFile, interp))
+    services.push(translateCommand(w.slice(runAt + 1), env, envFile, interp, keys))
   }
   if (services.length === 0) throw new ImportParseError('No docker run command found')
   return { format: 'docker-run', name: null, services, shared: interp.shared, notes }
 }
 
+/** One command. `keys` are the names of the services before it, which its own is added to. */
 function translateCommand(
   args: string[],
   env: ReadonlyMap<string, string>,
   envFile: boolean,
   interp: Interpolator,
+  keys: Set<string>,
 ): DraftService {
   const svc: DraftService = { key: '', source: null, spec: emptySpec(), mounts: [], dependsOn: [], notes: [] }
   const { spec, notes } = svc
@@ -280,16 +341,18 @@ function translateCommand(
       continue
     }
     if (a.startsWith('-') && a.length > 1) {
-      const chars = a.slice(1)
-      const first = SHORT[chars[0] as string]
-      if (first && VALUE.has(first)) {
-        // -p8080:80 or -p 8080:80
-        if (chars.length > 1) flags.push({ name: first, value: chars.slice(1) })
-        else {
-          flags.push({ name: first, value: args[i + 1] ?? '' })
-          i++
+      // letter by letter, as Docker reads them: the first that takes a value has the rest of the word, or the next
+      // one (-p8080:80, -p=8080:80, -dp 8080:80)
+      for (let c = 1; c < a.length; c++) {
+        const name = SHORT[a[c] as string] ?? `-${a[c]}`
+        const rest = a.slice(c + 1)
+        if (!rest.startsWith('=') && !VALUE.has(name)) {
+          flags.push({ name, value: 'true' })
+          continue
         }
-      } else for (const c of chars) flags.push({ name: SHORT[c] ?? `-${c}`, value: 'true' })
+        flags.push({ name, value: rest ? rest.replace(/^=/, '') : (args[++i] ?? '') })
+        break
+      }
       i++
       continue
     }
@@ -298,7 +361,11 @@ function translateCommand(
     break
   }
   const command = args.slice(i)
-  svc.key = flags.findLast((f) => f.name === 'name')?.value || imageServiceName(image ?? '')
+  // a README's variants of one command share a name or an image: the first keeps it, so a --link still finds it
+  const base = flags.findLast((f) => f.name === 'name')?.value || imageServiceName(image ?? '')
+  svc.key = base
+  for (let n = 2; keys.has(svc.key); n++) svc.key = `${base} ${n}`
+  keys.add(svc.key)
 
   if (image) svc.source = { type: 'image', image }
   else note('skip', 'Has no image')
@@ -319,23 +386,32 @@ function translateCommand(
 
   const memoryMb = (v: string, label: string) => {
     const mb = sizeMb(v)
-    if (mb !== null && mb >= 6) return Math.min(mb, 4_194_304)
+    if (mb !== null && mb >= MIN_MEMORY_MB) return Math.min(mb, MAX_MEMORY_MB)
     note('skip', `${label} ${v} is left out`)
     return null
+  }
+  const seconds = (v: string, label: string) => {
+    const s = durationSeconds(v)
+    if (s === null) note('skip', `${label} ${v} is left out`)
+    return s
   }
 
   let healthCmd: string | null = null
   let healthInterval: number | null = null
+  let healthStart: number | null = null
+  let healthRetries: number | null = null
   let swap: string | null = null
   /** What asks for GPUs: `--gpus`, and CDI names under `--device`. */
   const gpuRequests: GpuRequest[] = []
   let nvidiaRuntime = false
   for (const { name, value } of flags) {
+    // a switch turned off (--privileged=false), as Docker reads one
+    if (!VALUE.has(name) && /^(?:0|f|false)$/i.test(value)) continue
     switch (name) {
       case 'env': {
         const eq = value.indexOf('=')
         if (eq !== -1) setVar(value.slice(0, eq), value.slice(eq + 1))
-        else if (env.has(value)) setVar(value, interp.reference(`\${${value}}`))
+        else if (env.has(value)) setVar(value, interp.named(value))
         else note('skip', `${value} takes its value from the shell: give it one on the Environment tab`)
         break
       }
@@ -344,7 +420,7 @@ function translateCommand(
       case 'publish': {
         const parsed = shortPort(value)
         notes.push(...parsed.notes)
-        spec.ports.push(...parsed.mappings)
+        addMappings(spec.ports, parsed.mappings)
         break
       }
       case 'publish-all':
@@ -459,7 +535,8 @@ function translateCommand(
         spec.deploy.workingDir = value
         break
       case 'entrypoint':
-        spec.deploy.entrypoint = value ? [value] : null
+        // an empty one clears the image's, which null would keep
+        spec.deploy.entrypoint = value ? [value] : []
         break
       case 'memory':
         spec.resources.memoryMb = memoryMb(value, '--memory')
@@ -477,21 +554,27 @@ function translateCommand(
         break
       }
       case 'pids-limit': {
-        const n = Number(value)
-        if (Number.isInteger(n) && n >= 1) spec.resources.pidsLimit = Math.min(n, 4_194_304)
+        const n = int(value)
+        if (n === null) note('skip', `--pids-limit ${value} is left out`)
+        // 0 and -1 are no limit
+        else if (n >= 1) spec.resources.pidsLimit = Math.min(n, 4_194_304)
         break
       }
       case 'shm-size': {
         const mb = sizeMb(value)
         if (mb !== null) spec.resources.shmSizeMb = mb
+        else note('skip', `--shm-size ${value} is left out`)
         break
       }
       case 'stop-signal':
         if (/^[A-Z0-9+]{1,16}$/i.test(value)) spec.deploy.stopSignal = value.toUpperCase()
+        else note('skip', `--stop-signal ${value} is left out`)
         break
       case 'stop-timeout': {
-        const n = Number(value)
-        if (Number.isInteger(n) && n >= 0) spec.deploy.stopTimeoutSeconds = Math.min(3600, n)
+        const n = int(value)
+        // -1, to wait for as long as it takes, is no setting here
+        if (n !== null && n >= 0) spec.deploy.stopTimeoutSeconds = Math.min(3600, n)
+        else note('skip', `--stop-timeout ${value} is left out`)
         break
       }
       case 'init':
@@ -509,10 +592,15 @@ function translateCommand(
         healthCmd = value
         break
       case 'health-interval':
-        healthInterval = durationSeconds(value)
+        healthInterval = seconds(value, '--health-interval')
+        break
+      case 'health-start-period':
+        healthStart = seconds(value, '--health-start-period')
         break
       case 'health-retries':
-      case 'health-start-period':
+        healthRetries = int(value)
+        if (healthRetries === null) note('skip', `--health-retries ${value} is left out`)
+        break
       case 'health-timeout':
       case 'health-start-interval':
         break
@@ -538,18 +626,26 @@ function translateCommand(
     spec.advanced.gpus = gpus.gpus
     notes.push(...gpus.notes)
   }
-  if (healthCmd)
-    spec.deploy.healthcheck = {
-      type: 'command',
-      command: ['/bin/sh', '-c', healthCmd],
-      intervalSeconds: Math.min(300, Math.max(1, healthInterval ?? 30)),
-    }
+  if (healthCmd) {
+    const h = commandCheck(['/bin/sh', '-c', healthCmd], healthInterval, healthStart, healthRetries)
+    spec.deploy.healthcheck = h.check
+    if (h.timeout) spec.deploy.healthTimeoutSeconds = h.timeout
+  }
   if (swap !== null) {
-    const mb = swap === '-1' ? Number.POSITIVE_INFINITY : sizeMb(swap)
+    const n = int(swap)
+    const mb = n === -1 ? Number.POSITIVE_INFINITY : sizeMb(swap)
+    // 0 is the same as not set
+    if (mb === null && n !== 0) note('skip', `--memory-swap ${swap} is left out`)
     if (mb !== null && mb > (spec.resources.memoryMb ?? 0)) spec.resources.allowSwap = true
   }
   if (spec.networking.mode === 'host' && spec.ports.length) {
-    spec.ports = spec.ports.filter((p) => p.hostPort === p.containerPort).map((p) => ({ ...p, hostIp: '' }))
+    const own = spec.ports.filter((p) => p.hostPort === p.containerPort)
+    spec.ports = []
+    // without their addresses two of them may be the same
+    addMappings(
+      spec.ports,
+      own.map((p) => ({ ...p, hostIp: '' })),
+    )
     note('info', 'In host network mode the app opens its ports on the server itself')
   }
   for (const m of svc.mounts)

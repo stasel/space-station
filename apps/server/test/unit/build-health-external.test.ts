@@ -1,3 +1,5 @@
+import { existsSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { defaultSpec, diffSpecs, type ServiceSpec } from '@space-station/shared'
 import type Docker from 'dockerode'
@@ -8,19 +10,20 @@ import { healthGate } from '#/engine/health.ts'
 import type { DeploymentLogger } from '#/engine/logger.ts'
 import { containerCreateOptions, containerFingerprint } from '#/engine/spec-to-container.ts'
 import { getRepo } from '#/github/api.ts'
+import { type BuildInput, buildFromGitHub } from '#/github/build.ts'
 import { fetchCommit, lsRemoteHeads } from '#/github/git.ts'
 import type { RunOptions, RunResult } from '#/security/spawn.ts'
 
 // git runs through this fake: each call answers from `git.answer`, and is recorded with whether it sent the token
 const git = vi.hoisted(() => ({
-  calls: [] as { args: readonly string[]; withToken: boolean }[],
+  calls: [] as { args: readonly string[]; withToken: boolean; cwd?: string }[],
   answer: (_args: readonly string[], _withToken: boolean): RunResult => ({ code: 0, stdout: '', stderr: '' }),
 }))
 vi.mock('#/security/spawn.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('#/security/spawn.ts')>()),
   run: async (_cmd: string, args: readonly string[], opts: RunOptions = {}): Promise<RunResult> => {
     const withToken = !!opts.env?.GIT_CONFIG_VALUE_0?.startsWith('AUTHORIZATION:')
-    git.calls.push({ args, withToken })
+    git.calls.push({ args, withToken, cwd: opts.cwd })
     return git.answer(args, withToken)
   },
 }))
@@ -372,6 +375,120 @@ describe('git with a stored token GitHub rejects (expired or revoked)', () => {
     )
     // nothing to try without
     expect(git.calls).toHaveLength(1)
+  })
+})
+
+describe('git without the API', () => {
+  beforeEach(() => {
+    git.calls.length = 0
+  })
+  const COMMIT = 'b'.repeat(40)
+  const TAG_OBJECT = 'c'.repeat(40)
+
+  it('lists branches only, and with `tags` the tags after them, each with its commit', async () => {
+    git.answer = () =>
+      ok(
+        [
+          `${SHA}\trefs/heads/main`,
+          `${COMMIT}\trefs/tags/light`,
+          `${TAG_OBJECT}\trefs/tags/main`,
+          `${TAG_OBJECT}\trefs/tags/v4`,
+          // an annotated tag's commit
+          `${COMMIT}\trefs/tags/v4^{}`,
+          '',
+        ].join('\n'),
+      )
+    expect(await lsRemoteHeads('octo/repo', null)).toEqual([{ name: 'main', sha: SHA }])
+    expect(git.calls[0]?.args).toEqual(['ls-remote', '--heads', '--', 'https://github.com/octo/repo.git'])
+    const refs = await lsRemoteHeads('octo/repo', null, undefined, { tags: true })
+    expect(git.calls[1]?.args).toEqual([
+      'ls-remote',
+      '--heads',
+      '--tags',
+      '--',
+      'https://github.com/octo/repo.git',
+    ])
+    expect(refs).toContainEqual({ name: 'light', sha: COMMIT })
+    expect(refs).toContainEqual({ name: 'v4', sha: COMMIT })
+    expect(refs.filter((r) => r.name === 'v4')).toHaveLength(1)
+    // a branch comes before a tag of its name
+    expect(refs.find((r) => r.name === 'main')?.sha).toBe(SHA)
+  })
+
+  it('says that git ran out of time', async () => {
+    git.answer = (args) =>
+      args.includes('fetch') || args.includes('ls-remote')
+        ? { code: 128, stdout: '', stderr: '', timedOut: true }
+        : ok()
+    await expect(lsRemoteHeads('octo/repo', null)).rejects.toThrow(
+      'Listing branches failed: git did not finish within 30 seconds',
+    )
+    await expect(
+      fetchCommit({ repo: 'octo/repo', sha: SHA, dir: '/nonexistent', token: null, onLine: () => {} }),
+    ).rejects.toThrow('Fetching aaaaaaa failed: git did not finish within 10 minutes')
+  })
+
+  it('asks for no progress, and gives the reason of a failed fetch without what progress there was', async () => {
+    const progress = Array.from({ length: 45 }, (_, i) => `Receiving objects: ${i}% (${i}/100)\r`).join('')
+    git.answer = (args) =>
+      args.includes('fetch')
+        ? {
+            code: 128,
+            stdout: '',
+            stderr: `${progress}error: RPC failed; curl 92\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output\n`,
+          }
+        : ok()
+    await expect(
+      fetchCommit({ repo: 'octo/repo', sha: SHA, dir: '/nonexistent', token: null, onLine: () => {} }),
+    ).rejects.toThrow(
+      /^Fetching aaaaaaa failed: error: RPC failed; curl 92 fatal: early EOF fatal: fetch-pack: invalid index-pack output$/,
+    )
+    expect(git.calls.find((c) => c.args.includes('fetch'))?.args).not.toContain('--progress')
+  })
+})
+
+describe('a build that runs into its time limit', () => {
+  it('says so, and removes its checkout', async () => {
+    git.calls.length = 0
+    git.answer = (args) => {
+      const cwd = git.calls.at(-1)?.cwd
+      if (args.includes('checkout') && cwd) writeFileSync(join(cwd, 'Dockerfile'), '')
+      return args[0] === 'buildx'
+        ? { code: 1, stdout: '', stderr: 'ERROR: failed to build: context canceled\n', timedOut: true }
+        : ok()
+    }
+    const input = {
+      app: {
+        cfg: {},
+        instanceId: 'bhe-limit',
+        docker: { get: () => ({ docker: { listImages: async () => [] } }) },
+      },
+      projectSlug: 'shop',
+      serviceSlug: 'web',
+      serviceId: 'svc_1234567890',
+      seq: 1,
+      source: {
+        type: 'github',
+        repo: 'octo/repo',
+        branch: 'main',
+        commit: null,
+        rootDir: '',
+        dockerfile: 'Dockerfile',
+        target: '',
+      },
+      sha: SHA,
+      variables: {},
+      env: {},
+      token: null,
+      log: { sys() {}, out() {}, err() {} },
+      signal: new AbortController().signal,
+    } as unknown as BuildInput
+    await expect(buildFromGitHub(input)).rejects.toThrow(
+      'The build was stopped after 60 minutes, the longest a build may take',
+    )
+    const dir = git.calls.find((c) => c.args.includes('checkout'))?.cwd ?? ''
+    expect(dir).toContain('space-station-build-bhe-limit-')
+    expect(existsSync(dir)).toBe(false)
   })
 })
 

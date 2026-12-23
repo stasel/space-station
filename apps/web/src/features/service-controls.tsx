@@ -7,7 +7,9 @@
  * their names is the tooltip's second line and the button's accessible description, from sr-only spans in the group:
  * for Stop and Start, also that services that depend on it, or that it depends on, go first, when there are any (a
  * dialog names them before it happens: useStartStop).
- * A disabled button takes no pointer events, so the tooltip hangs on a span around it, which a hover still reaches.
+ * One that cannot run now says why instead (NO_DEPLOYMENT, redeployBlocked), as the card's menu does: it is dimmed and
+ * does nothing, but keeps the focus and its tooltip, which a tap then opens too, as BlockedButton's. The tooltip hangs
+ * on a span around the button, so the button's description stays its note alone.
  * While one of them runs, started here, from the drift banner or from the service card's menu (useRunningControl), its
  * button shows a spinner and all of them wait (`heldControl`), as the menu's do, with what runs as the last part of
  * their description and their tooltip. Stop and Start share one button, so the focus stays on it when one turns into
@@ -16,42 +18,44 @@
 import { useQuery } from '@tanstack/react-query'
 import { Play, RefreshCw, RotateCcw, Square } from 'lucide-react'
 import { type ReactNode, useId } from 'react'
+import { useTapTooltip } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { heldControl, useRunningControl, useServiceActions, useStartStop } from '@/features/service-actions'
 import type { ServiceDetail } from '@/features/service-settings'
-import { CONTROL_RUNNING, serviceActionState } from '@/lib/service-actions'
+import { CONTROL_RUNNING, NO_DEPLOYMENT, redeployBlocked, serviceActionState } from '@/lib/service-actions'
 import { trpc } from '@/lib/trpc'
 
 function ControlButton({
   label,
   note,
-  disabled,
+  blocked,
   held,
   onClick,
   describedBy,
   children,
 }: {
   label: string
-  /** What it does beyond its name, or what runs while it waits. */
+  /** What it does beyond its name, why it cannot run now, or what runs while it waits. */
   note: string | null
-  disabled: boolean
+  /** It cannot run now (`note` says why). */
+  blocked: boolean
   held: boolean
   onClick: () => void
   describedBy: string | undefined
   children: ReactNode
 }) {
+  const tip = useTapTooltip()
   return (
-    <Tooltip>
+    <Tooltip {...tip.root}>
       <TooltipTrigger asChild>
-        <span className="inline-flex">
+        <span className="inline-flex" {...(blocked ? tip.trigger : {})}>
           <Button
             size="icon-sm"
             variant="outline"
             aria-label={label}
-            disabled={disabled}
-            {...heldControl(held, onClick)}
+            {...heldControl(held || blocked, onClick)}
             aria-describedby={describedBy}
           >
             {children}
@@ -91,7 +95,7 @@ export function ServiceControls({
   const stopsOthers = needed ? ' The services that depend on it stop first.' : ''
   const startsOthers = needs ? ' The services it depends on start first.' : ''
   const stopNote = !state.canControl
-    ? null
+    ? NO_DEPLOYMENT
     : state.running
       ? `Stop keeps the service stopped, across reboots too, until you start it again.${stopsOthers}`
       : s.desiredState === 'stopped'
@@ -105,36 +109,40 @@ export function ServiceControls({
         : 'Build and redeploy builds the newest commit of the branch'
       : 'Pull and redeploy pulls the image again'
   // a redeploy someone asks for runs the service, a stopped one too
-  const redeployNote = `${rebuilds} and deploys it${s.staged ? ' with the applied settings' : ''}${
-    s.desiredState === 'stopped' ? ', which starts the service' : ''
-  }.${s.staged ? ' The staged changes wait for Review & deploy.' : ''}`
+  const redeployWhy = redeployBlocked(s)
+  const redeployNote =
+    redeployWhy ??
+    `${rebuilds} and deploys it${s.staged ? ' with the applied settings' : ''}${
+      s.desiredState === 'stopped' ? ', which starts the service' : ''
+    }.${s.staged ? ' The staged changes wait for Review & deploy.' : ''}`
   const runningNote = running ? CONTROL_RUNNING[running] : null
   return (
     <fieldset aria-label="Controls" className="m-0 flex min-w-0 flex-none items-center gap-1.5 border-0 p-0">
       <ControlButton
         label={state.running ? 'Stop' : 'Start'}
         note={runningNote ?? stopNote}
-        disabled={!state.canControl}
+        blocked={!state.canControl}
         held={held}
         onClick={() => startStop.run(state.running ? 'stop' : 'start')}
-        describedBy={describedBy(stopNote && `${id}-stop`)}
+        describedBy={describedBy(`${id}-stop`)}
       >
         {running === 'stop' || running === 'start' ? <Spinner /> : state.running ? <Square /> : <Play />}
       </ControlButton>
       <ControlButton
         label="Restart"
-        note={runningNote}
-        disabled={!state.canControl}
+        note={runningNote ?? (state.canControl ? null : NO_DEPLOYMENT)}
+        blocked={!state.canControl}
         held={held}
         onClick={() => restart.mutate({ id: s.id })}
-        describedBy={describedBy()}
+        // the same reason as Stop's
+        describedBy={describedBy(state.canControl ? null : `${id}-stop`)}
       >
         {running === 'restart' ? <Spinner /> : <RotateCcw />}
       </ControlButton>
       <ControlButton
         label={state.redeployLabel}
         note={runningNote ?? redeployNote}
-        disabled={!state.canRedeploy}
+        blocked={redeployWhy !== null}
         held={held}
         onClick={() => redeploy.mutate({ id: s.id })}
         describedBy={describedBy(`${id}-redeploy`)}
@@ -147,11 +155,9 @@ export function ServiceControls({
           {CONTROL_RUNNING[running]}
         </span>
       )}
-      {stopNote && (
-        <span id={`${id}-stop`} className="sr-only">
-          {stopNote}
-        </span>
-      )}
+      <span id={`${id}-stop`} className="sr-only">
+        {stopNote}
+      </span>
       <span id={`${id}-redeploy`} className="sr-only">
         {redeployNote}
       </span>

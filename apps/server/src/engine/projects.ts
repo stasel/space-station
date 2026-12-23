@@ -148,7 +148,7 @@ export async function deleteProject(
         'PRECONDITION_FAILED',
       )
     // Docker removes their containers: without it nothing is deleted (DockerUnavailableError, "Docker is unavailable")
-    if (services.length) app.docker.get()
+    if (services.length) app.docker.requireReachable()
     // The volumes each was deployed with. Its applied settings change only under this lock (an apply, a rollback);
     // a service staged meanwhile was never deployed, so it has none.
     const resolve = mountResolver(app)

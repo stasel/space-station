@@ -385,8 +385,8 @@ export interface FolderRemoval {
  * records a delete that did happen. What is left of a renamed folder goes at the next start; a folder deleted where it
  * is keeps the rest of its files under the volume's name.
  *
- * The two steps apart, for a caller that holds a lock until the folder has left the volume's name (Engine.removeVolume):
- * detachVolumeFolder, then removeDetachedFolder.
+ * Only tests call it: Engine.removeVolume holds a lock until the folder has left the volume's name, so it takes the two
+ * steps apart (detachVolumeFolder, then removeDetachedFolder).
  */
 export async function removeVolumeFolder(app: App, volume: string): Promise<FolderRemoval> {
   return removeDetachedFolder(app, detachVolumeFolder(app, volume))

@@ -128,6 +128,40 @@ describe('port mappings and HTTP addresses of a new service', () => {
   })
 })
 
+describe('devices and tmpfs mounts in the review', () => {
+  it('are named in words, with what differs from the usual', () => {
+    const base = defaultSpec({ type: 'image', image: 'nginx:1' })
+    const device = (hostPath: string, containerPath = hostPath, permissions = 'rwm') => ({
+      hostPath,
+      containerPath,
+      permissions,
+    })
+    const next: ServiceSpec = {
+      ...base,
+      advanced: {
+        ...base.advanced,
+        devices: [device('/dev/ttyUSB0'), device('/dev/ttyUSB1', '/dev/ttyACM0', 'rw')],
+        tmpfs: [
+          { target: '/run', sizeMb: 64 },
+          { target: '/tmp', sizeMb: null },
+        ],
+      },
+    }
+    const rows = (a: ServiceSpec, b: ServiceSpec) =>
+      diffSpecs(a, b, ctx).map((c) => [c.label, c.before, c.after])
+    const devices = '/dev/ttyUSB0, /dev/ttyUSB1 → /dev/ttyACM0 (rw)'
+    const tmpfs = '/run, 64 MB; /tmp'
+    expect(rows(base, next)).toEqual([
+      ['Devices', '–', devices],
+      ['tmpfs mounts', '–', tmpfs],
+    ])
+    expect(rows(next, base)).toEqual([
+      ['Devices', devices, '–'],
+      ['tmpfs mounts', tmpfs, '–'],
+    ])
+  })
+})
+
 describe('a reference to a service that does not exist', () => {
   const scope = (vars: Record<string, string>, slug: string): ResolveScope => ({
     vars,

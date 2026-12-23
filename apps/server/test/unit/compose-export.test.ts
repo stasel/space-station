@@ -26,6 +26,11 @@ import { SecretBox } from '#/security/secretbox.ts'
 
 interface ComposeService {
   image?: string
+  command?: string[]
+  entrypoint?: string[]
+  volumes?: { type: string; source: string; target: string }[]
+  labels?: Record<string, string>
+  extra_hosts?: string[]
   depends_on?: string[]
   hostname?: string
   profiles?: string[]
@@ -118,7 +123,8 @@ const specOf = (source: Source, variables: Variables = {}, over: Partial<Service
 
 /**
  * A service as the engine leaves it. `deployed` runs as deployment #1 with `env` (null: it never ran);
- * `current` are the settings applied since (default: the deployed ones); `draft` the staged ones.
+ * `current` are the settings applied since (default: the deployed ones); `draft` the staged ones. `imageRef` and
+ * `mounts`: what the references in the image name and the mounts resolved to when it was deployed.
  */
 function addService(
   projectId: string,
@@ -131,6 +137,8 @@ function addService(
     stopped?: boolean
     repoDigest?: string | null
     gitSha?: string | null
+    imageRef?: string
+    mounts?: ServiceSpec['mounts']
   },
 ): void {
   const id = newId('svc')
@@ -153,13 +161,16 @@ function addService(
   )
   if (o.deployed && dep)
     db.run(
-      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, repo_digest, git_sha, created_at)
-       VALUES (:id, :s, 1, 'active', 'apply', :spec, :env, :digest, :sha, 0)`,
+      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, image_ref, mounts, repo_digest,
+         git_sha, created_at)
+       VALUES (:id, :s, 1, 'active', 'apply', :spec, :env, :ref, :mounts, :digest, :sha, 0)`,
       {
         id: dep,
         s: id,
         spec: storeSpec(box, o.deployed),
         env: box.seal(JSON.stringify(o.env ?? {})),
+        ref: o.imageRef ?? null,
+        mounts: o.mounts ? JSON.stringify(o.mounts) : null,
         digest: o.repoDigest ?? null,
         sha: o.gitSha ?? null,
       },
@@ -435,6 +446,207 @@ describe('compose export: .env names', () => {
   })
 })
 
+describe('compose export: secret values outside the variables', () => {
+  const bind = (source: string, target = '/data') => ({
+    type: 'bind' as const,
+    source,
+    target,
+    readOnly: false,
+  })
+  const volume = (name: string, target = '/data') => ({
+    type: 'volume' as const,
+    volume: name,
+    target,
+    readOnly: false,
+  })
+
+  it('asks for an image name and mounts whose references reach a secret, also when it changed since', () => {
+    const shared = vars({
+      REG: { value: 'registry-new', secret: true },
+      ROOT: { value: 'hidden-new', secret: true },
+      TAG: 'v2',
+    })
+    const p = addProject('templates', shared)
+    addService(p, 'api', {
+      deployed: specOf(
+        image('${{shared.REG}}/app:1'),
+        {},
+        {
+          mounts: [bind('/srv/${{shared.ROOT}}/files'), bind('/srv/plain', '/${{shared.TAG}}')],
+        },
+      ),
+      imageRef: 'registry-old/app:1',
+      mounts: [bind('/srv/hidden-old/files'), bind('/srv/plain', '/v2')],
+    })
+    addService(p, 'plain', { deployed: specOf(image('nginx:${{shared.TAG}}')), imageRef: 'nginx:v2' })
+    const out = exported(p)
+    for (const secret of ['registry-', 'hidden-']) expect(out.yaml).not.toContain(secret)
+    expect(out.omittedSecrets).toEqual(['IMAGE_NAME', 'MOUNT_1_SOURCE'])
+    expect(out.s.api?.image).toBe(ask('IMAGE_NAME'))
+    expect(out.s.api?.volumes).toMatchObject([
+      { type: 'bind', source: ask('MOUNT_1_SOURCE'), target: '/data' },
+      { type: 'bind', source: '/srv/plain', target: '/v2' },
+    ])
+    expect(out.s.plain?.image).toBe('nginx:v2')
+    expect(out.yaml).toContain("#   IMAGE_NAME='…'   (api: IMAGE NAME)")
+
+    // asked to include them, the file has what runs
+    const full = exported(p, true)
+    expect(full.omittedSecrets).toEqual([])
+    expect(full.s.api?.image).toBe('registry-old/app:1')
+    expect(full.s.api?.volumes?.[0]?.source).toBe('/srv/hidden-old/files')
+  })
+
+  it('keeps the digest Docker pulled when it asks for the image name, but not one that came from a reference', () => {
+    const digest = `sha256:${'1'.repeat(64)}`
+    const p = addProject(
+      'digests',
+      vars({ REG: { value: 'registry-old', secret: true }, PIN: { value: digest, secret: true } }),
+    )
+    const pulled = (name: string, resolved: string, repoDigest: string) => ({
+      deployed: specOf(image(name)),
+      imageRef: resolved,
+      repoDigest,
+    })
+    addService(p, 'api', pulled('${{shared.REG}}/app:1', 'registry-old/app:1', `registry-old/app@${digest}`))
+    // Docker knows the image by another name only
+    addService(
+      p,
+      'moved',
+      pulled('${{shared.REG}}/app:1', 'registry-old/app:1', `registry-new/app@${digest}`),
+    )
+    addService(p, 'exact', pulled('app@${{shared.PIN}}', `app@${digest}`, `app@${digest}`))
+    const out = exported(p)
+    expect(out.yaml).not.toContain('registry-')
+    expect(out.s.api?.image).toBe(`${ask('API__IMAGE_NAME')}@${digest}`)
+    expect(out.s.moved?.image).toBe(`${ask('MOVED__IMAGE_NAME')}@${digest}`)
+    expect(out.s.exact?.image).toBe(ask('EXACT__IMAGE_NAME'))
+    expect(out.yaml).toContain('Images are pinned to the digest Space station runs (@sha256:…): api, ')
+    expect(exported(p, true).s.api?.image).toBe(`registry-old/app:1@${digest}`)
+  })
+
+  it('asks only for the secret in a command, an entrypoint, a health check, a label or an extra host', () => {
+    const p = addProject('typed')
+    const base = specOf(
+      image('postgres:17'),
+      vars({
+        REDIS_PASSWORD: { value: 'hunter2-pw', secret: true },
+        // short, or an ordinary word: it is in the image name, which refers to nothing
+        PIN: { value: '80', secret: true },
+        DB_PASSWORD: { value: 'postgres', secret: true },
+        COMMAND: { value: 'own-variable', secret: true },
+      }),
+    )
+    addService(p, 'cache', {
+      deployed: {
+        ...base,
+        deploy: {
+          ...base.deploy,
+          entrypoint: ['/run.sh', '--token=hunter2-pw'],
+          command: ['redis-server', '--port', '80', '--requirepass', 'hunter2-pw'],
+          healthcheck: {
+            type: 'command',
+            command: ['redis-cli', '-a', 'hunter2-pw', 'ping'],
+            intervalSeconds: 5,
+          },
+        },
+        mounts: [volume('postgres-data')],
+        advanced: {
+          ...base.advanced,
+          labels: { 'proxy.auth': 'user:hunter2-pw', plain: 'yes' },
+          extraHosts: ['hunter2-pw.example.com:10.0.0.1', 'nas:10.0.0.2'],
+        },
+      },
+      env: { REDIS_PASSWORD: 'hunter2-pw', PIN: '80', DB_PASSWORD: 'postgres', COMMAND: 'own-variable' },
+    })
+    const out = exported(p)
+    expect(out.yaml).not.toContain('hunter2-pw')
+    // the service's own variable has that value: one line in .env for both, and the rest of each text stays
+    const pw = ask('REDIS_PASSWORD')
+    expect(out.omittedSecrets).toEqual(['COMMAND', 'DB_PASSWORD', 'PIN', 'REDIS_PASSWORD'])
+    expect(out.s.cache?.command).toEqual(['redis-server', '--port', '80', '--requirepass', pw])
+    expect(out.s.cache?.entrypoint).toEqual(['/run.sh', `--token=${pw}`])
+    expect(out.s.cache?.healthcheck?.test).toEqual(['CMD', 'redis-cli', '-a', pw, 'ping'])
+    expect(out.s.cache?.labels).toEqual({ 'proxy.auth': `user:${pw}`, plain: 'yes' })
+    expect(out.s.cache?.extra_hosts).toEqual([`${pw}.example.com:10.0.0.1`, 'nas:10.0.0.2'])
+    expect(out.s.cache?.image).toBe('postgres:17')
+    expect(out.s.cache?.volumes?.[0]?.source).toBe('postgres-data')
+    expect(out.s.cache?.environment?.COMMAND).toBe(ask('COMMAND'))
+    expect(out.yaml).not.toContain('A volume name of')
+    expect(exported(p, true).s.cache?.command?.[4]).toBe('hunter2-pw')
+  })
+
+  it('names each secret in a typed text that no variable of the service has, and keeps the text around them', () => {
+    const p = addProject(
+      'pieces',
+      vars({
+        FIRST: { value: 'first$ecret', secret: true },
+        SECOND: { value: 'second-one', secret: true },
+        // has the second in it, and one that overlaps it
+        LONGER: { value: 'x-second-one', secret: true },
+        OVERLAP: { value: 'one-more', secret: true },
+      }),
+    )
+    const base = specOf(image('busybox:1.37'))
+    addService(p, 'job', {
+      deployed: {
+        ...base,
+        deploy: {
+          ...base.deploy,
+          command: [
+            'sh',
+            '-c',
+            'echo $HOME $first$ecret; run second-one first$ecret',
+            'x-second-one',
+            'second-one-more!',
+          ],
+        },
+      },
+    })
+    const out = exported(p)
+    for (const secret of ['$ecret', 'second', 'more']) expect(out.yaml).not.toContain(secret)
+    expect(out.s.job?.command).toEqual([
+      'sh',
+      '-c',
+      // every other $ is doubled, so Compose keeps it
+      `echo $$HOME $$${ask('COMMAND_3')}; run ${ask('COMMAND_3_2')} ${ask('COMMAND_3')}`,
+      ask('COMMAND_4'),
+      `${ask('COMMAND_5')}!`,
+    ])
+    expect(out.yaml).toContain("#   COMMAND_3_2='…'   (job: COMMAND 3 2)")
+  })
+
+  it('masks a secret typed into the path of an HTTP health check, which the header lists', () => {
+    const p = addProject('httpcheck')
+    const base = specOf(image('busybox:1.37'), vars({ TOKEN: { value: 'tok/hunter2', secret: true } }))
+    const checked = (path: string): ServiceSpec => ({
+      ...base,
+      deploy: { ...base.deploy, healthcheck: { type: 'http', port: 80, path } },
+    })
+    addService(p, 'api', { deployed: checked('/up?t=tok/hunter2'), env: { TOKEN: 'tok/hunter2' } })
+    addService(p, 'web', { deployed: checked('/up?t=tok%2Fhunter2'), env: { TOKEN: 'tok/hunter2' } })
+    const out = exported(p)
+    expect(out.yaml).not.toContain('hunter2')
+    expect(out.yaml).toContain('#   api (GET :80/up?t=••••••)')
+    expect(out.yaml).toContain('#   web (GET :80/up?t=••••••)')
+    expect(exported(p, true).yaml).toContain('#   api (GET :80/up?t=tok/hunter2)')
+  })
+
+  it('keeps the name of a volume, which Compose finds it by, and says that it contains one', () => {
+    const p = addProject('volname', vars({ TENANT: { value: 'acme-corp', secret: true } }))
+    addService(p, 'db', {
+      deployed: specOf(image('postgres:17'), {}, { mounts: [volume('data-${{shared.TENANT}}')] }),
+      mounts: [volume('data-acme-corp')],
+    })
+    const out = exported(p)
+    expect(out.s.db?.volumes?.[0]?.source).toBe('data-acme-corp')
+    expect(Object.keys(out.doc.volumes ?? {})).toEqual(['data-acme-corp'])
+    expect(out.omittedSecrets).toEqual([])
+    expect(out.yaml).toContain('A volume name of db contains a secret value, and is in this file')
+    expect(exported(p, true).yaml).not.toContain('A volume name of')
+  })
+})
+
 describe('compose export: what runs', () => {
   it('passes SPACE_STATION_GIT_SHA as the build runner does, unless the variable of that name says otherwise', () => {
     const p = addProject('gitsha')
@@ -467,6 +679,17 @@ describe('compose export: what runs', () => {
     expect(s.web?.depends_on).toEqual(['db.deps.internal'])
     expect(s.cron?.depends_on).toEqual(['db.deps.internal', 'old.deps.internal'])
     expect(s.db).not.toHaveProperty('depends_on')
+  })
+
+  it('leaves out of depends_on what a rollback took out of the settings: a loop is no valid file', () => {
+    const p = addProject('loop')
+    const deps = (dependsOn: string[]) => specOf(image('busybox:1.37'), {}, { dependsOn })
+    // a runs its deployment that depended on b, which depends on a now: the rollback left b out
+    addService(p, 'a', { deployed: deps(['b']), current: deps([]), env: {} })
+    addService(p, 'b', { deployed: deps(['a']), env: {} })
+    const s = exported(p).s
+    expect(s.a).not.toHaveProperty('depends_on')
+    expect(s.b?.depends_on).toEqual(['a.loop.internal'])
   })
 
   it('gives unlimited swap where Space station does', () => {

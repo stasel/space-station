@@ -4,7 +4,8 @@
  * does that Space station does another way:
  *
  * - Interpolation (`${NAME:-default}`) comes from the pasted .env. In variables it becomes the project's shared
- *   variable NAME (Interpolator), elsewhere its value.
+ *   variable NAME (Interpolator), elsewhere its value: a service's settings are filled in as a whole before any is
+ *   read, as Compose does, so a number or a switch may be text here.
  * - Named volumes, folders next to the file (`./config`) and anonymous volumes all become Space station volumes:
  *   folders in its data folder, named by plan.ts. External volumes are the server's volume of that name.
  * - Networks are left out: a project's services share its network and reach each other by their names, as on
@@ -16,6 +17,8 @@ import {
   type Healthcheck,
   isCdiName,
   looksSecret,
+  MAX_MEMORY_MB,
+  MIN_MEMORY_MB,
   parseGithubRepo,
   parseShellWords,
   type Source,
@@ -24,11 +27,13 @@ import {
   type UlimitName,
   type Variables,
 } from '@space-station/shared'
-import { parseDocument } from 'yaml'
+import { parseDocument, visit } from 'yaml'
 import {
+  addMappings,
   anonVolume,
   capability,
   cdiRequest,
+  commandCheck,
   type DraftMount,
   type DraftService,
   device,
@@ -43,11 +48,13 @@ import {
   type ImportNote,
   ImportParseError,
   Interpolator,
+  int,
   mountFromSource,
   nvidiaRuntimeGpus,
   restartPolicy,
   shortPort,
   shortVolume,
+  singleFileNote,
   sizeMb,
   tmpfsMount,
   validKey,
@@ -56,6 +63,35 @@ import {
 type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v)
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : v === undefined || v === null ? [] : [v])
+
+/** A switch, which is text when it was quoted or filled in from a `${…}`; null when it is none. */
+function bool(v: unknown): boolean | null {
+  if (typeof v === 'boolean') return v
+  const s = String(v).trim()
+  return /^(?:true|t|yes|y|on|1)$/i.test(s) ? true : /^(?:false|f|no|n|off|0)$/i.test(s) ? false : null
+}
+
+/**
+ * A setting with every text in it filled in from the .env, as Compose does before it reads one (the names in a map
+ * stay). `done` keeps what several places share through a YAML anchor shared, so a file of aliases to aliases costs no
+ * more than its size, and a part that holds itself ends.
+ */
+function filledIn(v: unknown, sub: (s: string) => string, done: Map<unknown, unknown>): unknown {
+  if (typeof v === 'string') return sub(v)
+  if (!v || typeof v !== 'object') return v
+  const seen = done.get(v)
+  if (seen) return seen
+  if (Array.isArray(v)) {
+    const out: unknown[] = []
+    done.set(v, out)
+    for (const item of v) out.push(filledIn(item, sub, done))
+    return out
+  }
+  const out: Obj = {}
+  done.set(v, out)
+  for (const [k, item] of Object.entries(v)) out[k] = filledIn(item, sub, done)
+  return out
+}
 
 /** Keys Space station has no setting for, by what to say about them. */
 const LEFT_OUT: Record<string, string> = {
@@ -98,9 +134,12 @@ const LEFT_OUT: Record<string, string> = {
 }
 
 /** Keys with nothing to say: Compose's own bookkeeping, or what the notes of other keys cover. */
-const QUIET = new Set(['version', 'annotations', 'attach', 'label_file', 'pull_policy'])
+const QUIET = new Set(['version', 'annotations', 'attach', 'pull_policy'])
 
-/** The parsed YAML of a Compose file; anchors and merge keys (`<<: *defaults`) are followed. */
+/**
+ * The parsed YAML of a Compose file; anchors and merge keys (`<<: *defaults`) are followed. A whole number too big for
+ * a JavaScript one (an 18-digit id, unquoted) stays the text it was written as: as a number it would lose digits.
+ */
 export function readYaml(text: string): unknown {
   const doc = parseDocument(text, { merge: true, uniqueKeys: true })
   const err = doc.errors[0]
@@ -109,6 +148,16 @@ export function readYaml(text: string): unknown {
     const message = (err.message.split('\n')[0] ?? '').replace(/ at line \d+, column \d+:?$/, '')
     throw new ImportParseError(message || 'Not valid YAML', err.linePos?.[0]?.line ?? null)
   }
+  visit(doc, {
+    Scalar(_key, node) {
+      if (
+        typeof node.value === 'number' &&
+        !Number.isSafeInteger(node.value) &&
+        /^-?\d+$/.test(node.source ?? '')
+      )
+        node.value = node.source
+    },
+  })
   return doc.toJS({ maxAliasCount: 1000 })
 }
 
@@ -122,29 +171,14 @@ function servicesOf(data: Obj): { services: Obj; v1: boolean } {
   throw new ImportParseError('No services found: a Compose file lists them under services:')
 }
 
-/** Whether a text reads as a Compose file (a YAML map with services), for telling it from a `docker run` command. */
-export function isComposeData(data: unknown): boolean {
-  if (!isObj(data)) return false
-  try {
-    servicesOf(data)
-    return true
-  } catch {
-    return false
-  }
-}
-
 /**
  * A build context on GitHub, as Compose takes a Git URL: `https://github.com/owner/repo.git#ref:folder`, also as
  * `github.com/owner/repo`. Without a ref, `main`: Compose would build the default branch, which a URL doesn't say.
  */
-function githubBuild(
-  build: unknown,
-  sub: (s: string) => string,
-): { source: Source; notes: ImportNote[] } | null {
+function githubBuild(build: unknown): { source: Source; notes: ImportNote[] } | null {
   const b = isObj(build) ? build : { context: build }
   if (typeof b.context !== 'string') return null
-  const context = sub(b.context)
-  const [url = '', fragment = ''] = context.split('#')
+  const [url = '', fragment = ''] = b.context.split('#')
   if (!/github\.com[/:]/i.test(url)) return null
   const repo = parseGithubRepo(url)
   if (!repo) return null
@@ -162,8 +196,8 @@ function githubBuild(
     branch: ref && !sha ? ref : 'main',
     commit: sha ? ref : null,
     rootDir: folder.replace(/^\/+|\/+$/g, ''),
-    dockerfile: typeof b.dockerfile === 'string' ? sub(b.dockerfile) : 'Dockerfile',
-    target: typeof b.target === 'string' ? sub(b.target) : '',
+    dockerfile: typeof b.dockerfile === 'string' ? b.dockerfile : 'Dockerfile',
+    target: typeof b.target === 'string' ? b.target : '',
   }
   if (isObj(b.args) || Array.isArray(b.args))
     notes.push({ level: 'skip', text: 'Build args are left out: add them as variables passed to the build' })
@@ -171,17 +205,10 @@ function githubBuild(
 }
 
 /** A health check as Space station runs one: a command in the container, or none when it is turned off. */
-function healthcheck(
-  h: Obj,
-  sub: (s: string) => string,
-): { check: Healthcheck | null; timeout: number | null; notes: ImportNote[] } {
-  if (h.disable === true)
+function healthcheck(h: Obj): { check: Healthcheck | null; timeout: number | null; notes: ImportNote[] } {
+  if (bool(h.disable))
     return { check: null, timeout: null, notes: [{ level: 'info', text: 'Its health check is off' }] }
-  const test = Array.isArray(h.test)
-    ? h.test.map((t) => sub(String(t)))
-    : typeof h.test === 'string'
-      ? sub(h.test)
-      : null
+  const test = Array.isArray(h.test) ? h.test.map(String) : typeof h.test === 'string' ? h.test : null
   let command: string[] | null = null
   if (typeof test === 'string') command = ['/bin/sh', '-c', test]
   else if (test && test[0] === 'CMD') command = test.slice(1)
@@ -189,14 +216,18 @@ function healthcheck(
   else if (test && test[0] === 'NONE')
     return { check: null, timeout: null, notes: [{ level: 'info', text: 'Its health check is off' }] }
   if (!command?.length) return { check: null, timeout: null, notes: [] }
-  const interval = Math.min(300, Math.max(1, durationSeconds(h.interval) ?? 30))
-  // Space station gives up after its health timeout: at least the start period and the retries Compose would wait
-  const retries = typeof h.retries === 'number' && h.retries > 0 ? h.retries : 3
-  const wait = (durationSeconds(h.start_period) ?? 0) + interval * retries
   return {
-    check: { type: 'command', command, intervalSeconds: interval },
-    timeout: wait > 120 ? Math.min(3600, wait) : null,
+    ...commandCheck(command, durationSeconds(h.interval), durationSeconds(h.start_period), int(h.retries)),
     notes: [],
+  }
+}
+
+/** A command written as one line, in words. */
+function words(service: string, field: string, line: unknown): string[] {
+  try {
+    return parseShellWords(String(line))
+  } catch (err) {
+    throw new ImportParseError(`${service}: ${field}: ${(err as Error).message}`)
   }
 }
 
@@ -246,16 +277,11 @@ export function translateCompose(
   const externalNetworks = Object.entries(topNetworks)
     .filter(([, v]) => isObj(v) && (v.external === true || isObj(v.external)))
     .map(([k]) => k)
-  let networksNoted = Object.keys(topNetworks).length === 0
-  const noteNetworks = () => {
-    if (networksNoted) return
-    networksNoted = true
+  if (Object.keys(topNetworks).length)
     notes.push({
       level: 'info',
       text: 'Networks are left out: the services share the project’s network and reach each other by name',
     })
-  }
-  if (!networksNoted) noteNetworks()
   if (externalNetworks.length)
     notes.push({
       level: 'warn',
@@ -272,17 +298,37 @@ export function translateCompose(
       })
 
   const draft: DraftService[] = []
+  const done = new Map<unknown, unknown>()
   for (const [key, raw] of Object.entries(services)) {
     if (!isObj(raw)) {
       notes.push({ level: 'skip', text: `${key} is not a service: it should be a map` })
       continue
     }
-    draft.push(translateService(key, raw, { interp, sub, env, envFile, external, noteNetworks }))
+    // the variables as they are written: a `${…}` in one becomes a reference
+    const { environment, ...rest } = raw
+    const def = { ...(filledIn(rest, sub, done) as Obj), environment }
+    draft.push(translateService(key, def, { interp, env, envFile, external }))
   }
   if (draft.length === 0) throw new ImportParseError('The file has no services')
+  const name = typeof data.name === 'string' ? sub(data.name) : null
   for (const [name, message] of interp.required)
     notes.push({ level: 'warn', text: `\${${name}} needs a value${message ? `: ${message}` : ''}` })
-  const name = typeof data.name === 'string' ? sub(data.name) : null
+  for (const name of interp.missing)
+    if (!interp.required.has(name))
+      notes.push({
+        level: 'warn',
+        text: `\${${name}} has no value and is read as empty: add it to the .env`,
+      })
+  for (const name of interp.conflicting)
+    notes.push({
+      level: 'info',
+      text: `\${${name}} has more than one default: shared ${name} has one, the places with another keep theirs`,
+    })
+  for (const name of interp.borrowed)
+    notes.push({
+      level: 'info',
+      text: `\${${name}} has a default in one place and none in another: both use shared ${name}, with the default`,
+    })
   return { format: 'compose', name, services: draft, shared: interp.shared, notes }
 }
 
@@ -290,13 +336,13 @@ export function translateCompose(
  * One item of `gpus:` or of `deploy.resources.reservations.devices`: Compose gives every GPU when it names neither a
  * count nor ids. Null for a reservation that is not for GPUs, which `gpus:` items always are.
  */
-function gpuRequest(item: unknown, str: (v: unknown) => string, reservation: boolean): GpuRequest | null {
+function gpuRequest(item: unknown, reservation: boolean): GpuRequest | null {
   if (!isObj(item)) return null
-  const capabilities = list(item.capabilities).map(str)
-  const driver = item.driver === undefined || item.driver === null ? '' : str(item.driver)
+  const capabilities = list(item.capabilities).map(String)
+  const driver = item.driver === undefined || item.driver === null ? '' : String(item.driver)
   if (reservation && !driver && !capabilities.includes('gpu')) return null
-  const ids = list(item.device_ids).map(str)
-  const count = item.count === undefined || item.count === null ? null : str(item.count)
+  const ids = list(item.device_ids).map(String)
+  const count = item.count === undefined || item.count === null ? null : String(item.count)
   return {
     driver,
     count: count === null ? (ids.length ? null : 'all') : count === 'all' ? 'all' : Number(count),
@@ -308,26 +354,31 @@ function gpuRequest(item: unknown, str: (v: unknown) => string, reservation: boo
 
 interface Context {
   interp: Interpolator
-  sub: (s: string) => string
   env: ReadonlyMap<string, string>
   envFile: boolean
   external: ExternalVolume
-  noteNetworks: () => void
 }
 
+/** One service. `def` is filled in from the .env already (filledIn), but for its `environment`. */
 function translateService(key: string, def: Obj, ctx: Context): DraftService {
-  const { interp, sub, env } = ctx
+  const { interp, env } = ctx
   const svc: DraftService = { key, source: null, spec: emptySpec(), mounts: [], dependsOn: [], notes: [] }
   const { spec, notes } = svc
   const note = (level: ImportNote['level'], text: string) => notes.push({ level, text })
-  const str = (v: unknown) => sub(String(v))
+  /** Whether a switch is on; one that is neither on nor off is left out, with a note. */
+  const on = (v: unknown, label: string): boolean => {
+    if (v === undefined || v === null) return false
+    const b = bool(v)
+    if (b === null) note('skip', `${label} ${String(v)} could not be read`)
+    return b ?? false
+  }
 
   // ── source
   if (typeof def.image === 'string' && def.image.trim()) {
-    svc.source = { type: 'image', image: sub(def.image).trim() }
+    svc.source = { type: 'image', image: def.image.trim() }
     if (def.build !== undefined) note('info', 'Runs its image; build is left out')
   } else if (def.build !== undefined) {
-    const gh = githubBuild(def.build, sub)
+    const gh = githubBuild(def.build)
     if (gh) {
       svc.source = gh.source
       notes.push(...gh.notes)
@@ -359,7 +410,7 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
   for (const [k, v] of pairs(def.environment)) {
     if (v === null || v === undefined) {
       // from the shell: the .env has it, or nobody does
-      if (env.has(k)) setVar(k, interp.reference(`\${${k}}`))
+      if (env.has(k)) setVar(k, interp.named(k))
       else note('skip', `${k} takes its value from the shell: give it one on the Environment tab`)
       continue
     }
@@ -370,35 +421,34 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
   // ── deploy
   if (def.command !== undefined && def.command !== null)
     spec.deploy.command = Array.isArray(def.command)
-      ? def.command.map(str)
-      : parseShellWords(str(def.command))
+      ? def.command.map(String)
+      : words(key, 'command', def.command)
   if (def.entrypoint !== undefined && def.entrypoint !== null)
     spec.deploy.entrypoint = Array.isArray(def.entrypoint)
-      ? def.entrypoint.map(str)
-      : parseShellWords(str(def.entrypoint))
-  if (def.user !== undefined) spec.deploy.user = str(def.user)
-  if (typeof def.working_dir === 'string') spec.deploy.workingDir = str(def.working_dir)
+      ? def.entrypoint.map(String)
+      : words(key, 'entrypoint', def.entrypoint)
+  if (def.user !== undefined) spec.deploy.user = String(def.user)
+  if (typeof def.working_dir === 'string') spec.deploy.workingDir = def.working_dir
   if (typeof def.restart === 'string') {
-    const r = restartPolicy(str(def.restart))
+    const r = restartPolicy(def.restart)
     if (r) {
       spec.deploy.restartPolicy = r.policy
       spec.deploy.maxRetries = r.retries
     } else note('skip', `restart: ${def.restart} is not a restart policy`)
   }
   if (typeof def.stop_signal === 'string') {
-    const signal = str(def.stop_signal).toUpperCase()
+    const signal = def.stop_signal.toUpperCase()
     if (/^[A-Z0-9+]{1,16}$/.test(signal)) spec.deploy.stopSignal = signal
     else note('skip', `stop_signal ${def.stop_signal} is left out`)
   }
-  if (def.stop_grace_period !== undefined) {
-    const s = durationSeconds(
-      typeof def.stop_grace_period === 'string' ? str(def.stop_grace_period) : def.stop_grace_period,
-    )
+  if (def.stop_grace_period !== undefined && def.stop_grace_period !== null) {
+    const s = durationSeconds(def.stop_grace_period)
     if (s !== null) spec.deploy.stopTimeoutSeconds = Math.min(3600, s)
+    else note('skip', `stop_grace_period ${String(def.stop_grace_period)} could not be read`)
   }
-  if (def.init === true) spec.deploy.init = true
+  if (on(def.init, 'init')) spec.deploy.init = true
   if (isObj(def.healthcheck)) {
-    const h = healthcheck(def.healthcheck, sub)
+    const h = healthcheck(def.healthcheck)
     if (h.check) spec.deploy.healthcheck = h.check
     if (h.timeout) spec.deploy.healthTimeoutSeconds = h.timeout
     notes.push(...h.notes)
@@ -410,31 +460,35 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
   // ── resources
   const memory = (v: unknown, field: 'memoryMb' | 'memoryReservationMb', label: string) => {
     if (v === undefined || v === null) return
-    const mb = sizeMb(typeof v === 'string' ? str(v) : v)
-    if (mb !== null && mb >= 6) spec.resources[field] = Math.min(mb, 4_194_304)
+    const mb = sizeMb(v)
+    if (mb !== null && mb >= MIN_MEMORY_MB) spec.resources[field] = Math.min(mb, MAX_MEMORY_MB)
     else note('skip', `${label} ${String(v)} is left out`)
   }
   const cpus = (v: unknown) => {
     if (v === undefined || v === null) return
-    const n = Number(typeof v === 'string' ? str(v) : v)
+    const n = Number(v)
     if (n > 0 && n <= 1024) spec.resources.cpus = n
     else note('skip', `cpus ${String(v)} is left out`)
   }
-  const pids = (v: unknown) => {
-    if (typeof v === 'number' && Number.isInteger(v) && v >= 1)
-      spec.resources.pidsLimit = Math.min(v, 4_194_304)
+  const pids = (v: unknown, label: string) => {
+    if (v === undefined || v === null) return
+    const n = int(v)
+    if (n === null) note('skip', `${label} ${String(v)} could not be read`)
+    // 0 and -1 are no limit
+    else if (n >= 1) spec.resources.pidsLimit = Math.min(n, 4_194_304)
   }
   memory(def.mem_limit, 'memoryMb', 'mem_limit')
   memory(def.mem_reservation, 'memoryReservationMb', 'mem_reservation')
   cpus(def.cpus)
-  pids(def.pids_limit)
+  pids(def.pids_limit, 'pids_limit')
   if (def.memswap_limit !== undefined) {
-    const swap = def.memswap_limit === -1 ? Number.POSITIVE_INFINITY : sizeMb(def.memswap_limit)
+    const swap = int(def.memswap_limit) === -1 ? Number.POSITIVE_INFINITY : sizeMb(def.memswap_limit)
     if (swap !== null && swap > (spec.resources.memoryMb ?? 0)) spec.resources.allowSwap = true
   }
-  if (def.shm_size !== undefined) {
-    const mb = sizeMb(typeof def.shm_size === 'string' ? str(def.shm_size) : def.shm_size)
+  if (def.shm_size !== undefined && def.shm_size !== null) {
+    const mb = sizeMb(def.shm_size)
     if (mb !== null) spec.resources.shmSizeMb = mb
+    else note('skip', `shm_size ${String(def.shm_size)} could not be read`)
   }
   if (isObj(def.ulimits)) {
     const ulimits: Ulimit[] = []
@@ -443,10 +497,9 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
         note('skip', `Ulimit ${name} is left out`)
         continue
       }
-      const soft = isObj(v) ? Number(v.soft) : Number(v)
-      const hard = isObj(v) ? Number(v.hard) : Number(v)
-      if (Number.isSafeInteger(soft) && Number.isSafeInteger(hard))
-        ulimits.push({ name: name as UlimitName, soft, hard })
+      const soft = int(isObj(v) ? v.soft : v)
+      const hard = int(isObj(v) ? v.hard : v)
+      if (soft !== null && hard !== null) ulimits.push({ name: name as UlimitName, soft, hard })
       else note('skip', `Ulimit ${name} could not be read`)
     }
     spec.resources.ulimits = ulimits
@@ -457,21 +510,22 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
     const reservations = isObj(d.resources) && isObj(d.resources.reservations) ? d.resources.reservations : {}
     cpus(limits.cpus)
     memory(limits.memory, 'memoryMb', 'The memory limit')
-    pids(limits.pids)
+    pids(limits.pids, 'The process limit')
     memory(reservations.memory, 'memoryReservationMb', 'The memory reservation')
     for (const item of list(reservations.devices)) {
-      const r = gpuRequest(item, str, true)
+      const r = gpuRequest(item, true)
       if (r) gpuRequests.push(r)
       else note('skip', 'A device reservation is left out: only GPUs are imported')
     }
     if (isObj(d.restart_policy) && typeof d.restart_policy.condition === 'string') {
       const c = d.restart_policy.condition
       spec.deploy.restartPolicy = c === 'none' ? 'no' : c === 'on-failure' ? 'on-failure' : 'always'
-      if (typeof d.restart_policy.max_attempts === 'number')
-        spec.deploy.maxRetries = Math.min(1000, Math.max(0, d.restart_policy.max_attempts))
+      const attempts = int(d.restart_policy.max_attempts)
+      if (attempts !== null) spec.deploy.maxRetries = Math.min(1000, Math.max(0, attempts))
     }
-    if (typeof d.replicas === 'number' && d.replicas > 1)
-      note('skip', `replicas: ${d.replicas} is left out: Space station runs one container per service`)
+    const replicas = int(d.replicas)
+    if (replicas !== null && replicas > 1)
+      note('skip', `replicas: ${replicas} is left out: Space station runs one container per service`)
     for (const k of ['placement', 'update_config', 'rollback_config', 'endpoint_mode', 'labels', 'mode'])
       if (d[k] !== undefined) note('skip', `deploy.${k} is left out`)
   }
@@ -481,14 +535,14 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
   for (const p of list(def.ports)) {
     let short: string
     if (isObj(p)) {
-      const target = p.target === undefined ? '' : str(p.target)
-      const published = p.published === undefined || p.published === null ? '' : str(p.published)
-      const ip = typeof p.host_ip === 'string' ? str(p.host_ip) : ''
-      const proto = typeof p.protocol === 'string' ? `/${str(p.protocol)}` : ''
+      const target = p.target === undefined ? '' : String(p.target)
+      const published = p.published === undefined || p.published === null ? '' : String(p.published)
+      const ip = typeof p.host_ip === 'string' ? p.host_ip : ''
+      const proto = typeof p.protocol === 'string' ? `/${p.protocol}` : ''
       short = published
         ? `${ip ? `${ip.includes(':') ? `[${ip}]` : ip}:` : ''}${published}:${target}${proto}`
         : `${target}${proto}`
-    } else short = str(p)
+    } else short = String(p)
     const parsed = shortPort(short)
     notes.push(...parsed.notes)
     for (const m of parsed.mappings) {
@@ -499,7 +553,7 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
         )
         continue
       }
-      spec.ports.push(hostMode ? { ...m, hostIp: '' } : m)
+      addMappings(spec.ports, [hostMode ? { ...m, hostIp: '' } : m])
     }
   }
   if (def.expose !== undefined && def.ports === undefined)
@@ -509,7 +563,7 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
   const mounts: DraftMount[] = []
   for (const v of list(def.volumes)) {
     if (typeof v === 'string') {
-      const r = shortVolume(sub(v), key, ctx.external)
+      const r = shortVolume(v, key, ctx.external)
       notes.push(...r.notes)
       if (r.mount) mounts.push(r.mount)
       continue
@@ -518,8 +572,8 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
       note('skip', 'A volume could not be read')
       continue
     }
-    const target = str(v.target)
-    const readOnly = v.read_only === true
+    const target = v.target
+    const readOnly = on(v.read_only, `Volume ${target}: read_only`)
     if (v.type === 'tmpfs') {
       const size = isObj(v.tmpfs) ? sizeMb(v.tmpfs.size) : null
       spec.advanced.tmpfs.push({ target, sizeMb: size })
@@ -534,24 +588,26 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
         'skip',
         `Volume ${target}: subpath ${String(v.volume.subpath)} is left out; the whole volume is mounted`,
       )
-    mounts.push(
-      typeof v.source === 'string' && v.source
-        ? mountFromSource(str(v.source), target, readOnly, ctx.external)
-        : anonVolume(target, key, readOnly),
-    )
+    const source = typeof v.source === 'string' ? v.source : ''
+    const file = singleFileNote(source, target, `${source}:${target}`)
+    if (file) notes.push(file)
+    else
+      mounts.push(
+        source ? mountFromSource(source, target, readOnly, ctx.external) : anonVolume(target, key, readOnly),
+      )
   }
   for (const m of mounts)
     if (m.type === 'bind' && /^\/(var\/)?run\/docker\.sock$/.test(m.source))
       note('warn', 'Mounts the Docker socket: it can control every container on this server')
   svc.mounts = mounts
   for (const t of list(def.tmpfs)) {
-    const parsed = tmpfsMount(str(t))
+    const parsed = tmpfsMount(String(t))
     if (parsed) spec.advanced.tmpfs.push(parsed)
     else note('skip', `tmpfs ${String(t)} could not be read`)
   }
 
   // ── advanced
-  if (def.privileged === true) {
+  if (on(def.privileged, 'privileged')) {
     spec.advanced.privileged = true
     note('warn', 'Runs privileged: it can do almost anything on the server')
   }
@@ -565,19 +621,19 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
       else note('skip', `Capability ${String(c)} is not one Docker knows`)
     }
   for (const d of list(def.devices)) {
-    const name = str(isObj(d) ? d.source : d)
+    const name = String(isObj(d) ? d.source : d)
     if (isCdiName(name)) {
       gpuRequests.push(cdiRequest(name))
       continue
     }
     const parsed = isObj(d)
       ? device(`${String(d.source)}:${String(d.target ?? d.source)}:${String(d.permissions ?? 'rwm')}`)
-      : device(str(d))
+      : device(name)
     if (parsed) spec.advanced.devices.push(parsed)
     else note('skip', `Device ${JSON.stringify(d)} could not be read`)
   }
   for (const item of list(def.gpus)) {
-    const r = gpuRequest(isObj(item) ? item : { count: item }, str, false)
+    const r = gpuRequest(isObj(item) ? item : { count: item }, false)
     if (r) gpuRequests.push(r)
   }
   const gpus = gpusFromRequests(gpuRequests)
@@ -600,13 +656,13 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
     ? Object.entries(def.extra_hosts).map(([h, ip]) =>
         extraHost(h, Array.isArray(ip) ? String(ip[0]) : String(ip)),
       )
-    : list(def.extra_hosts).map((h) => extraHost(str(h)))
+    : list(def.extra_hosts).map((h) => extraHost(String(h)))
   for (const [i, h] of hosts.entries()) {
     if (h) spec.advanced.extraHosts.push(h)
     else note('skip', `Host entry ${JSON.stringify(list(def.extra_hosts)[i] ?? '')} could not be read`)
   }
   for (const [k, v] of pairs(def.sysctls)) {
-    if (/^[a-z0-9_.\-/]+$/.test(k) && v !== null) spec.advanced.sysctls[k] = str(v)
+    if (/^[a-z0-9_.\-/]+$/.test(k) && v !== null) spec.advanced.sysctls[k] = String(v)
     else note('skip', `sysctl ${k} is left out`)
   }
   for (const [k, v] of pairs(def.labels)) {
@@ -614,7 +670,7 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
       note('skip', `Label ${k} is left out`)
       continue
     }
-    spec.advanced.labels[k] = v === null ? '' : str(v)
+    spec.advanced.labels[k] = v === null ? '' : String(v)
   }
 
   // ── networking
@@ -624,7 +680,13 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
     else if (mode !== 'bridge' && mode !== 'default')
       note('skip', `network_mode: ${mode} is left out: it uses the project’s network`)
   }
-  if (def.networks !== undefined) ctx.noteNetworks()
+  if (isObj(def.networks)) {
+    const joined = Object.values(def.networks).filter(isObj)
+    const aliases = [...new Set(joined.flatMap((n) => list(n.aliases).map(String)))].filter((a) => a !== key)
+    if (aliases.length) note('warn', `Other services reach it as ${key}, not as ${aliases.join(' or ')}`)
+    const ips = joined.flatMap((n) => [...list(n.ipv4_address), ...list(n.ipv6_address)].map(String))
+    if (ips.length) note('skip', `Its fixed address ${ips.join(', ')} is left out`)
+  }
   if (def.container_name !== undefined)
     note('info', `container_name is left out: Space station names its containers`)
   if (def.hostname !== undefined || def.domainname !== undefined)
@@ -634,8 +696,9 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
   if (isObj(def.depends_on)) svc.dependsOn = Object.keys(def.depends_on)
   else svc.dependsOn = list(def.depends_on).map(String)
   for (const l of list(def.links)) {
-    const target = String(l).split(':')[0] ?? ''
+    const [target = '', alias = target] = String(l).split(':')
     if (target && !svc.dependsOn.includes(target)) svc.dependsOn.push(target)
+    if (alias !== target) note('warn', `It reaches ${target} by that name, not as ${alias}`)
   }
   if (def.profiles !== undefined)
     note('info', `In profile ${list(def.profiles).join(', ')}: imported all the same`)
@@ -684,7 +747,6 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
     'domainname',
     'depends_on',
     'links',
-    'external_links',
     'profiles',
   ])
   for (const k of Object.keys(def)) {

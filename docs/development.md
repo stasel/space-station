@@ -23,13 +23,13 @@ npm run dev
 Both can run on their own, e.g. the API in one terminal and Vite in another. `.claude/launch.json` has `space-station-dev`
 (runs `npm run dev`) and `space-station-dev-attach` (opens an already running <http://localhost:5173>).
 
-The dev instance keeps its data in `apps/server/data`: `space-station.db`, `master.key`, `backups/`, `deployments/` and
-`volumes/`, the folders of its service volumes. Its Docker objects carry its own instance id. `npm run dev:reset` lists
-them and its volumes' folders, `npm run dev:reset -- --yes` removes them, and `-- --yes --data` also deletes
-`apps/server/data`, so the next start begins with a new setup. Files a container wrote as root are removed through a
-root helper container that mounts the folder by its path, so only when Docker sees the data dir at the same path:
-with `SPACE_STATION_HOST_DATA_DIR` set to another path, dev-reset leaves such a folder and says why (remove it with
-`sudo`).
+The dev instance keeps its data in `apps/server/data`: `space-station.db`, `master.key`, `space-station.lock`,
+`backups/`, `deployments/` and `volumes/`, the folders of its service volumes. Its Docker objects carry its own
+instance id. `npm run dev:reset` lists them and its volumes' folders, `npm run dev:reset -- --yes` removes them, and
+`-- --yes --data` also deletes `apps/server/data`, so the next start begins with a new setup. Files a container wrote
+as root are removed through a root helper container that mounts the folder by its path, so only when Docker sees the
+data dir at the same path: with `SPACE_STATION_HOST_DATA_DIR` set to another path, dev-reset leaves such a folder and
+says why (remove it with `sudo`).
 
 Service volumes are folders in the data dir, each a Docker volume bound to its folder, so Docker must see the data dir
 at the same path. On Docker Desktop that means a shared folder (Settings → Resources → File sharing): `/Users`,
@@ -42,8 +42,9 @@ everything only as root, as in production.
 
 ## Environment variables
 
-All are optional. `config.ts` reads them, except `SPACE_STATION_DOCKER_PREFIX` (`core/naming.ts`), `SPACE_STATION_SETUP_TOKEN`
-(`bootstrap.ts`) and `SPACE_STATION_SELF_CONTAINER` (`docker/self.ts`).
+All are optional, and an empty value counts as not set. `config.ts` reads them, except `SPACE_STATION_DOCKER_PREFIX`
+(`core/naming.ts`), `SPACE_STATION_SETUP_TOKEN` (`bootstrap.ts`) and `SPACE_STATION_SELF_CONTAINER`
+(`docker/self.ts`).
 
 | Variable                                                          | Default                                           | What it does                                                                          |
 | ----------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------- |
@@ -99,7 +100,7 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
 
 - Biome 2 (`biome.json`): 2 spaces, line width 110, single quotes, no semicolons; it formats Markdown too. Run
   `npm run format`, or `npx biome check --write <files>`, before `npm run check`.
-- Biome skips `apps/web/src/components/ui` (shadcn/ui as generated), `routeTree.gen.ts` and `feedback-*.md`.
+- Biome skips `apps/web/src/components/ui` (shadcn/ui as generated) and `feedback-*.md`.
 - Comments explain why, in plain sentences. Exported functions and classes have a doc comment saying what they do and
   what they guarantee.
 - TypeScript is strict, with `noUncheckedIndexedAccess`.
@@ -129,12 +130,23 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   lines to `toastLines` (`lib/toast-lines.ts`): Sonner runs the lines of a string joined with `'\n'` together.
 - A dialog or sheet with no Radix Trigger of its own spreads `useReturnFocus()` on its Content, so closing it gives
   the focus back to what opened it rather than to `<body>`.
+- A dialog that stays mounted while closed closes itself in the callbacks of its `mutate(…)` call, not in the
+  mutation's own `onSuccess`, and resets the mutation when it opens (`useOnOpen()`, `hooks/use-on-open.ts`). A save it
+  was closed on then cannot close it once it is open again. The toast stays in the mutation's `onSuccess`, as what was
+  sent is saved all the same. One that also opens a page, or hands what it made to a caller, calls
+  `useLetGoOnClose(open, save)` (`hooks/use-let-go-on-close.ts`): a save it was closed on then does neither.
+- A form that shows why the server refused it calls `useForgetOnEdit(reset, edits, pending)`
+  (`hooks/use-forget-on-edit.ts`), so the refusal goes once what it is about is edited.
 - A field that says what is wrong with it only once it was left takes `useLeftField()` (`hooks/use-left-field.ts`)
   for its "left" state, so the line it shows never moves the button whose click left it.
-- A context menu whose items open a sheet or a dialog spreads `useMenuActions(returnTo)`'s `contentProps` on its
-  Content and hands those items' actions to `later` (`hooks/use-menu-actions.ts`): they run once the menu has closed
-  and the focus is back on `returnTo()`, which the sheet or dialog then gives it back to. An item that must act in the
-  click itself (a link, a copy to the clipboard) acts in onSelect.
+- A list editor (port mappings, mounts, chips) calls `removed` of `useRowFocus()` (`hooks/use-row-focus.ts`) after a
+  remove, so the focus goes to the row that takes the removed one's place, or to the Add button, not to the top of the
+  sheet. Rows whose fields remember something (text that is no number yet) take their React keys from `useRowKeys()`
+  (`hooks/use-row-keys.ts`).
+- A menu (a context menu, or a "…" button's) whose items open a sheet or a dialog spreads `useMenuActions(returnTo)`'s
+  `contentProps` on its Content and hands those items' actions to `later` (`hooks/use-menu-actions.ts`): they run once
+  the menu has closed and the focus is back on `returnTo()`, which the sheet or dialog then gives it back to. An item
+  that must act in the click itself (a link, a copy to the clipboard) acts in onSelect.
 - Inside a part that lets the pointer through (`pointer-events-none`), take it back with
   `pointer-events-auto-unless-modal` (`styles.css`), not `pointer-events-auto`: that one would keep the element
   clickable under an open menu, whose closing click would then also act on it.
@@ -151,8 +163,9 @@ The owner prefers a simple, quiet interface: show information when it is needed,
   opens the text; a focus the user did not move there (a dialog's autofocus, focus given back after a menu) does not,
   so a dialog never opens with a tooltip that takes its first Escape (`useTapTooltip`). In e2e, `expectInfo` reads it.
 - A control that cannot act and has a reason is `BlockedButton` (or `RowAction` in a table row): `aria-disabled`,
-  not `disabled`, because a disabled button shows no tooltip. It is dimmed, and the reason is in a tooltip a tap
-  opens too and in an sr-only description. A menu item gives its reason as a `title` and a description instead.
+  not `disabled`, because a disabled button shows no tooltip. It is the same element blocked or not, so a button that
+  blocks itself as it is pressed keeps the focus. It is dimmed, and the reason is in a tooltip a tap opens too and in
+  an sr-only description. A menu item gives its reason as a `title` and a description instead.
 - Warnings and state stay visible (what differs, what is risky, what a delete loses, an exposure past the
   firewall), in one sentence, only while the state holds.
 - A placeholder shows the format. An empty state is one line and the action (`EmptyHint`). One fact appears once on
@@ -168,6 +181,10 @@ The owner prefers a simple, quiet interface: show information when it is needed,
 - **A new API call**: add a procedure to the router in `apps/server/src/trpc/routers/`, using `protectedProcedure`
   and a zod input. A new router is registered in `trpc/router.ts`. The web calls it with TanStack Query:
   `useQuery(trpc.<router>.<proc>.queryOptions(input))` or `useMutation(trpc.<router>.<proc>.mutationOptions())`.
+- **A new page**: the component in `apps/web/src/pages/`, and its route in `router.tsx` with
+  `lazyRouteComponent(() => import('@/pages/…'), 'XPage')`, never a direct import, so its code is a chunk of its own. A
+  heavy part of a page uses `lazyPart` (`lib/code-chunks.ts`) inside a Suspense and an error boundary (as `ChunkTab` in
+  `features/service-sheet.tsx`), because its file can be missing after an upgrade.
 - **A new service setting**: the schema in `packages/shared/src/spec.ts`, with a default (`defaultSpec` and the
   parse fill it in); the
   diff label and whether it applies live in `packages/shared/src/diff.ts`; the container in
@@ -258,7 +275,9 @@ its `node_modules` suit that CPU, not the image's: copy only plain files, such a
 - **"Volumes cannot be created: Docker finds no check file in …"** or a deploy error that Docker could not mount the
   folder of a volume: Docker Desktop does not share the data dir. Add it, or a folder above it, under Settings →
   Resources → File sharing, or keep the checkout under your home folder.
-- **"Docker is unavailable"**: Space station could not reach the daemon; it retries every 10 seconds. Check Docker is
-  running and `DOCKER_HOST`.
+- **"Docker is unavailable"**: Space station could not reach the daemon; it retries every 10 seconds until it first
+  connects, and every few seconds when Docker goes away later. Check Docker is running and `DOCKER_HOST`.
+- **"Another Space station is running on the data folder …"**: a dev server already runs on this checkout, or the last
+  one is still shutting down (up to 10 seconds).
 - **Leftover Docker objects** from tests carry `space-station.managed=true` and a test instance id or prefix. Remove only those,
   never objects without Space station's labels.

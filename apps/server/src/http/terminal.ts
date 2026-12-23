@@ -26,7 +26,7 @@ import { getDeployment, getProject, getService } from '#/core/records.ts'
 import { audit } from '#/db/audit.ts'
 import { CALL_TIMEOUT_MS, dockerErrorMessage, isNotFound } from '#/docker/client.ts'
 import { isOurs } from '#/docker/labels.ts'
-import { NoShellError, openTerminal, type Terminal } from '#/docker/terminal.ts'
+import { containerStopped, NoShellError, openTerminal, type Terminal } from '#/docker/terminal.ts'
 
 /** What the route needs of a `ws` WebSocket (the package has no types of its own here). */
 interface TerminalSocket extends SessionSocket {
@@ -233,10 +233,6 @@ async function serve(app: App, socket: TerminalSocket, req: TerminalRequest, ope
   })
   const [code] = await Promise.all([t.exited, ended])
   if (closed) return
-  const stopped = await container.inspect({ abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS) }).then(
-    (i) => !i.State.Running,
-    () => true,
-  )
-  send({ type: 'exit', code, stopped })
+  send({ type: 'exit', code, stopped: await containerStopped(container, info.State.StartedAt, code) })
   if (socket.readyState === OPEN) socket.close(1000, 'The shell ended')
 }

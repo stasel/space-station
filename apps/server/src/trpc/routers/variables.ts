@@ -6,6 +6,7 @@ import {
   envKeySchema,
   findReferences,
   idSchema,
+  looksSecret,
   parseDotenv,
   sameSpec,
   serializeDotenv,
@@ -18,8 +19,10 @@ import type { App } from '#/app.ts'
 import { resolveTexts } from '#/core/env.ts'
 import { globalUses, loadGlobalVars, markGlobalsChanged, saveGlobalVars } from '#/core/global-vars.ts'
 import { listServices, saveDraft, saveSharedDraft } from '#/core/records.ts'
+import { ownVariable } from '#/core/specs.ts'
 import { variableSuggestions } from '#/core/variable-names.ts'
 import { audit } from '#/db/audit.ts'
+import { recordSecretNames } from '#/engine/image-tracking.ts'
 import { fail, notFound, protectedProcedure, router } from '../init.ts'
 import { requireProject, requireService } from '../views.ts'
 
@@ -33,8 +36,8 @@ type Target = z.infer<typeof targetSchema>
 
 /**
  * Where variables.resolve resolves: a target, or a service of the New service dialog, not staged yet (`draft`): its
- * slug to be, its plain values, and only the names of its secrets (a query's input is in its URL, and a value that
- * reaches a secret is never sent back anyway).
+ * slug to be, its plain values, and only the names of its secrets (a value that reaches a secret is never sent back
+ * anyway).
  */
 const resolveTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('service'), serviceId: idSchema }),
@@ -57,17 +60,13 @@ interface Caller {
 }
 
 interface VarSet {
+  /** Whose variables, for the audit log. */
   label: string
   /** What the user sees: staged values if any. */
   current: Variables
   /** What is deployed. null for a service that was never applied, and for the server-wide ones, which are not staged. */
   applied: Variables | null
   save: (next: Variables) => void
-}
-
-/** Own entries only: a name like constructor must not find an Object.prototype member. */
-function own(vars: Variables | null, key: string): Variables[string] | undefined {
-  return vars && Object.hasOwn(vars, key) ? vars[key] : undefined
 }
 
 /**
@@ -104,6 +103,18 @@ function checkGlobalReferences(vars: Variables): void {
   if (problems.length) fail(problems.join('\n'))
 }
 
+/**
+ * For each server-wide name, the server-wide variables of `vars` that reference it. Inside one, a plain `${{NAME}}`
+ * (dots included) is a server-wide variable too, as `${{global.NAME}}` is.
+ */
+function globalUsers(vars: Variables): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  for (const [key, v] of Object.entries(vars))
+    for (const ref of new Set(findReferences(v.value).map((r) => r.replace(/^global\./, ''))))
+      out.set(ref, [...(out.get(ref) ?? []), key])
+  return out
+}
+
 function load(caller: Caller, t: Target): VarSet {
   const { app } = caller
   if (t.kind === 'global')
@@ -118,23 +129,26 @@ function load(caller: Caller, t: Target): VarSet {
         // Removing one takes effect at once, unlike a staged shared variable that an apply refuses to drop while it
         // is referenced: refuse it here instead, or a running container would hold a value nothing knows any more
         // (and a secret one would no longer be hidden from logs and compose exports).
-        const dropped = Object.keys(before).filter((k) => !own(next, k))
+        const dropped = Object.keys(before).filter((k) => !ownVariable(next, k))
         if (dropped.length) {
           const uses = globalUses(app)
+          // of those this save keeps, as it leaves them: one save can rename a variable and what references it
+          const users = globalUsers(next)
           const used = dropped.flatMap((k) => {
-            const by = uses.get(k)
-            return by?.length
-              ? [
-                  `${k} is used by ${by.map((u) => `${u.projectSlug}/${u.serviceSlug ?? 'shared'}`).join(', ')}`,
-                ]
-              : []
+            const by = [
+              ...(uses.get(k) ?? []).map((u) => `${u.projectSlug}/${u.serviceSlug ?? 'shared'}`),
+              ...(users.get(k) ?? []).map((name) => `server-wide ${name}`),
+            ]
+            return by.length ? [`${k} is used by ${by.join(', ')}`] : []
           })
           if (used.length) fail(`${used.join('\n')}\nRemove those references first.`)
         }
+        // one no settings use any more can still be in the name of an image deployed before
+        recordSecretNames(app)
         saveGlobalVars(app, next)
         // the names that changed, never a value
         const changed = [...new Set([...Object.keys(before), ...Object.keys(next)])]
-          .filter((k) => !deepEqual(own(before, k), own(next, k)))
+          .filter((k) => !deepEqual(ownVariable(before, k), ownVariable(next, k)))
           .sort()
         markGlobalsChanged(app, changed)
         if (changed.length)
@@ -153,7 +167,8 @@ function load(caller: Caller, t: Target): VarSet {
     if (!base) fail('The service has no settings yet')
     if (svc.pendingDelete) fail('This service is staged for deletion')
     return {
-      label: svc.slug,
+      // a slug is unique in its project only
+      label: `${requireProject(app, svc.projectId).slug}/${svc.slug}`,
       current: base.variables,
       applied: svc.spec?.variables ?? null,
       save: (next) => {
@@ -205,8 +220,8 @@ export const variablesRouter = router({
       a.localeCompare(b),
     )
     return keys.map((key) => {
-      const cur = own(set.current, key)
-      const old = own(set.applied, key)
+      const cur = ownVariable(set.current, key)
+      const old = ownVariable(set.applied, key)
       const state: 'added' | 'changed' | 'removed' | null = !set.applied
         ? null
         : cur && !old
@@ -223,7 +238,6 @@ export const variablesRouter = router({
         secret: !!v?.secret,
         buildArg: !!v?.buildArg,
         state,
-        references: v && !v.secret ? findReferences(v.value) : [],
         portable: ENV_KEY_RE.test(key),
       }
     })
@@ -245,8 +259,8 @@ export const variablesRouter = router({
       const set = load(ctx, input.target)
       const next: Variables = { ...set.current }
       const fromKey = input.previousKey ?? input.key
-      const existing = own(next, fromKey)
-      if (input.previousKey && input.previousKey !== input.key && own(next, input.key))
+      const existing = ownVariable(next, fromKey)
+      if (input.previousKey && input.previousKey !== input.key && ownVariable(next, input.key))
         fail(`${input.key} already exists`)
       if (!existing && input.value === undefined) fail('Enter a value')
       // A value left out keeps the stored one, a secret's too when it turns plain: the edit dialog prefills a secret's
@@ -266,7 +280,7 @@ export const variablesRouter = router({
     .input(z.object({ target: targetSchema, key: z.string() }))
     .mutation(({ ctx, input }) => {
       const set = load(ctx, input.target)
-      if (!own(set.current, input.key)) return { ok: true }
+      if (!ownVariable(set.current, input.key)) return { ok: true }
       const next = { ...set.current }
       delete next[input.key]
       set.save(next)
@@ -281,8 +295,8 @@ export const variablesRouter = router({
     .input(z.object({ target: targetSchema, key: z.string() }))
     .mutation(({ ctx, input }) => {
       const set = load(ctx, input.target)
-      const old = own(set.applied, input.key)
-      if (old && !own(set.current, input.key)) set.save({ ...set.current, [input.key]: old })
+      const old = ownVariable(set.applied, input.key)
+      if (old && !ownVariable(set.current, input.key)) set.save({ ...set.current, [input.key]: old })
       return { ok: true }
     }),
 
@@ -336,7 +350,9 @@ export const variablesRouter = router({
 
   /**
    * Replaces the non-secret variables with the parsed text. Secrets the text leaves out stay as they are;
-   * secrets it sets get the new value and stay secret (and keep their build flag).
+   * secrets it sets get the new value and stay secret (and keep their build flag). A new name that looks like a
+   * secret's (DB_PASSWORD) becomes one, as in the variable dialog; a variable that is there, or deployed and staged as
+   * removed, keeps the flags it has.
    * base is the snapshot the editor loaded: the save is refused when the variables changed since.
    */
   saveRaw: protectedProcedure
@@ -353,8 +369,12 @@ export const variablesRouter = router({
       const next: Variables = {}
       for (const [k, v] of Object.entries(set.current)) if (v.secret) next[k] = v
       for (const { key, value } of parsed.entries) {
-        const prev = own(set.current, key)
-        next[key] = { value, secret: prev?.secret ?? false, buildArg: prev?.buildArg ?? false }
+        const prev = ownVariable(set.current, key) ?? ownVariable(set.applied, key)
+        next[key] = {
+          value,
+          secret: prev ? prev.secret : looksSecret(key),
+          buildArg: prev?.buildArg ?? false,
+        }
       }
       set.save(next)
       return { count: parsed.entries.length }
@@ -374,7 +394,7 @@ export const variablesRouter = router({
     )
     .mutation(({ ctx, input }) => {
       const set = load(ctx, input.target)
-      const v = own(set.current, input.key) ?? own(set.applied, input.key)
+      const v = ownVariable(set.current, input.key) ?? ownVariable(set.applied, input.key)
       if (!v) fail('No such variable')
       audit(ctx.app.db, {
         actor: ctx.user.username,

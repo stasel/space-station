@@ -2,7 +2,7 @@ import type { ContainerSnapshot, ContainerState } from '@space-station/shared'
 import { healthFromStatusText } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { CALL_TIMEOUT_MS, isNotFound, isTimeout } from './client.ts'
+import { CALL_TIMEOUT_MS, isNotFound, isTimeout, noAnswerReason } from './client.ts'
 import { instanceFilter, LABEL } from './labels.ts'
 
 const ts = (s: string | undefined): number | null => {
@@ -78,6 +78,8 @@ export class ContainerStates {
   readonly #details = new Map<string, { at: number; info: Docker.ContainerInspectInfo }>()
   /** Called with the service id when one of its containers changes. */
   onServiceChange: (serviceId: string) => void = () => {}
+  /** Called when Docker stops answering and when it answers again (DockerHolder.unreachable). */
+  onReachableChange: () => void = () => {}
 
   constructor(app: App) {
     this.#app = app
@@ -91,11 +93,25 @@ export class ContainerStates {
   /** Re-reads the list (after a reconnect, and periodically) and reports every service whose container changed. */
   async refresh(): Promise<void> {
     const { docker } = this.#app.docker.get()
-    const list = await docker.listContainers({
-      all: true,
-      filters: instanceFilter(this.#app.instanceId),
-      abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS),
-    })
+    // a container added after this (by a deploy or an event, while the inspects below run) can be missing from the list
+    // because it is newer: only these are forgotten for not being in it
+    const known = [...this.#byId.keys()]
+    const list = await docker
+      .listContainers({
+        all: true,
+        filters: instanceFilter(this.#app.instanceId),
+        abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+      })
+      .catch((err: unknown) => {
+        // looked at again in a moment, not at the next periodic refresh: until then an apply would be refused. The
+        // stream goes with it, as one over a broken network does not end by itself
+        if (this.#noAnswer(err) && this.#stream) {
+          this.#closeStream()
+          this.#retrySubscribe(2000)
+        }
+        throw err
+      })
+    this.#setUnreachable(null)
     const seen = new Set<string>()
     const changed = new Set<string>()
     await Promise.all(
@@ -109,19 +125,23 @@ export class ContainerStates {
         if (!prev || prev.state !== c.State)
           await this.inspect(c.Id).catch((err) => {
             // Docker holds a container's lock while its start hangs (a dead network mount, say), and its inspect waits
-            // for it. That one stays as last seen (unknown at first) until an event or a later refresh reads it; the
-            // others, and the panel's start, go on
-            if (!isTimeout(err)) throw err
-            this.#app.log.warn(
-              { containerId: c.Id, serviceId },
-              'Docker did not answer the inspect of a container',
-            )
+            // for it; for one whose files are damaged (after a power cut, say) it answers with an error. That one stays
+            // as last seen (unknown at first) until an event or a later refresh reads it; the others, the event stream
+            // and the panel's start go on. A connection that failed, without a status code, still fails the refresh
+            if (isTimeout(err))
+              this.#app.log.warn(
+                { containerId: c.Id, serviceId },
+                'Docker did not answer the inspect of a container',
+              )
+            else if (typeof (err as { statusCode?: unknown } | null)?.statusCode === 'number')
+              this.#app.log.warn({ err, containerId: c.Id, serviceId }, 'Docker cannot inspect a container')
+            else throw err
           })
         else this.#byId.set(c.Id, { ...prev, health: healthFromStatusText(c.Status) })
         if (serviceId && !sameSnapshot(prev, this.#byId.get(c.Id))) changed.add(serviceId)
       }),
     )
-    for (const id of [...this.#byId.keys()])
+    for (const id of known)
       if (!seen.has(id)) {
         const serviceId = this.#serviceOf.get(id)
         if (serviceId) changed.add(serviceId)
@@ -247,6 +267,22 @@ export class ContainerStates {
     }
   }
 
+  /** Notes that Docker is gone when that is what `err` says, and returns whether it was. */
+  #noAnswer(err: unknown): boolean {
+    const why = noAnswerReason(err)
+    if (why === null || this.#stopped) return false
+    this.#setUnreachable(why)
+    return true
+  }
+
+  #setUnreachable(why: string | null): void {
+    if (this.#stopped) return
+    const holder = this.#app.docker
+    const changed = (holder.unreachable === null) !== (why === null)
+    holder.unreachable = why
+    if (changed) this.onReachableChange()
+  }
+
   /** (Re)subscribes; a previous stream or pending retry is dropped first, so only one stream ever feeds events. */
   async start(): Promise<void> {
     this.#stopped = false
@@ -281,7 +317,10 @@ export class ContainerStates {
       const { docker } = this.#app.docker.get()
       // a deadline for Docker's answer only: the stream itself runs for as long as Docker sends events
       const answer = new AbortController()
-      const deadline = setTimeout(() => answer.abort(), CALL_TIMEOUT_MS)
+      const deadline = setTimeout(
+        () => answer.abort(new DOMException('Docker did not answer', 'TimeoutError')),
+        CALL_TIMEOUT_MS,
+      )
       try {
         stream = await docker.getEvents({
           filters: { type: ['container'], ...instanceFilter(this.#app.instanceId) },
@@ -312,7 +351,7 @@ export class ContainerStates {
         if (this.#stream !== live || this.#stopped) return
         this.#stream = null
         this.#app.log.warn('Docker event stream ended; reconnecting')
-        this.#retry = setTimeout(() => void this.#subscribe(), 2000)
+        this.#retrySubscribe(2000)
       }
       live.on('end', reconnect)
       live.on('error', reconnect)
@@ -322,10 +361,15 @@ export class ContainerStates {
       if (stream && this.#stream === stream) this.#stream = null
       destroy(stream)
       if (this.#stopped) return
+      this.#noAnswer(err)
       this.#app.log.warn({ err }, 'cannot subscribe to Docker events; retrying')
-      clearTimeout(this.#retry)
-      this.#retry = setTimeout(() => void this.#subscribe(), 5000)
+      this.#retrySubscribe(5000)
     }
+  }
+
+  #retrySubscribe(ms: number): void {
+    clearTimeout(this.#retry)
+    this.#retry = setTimeout(() => void this.#subscribe(), ms)
   }
 
   #onEvent(line: string): void {

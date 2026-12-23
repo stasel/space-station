@@ -110,19 +110,9 @@ function BreadcrumbFragment({
   )
 }
 
-export function PageBody({
-  children,
-  className,
-  wide,
-}: {
-  children: ReactNode
-  className?: string
-  wide?: boolean
-}) {
+export function PageBody({ children, wide }: { children: ReactNode; wide?: boolean }) {
   return (
-    <div className={cn('mx-auto w-full flex-1 px-6 py-8', wide ? 'max-w-7xl' : 'max-w-5xl', className)}>
-      {children}
-    </div>
+    <div className={cn('mx-auto w-full flex-1 px-6 py-8', wide ? 'max-w-7xl' : 'max-w-5xl')}>{children}</div>
   )
 }
 
@@ -140,13 +130,8 @@ export function pageHeading(): HTMLElement | null {
  * that helps only sometimes is shown on demand). It is the heading's sibling, never its child: inside the heading
  * its name would join the heading's, and the section's, which takes its name from the heading.
  */
-function HeadingInfo({ title, info, label }: { title: ReactNode; info: string; label?: string }) {
-  return (
-    <InfoTip
-      label={label ?? (typeof title === 'string' ? `About ${title}` : 'About this section')}
-      text={info}
-    />
-  )
+function HeadingInfo({ title, info }: { title: ReactNode; info: string }) {
+  return <InfoTip label={typeof title === 'string' ? `About ${title}` : 'About this section'} text={info} />
 }
 
 export function PageTitle({
@@ -154,7 +139,6 @@ export function PageTitle({
   title,
   description,
   info,
-  infoLabel,
   actions,
 }: {
   /** For a page that something elsewhere sends the focus to by id (the projects page, after a project is deleted). */
@@ -164,8 +148,6 @@ export function PageTitle({
   description?: ReactNode
   /** What the page is for, behind an info button beside the title. Code goes in backticks (InfoTip). */
   info?: string
-  /** The info button's name when the title is not plain text; else "About <title>". */
-  infoLabel?: string
   actions?: ReactNode
 }) {
   return (
@@ -177,7 +159,7 @@ export function PageTitle({
           <h1 id={id} tabIndex={-1} className="font-semibold text-2xl tracking-tight outline-none">
             {title}
           </h1>
-          {info && <HeadingInfo title={title} info={info} label={infoLabel} />}
+          {info && <HeadingInfo title={title} info={info} />}
         </div>
         {description && <p className="mt-1 text-muted-foreground text-sm">{description}</p>}
       </div>
@@ -194,7 +176,6 @@ export function Section({
   title,
   description,
   info,
-  infoLabel,
   actions,
   children,
   className,
@@ -209,8 +190,6 @@ export function Section({
   description?: ReactNode
   /** What the section is for, behind an info button beside the title. Code goes in backticks (InfoTip). */
   info?: string
-  /** The info button's name when the title is not plain text; else "About <title>". */
-  infoLabel?: string
   actions?: ReactNode
   children: ReactNode
   className?: string
@@ -225,7 +204,7 @@ export function Section({
             <h2 id={titleId} tabIndex={id ? -1 : undefined} className="font-medium text-base outline-none">
               {title}
             </h2>
-            {info && <HeadingInfo title={title} info={info} label={infoLabel} />}
+            {info && <HeadingInfo title={title} info={info} />}
           </div>
           {description && <p className="mt-0.5 text-muted-foreground text-sm">{description}</p>}
         </div>

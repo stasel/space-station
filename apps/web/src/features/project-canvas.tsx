@@ -6,10 +6,12 @@
  * - Dragging empty space or scrolling pans; pinching, Ctrl+scroll or the zoom buttons zoom. This browser keeps the
  *   zoom and pan per project (lib/canvas.ts); the first time, the canvas fits its cards.
  * - Dropping a card saves its place on the server at once (`services.layout`): it changes nothing that runs, so it is
- *   not staged. A card that was never moved is placed by the page (placeNodes) and saved only once moved. Arrange
- *   lays every card out in columns by its arrows, so they point right, and saves them all.
- * - A card is still a button: a click (not a drag) opens its sheet, the keyboard reaches it in the project's order,
- *   and its context menu is its own (features/service-card-menu.tsx). React Flow takes no focus and selects nothing.
+ *   not staged. Cards that have no place yet are placed by the page (placeNodes); the first drop saves theirs too
+ *   (dropPlaces), so dropping one card moves no other. Arrange lays every card out in columns by its arrows, so they
+ *   point right, and saves them all.
+ * - A card is still a button: a click (not a drag) opens its sheet, the keyboard reaches it in the project's order
+ *   (one out of sight is panned to), and its context menu is its own (features/service-card-menu.tsx). React Flow
+ *   takes no focus and selects nothing.
  * - The canvas menu (features/project-canvas-menu.tsx) opens on the canvas's empty space only: a right click there
  *   (React Flow's onPaneContextMenu), or a long press on a touch screen, where no contextmenu event comes on every
  *   system. Nothing on the canvas stops an event from bubbling, which would hide it from what listens on the document
@@ -39,6 +41,7 @@ import {
 import { Maximize, Minus, Network, Plus } from 'lucide-react'
 import {
   createContext,
+  type FocusEvent,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
   use,
@@ -56,6 +59,7 @@ import {
   arrange,
   CARD_HEIGHT,
   CARD_WIDTH,
+  dropPlaces,
   floatingEdgePoints,
   inView,
   loadViewport,
@@ -80,7 +84,10 @@ interface CanvasActions {
   justDragged: (id: string) => boolean
 }
 
-/** The page's callbacks, for the cards: kept out of the nodes' data, so a new callback doesn't rebuild every node. */
+/**
+ * The page's callbacks, for the cards: kept out of the nodes' data, so a new callback doesn't rebuild every node. The
+ * value never changes, as a new one renders every card.
+ */
 const Actions = createContext<CanvasActions | null>(null)
 
 function ServiceNodeView({ data }: NodeProps<ServiceNode>) {
@@ -165,6 +172,13 @@ function ReferenceEdgeView({ id, source, target, data }: EdgeProps<ReferenceEdge
 
 const nodeTypes = { service: ServiceNodeView }
 const edgeTypes = { reference: ReferenceEdgeView }
+
+/**
+ * How a fit frames the cards: room at the top for the project's heading and at the bottom for the staged changes bar,
+ * which float over the canvas, and at the sides for the zoom buttons. With units: React Flow takes a plain number as
+ * pixels.
+ */
+const FIT = { padding: { top: '96px', bottom: '88px', x: '8%' }, maxZoom: 1 } as const
 
 export function ProjectCanvas(props: {
   project: ProjectData
@@ -274,39 +288,56 @@ function Canvas({
   const onNodeDragStop: OnNodeDrag<ServiceNode> = (_e, node, moving) => {
     for (const n of moving) dragging.current.delete(n.id)
     dragged.current = { id: node.id, at: Date.now() }
-    save(moving.map((n) => ({ id: n.id, x: Math.round(n.position.x), y: Math.round(n.position.y) })))
+    const places = dropPlaces(services, nodes, moving)
+    if (places.length) save(places)
   }
 
-  const actions = useMemo<CanvasActions>(
-    () => ({
-      open: onOpen,
-      duplicated: onDuplicated,
-      // the click comes right after the pointer is released
-      justDragged: (id) => dragged.current?.id === id && Date.now() - dragged.current.at < 300,
-    }),
-    [onOpen, onDuplicated],
+  const width = useViewportStore((s) => s.width)
+  const height = useViewportStore((s) => s.height)
+  /** Pans to the card's middle, unless all of it is in sight. */
+  const reveal = useCallback(
+    (id: string, duration?: number) => {
+      const rect = rectOf(flow.getInternalNode(id))
+      if (!rect || !width || !height) return
+      const viewport = flow.getViewport()
+      if (inView(rect, viewport, { width, height })) return
+      void flow.setCenter(rect.x + rect.width / 2, rect.y + rect.height / 2, {
+        zoom: viewport.zoom,
+        duration,
+      })
+    },
+    [flow, width, height],
   )
 
   // A service opened from elsewhere (the palette, a link) that is out of sight is brought into it.
-  const width = useViewportStore((s) => s.width)
-  const height = useViewportStore((s) => s.height)
   useEffect(() => {
-    if (!selectedSlug || !width || !height) return
-    const s = services.find((x) => x.slug === selectedSlug)
-    const node = s && flow.getInternalNode(s.id)
-    if (!node) return
-    const rect = {
-      ...node.internals.positionAbsolute,
-      width: node.measured.width ?? CARD_WIDTH,
-      height: node.measured.height ?? CARD_HEIGHT,
-    }
-    const viewport = flow.getViewport()
-    if (inView(rect, viewport, { width, height })) return
-    void flow.setCenter(rect.x + rect.width / 2, rect.y + rect.height / 2, {
-      zoom: viewport.zoom,
-      duration: 300,
-    })
-  }, [selectedSlug, services, flow, width, height])
+    const s = selectedSlug && services.find((x) => x.slug === selectedSlug)
+    if (s) reveal(s.id, 300)
+  }, [selectedSlug, services, reveal])
+  // So is a card that Tab reached: the browser cannot scroll to it, as React Flow keeps the canvas from scrolling. At
+  // once, so the next Tab looks from where the canvas ends up. Not on a click (:focus-visible), which would move a
+  // card half in sight away from the pointer, nor for a focus in a card's menu or dialog, which is not in its node.
+  const keyboardFocus = {
+    onFocus: (e: FocusEvent<HTMLDivElement>) => {
+      const id = e.target.closest<HTMLElement>('.react-flow__node')?.dataset.id
+      if (id && e.target.matches(':focus-visible')) reveal(id)
+    },
+  }
+
+  /** What the cards' actions call: the last render's, while the actions themselves stay the same object. */
+  const latest = useRef({ onOpen, onDuplicated })
+  useEffect(() => {
+    latest.current = { onOpen, onDuplicated }
+  }, [onOpen, onDuplicated])
+  const actions = useMemo<CanvasActions>(
+    () => ({
+      open: (slug, tab) => latest.current.onOpen(slug, tab),
+      duplicated: (slug, projectSlug) => latest.current.onDuplicated(slug, projectSlug),
+      // the click comes right after the pointer is released
+      justDragged: (id) => dragged.current?.id === id && Date.now() - dragged.current.at < 300,
+    }),
+    [],
+  )
 
   // A long press on empty space, on a touch screen: held still for as long as Radix's context menus wait for one.
   // Moving (a pan) or lifting the finger first cancels it.
@@ -332,15 +363,15 @@ function Canvas({
   }
 
   const arrangeAll = () => {
-    const places = arrange(services, project.references)
+    const places = arrange(services, project.references, (id) => flow.getInternalNode(id)?.measured.height)
     save(services.map((s) => ({ id: s.id, ...(places.get(s.id) ?? { x: 0, y: 0 }) })))
     // once the cards have moved
-    requestAnimationFrame(() => void flow.fitView({ padding: 0.2, maxZoom: 1, duration: 300 }))
+    requestAnimationFrame(() => void flow.fitView({ ...FIT, duration: 300 }))
   }
 
   return (
     <Actions value={actions}>
-      <div data-testid="project-canvas" className="absolute inset-0" {...longPress}>
+      <div data-testid="project-canvas" className="absolute inset-0" {...longPress} {...keyboardFocus}>
         <ReactFlow<ServiceNode, ReferenceEdge>
           nodes={nodes}
           edges={edges}
@@ -351,7 +382,7 @@ function Canvas({
           onNodeDragStop={onNodeDragStop}
           defaultViewport={savedViewport ?? undefined}
           fitView={!savedViewport}
-          fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+          fitViewOptions={FIT}
           onMoveStart={endPress}
           onMoveEnd={(_e, viewport) => saveViewport(localStorage, project.id, viewport)}
           onPaneContextMenu={(e) => {
@@ -383,7 +414,7 @@ function Canvas({
               </CanvasButton>
               <CanvasButton
                 label="Fit every service in view"
-                onClick={() => void flow.fitView({ padding: 0.2, maxZoom: 1, duration: 300 })}
+                onClick={() => void flow.fitView({ ...FIT, duration: 300 })}
               >
                 <Maximize />
               </CanvasButton>

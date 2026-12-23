@@ -20,10 +20,10 @@ import {
   Square,
   Zap,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Combobox } from '@/components/combobox'
-import { BlockedButton, EmptyHint, Loading } from '@/components/common'
+import { BlockedButton, EmptyHint, LoadError, Loading } from '@/components/common'
 import { DeploymentStatusPill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
@@ -55,26 +55,20 @@ import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ChangeList } from '@/features/staged-changes'
+import { canRollBackTo, triggerLabel } from '@/lib/deployments'
 import { dateTime, duration, timeAgo } from '@/lib/format'
+import { RETRY_MS } from '@/lib/live'
+import { appendLines, EMPTY_LOG, type LogLines } from '@/lib/log-lines'
 import { toastError } from '@/lib/toast-error'
-import { errorMessage, type RouterInputs, type RouterOutputs, trpc } from '@/lib/trpc'
+import { errorCode, errorMessage, type RouterInputs, type RouterOutputs, signedOut, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
-import { appendLines, LogViewer, type ViewLine } from './log-viewer'
+import { LogViewer, type ViewLine } from './log-viewer'
 
 type DeploymentItem = RouterOutputs['deployments']['list'][number]
 type LogKind = NonNullable<RouterInputs['deployments']['log']['kind']>
 
 /** Why a rollback or a commit deploy waits: either would be mixed up with the staged changes. */
 const STAGED_FIRST = 'Discard or deploy the staged changes first'
-
-const TRIGGER: Record<string, string> = {
-  apply: 'Deploy',
-  redeploy: 'Redeploy',
-  rollback: 'Rollback',
-  restart: 'Restart',
-  commit: 'Deploy commit',
-  update: 'Update',
-}
 
 const STEP_LABEL: Record<string, string> = {
   source: 'Pull image',
@@ -121,7 +115,9 @@ function DeploymentList({
   const [rollbackTo, setRollbackTo] = useState<DeploymentItem | null>(null)
   const [pickCommit, setPickCommit] = useState(false)
   if (list.isPending) return <Loading />
-  if (list.error) return <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
+  // failed before it ever loaded; a failed refetch keeps the list (and an open dialog)
+  if (!list.data)
+    return <LoadError error={list.error} retrying={list.isFetching} onRetry={() => void list.refetch()} />
   if (list.data.length === 0)
     // the sheet's banner says how to get the first one
     return <EmptyHint>No deployments yet.</EmptyHint>
@@ -343,7 +339,6 @@ function DeploymentRow({
   const status = d.status as DeploymentStatus
   const running = IN_PROGRESS_DEPLOYMENT.has(status)
   const cancel = useMutation(trpc.deployments.cancel.mutationOptions({ onError: (e) => toastError(e) }))
-  const rollbackable = !d.active && (status === 'superseded' || status === 'removed')
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: the row's buttons are keyboard reachable; the row click is a shortcut
     <li
@@ -359,7 +354,7 @@ function DeploymentRow({
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 text-sm">
           <span className="font-medium">#{d.seq}</span>
-          <span className="text-muted-foreground">{TRIGGER[d.trigger ?? ''] ?? d.trigger}</span>
+          <span className="text-muted-foreground">{triggerLabel(d.trigger)}</span>
           {d.strategy === 'live' && (
             <span className="inline-flex items-center gap-0.5 text-success text-xs">
               <Zap className="size-3" />
@@ -405,7 +400,7 @@ function DeploymentRow({
               Cancel deployment
             </DropdownMenuItem>
           )}
-          {rollbackable && (
+          {canRollBackTo(d) && (
             <>
               <DropdownMenuSeparator />
               <DropdownMenuItem disabled={!canRollback} onSelect={onRollback}>
@@ -579,14 +574,15 @@ function DeploymentDetail({ id, hasDraft, onBack }: { id: string; hasDraft: bool
   const [rollback, setRollback] = useState(false)
   const cancel = useMutation(trpc.deployments.cancel.mutationOptions({ onError: (e) => toastError(e) }))
   if (d.isPending) return <Loading />
-  if (d.error)
+  // failed before it ever loaded; a failed refetch keeps the deployment, its log and an open dialog
+  if (!d.data)
     return (
       <div className="space-y-3">
         <Button variant="ghost" size="sm" onClick={onBack}>
           <ArrowLeft />
           All deployments
         </Button>
-        <p className="text-destructive text-sm">{errorMessage(d.error)}</p>
+        <LoadError error={d.error} retrying={d.isFetching} onRetry={() => void d.refetch()} />
       </div>
     )
   const dep = d.data
@@ -607,7 +603,7 @@ function DeploymentDetail({ id, hasDraft, onBack }: { id: string; hasDraft: bool
         <div className="flex items-center gap-2">
           <span className="font-medium">#{dep.seq}</span>
           <DeploymentStatusPill status={dep.active ? 'active' : status} />
-          <span className="text-muted-foreground text-sm">{TRIGGER[dep.trigger ?? ''] ?? dep.trigger}</span>
+          <span className="text-muted-foreground text-sm">{triggerLabel(dep.trigger)}</span>
         </div>
         <div className="ml-auto flex gap-2">
           {running && (
@@ -621,7 +617,7 @@ function DeploymentDetail({ id, hasDraft, onBack }: { id: string; hasDraft: bool
               Cancel
             </Button>
           )}
-          {!dep.active && (status === 'superseded' || status === 'removed') && (
+          {canRollBackTo(dep) && (
             <BlockedButton
               size="sm"
               variant="outline"
@@ -749,29 +745,19 @@ function Meta({ label, wide, children }: { label: string; wide?: boolean; childr
 }
 
 /** One log of a deployment, live while it runs: its deploy steps, or the output of its image build. */
-export function DeployLog({
-  id,
-  kind = 'deploy',
-  fileName = `deployment-${id}-${kind}.log`,
-  className,
-}: {
-  id: string
-  kind?: LogKind
-  fileName?: string
-  className?: string
-}) {
-  const [lines, setLines] = useState<ViewLine[]>([])
+function DeployLog({ id, kind, fileName }: { id: string; kind: LogKind; fileName: string }) {
+  const [log, setLog] = useState<LogLines<ViewLine>>(EMPTY_LOG)
   const [done, setDone] = useState(false)
   const sub = useSubscription(
     trpc.deployments.log.subscriptionOptions(
       { id, kind },
       {
         onStarted: () => {
-          setLines([])
+          setLog(EMPTY_LOG)
           setDone(false)
         },
         onData: (d) => {
-          setLines((prev) => appendLines(prev, d.lines))
+          setLog((prev) => appendLines(prev, d.lines))
           if (d.done) setDone(true)
         },
       },
@@ -779,8 +765,9 @@ export function DeployLog({
   )
   return (
     <LogViewer
-      className={cn('h-[min(60vh,640px)]', className)}
-      lines={lines}
+      className="h-[min(60vh,640px)]"
+      lines={log.lines}
+      dropped={log.dropped}
       fileName={fileName}
       emptyText={
         sub.status === 'error'
@@ -796,55 +783,82 @@ export function DeployLog({
   )
 }
 
-/** Container stdout/stderr of a deployment (the active one when deploymentId is omitted), following new lines. */
+/**
+ * Container stdout/stderr of a deployment, following new lines; without a deploymentId, of the one the Logs tab shows
+ * (the server's loggedDeployment). An error of the server's ends the stream (Docker restarted): it says Disconnected
+ * and a new one starts after a while, with the last lines again.
+ */
 export function RuntimeLog({
   serviceId,
   deploymentId,
-  fileName = `container-${deploymentId ?? serviceId}.log`,
+  fileName,
   className,
-  tail = 1000,
 }: {
   serviceId: string
   deploymentId?: string
-  fileName?: string
+  fileName: string
   className?: string
-  tail?: number
 }) {
-  const [lines, setLines] = useState<ViewLine[]>([])
+  const [log, setLog] = useState<LogLines<ViewLine>>(EMPTY_LOG)
   const [note, setNote] = useState<string | null>(null)
   /** The server ended the stream (the container is gone or stopped for good): no longer following. */
   const [ended, setEnded] = useState(false)
+  const retry = useRef<{ attempt: number; timer?: number }>({ attempt: 0 })
+  const restart = useRef(() => {})
+  /** A new stream sends the last lines again: its first ones replace those shown, which stay if it fails before that. */
+  const startOver = useRef(false)
   const sub = useSubscription(
     trpc.deployments.runtimeLog.subscriptionOptions(
-      { serviceId, deploymentId, tail },
+      { serviceId, deploymentId, tail: 1000 },
       {
         enabled: !!serviceId,
         onStarted: () => {
-          setLines([])
+          window.clearTimeout(retry.current.timer)
+          startOver.current = true
           setNote(null)
           setEnded(false)
         },
         onData: (d) => {
-          setLines((prev) => appendLines(prev, d.lines))
+          retry.current.attempt = 0
+          if (d.lines.length) {
+            const over = startOver.current
+            startOver.current = false
+            setLog((prev) => appendLines(over ? EMPTY_LOG : prev, d.lines))
+          }
           // a null note clears one (e.g. "Container stopped…" once it runs again)
           setNote(d.note ?? null)
         },
         onStopped: () => setEnded(true),
         onComplete: () => setEnded(true),
+        onError: (err) => {
+          // the session is gone, or the service is: a new stream would only fail again
+          if (signedOut(err) || errorCode(err) === 'NOT_FOUND') return
+          const r = retry.current
+          window.clearTimeout(r.timer)
+          r.timer = window.setTimeout(
+            () => restart.current(),
+            RETRY_MS[Math.min(r.attempt++, RETRY_MS.length - 1)],
+          )
+        },
       },
     ),
   )
+  useEffect(() => {
+    restart.current = sub.reset
+  }, [sub.reset])
+  useEffect(() => () => window.clearTimeout(retry.current.timer), [])
   return (
     <LogViewer
       className={cn('h-[min(60vh,640px)]', className)}
-      lines={lines}
+      lines={log.lines}
+      dropped={log.dropped}
       fileName={fileName}
       emptyText={
         sub.status === 'error'
           ? errorMessage(sub.error)
           : (note ?? (ended ? 'No output' : 'Waiting for output…'))
       }
-      status={note ?? (sub.status === 'error' ? 'Disconnected' : ended ? 'Ended' : 'Following')}
+      status={sub.status === 'error' ? 'Disconnected' : (note ?? (ended ? 'Ended' : 'Following'))}
     />
   )
 }

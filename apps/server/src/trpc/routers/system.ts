@@ -7,6 +7,7 @@ import type { App } from '#/app.ts'
 import { volumeSizes } from '#/core/volume-sizes.ts'
 import { audit, listAudit } from '#/db/audit.ts'
 import { BackupRunningError, listBackups, manualBackup, NIGHTLY_KEEP } from '#/db/migrate.ts'
+import { dockerErrorMessage, noAnswerReason } from '#/docker/client.ts'
 import { hostGpus, hostResources } from '#/docker/host.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
 import { CleanupRunningError, cleanUpNow, cleanupPreview, DaemonCleanupOffError } from '#/engine/cleanup.ts'
@@ -62,9 +63,19 @@ export const systemRouter = router({
     const tools = await detectToolVersions(app)
     const conn = app.docker.conn
     let docker = null
-    if (conn) {
-      // the CPUs and memory as the review and the resource sliders see them (kept for a while); the rest fresh
-      const [info, host] = await Promise.all([conn.docker.info(), hostResources(app)])
+    let dockerError = conn ? null : app.docker.error
+    // the CPUs and memory as the review and the resource sliders see them (kept for a while); the rest fresh. Docker
+    // can have gone away since it connected: the page then says so, and still shows everything else
+    const [info, host] = conn
+      ? await Promise.all([
+          conn.docker.info().catch((err: unknown) => {
+            dockerError = noAnswerReason(err) ?? dockerErrorMessage(err)
+            return null
+          }),
+          hostResources(app),
+        ])
+      : [null, null]
+    if (conn && info) {
       const store = (info.DriverStatus as [string, string][] | undefined)?.find(
         ([k]) => k === 'driver-type',
       )?.[1]
@@ -90,7 +101,7 @@ export const systemRouter = router({
       instanceId: app.instanceId,
       node: process.version,
       dataDir: app.cfg.dataDir,
-      dockerError: conn ? null : app.docker.error,
+      dockerError,
       docker,
       tools,
     }

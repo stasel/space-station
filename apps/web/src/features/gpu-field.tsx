@@ -15,7 +15,7 @@
 import { gpuWarnings } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
 import { ExternalLink, Plus, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { CopyButton, LabelInfo } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import {
@@ -29,6 +29,7 @@ import {
 import { Field, FieldDescription } from '@/components/ui/field'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { useRowFocus } from '@/hooks/use-row-focus'
 import {
   BY_HAND,
   chooseGpus,
@@ -151,19 +152,14 @@ function GpuPicker({
   const [search, setSearch] = useState('')
   const chipsRef = useRef<HTMLUListElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
-  /** After a remove, the chip whose cross takes the focus (-1: the button that opens the list). */
-  const [focusChip, setFocusChip] = useState<number | null>(null)
-  useEffect(() => {
-    if (focusChip === null) return
-    const cross =
-      focusChip >= 0 ? chipsRef.current?.querySelectorAll<HTMLElement>('[data-chip-remove]')[focusChip] : null
-    ;(cross ?? buttonRef.current)?.focus()
-    setFocusChip(null)
-  }, [focusChip])
+  const { removed } = useRowFocus(
+    (i) => chipsRef.current?.querySelectorAll<HTMLElement>('[data-chip-remove]')[i],
+    buttonRef,
+  )
   const items = open ? gpuItems(host, value, search) : []
   const remove = (index: number) => {
     onChange(value.filter((_, i) => i !== index))
-    setFocusChip(value.length > 1 ? Math.min(index, value.length - 2) : -1)
+    removed(index, value.length)
   }
   return (
     <div className="flex flex-wrap items-center gap-1.5">

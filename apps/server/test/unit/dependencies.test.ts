@@ -227,6 +227,69 @@ describe('the apply', () => {
   })
 })
 
+describe('a rollback to other dependencies', () => {
+  /** Rolls back through the API; the engine records what it is asked to deploy. */
+  async function rollBack(deploymentId: string) {
+    app.docker.conn = { docker: { listContainers: async () => [] } } as never
+    let from: string | undefined
+    app.engine.enqueue = (_serviceId, opts) => {
+      from = opts.from?.spec
+      return 'dep-rollback'
+    }
+    const { warnings, problems, changes } = await api().deployments.rollbackPreview({ deploymentId })
+    await api().services.rollback({ deploymentId })
+    return { warnings, problems, from, changes }
+  }
+  const active = (serviceId: string) => must(getService(app, serviceId)?.activeDeploymentId)
+  const listOf = (serviceId: string) => must(getService(app, serviceId)?.spec).dependsOn
+
+  it('leaves out one that would close a loop now, and says so', async () => {
+    const p = addProject('shop')
+    const b = addDeployed(p, 'b', spec())
+    addDeployed(p, 'c', spec())
+    const a = addDeployed(p, 'a', spec(['b', 'c']))
+    saveSpec(app, a, spec())
+    saveSpec(app, b, spec(['a']))
+    const stored = app.db.get<{ spec: string }>('SELECT spec FROM deployments WHERE id = :id', {
+      id: active(a),
+    })?.spec
+    const { warnings, problems, from, changes } = await rollBack(active(a))
+    expect(problems).toEqual([])
+    expect(warnings).toEqual(['Depends on b is left out: a → b → a would be a loop'])
+    // the preview lists what the rollback changes, so not the one it leaves out
+    expect(changes).toMatchObject([{ label: 'Depends on', before: '–', after: 'c' }])
+    expect(listOf(a)).toEqual(['c'])
+    // the deployment itself is the exact snapshot
+    expect(from).toBe(stored)
+    // nothing refuses the next edit of either
+    stage(a, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512 } }))
+    stage(b, (s) => ({ ...s, resources: { ...s.resources, memoryMb: 512 } }))
+    expect((await summaryOf(p)).items.map((i) => i.errors)).toEqual([[], []])
+  })
+
+  it('leaves out a service deleted since, and keeps one whose settings cannot be read', async () => {
+    const p = addProject('shop')
+    const broken = addDeployed(p, 'broken', spec())
+    const web = addDeployed(p, 'web', spec(['broken', 'cache']))
+    app.db.run(`UPDATE services SET spec = '{"source":42}' WHERE id = :id`, { id: broken })
+    const { warnings, changes } = await rollBack(active(web))
+    expect(warnings).toEqual(['Depends on cache is left out: it is not a service of this project any more'])
+    expect(changes).toMatchObject([{ label: 'Depends on', before: 'broken, cache', after: 'broken' }])
+    expect(listOf(web)).toEqual(['broken'])
+    // what it leaves out is the only difference now: the preview lists no change
+    expect((await rollBack(active(web))).changes).toEqual([])
+  })
+
+  it('restores a list that is still right as it was', async () => {
+    const p = addProject('shop')
+    addDeployed(p, 'db', spec())
+    const web = addDeployed(p, 'web', spec(['db']))
+    saveSpec(app, web, spec())
+    expect((await rollBack(active(web))).warnings).toEqual([])
+    expect(listOf(web)).toEqual(['db'])
+  })
+})
+
 describe('Start and Stop with dependencies', () => {
   /** web → api → (db, cache); worker → db. */
   function stack(states: Partial<Record<string, ContainerSnapshot['state']>> = {}) {
@@ -294,6 +357,26 @@ describe('Start and Stop with dependencies', () => {
       'db did not pass its health check (Not healthy after 120s), so web was not started',
     )
     expect(done).toEqual(['start db via web', 'wait db'])
+  })
+
+  it('waits for uptime when the image says HEALTHCHECK NONE, as its deploy did', async () => {
+    const p = addProject('shop')
+    const base = spec()
+    const db = addDeployed(p, 'db', { ...base, deploy: { ...base.deploy, healthcheck: { type: 'image' } } })
+    // Docker reports no health status for it, so waiting for "healthy" would only end at the timeout
+    app.docker.conn = {
+      docker: {
+        getContainer: (id: string) => ({
+          id,
+          inspect: async () => ({
+            Config: { Healthcheck: { Test: ['NONE'] } },
+            RestartCount: 0,
+            State: { Running: true, StartedAt: new Date(Date.now() - 60_000).toISOString() },
+          }),
+        }),
+      },
+    } as never
+    await expect(app.engine.waitHealthy(db)).resolves.toEqual({ ok: true })
   })
 
   it('stops what needs a service first, the top-most first', async () => {

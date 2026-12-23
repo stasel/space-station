@@ -1,5 +1,6 @@
 import {
   absPathProblem,
+  hasReferences,
   hostnameFor,
   type Mount,
   mountHasTemplates,
@@ -16,13 +17,14 @@ import {
   resolveText,
   type ServiceSpec,
   SLUG_RE,
+  type Source,
   type Variables,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
-import { globalSecrets, globalValues, loadGlobalVars } from './global-vars.ts'
+import { globalSecrets, loadGlobalVars } from './global-vars.ts'
 import { privateDomain } from './naming.ts'
 import { getProject, listServices, type Project, type Service } from './records.ts'
-import { secretValues } from './specs.ts'
+import { ownVariable, plainValues, secretValues } from './specs.ts'
 
 export function domainNames(app: App): Map<string, string> {
   return new Map(
@@ -53,46 +55,97 @@ interface ResolveOptions {
   /** SPACE_STATION_GIT_SHA of the service resolved; by default the commit its active deployment runs. */
   gitSha?: string
   domains?: ReadonlyMap<string, string>
+  /** What a pass over many services of the project prepared once (projectInputs); its domains are used then. */
+  inputs?: ProjectInputs
+}
+
+/** What resolveInput gives: with every service's scope, and which variables are secrets. */
+type ProjectInput = ResolveInput & {
+  services: ReadonlyMap<string, ResolveScope>
+  isSecret: (r: ReachedVariable) => boolean
+}
+
+/** The commits these deployments run, in one query however many there are; null for one that has none yet. */
+function deployedCommits(app: App, ids: readonly string[]): Map<string, string | null> {
+  if (!ids.length) return new Map()
+  const rows = app.db.all<{ id: string; git_sha: string | null }>(
+    'SELECT id, git_sha FROM deployments WHERE id IN (SELECT value FROM json_each(:ids))',
+    { ids: JSON.stringify(ids) },
+  )
+  return new Map(rows.map((r) => [r.id, r.git_sha]))
 }
 
 /**
- * Every service's variables and built-ins, the shared variables and the server-wide ones. A GitHub service's SPACE_STATION_GIT_SHA is the
- * commit its active deployment runs (the one an apply keeps), unless `gitSha` says otherwise for `serviceSlug`.
+ * Every service's variables and built-ins, the shared variables and the server-wide ones, and which of them are
+ * secrets in the same settings. A GitHub service's SPACE_STATION_GIT_SHA is the commit its active deployment runs (the
+ * one an apply keeps).
  */
 function resolveInput(
   app: App,
   project: Project,
   services: readonly Service[],
-  serviceSlug: string | null,
-  opts: ResolveOptions,
-): ResolveInput & { services: Map<string, ResolveScope> } {
+  opts: Pick<ResolveOptions, 'staged' | 'domains'>,
+): ProjectInput {
   const domains = opts.domains ?? domainNames(app)
-  const runningCommit = (s: Service) =>
-    s.activeDeploymentId
-      ? (app.db.get<{ git_sha: string | null }>('SELECT git_sha FROM deployments WHERE id = :id', {
-          id: s.activeDeploymentId,
-        })?.git_sha ?? undefined)
-      : undefined
-  const scopes = new Map<string, ResolveScope>()
-  for (const s of services) {
-    if (opts.staged && s.pendingDelete) continue
+  const included = services.flatMap((s) => {
+    if (opts.staged && s.pendingDelete) return []
     const spec = opts.staged ? (s.draft ?? s.spec) : s.spec
-    if (!spec) continue
-    // no prototype: a variable name is never mistaken for an Object.prototype member
-    const vars: Record<string, string> = Object.create(null)
-    for (const [k, v] of Object.entries(spec.variables)) vars[k] = v.value
-    const gitSha =
-      s.slug === serviceSlug && opts.gitSha !== undefined
-        ? opts.gitSha
-        : spec.source.type === 'github'
-          ? runningCommit(s)
-          : undefined
-    scopes.set(s.slug, { vars, builtins: builtinsFor(project, s.slug, spec, domains, gitSha) })
+    return spec ? [{ s, spec, running: spec.source.type === 'github' ? s.activeDeploymentId : null }] : []
+  })
+  const commits = deployedCommits(
+    app,
+    included.flatMap(({ running }) => running ?? []),
+  )
+  const scopes = new Map<string, ResolveScope>()
+  const variables = new Map<string, Variables>()
+  for (const { s, spec, running } of included) {
+    variables.set(s.slug, spec.variables)
+    const gitSha = running ? (commits.get(running) ?? undefined) : undefined
+    scopes.set(s.slug, {
+      vars: plainValues(spec.variables),
+      builtins: builtinsFor(project, s.slug, spec, domains, gitSha),
+    })
   }
   const sharedVars = opts.staged ? (project.sharedDraft ?? project.shared) : project.shared
-  const shared: Record<string, string> = Object.create(null)
-  for (const [k, v] of Object.entries(sharedVars)) shared[k] = v.value
-  return { shared, global: globalValues(loadGlobalVars(app)), services: scopes }
+  const globals = loadGlobalVars(app)
+  const isSecret = (r: ReachedVariable) => {
+    const vars =
+      r.scope === 'global' ? globals : r.scope === 'shared' ? sharedVars : variables.get(r.slug ?? '')
+    return !!ownVariable(vars, r.key)?.secret
+  }
+  return { shared: plainValues(sharedVars), global: plainValues(globals), services: scopes, isSecret }
+}
+
+/** A project's resolve input: with what is applied, or (`staged`) with everything staged. */
+export type ProjectInputs = (staged: boolean) => ProjectInput
+
+/**
+ * The resolve inputs of a project, for a pass that resolves many of its services (derivedRedeploys, the review, a
+ * mountResolver): one input holds the variables of every service, so making it again for each of them is quadratic
+ * work. Each is made when it is first asked for, and kept; an input that cannot be made (a server-wide value that
+ * cannot be opened) throws at every asking, so each service still reports it. Only for work done at once: what changes
+ * meanwhile is not seen.
+ */
+export function projectInputs(
+  app: App,
+  project: Project,
+  services: readonly Service[],
+  domains?: ReadonlyMap<string, string>,
+): ProjectInputs {
+  const made = new Map<boolean, ProjectInput>()
+  return (staged) => {
+    const input = made.get(staged) ?? resolveInput(app, project, services, { staged, domains })
+    made.set(staged, input)
+    return input
+  }
+}
+
+/** The input with another commit as one service's SPACE_STATION_GIT_SHA; the input itself stays as it is. */
+function withCommit(input: ProjectInput, slug: string, gitSha: string): ProjectInput {
+  const scope = input.services.get(slug)
+  if (!scope) return input
+  const builtins = { ...scope.builtins, SPACE_STATION_GIT_SHA: gitSha }
+  return { ...input, services: new Map(input.services).set(slug, { ...scope, builtins }) }
 }
 
 /**
@@ -122,7 +175,8 @@ export function resolveEnv(
   serviceSlug: string,
   opts: ResolveOptions,
 ): ResolvedService {
-  const input = resolveInput(app, project, services, serviceSlug, opts)
+  const prepared = opts.inputs?.(opts.staged) ?? resolveInput(app, project, services, opts)
+  const input = opts.gitSha === undefined ? prepared : withCommit(prepared, serviceSlug, opts.gitSha)
   if (!input.services.has(serviceSlug)) throw new Error(`Service ${serviceSlug} has no spec to resolve`)
   const env = resolveServiceEnv(serviceSlug, input)
   const svc = services.find((s) => s.slug === serviceSlug)
@@ -158,17 +212,24 @@ export type ResolveWhere =
 /**
  * The image name of a service's applied settings as a deploy of them would resolve its references (with what is
  * applied): what the update checks ask the registry about. Null with why, when it does not resolve; null for a GitHub
- * source.
+ * source. `known`: its project and the project's services, when the caller has them (a list of cards), as reading
+ * them opens every variable of the project.
  */
-export function resolveAppliedImage(app: App, svc: Service): { image: string | null; error: string | null } {
-  const project = getProject(app, svc.projectId)
+export function resolveAppliedImage(
+  app: App,
+  svc: Service,
+  known?: { project: Project; services: readonly Service[] },
+): { image: string | null; error: string | null } {
+  const project = known?.project ?? getProject(app, svc.projectId)
   if (!project || !svc.spec) return { image: null, error: 'The service has no applied settings' }
   try {
-    const r = resolveEnv(app, project, listServices(app, project.id), svc.slug, { staged: false })
-    const errors = r.templates.errors.filter((e) => e.key === 'Image').map((e) => e.message)
+    const services = known?.services ?? listServices(app, project.id)
+    const input = resolveInput(app, project, services, { staged: false })
+    const r = resolveSpecTemplates(svc.spec, svc.slug, input)
+    const errors = r.errors.filter((e) => e.key === 'Image').map((e) => e.message)
     return errors.length
       ? { image: null, error: `The image name does not resolve: ${errors.join('; ')}` }
-      : { image: r.templates.image, error: null }
+      : { image: r.image, error: null }
   } catch (err) {
     return { image: null, error: (err as Error).message }
   }
@@ -192,20 +253,18 @@ export type MountResolver = (s: Service, spec: ServiceSpec | null, staged: boole
  * service of it has references in a mount.
  */
 export function mountResolver(app: App): MountResolver {
-  const inputs = new Map<string, ResolveInput | null>()
+  const projects = new Map<string, ProjectInputs | null>()
   let domains: ReadonlyMap<string, string> | undefined
   return (s, spec, staged) => {
     if (!spec?.mounts.some(mountHasTemplates)) return spec
-    const key = `${s.projectId}/${staged}`
-    let input = inputs.get(key)
-    if (input === undefined) {
+    let inputs = projects.get(s.projectId)
+    if (inputs === undefined) {
       const project = getProject(app, s.projectId)
       domains ??= domainNames(app)
-      input = project
-        ? resolveInput(app, project, listServices(app, project.id), null, { staged, domains })
-        : null
-      inputs.set(key, input)
+      inputs = project ? projectInputs(app, project, listServices(app, project.id), domains) : null
+      projects.set(s.projectId, inputs)
     }
+    const input = inputs?.(staged)
     let mounts: Mount[] = []
     try {
       if (input) mounts = resolveSpecTemplates(spec, s.slug, input).mounts
@@ -233,45 +292,31 @@ const DRAFT_SCOPE = '@draft'
  * audited reveal.
  */
 export function resolveTexts(app: App, where: ResolveWhere, texts: readonly string[]): TextResolution[] {
-  const globals = loadGlobalVars(app)
   let input: ResolveInput
   let scope: ResolveScopeRef
-  /** Secret flags, by the variable read. */
   let isSecret: (r: ReachedVariable) => boolean
   if (where.kind === 'global') {
-    input = { shared: {}, global: globalValues(globals), services: new Map() }
+    const globals = loadGlobalVars(app)
+    input = { shared: {}, global: plainValues(globals), services: new Map() }
     scope = { kind: 'global' }
     isSecret = (r) => r.scope === 'global' && !!ownVariable(globals, r.key)?.secret
   } else {
-    const full = resolveInput(app, where.project, where.services, null, { staged: true })
+    const full = resolveInput(app, where.project, where.services, { staged: true })
     input = full
-    const shared = where.project.sharedDraft ?? where.project.shared
-    const stagedVars = (slug: string): Variables => {
-      const s = where.services.find((x) => x.slug === slug && !x.pendingDelete)
-      return (s?.draft ?? s?.spec)?.variables ?? {}
-    }
-    const draftSecrets = where.kind === 'draft' ? new Set(where.secrets) : new Set<string>()
+    isSecret = full.isSecret
     if (where.kind === 'draft') {
+      const draftSecrets = new Set(where.secrets)
+      isSecret = (r) => (r.slug === DRAFT_SCOPE ? draftSecrets.has(r.key) : full.isSecret(r))
       const vars: Record<string, string> = Object.create(null)
       for (const [k, v] of Object.entries(where.values)) vars[k] = v
       for (const k of where.secrets) vars[k] = ''
-      full.services.set(DRAFT_SCOPE, {
-        vars,
-        builtins: builtinsFor(where.project, where.slug, null, domainNames(app)),
-      })
+      const builtins = builtinsFor(where.project, where.slug, null, domainNames(app))
+      input = { ...full, services: new Map(full.services).set(DRAFT_SCOPE, { vars, builtins }) }
     }
     scope =
       where.kind === 'shared'
         ? { kind: 'shared' }
         : { kind: 'service', slug: where.kind === 'draft' ? DRAFT_SCOPE : where.slug }
-    isSecret = (r) =>
-      r.scope === 'global'
-        ? !!ownVariable(globals, r.key)?.secret
-        : r.scope === 'shared'
-          ? !!ownVariable(shared, r.key)?.secret
-          : r.slug === DRAFT_SCOPE
-            ? draftSecrets.has(r.key)
-            : !!ownVariable(stagedVars(r.slug ?? ''), r.key)?.secret
   }
   return texts.map((text) => {
     try {
@@ -285,9 +330,75 @@ export function resolveTexts(app: App, where: ResolveWhere, texts: readonly stri
   })
 }
 
-/** A variable of a map by name, never an Object.prototype member. */
-function ownVariable(vars: Variables, key: string): Variables[string] | undefined {
-  return Object.hasOwn(vars, key) ? vars[key] : undefined
+/**
+ * Tells which texts of a service reach a secret variable, directly or through other values, as its settings are now:
+ * applied or staged, so one made plain in a staged edit still hides the value it had. For what a text resolved to
+ * earlier (a deployment's image name and mounts), which resolveTexts does not give. A text whose reference is gone
+ * since reaches nothing. The project is read once, for the first text with references; `services`: its services, when
+ * the caller has them; `inputs`: what a pass over them prepared (projectInputs).
+ */
+export function secretTexts(
+  app: App,
+  project: Project,
+  slug: string,
+  services?: readonly Service[],
+  inputs?: ProjectInputs,
+): (text: string) => boolean {
+  const known = new Map<string, boolean>()
+  let views: ProjectInput[] | undefined
+  const read = () => {
+    const input = inputs ?? projectInputs(app, project, services ?? listServices(app, project.id))
+    // not in scope: never applied, or staged for deletion
+    return [input(false), input(true)].filter((view) => view.services.has(slug))
+  }
+  return (text) => {
+    if (!hasReferences(text)) return false
+    let secret = known.get(text)
+    if (secret === undefined) {
+      views ??= read()
+      secret = views.some((view) =>
+        resolveText(text, { kind: 'service', slug }, view).reached.some(view.isSecret),
+      )
+      known.set(text, secret)
+    }
+    return secret
+  }
+}
+
+/** A project as a pass over many image names reads it once (secretImageName). */
+interface ReadProject {
+  project: Project
+  services: readonly Service[]
+  inputs: ProjectInputs
+}
+
+/**
+ * The image name of a service's settings, as written, when it reaches a secret variable now (secretTexts), else null.
+ * For a caller that must not fail on it: a name that cannot be looked up counts as one that does. `read`: the projects
+ * read already, for a caller that asks about many names at once; it fills up as they are needed.
+ */
+export function secretImageName(
+  app: App,
+  projectId: string,
+  slug: string,
+  source: Source | undefined,
+  read = new Map<string, ReadProject>(),
+): string | null {
+  if (source?.type !== 'image' || !hasReferences(source.image)) return null
+  try {
+    let known = read.get(projectId)
+    if (!known) {
+      const project = getProject(app, projectId)
+      if (!project) return null
+      const services = listServices(app, project.id)
+      known = { project, services, inputs: projectInputs(app, project, services) }
+      read.set(projectId, known)
+    }
+    const { project, services, inputs } = known
+    return secretTexts(app, project, slug, services, inputs)(source.image) ? source.image : null
+  } catch {
+    return source.image
+  }
 }
 
 /** Which settings to read secrets from: the applied ones, or (staged) the drafts where there are any. */
@@ -331,7 +442,7 @@ export function resolvedSecrets(
   domains?: ReadonlyMap<string, string>,
   opts: SecretsOptions = {},
 ): string[] {
-  const input = resolveInput(app, project, services, null, { staged: !!opts.staged, domains })
+  const input = resolveInput(app, project, services, { staged: !!opts.staged, domains })
   const out: string[] = []
   const collect = (slug: string, keys: string[], scopes = input.services) => {
     if (!keys.length || !scopes.has(slug)) return

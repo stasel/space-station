@@ -12,6 +12,7 @@ import { syncAllowedHosts } from '#/core/domains.ts'
 import { getService } from '#/core/records.ts'
 import { removeLeftoverFolders } from '#/core/volume-storage.ts'
 import { pruneAudit } from '#/db/audit.ts'
+import { type DataFolderLock, lockDataFolder } from '#/db/data-lock.ts'
 import { existingNightlyBackup, migrate, NIGHTLY_KEEP, nightlyBackup } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
@@ -61,12 +62,27 @@ export interface StartOptions {
   updateSchedule?: boolean
 }
 
+/**
+ * Starts Space station on its data folder. Refused (DataFolderInUseError) while another process runs on the same one,
+ * before anything there is touched: a start migrates the database and recovers the deployments it finds unfinished.
+ */
 export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<Panel> {
+  mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 })
+  const lock = lockDataFolder(cfg.dataDir)
+  try {
+    return await startLocked(cfg, opts, lock)
+  } catch (err) {
+    lock.release()
+    throw err
+  }
+}
+
+/** The start itself, once the data folder is this process's; the panel's close() releases `lock`. */
+async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock): Promise<Panel> {
   const trustedProxies = new Set<string>()
   const fastify = createFastify(cfg, trustedProxies)
   const log = fastify.log
 
-  mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 })
   const dbFile = join(cfg.dataDir, 'space-station.db')
   const backupDir = join(cfg.dataDir, 'backups')
   migrate(dbFile, backupDir, log)
@@ -115,6 +131,7 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
     const svc = getService(app, serviceId)
     if (svc) app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId })
   }
+  states.onReachableChange = () => app.bus.change({ kind: 'system' })
 
   let closed = false
   let dockerRetry: NodeJS.Timeout | undefined
@@ -159,8 +176,10 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
 
   // Docker events can be missed (only the last 256 are replayable), so container states are re-read periodically.
   // Then the reconciler compares every active container with its deployment (read-only; it skips busy services).
+  // Those are the services' containers: the proxy's is looked at by its own manager.
   const reconcile = setInterval(() => {
     if (!app.docker.conn) return
+    void app.caddy.check()
     const since = performance.now()
     // a refresh that failed (Docker unreachable, say) would fail every service's check too: one warning is enough
     void states.refresh().then(
@@ -256,6 +275,7 @@ export async function startPanel(cfg: Config, opts: StartOptions = {}): Promise<
       states.stop()
       await fastify.close()
       db.close()
+      lock.release()
     },
   }
 }

@@ -24,6 +24,7 @@ import {
 import { Field, FieldDescription, FieldTitle } from '@/components/ui/field'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useRowFocus } from '@/hooks/use-row-focus'
 import {
   type CapList,
   capabilityGroups,
@@ -123,25 +124,15 @@ export function CapabilityPicker({
   }, [search])
   const chipsRef = useRef<HTMLUListElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
-  /**
-   * After a remove, the chip whose cross takes the focus (-1: the button that opens the list). The focused cross goes
-   * with its chip, and the browser would drop the focus to the page, which the sheet then takes: a keyboard user's
-   * next Tab would start over at its top.
-   */
-  const [focusChip, setFocusChip] = useState<number | null>(null)
-  useEffect(() => {
-    if (focusChip === null) return
-    const cross =
-      focusChip >= 0 ? chipsRef.current?.querySelectorAll<HTMLElement>('[data-chip-remove]')[focusChip] : null
-    ;(cross ?? buttonRef.current)?.focus()
-    setFocusChip(null)
-  }, [focusChip])
+  const { removed } = useRowFocus(
+    (i) => chipsRef.current?.querySelectorAll<HTMLElement>('[data-chip-remove]')[i],
+    buttonRef,
+  )
   const labels = LABELS[list]
   const groups = open ? capabilityGroups({ list, chosen: value, other, search }) : []
   const remove = (index: number) => {
     onChange(value.filter((_, i) => i !== index))
-    // the chip that takes its place, or the one before it, or the button
-    setFocusChip(value.length > 1 ? Math.min(index, value.length - 2) : -1)
+    removed(index, value.length)
   }
   return (
     <Field aria-labelledby={`${id}-title`}>

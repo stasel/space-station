@@ -1,18 +1,18 @@
 import { type KeyboardEvent, type MouseEvent as ReactMouseEvent, useCallback, useRef } from 'react'
 
 /**
- * For a context menu whose items open a sheet or a dialog: an item's action runs once the menu has closed and given
- * the focus back, not while the menu is still open. A dialog or sheet opened from the menu then notes the element
- * the focus went back to as its opener (useReturnFocus), and gives the focus back there when it closes, rather than
- * to the menu's item, which is gone by then; and its focus trap never fights the menu's, which holds the focus until
- * the menu has animated out.
+ * For a menu (a context menu, or the one of a "…" button) whose items open a sheet or a dialog: an item's action runs
+ * once the menu has closed and given the focus back, not while the menu is still open. A dialog or sheet opened from
+ * the menu then notes the element the focus went back to as its opener (useReturnFocus), and gives the focus back
+ * there when it closes, rather than to the menu's item, which is gone by then; and its focus trap never fights the
+ * menu's, which holds the focus until the menu has animated out.
  *
- * Spread `contentProps` on the ContextMenuContent and hand each item's action to `later` from its onSelect. An item
- * that must act in the click itself (a link, a copy to the clipboard, which browsers allow only in a user's gesture)
- * acts in onSelect instead.
+ * Spread `contentProps` on the ContextMenuContent or DropdownMenuContent and hand each item's action to `later` from
+ * its onSelect. An item that must act in the click itself (a link, a copy to the clipboard, which browsers allow only
+ * in a user's gesture) acts in onSelect instead.
  *
  * `returnTo` is where the focus goes when the menu closes, after an item, Escape or a click outside: a card's menu
- * gives it to the card, whether the menu was opened with the keyboard or the mouse (a right click does not focus a
+ * gives it to the card, a "…" button's to that button, whether the menu was opened with the keyboard or the mouse (a right click does not focus a
  * button in every browser); the project canvas's to the project's heading, as a right click on empty space leaves it
  * on <body>, from where the next Tab would start over at the top of the page. When `returnTo` gives nothing still in
  * the page, Radix gives the focus back to what had it before the menu opened. What took the focus while the menu went

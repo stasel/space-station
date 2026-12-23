@@ -3,7 +3,7 @@
  * so `$`, `#`, quotes and newlines are kept exactly as written.
  *
  * - `KEY=value`, optional `export ` prefix, `#` comment lines and blank lines
- * - unquoted values end at ` #` (an inline comment) and are trimmed
+ * - unquoted values end at ` #` (an inline comment, also right after the `=`) and are trimmed
  * - 'single quotes' are literal and may span lines
  * - "double quotes" may span lines and understand \n \r \t \\ \" \$ escapes
  * - names and values longer than the panel stores are errors, on the line where the variable starts
@@ -16,13 +16,22 @@ export interface DotenvEntry {
   value: string
 }
 
+/** One assignment of the text, for a reader that fills in the `${…}` in it. */
+export interface DotenvAssignment extends DotenvEntry {
+  /** The value with `$$` for each $ that is only a $: in 'single quotes', or written as \$ in "double". */
+  template: string
+}
+
 export interface DotenvError {
   line: number
   message: string
 }
 
 export interface DotenvResult {
+  /** Each name once, with its last value. */
   entries: DotenvEntry[]
+  /** Every assignment in the order of the text, also those of a name set again further down. */
+  assignments: DotenvAssignment[]
   errors: DotenvError[]
 }
 
@@ -30,10 +39,11 @@ export function parseDotenv(source: string): DotenvResult {
   const text = source.replace(/\r\n?/g, '\n')
   const entries = new Map<string, string>()
   const errors: DotenvError[] = []
+  const assignments: DotenvAssignment[] = []
   let i = 0
   let line = 1
 
-  const add = (key: string, value: string, at: number) => {
+  const add = (key: string, value: string, at: number, template = value) => {
     if (key.length > ENV_KEY_MAX)
       errors.push({
         line: at,
@@ -48,6 +58,7 @@ export function parseDotenv(source: string): DotenvResult {
     else {
       entries.delete(key)
       entries.set(key, value)
+      assignments.push({ key, value, template })
     }
   }
 
@@ -87,12 +98,14 @@ export function parseDotenv(source: string): DotenvResult {
       skipToLineEnd()
       continue
     }
+    const valueStart = i
     while (!atEnd() && (text[i] === ' ' || text[i] === '\t')) i++
 
     const quote = text[i]
     if (quote === '"' || quote === "'") {
       i++
       let value = ''
+      let template = ''
       let closed = false
       while (!atEnd()) {
         const ch = text[i] as string
@@ -109,11 +122,13 @@ export function parseDotenv(source: string): DotenvResult {
           )[next]
           if (mapped !== undefined) {
             value += mapped
+            template += next === '$' ? '$$' : mapped
             i += 2
             continue
           }
         }
         value += ch
+        template += quote === "'" && ch === '$' ? '$$' : ch
         i++
       }
       if (!closed) {
@@ -128,10 +143,12 @@ export function parseDotenv(source: string): DotenvResult {
         errors.push({ line, message: `Unexpected text after the closing quote of ${key}` })
         continue
       }
-      add(key, value, startLine)
+      add(key, value, startLine, template)
       continue
     }
 
+    // from right after the '=': the blank before a # may be the only thing there (`KEY= # note` is an empty value)
+    i = valueStart
     let raw = ''
     while (!atEnd() && text[i] !== '\n') raw += text[i++]
     const comment = raw.search(/[ \t]#/)
@@ -139,7 +156,7 @@ export function parseDotenv(source: string): DotenvResult {
     add(key, raw.trim(), startLine)
   }
 
-  return { entries: [...entries].map(([key, value]) => ({ key, value })), errors }
+  return { entries: [...entries].map(([key, value]) => ({ key, value })), assignments, errors }
 }
 
 const SAFE_UNQUOTED = /^[A-Za-z0-9_./:@%+,=~^-]*$/

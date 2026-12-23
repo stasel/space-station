@@ -26,6 +26,11 @@ const PARTIAL_BYTES = 16 * 1024
 const MAX_LINE = 64 * 1024
 /** A line ends at '\n', '\r\n' or a lone '\r' (progress output); a trailing '\r' waits for a '\n' that may follow. */
 const LINE_END = /\r?\n|\r(?!$)/
+/**
+ * While following, how long a batch waits for more lines after its first. Docker sends each message on its own then,
+ * and the browser gets a message, and updates its view, per batch.
+ */
+const BATCH_MS = 50
 
 /** A Docker log message's timestamp and text; one without a timestamp is timed on arrival. */
 function splitStamp(msg: Buffer): { t: number; body: Buffer } {
@@ -207,7 +212,8 @@ function frameReader(lines: LineSplitter): LogReader {
 }
 
 /**
- * Streams a container's logs (with Docker timestamps) as batches of lines.
+ * Streams a container's logs (with Docker timestamps) as batches of lines; while following, what arrives within
+ * BATCH_MS goes together.
  * TTY containers have a single raw stream; others are multiplexed and are read frame by frame.
  * `since` (ms) includes lines of that very millisecond: a caller re-opening a log drops the ones it already has.
  */
@@ -240,6 +246,8 @@ export async function* containerLogStream(
     wake = null
     w?.()
   }
+  /** Ends the wait for more lines of a batch: none come any more. */
+  let endBatch = () => {}
   const lines = new LineSplitter((l) => queue.push(l))
   const reader = info.Config.Tty ? rawReader(lines) : frameReader(lines)
   raw.on('data', (chunk: Buffer) => {
@@ -254,6 +262,7 @@ export async function* containerLogStream(
     }
     done = true
     notify()
+    endBatch()
   }
   raw.on('end', finish)
   raw.on('close', finish)
@@ -271,10 +280,17 @@ export async function* containerLogStream(
         continue
       }
       if (done || opts.signal?.aborted) break
+      // the next chunk, the end, or an abort
       await new Promise<void>((r) => {
         wake = r
-        // batch lines that arrive close together
-        setTimeout(r, 1000)
+      })
+      if (!opts.follow || done) continue
+      await new Promise<void>((r) => {
+        const timer = setTimeout(r, BATCH_MS)
+        endBatch = () => {
+          clearTimeout(timer)
+          r()
+        }
       })
     }
   } finally {

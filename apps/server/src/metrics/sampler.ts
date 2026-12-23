@@ -1,4 +1,5 @@
 import type { App } from '#/app.ts'
+import { CALL_TIMEOUT_MS } from '#/docker/client.ts'
 import { instanceFilter, LABEL } from '#/docker/labels.ts'
 import { Semaphore } from '#/engine/locks.ts'
 
@@ -125,7 +126,8 @@ export function combineSamples(samples: [Sample, ...Sample[]]): Sample {
 
 /**
  * Reads `docker stats` of every running service container every 10 s. Keeps the last hour in memory for live charts
- * and stores one-minute averages for a week.
+ * and stores one-minute averages for a week. Docker's calls have a deadline (CALL_TIMEOUT_MS): a tick waits for all of
+ * them and the next one for the tick, so one that is never answered would end the metrics of every service.
  */
 export class MetricsSampler {
   readonly #app: App
@@ -175,6 +177,7 @@ export class MetricsSampler {
       const filters = instanceFilter(this.#app.instanceId)
       const list = await conn.docker.listContainers({
         filters: { ...filters, status: ['running'], label: [...filters.label, `${LABEL.role}=service`] },
+        abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS),
       })
       const sem = new Semaphore(8)
       const byService = new Map<string, [Sample, ...Sample[]]>()
@@ -185,7 +188,11 @@ export class MetricsSampler {
             const serviceId = c.Labels?.[LABEL.serviceId]
             if (!serviceId) return
             try {
-              const stats = (await conn.docker.getContainer(c.Id).stats({ stream: false })) as DockerStats
+              // @types/dockerode leaves out abortSignal, which dockerode passes on to the request
+              const stats = (await conn.docker.getContainer(c.Id).stats({
+                stream: false,
+                abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+              } as { stream: false })) as DockerStats
               const { sample, counters, bytes } = statsToSample(
                 stats,
                 Date.now(),
@@ -199,7 +206,7 @@ export class MetricsSampler {
               const sum = traffic.get(serviceId) ?? { rx: 0, tx: 0 }
               traffic.set(serviceId, { rx: sum.rx + bytes.rx, tx: sum.tx + bytes.tx })
             } catch {
-              // the container stopped between list and stats
+              // the container stopped between list and stats, or Docker did not answer in time
             }
           }),
         ),
@@ -218,6 +225,7 @@ export class MetricsSampler {
       this.#flush(Math.floor(Date.now() / 60_000))
       if (Date.now() - this.#lastPrune > 3_600_000) {
         this.#lastPrune = Date.now()
+        // metrics_1m has no foreign key: this is also what removes the rows of deleted services
         this.#app.db.run(
           'DELETE FROM metrics_1m WHERE minute < :cut OR service_id NOT IN (SELECT id FROM services)',
           {
@@ -294,7 +302,7 @@ export class MetricsSampler {
         },
       )
     } catch (err) {
-      // the service was deleted (foreign key) or the DB is closing
+      // the database is closing, say
       this.#app.log.debug({ err }, 'storing metrics failed')
     }
   }

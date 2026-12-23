@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defaultSpec, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
@@ -9,17 +9,19 @@ import { Bus } from '#/bus.ts'
 import { resolveEnv } from '#/core/env.ts'
 import { type DeploymentRow, getProject, getService, listServices, type Service } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
+import { listAudit } from '#/db/audit.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { ContainerStates } from '#/docker/state.ts'
-import { Engine } from '#/engine/engine.ts'
-import { readDeploymentLog } from '#/engine/logger.ts'
+import { DeployError, Engine } from '#/engine/engine.ts'
+import { deploymentLogDir, readDeploymentLog } from '#/engine/logger.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
 // The deploy queue and what puts a service back as it was, against an in-memory Docker: deployments of one service
-// run in the order they were made (also while one waits for its dependencies), an error after the switch-over does
-// not undo it, Stop/Start/Restart set the restart policy, recovery waits for a stop the panel began before it died,
+// run in the order they were made (also while one waits for its dependencies), one that throws before it runs is failed,
+// an error after the switch-over does not undo it, Stop/Start/Restart set the restart policy and tell open pages also
+// when they fail, a start of a container that is gone fails, recovery waits for a stop the panel began before it died,
 // and a service the startup names sync left out because it was busy is synced once it is idle.
 
 type Labels = Record<string, string>
@@ -51,6 +53,8 @@ class FakeDocker {
   readonly hooks: {
     inspect?: (name: string) => void
     restart?: (name: string) => Promise<void>
+    start?: (name: string) => void
+    stop?: (name: string) => void
   } = {}
   onStart: (c: Box) => void = () => {}
   #seq = 0
@@ -116,12 +120,14 @@ class FakeDocker {
       stop: async () => {
         const c = get()
         this.calls.push(`stop ${c.name}`)
+        this.hooks.stop?.(c.name)
         if (!c.running) throw dockerError(304, 'not modified')
         c.running = false
       },
       start: async () => {
         const c = get()
         this.calls.push(`start ${c.name}`)
+        this.hooks.start?.(c.name)
         if (c.running) throw dockerError(304, 'not modified')
         c.running = true
         c.startedAt = new Date().toISOString()
@@ -392,6 +398,61 @@ describe("a service's deployments", () => {
   })
 })
 
+describe('a deployment that throws before it runs', () => {
+  it.skipIf(process.getuid?.() === 0)(
+    'is failed with the reason, so the service does not read as deploying until the next start',
+    async () => {
+      const s = setup()
+      deployed(s, spec(hostPort), spec(hostPort, command('v2')))
+      // its log file cannot be opened (a data folder restored with another owner, say)
+      const logs = deploymentLogDir(s.app)
+      mkdirSync(logs, { recursive: true })
+      chmodSync(logs, 0o500)
+      cleanup.push(() => chmodSync(logs, 0o700))
+      const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+      let ended = false
+      s.app.bus.onDeploymentDone(id, () => {
+        ended = true
+      })
+      await s.engine.whenDone(id)
+      expect(row(s, id)).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining('EACCES'),
+        finished_at: expect.any(Number),
+      })
+      expect(ended).toBe(true)
+      expect(s.engine.status(svc(s)).status).not.toBe('deploying')
+      expect(s.engine.cancel(id)).toBe(false)
+      expect(s.docker.calls).toEqual([])
+
+      // the next one goes through
+      chmodSync(logs, 0o700)
+      const next = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+      await s.engine.whenDone(next)
+      expect(row(s, next).status).toBe('active')
+    },
+  )
+})
+
+describe('a container Docker has just created', () => {
+  it('is recorded with its deployment before Docker is asked anything else about it', async () => {
+    const s = setup()
+    deployed(s, spec(hostPort), spec(hostPort, command('v2')))
+    // the socket drops right after the create
+    s.docker.hooks.inspect = (name) => {
+      if (name === 'shop-web-2') throw new Error('socket hang up')
+    }
+    const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+    await s.engine.whenDone(id)
+    // retention, a volume's delete and the recovery find it by this record
+    expect(row(s, id)).toMatchObject({
+      status: 'failed',
+      container_id: s.docker.byName('shop-web-2').id,
+      container_name: 'shop-web-2',
+    })
+  })
+})
+
 // ── after the switch-over ───────────────────────────────────────────────────────────────────────────────────────
 
 describe('a Docker error right after the switch-over', () => {
@@ -441,6 +502,96 @@ describe('Stop, Start and Restart', () => {
     await s.engine.restart(SERVICE, 'admin')
     expect(s.docker.calls).toEqual(['update shop-web-1 always', 'restart shop-web-1'])
     expect(box.restart).toBe('always')
+    // which project's web: slugs are unique only within a project
+    expect(listAudit(s.app.db, 3).map((a) => `${a.action} ${a.target}`)).toEqual([
+      'service.restart shop/web',
+      'service.start shop/web',
+      'service.stop shop/web',
+    ])
+  })
+
+  it('Start fails when the container, or a network of it, is gone, rather than report it started', async () => {
+    const s = setup()
+    const box = deployed(s, spec(), spec(), { running: false, desired: 'stopped' })
+    // `docker network prune`: Docker answers a start of a container that is still there with 404 too
+    s.docker.hooks.start = () => {
+      throw dockerError(404, 'network p-shop not found')
+    }
+    const start = () => s.engine.start(SERVICE, 'admin')
+    await expect(start()).rejects.toThrow(
+      new DeployError(
+        'Docker cannot start the container: network p-shop not found. Redeploy the service to create it again.',
+      ),
+    )
+    expect(box.running).toBe(false)
+
+    // `docker container prune`
+    s.docker.containers.clear()
+    await expect(start()).rejects.toThrow(
+      'Docker cannot start the container: no such container. Redeploy the service to create it again.',
+    )
+    expect(listAudit(s.app.db, 5).filter((a) => a.action === 'service.start')).toEqual([])
+
+    // one that runs already is as asked
+    const t = setup()
+    deployed(t, spec(), spec())
+    await expect(t.engine.start(SERVICE, 'admin')).resolves.toBeUndefined()
+  })
+
+  it('Restart says the same when the container, or a network of it, is gone', async () => {
+    const s = setup()
+    deployed(s, spec(), spec())
+    s.docker.hooks.restart = () => {
+      throw dockerError(404, 'network p-shop not found')
+    }
+    await expect(s.engine.restart(SERVICE, 'admin')).rejects.toThrow(
+      new DeployError(
+        'Docker cannot start the container: network p-shop not found. Redeploy the service to create it again.',
+      ),
+    )
+    expect(listAudit(s.app.db, 5).filter((a) => a.action === 'service.restart')).toEqual([])
+  })
+
+  it('a live update that must start the container says the same when a network of it is gone', async () => {
+    const s = setup()
+    // it crashed or was stopped outside Space station: its service should run
+    const box = deployed(s, spec(), spec({}, { restartPolicy: 'always' }), { running: false })
+    s.docker.hooks.start = () => {
+      throw dockerError(404, 'network s-data not found')
+    }
+    const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+    await s.engine.whenDone(id)
+    expect(row(s, id)).toMatchObject({
+      status: 'failed',
+      strategy: 'live',
+      error:
+        'Docker cannot start the container: network s-data not found. Redeploy the service to create it again.',
+    })
+    expect(box.running).toBe(false)
+  })
+
+  it('tell open pages once they are over, also when they fail', async () => {
+    const s = setup()
+    const box = deployed(s, spec(), spec())
+    await s.engine.states.inspect(box.id)
+    const seen: string[] = []
+    s.app.bus.onChange((c) => {
+      if (c.kind === 'service') seen.push(s.engine.status(svc(s)).status)
+    })
+    s.docker.hooks.stop = () => {
+      // what a page that refetches on Docker's own event sees meanwhile
+      expect(s.engine.status(svc(s)).status).toBe('deploying')
+      throw dockerError(500, 'tried to kill container, but did not receive an exit event')
+    }
+    await expect(s.engine.stop(SERVICE, 'admin')).rejects.toThrow('did not receive an exit event')
+    expect(svc(s).desiredState).toBe('stopped')
+    expect(seen).toHaveLength(1)
+    expect(seen).not.toContain('deploying')
+
+    s.docker.hooks.stop = undefined
+    seen.length = 0
+    await s.engine.stop(SERVICE, 'admin')
+    expect(seen).toEqual(['stopped'])
   })
 })
 
@@ -494,6 +645,19 @@ describe('recovering a deployment cut short while it stopped the previous contai
       })
       expect(logOf(s, 'dep_0000000002')).toContain('Restarted the previous deployment #1')
     })
+
+  it('does not say it was restarted when a network of it is gone', async () => {
+    const s = setup()
+    deployed(s, spec(), spec(), { running: false })
+    interrupted(s, [{ step: 'stop-previous', status: 'done' }])
+    s.docker.hooks.start = () => {
+      throw dockerError(404, 'network p-shop not found')
+    }
+    await s.engine.recoverInterrupted()
+    const log = logOf(s, 'dep_0000000002')
+    expect(log).toContain('Could not start the previous deployment #1: network p-shop not found')
+    expect(log).not.toContain('Restarted the previous deployment #1')
+  })
 
   it('leaves a running container whose policy is its own as it is', async () => {
     const s = setup()

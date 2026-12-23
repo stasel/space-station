@@ -2,31 +2,30 @@ import { z } from 'zod'
 import { CAP_NAME_RE } from './capabilities.ts'
 import { GPU_ID_HINT, isGpuId, MAX_GPU_COUNT, MAX_GPU_IDS } from './gpus.ts'
 import { envKeySchema, idSchema, SLUG_HINT, SLUG_RE, slugSchema, subdomainSchema } from './ids.ts'
-import { ABS_PATH_MAX, cleanAbsPath, pathStandIn } from './paths.ts'
-import { hasReferences, REFERENCE_RE } from './variables.ts'
+import { ABS_PATH_MAX, absPathProblem, cleanAbsPath, pathTemplateProblem } from './paths.ts'
+import { REFERENCE_RE } from './variables.ts'
 
 export const portNumberSchema = z.number().int().min(1).max(65535)
 
-const absPath = z
-  .string()
-  .max(ABS_PATH_MAX)
-  .regex(/^\/[^\0]*$/, 'Use an absolute path starting with /')
-  .refine((p) => !p.split('/').includes('..'), 'Path may not contain ..')
+/** A path checked by a rule of paths.ts (absPathProblem, or pathTemplateProblem for one with references). */
+const pathSchema = (problemOf: (path: string) => string | null) =>
+  z
+    .string()
+    .max(ABS_PATH_MAX)
+    .superRefine((p, ctx) => {
+      // the rules have the length too, which is said above
+      const message = p.length > ABS_PATH_MAX ? null : problemOf(p)
+      if (message) ctx.addIssue({ code: 'custom', message })
+    })
+
+const absPath = pathSchema(absPathProblem)
 
 /**
  * A mount's path as the settings hold it: an absolute path, or one with `${{…}}` references
  * (`${{global.STORAGE_ROOT}}/media`), whose resolved path a deploy checks (templates.ts). What is written around the
- * references is checked as absPath does (pathStandIn).
+ * references is checked as absPath does.
  */
-const absPathTemplate = z
-  .string()
-  .max(ABS_PATH_MAX)
-  .superRefine((p, ctx) => {
-    const t = hasReferences(p) ? pathStandIn(p) : p
-    if (!/^\/[^\0]*$/.test(t))
-      ctx.addIssue({ code: 'custom', message: 'Use an absolute path starting with /' })
-    else if (t.split('/').includes('..')) ctx.addIssue({ code: 'custom', message: 'Path may not contain ..' })
-  })
+const absPathTemplate = pathSchema(pathTemplateProblem)
 
 const relPath = z
   .string()
@@ -155,7 +154,7 @@ export const deploySchema = z.object({
 })
 
 export interface DeployIssue {
-  field: 'healthTimeoutSeconds'
+  field: 'healthTimeoutSeconds' | 'workingDir'
   message: string
 }
 
@@ -164,8 +163,13 @@ export interface DeployIssue {
  * it. Not a refinement of deploySchema: a stored spec must always load, so a rule added later never makes one
  * unreadable.
  */
-export function deployIssues(d: Pick<DeploySettings, 'healthcheck' | 'healthTimeoutSeconds'>): DeployIssue[] {
+export function deployIssues(
+  d: Pick<DeploySettings, 'healthcheck' | 'healthTimeoutSeconds' | 'workingDir'>,
+): DeployIssue[] {
   const out: DeployIssue[] = []
+  // Docker refuses it when it creates the container, which for many services is after the old one has stopped
+  if (d.workingDir && !d.workingDir.startsWith('/'))
+    out.push({ field: 'workingDir', message: 'Use an absolute path starting with /' })
   const hc = d.healthcheck
   // the health gate gives up after healthTimeoutSeconds: an uptime check that long or longer never passes
   if (hc.type === 'uptime' && hc.seconds >= d.healthTimeoutSeconds)
@@ -269,7 +273,9 @@ export const ulimitsSchema = z
 export const MIN_MEMORY_MB = 6
 /** What the spec says of a memory limit or reservation under MIN_MEMORY_MB; the Resources section says it too. */
 export const MIN_MEMORY_MESSAGE = `Docker needs at least ${MIN_MEMORY_MB} MB`
-const memoryMbSchema = z.number().int().min(MIN_MEMORY_MB, MIN_MEMORY_MESSAGE).max(4_194_304)
+/** 4 TB: the largest memory limit or reservation a spec takes. */
+export const MAX_MEMORY_MB = 4_194_304
+const memoryMbSchema = z.number().int().min(MIN_MEMORY_MB, MIN_MEMORY_MESSAGE).max(MAX_MEMORY_MB)
 
 export const resourcesSchema = z.object({
   cpus: z.number().positive().max(1024).nullable().default(null),
@@ -648,6 +654,9 @@ export function portMappingIssues(ports: readonly PortMapping[], hostNetwork: bo
   return out
 }
 
+/** What Docker says of the container path `/`, before it creates anything: a mount goes on a path inside. */
+export const ROOT_TARGET_MESSAGE = 'Docker cannot mount on /: use a path below it'
+
 /** The rules a spec must pass to be staged or deployed, on top of the shape serviceSpecObject parses. */
 export const serviceSpecSchema = serviceSpecObject.superRefine((spec, ctx) => {
   for (const issue of portMappingIssues(spec.ports, spec.networking.mode === 'host'))
@@ -676,21 +685,32 @@ export const serviceSpecSchema = serviceSpecObject.superRefine((spec, ctx) => {
   const mount = (target: string, path: (string | number)[]) => {
     // the path Docker uses (it cleans them): /a//b/./c/ is /a/b/c, and absPath rules out ..
     const t = cleanAbsPath(target)
+    if (t === '/') {
+      ctx.addIssue({ code: 'custom', path, message: ROOT_TARGET_MESSAGE })
+      return
+    }
     if (targets.has(t)) ctx.addIssue({ code: 'custom', path, message: `${t} is mounted twice` })
     targets.add(t)
   }
   for (const [i, m] of spec.mounts.entries()) mount(m.target, ['mounts', i, 'target'])
   // Docker silently mounts a tmpfs over a volume or bind mount on its path: the data would go to memory instead
   for (const [i, t] of spec.advanced.tmpfs.entries()) mount(t.target, ['advanced', 'tmpfs', i, 'target'])
+  // Docker takes only an address, or its own word for the server's, after the name
+  for (const [i, line] of spec.advanced.extraHosts.entries()) {
+    const address = line.slice(line.indexOf(':') + 1)
+    if (address !== 'host-gateway' && !hostIpSchema.safeParse(address).success)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['advanced', 'extraHosts', i],
+        message: `${address} is not an IP address: use one, or host-gateway for the server`,
+      })
+  }
   const deps = new Set<string>()
   spec.dependsOn.forEach((slug, i) => {
     if (deps.has(slug))
       ctx.addIssue({ code: 'custom', path: ['dependsOn', i], message: `${slug} is listed twice` })
     deps.add(slug)
   })
-  if (spec.deploy.healthcheck.type === 'http' && spec.networking.mode === 'host') {
-    // fine: the probe runs in the host namespace and reaches 127.0.0.1:<port>
-  }
 })
 
 /**
@@ -705,7 +725,6 @@ export type ServiceSpec = z.output<typeof serviceSpecObject>
 export type ServiceSpecInput = z.input<typeof serviceSpecObject>
 export type Source = z.output<typeof sourceSchema>
 export type GithubSource = z.output<typeof githubSourceSchema>
-export type ImageSource = z.output<typeof imageSourceSchema>
 export type DeploySettings = z.output<typeof deploySchema>
 export type Resources = z.output<typeof resourcesSchema>
 export type Ulimit = z.output<typeof ulimitSchema>
@@ -732,8 +751,6 @@ export const specSectionSchema = z.discriminatedUnion('section', [
   z.object({ section: z.literal('advanced'), value: advancedSchema }),
   z.object({ section: z.literal('dependsOn'), value: z.array(slugSchema).max(MAX_DEPENDENCIES) }),
 ])
-export type SpecSection = z.output<typeof specSectionSchema>
-export type SpecSectionName = SpecSection['section']
 
 export function defaultSpec(source: Source): ServiceSpec {
   return serviceSpecObject.parse({ source })

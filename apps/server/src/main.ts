@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
+import { DataFolderInUseError } from '#/db/data-lock.ts'
 import { MasterKeyError } from '#/security/secretbox.ts'
 
 // `node src/main.ts --smoke` boots a throwaway instance and checks /api/health. It catches TypeScript that
@@ -39,7 +40,7 @@ if (process.argv.includes('--smoke')) {
 
 const cfg = loadConfig()
 const panel = await startPanel(cfg).catch((err: unknown) => {
-  if (!(err instanceof MasterKeyError)) throw err
+  if (!(err instanceof MasterKeyError || err instanceof DataFolderInUseError)) throw err
   // what to do, not a stack trace (`docker logs space-station`)
   process.stderr.write(`\n  Space station cannot start. ${err.message}\n\n`)
   process.exit(1)

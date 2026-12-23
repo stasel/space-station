@@ -48,6 +48,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { useDebounced } from '@/hooks/use-debounced'
+import { useOnOpen } from '@/hooks/use-on-open'
 import {
   alignedBlock,
   canRecreate,
@@ -547,6 +548,12 @@ function RecreateNetwork({
     staleTime: 0,
   })
   const data = preview.data
+  // each opening starts over, by the button or after a save: without the error of an earlier attempt, and with no
+  // preview (nor the confirm button) until the one for the settings saved now has come
+  useOnOpen(open, () => {
+    recreate.reset()
+    void qc.resetQueries({ queryKey: trpc.networks.recreatePreview.queryKey(target) })
+  })
   const halves = data?.halves
   // those it takes off and puts back; one Space station did not create blocks it, and the refusals name it
   const reconnect = data?.containers.filter((c) => c.ours) ?? []
@@ -560,10 +567,7 @@ function RecreateNetwork({
           size="sm"
           className="w-fit"
           blocked={blocked}
-          onClick={() => {
-            recreate.reset()
-            onOpenChange(true)
-          }}
+          onClick={() => onOpenChange(true)}
         >
           <RefreshCw />
           Recreate network
@@ -840,7 +844,11 @@ export function ProjectNetworkSettings({ projectId }: { projectId: string }) {
             checkTarget={{ kind: 'project', id: projectId }}
             recreateTarget={{ kind: 'project', id: projectId }}
             edit={edit}
-            onEdit={setEdit}
+            onEdit={(draft) => {
+              // why the last save was refused is about what was typed then
+              if (save.isError) save.reset()
+              setEdit(draft)
+            }}
             pending={save.isPending}
             error={save.error ? errorMessage(save.error) : null}
             onSave={async (settings) => (await save.mutateAsync({ id: projectId, settings })).outcome}
@@ -891,6 +899,10 @@ export function SharedNetworkSettings({ network }: { network: SharedNetwork }) {
       },
     }),
   )
+  // why the last save was refused is about what was typed then: any edit clears it, and Reset
+  const clearError = () => {
+    if (update.isError) update.reset()
+  }
   const descriptionNow = description ?? network.description
   const descriptionChanged = descriptionNow !== network.description
   return (
@@ -903,7 +915,10 @@ export function SharedNetworkSettings({ network }: { network: SharedNetwork }) {
         checkTarget={{ kind: 'shared', id: network.id }}
         recreateTarget={{ kind: 'shared', id: network.id }}
         edit={edit}
-        onEdit={setEdit}
+        onEdit={(draft) => {
+          clearError()
+          setEdit(draft)
+        }}
         pending={update.isPending}
         error={update.error ? errorMessage(update.error) : null}
         extra={
@@ -913,7 +928,10 @@ export function SharedNetworkSettings({ network }: { network: SharedNetwork }) {
               id={`network-${network.slug}-description`}
               value={descriptionNow}
               maxLength={300}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => {
+                clearError()
+                setDescription(e.target.value)
+              }}
             />
           </Field>
         }

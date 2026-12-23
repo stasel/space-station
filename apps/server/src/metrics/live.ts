@@ -1,6 +1,7 @@
 import { StringDecoder } from 'node:string_decoder'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
+import { CALL_TIMEOUT_MS } from '#/docker/client.ts'
 import { instanceFilter, LABEL } from '#/docker/labels.ts'
 import {
   type Counters,
@@ -134,6 +135,8 @@ export class LiveMetrics {
           status: ['running'],
           label: [...filters.label, `${LABEL.role}=service`, `${LABEL.serviceId}=${serviceId}`],
         },
+        // the next listing waits for this one
+        abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS),
       })
       if (w.ended) return
       const running = new Set(list.map((c) => c.Id))

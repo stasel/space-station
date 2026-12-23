@@ -8,7 +8,7 @@ type Change = { kind: string }
 const EVERYTHING = '*'
 
 /** After a failed subscription, the waits before each new attempt (the last one repeats). */
-const RETRY_MS = [2_000, 5_000, 10_000]
+export const RETRY_MS = [2_000, 5_000, 10_000]
 
 /**
  * Staging and deploying change which services use a volume or a network, and a deploy creates them (the networks'
@@ -35,8 +35,8 @@ const usage = () => [
 const domainRoutes = () => [trpc.domains.list.queryKey()]
 
 /**
- * The ports a service's image exposes: a staged change of source names another image, and a deploy pulls or builds
- * one. Not ports.detect, a scan the user starts.
+ * The ports a service's image exposes: a staged change of source names another image, a variable the image's name
+ * refers to may too, and a deploy pulls or builds one. Not ports.detect, a scan the user starts.
  */
 const imagePorts = () => [trpc.ports.exposed.queryKey()]
 
@@ -47,12 +47,20 @@ const imagePorts = () => [trpc.ports.exposed.queryKey()]
  */
 const resources = () => [trpc.metrics.overview.queryKey()]
 
+/**
+ * Settings' services that still publish ports on an earlier LAN IP, and which of them its Redeploy button takes: a
+ * deploy moves a service's ports to the current one, a stopped service is left out (a redeploy would start it), and
+ * one deleted or staged for deletion is not listed. The server inspects containers for it, but it is refetched only
+ * while Settings shows it.
+ */
+const staleHostPorts = () => [trpc.settings.staleHostPorts.queryKey()]
+
 /** Which query groups to refetch for each kind of server-side change. */
 const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // a project deleted or renamed takes its routes, or their links, with it; a deleted one its network's addresses,
   // which other networks' overlap checks count, and its row on the Networks page, and its variables' names, which the
   // environment editor suggests in the other projects (a variable or service edit refreshes them through the
-  // variables path below)
+  // variables path below), and its services from Settings' list
   projects: () => [
     trpc.projects.pathKey(),
     ...domainRoutes(),
@@ -60,13 +68,18 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.networks.projects.queryKey(),
     trpc.variables.suggestions.queryKey(),
     ...resources(),
+    ...staleHostPorts(),
   ],
-  // the server-wide variables: their editor, and the redeploys and resolved values of every project that uses them
+  // the server-wide variables: their editor, and the redeploys and resolved values of every project that uses them.
+  // A mount's volume and an image's name can refer to them too: which services use a volume, and the exposed ports.
+  // Not the rest of usage(): a network's name takes no references, and a save creates no folder to measure
   variables: () => [
     trpc.projects.pathKey(),
     trpc.services.pathKey(),
     trpc.changes.pathKey(),
     trpc.variables.pathKey(),
+    trpc.volumes.list.queryKey(),
+    ...imagePorts(),
   ],
   // a staged deletion, a discard or a deploy of the project changes what an open service sheet shows too
   project: () => [
@@ -78,6 +91,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     ...domainRoutes(),
     ...imagePorts(),
     ...resources(),
+    ...staleHostPorts(),
   ],
   service: () => [
     trpc.services.pathKey(),
@@ -88,17 +102,17 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     ...domainRoutes(),
     ...imagePorts(),
     ...resources(),
+    ...staleHostPorts(),
   ],
   deployment: () => [
     trpc.deployments.pathKey(),
     trpc.services.pathKey(),
     trpc.projects.pathKey(),
-    // a redeploy moves a service's host ports to the current LAN IP
-    trpc.settings.staleHostPorts.queryKey(),
     // the charts mark each deployment
     trpc.metrics.pathKey(),
     ...usage(),
     ...imagePorts(),
+    ...staleHostPorts(),
   ],
   // the service cards' links take their scheme from the domain. Not domains.caddyLog (read on open and Refresh) or
   // domains.providerZones (the DNS provider's API, cached for a minute)
@@ -133,13 +147,14 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     trpc.changes.pathKey(),
     trpc.auth.state.queryKey(),
   ],
-  // a cleanup ran (the button, or the automatic pass): what is left to clean, the disk usage, and the audit log that
-  // records it. Not the rest of the System page
   // an update check stored what it found: the cards' arrows (and the projects' counts), the sheets' Updates sections and
   // Settings → Updates
   updates: () => [trpc.projects.pathKey(), trpc.services.pathKey(), trpc.updates.pathKey()],
+  // a cleanup ran (the button, or the automatic pass): what is left to clean, the disk usage, and the audit log that
+  // records it. Not the rest of the System page
   cleanup: () => [trpc.system.cleanupPreview.queryKey(), trpc.system.diskUsage.queryKey(), ['audit-log']],
-  // Docker connected: the System page, system.host, the server's size the resource sliders end at, and system.gpus
+  // Docker connected, went away or is back: the System page, system.host, the server's size the resource sliders end
+  // at, and system.gpus
   system: () => [trpc.system.pathKey()],
 }
 
@@ -151,10 +166,11 @@ export type LiveStatus = 'connecting' | 'reconnecting' | 'live' | 'offline'
 
 /**
  * Subscribes once per tab to server changes and refetches the affected queries (batched per 150 ms). Every
- * subscription, the one after a reconnect too, starts with 'system', and the server sends it again once Docker
- * connects: the first one only says the stream is up; after any later one, every query refetches.
+ * subscription, the one after a reconnect too, starts with 'system', and the server sends it again when Docker
+ * connects, stops answering or is back: the first one only says the stream is up; after any later one, every query
+ * refetches.
  */
-export function useLiveUpdates(enabled: boolean): LiveStatus {
+export function useLiveUpdates(): LiveStatus {
   const pending = useRef(new Set<string>())
   const timer = useRef<number | undefined>(undefined)
   const started = useRef(false)
@@ -164,7 +180,6 @@ export function useLiveUpdates(enabled: boolean): LiveStatus {
   const restart = useRef(() => {})
   const sub = useSubscription(
     trpc.events.changes.subscriptionOptions(undefined, {
-      enabled,
       onData: (c: Change) => {
         retry.current.attempt = 0
         if (c.kind === 'system') {

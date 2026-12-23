@@ -6,14 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": [
-      "**",
-      "!**/dist",
-      "!**/node_modules",
-      "!apps/web/src/components/ui",
-      "!**/routeTree.gen.ts",
-      "!feedback-*.md"
-    ]
+    "includes": ["**", "!**/dist", "!**/node_modules", "!apps/web/src/components/ui", "!feedback-*.md"]
   },
   "formatter": {
     "enabled": true,

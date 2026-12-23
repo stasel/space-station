@@ -88,7 +88,7 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
-        imgSrc: ["'self'", 'data:', 'https://avatars.githubusercontent.com'],
+        imgSrc: ["'self'", 'data:'],
         fontSrc: ["'self'", 'data:'],
         connectSrc: ["'self'"],
         objectSrc: ["'none'"],
@@ -134,6 +134,9 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
       createContext: createContextFactory(app),
       // Fastify's bodyLimit doesn't cover multipart bodies: tRPC reads those itself, before any procedure runs.
       maxBodySize: BODY_LIMIT,
+      // A query may come as a POST, with an input too long for a URL in its body (variables.resolve, lib/trpc.ts). It
+      // passes the same-origin check above like any change; a change never comes as a GET.
+      allowMethodOverride: true,
       keepAlive: { enabled: true, pingMs: 25_000, pongWaitMs: 10_000 },
       onError({ path, error }) {
         if (error.code === 'INTERNAL_SERVER_ERROR')
@@ -142,7 +145,10 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
     } satisfies FastifyTRPCPluginOptions<AppRouter>['trpcOptions'],
   })
 
-  fastify.get('/api/health', async () => ({ ok: true, docker: app.docker.conn !== null }))
+  fastify.get('/api/health', async () => ({
+    ok: true,
+    docker: app.docker.conn !== null && app.docker.unreachable === null,
+  }))
   // The favicon in the accent colour; public like index.html, which links it. ?theme= names the preset (index.html and
   // the web app ask for the current one by name, so a browser's favicon cache never shows an old colour); a value
   // that is no preset reads as the default, and only the preset's own hex values reach the SVG.
@@ -163,6 +169,9 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
       index: false,
       // index.html always goes through the not-found handler below, which writes the accent colour into it
       allowedPath: (path) => path !== '/index.html',
+      // the web app's build writes a .br and a .gz next to each script and stylesheet (apps/web/vite.config.ts); a
+      // browser that takes neither, or a build without them, gets the file itself
+      preCompressed: true,
       // @fastify/static defaults to max-age 0 and no immutable; hashed assets can be cached forever.
       setHeaders(res, path) {
         if (path.includes('/assets/')) res.header('cache-control', 'public, max-age=31536000, immutable')
@@ -171,8 +180,10 @@ export async function registerHttp(fastify: FastifyInstance, app: App, appRouter
     })
     // Every page of the app is index.html, with the accent colour on <html data-theme> so the first paint has it and
     // the CSP needs no inline script. Read on each request, as sendFile did: a rebuild of the web app takes effect.
+    // Not so for a missing asset: a tab left open across an upgrade asks for the old version's scripts, and a page in
+    // their place would hide that they are gone.
     fastify.setNotFoundHandler(async (req, reply) => {
-      if (req.method === 'GET' && !req.url.startsWith('/api/'))
+      if (req.method === 'GET' && !req.url.startsWith('/api/') && !req.url.startsWith('/assets/'))
         return reply
           .header('cache-control', 'no-cache')
           .type('text/html; charset=utf-8')

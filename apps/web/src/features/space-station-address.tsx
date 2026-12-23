@@ -5,7 +5,7 @@
  * Domains page's Routes and the command palette. Following one scrolls to the section and focuses its heading
  * (`showAddressSection`). Only HTTPS domains can carry it: the server refuses the others.
  */
-import { APEX, hostnameFor, LABEL_RE, subdomainProblem } from '@space-station/shared'
+import { APEX, hostnameFor, LABEL_RE, publicUrl, subdomainProblem } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link, useLocation } from '@tanstack/react-router'
 import { ArrowRight, TriangleAlert } from 'lucide-react'
@@ -21,7 +21,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
 import { useLeftField } from '@/hooks/use-left-field'
-import { publicUrl } from '@/lib/public-url'
 import { ADDRESS_SECTION_ID, addressDomains, pickAddressDomain } from '@/lib/space-station-address'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, trpc } from '@/lib/trpc'

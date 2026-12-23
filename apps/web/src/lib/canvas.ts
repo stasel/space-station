@@ -6,12 +6,17 @@
 
 /** A card's width on the canvas (Tailwind w-64 on ServiceCard). */
 export const CARD_WIDTH = 256
-/** A card's usual height: cards differ by a line or two, so layouts leave room for the tallest. */
+/**
+ * A card's usual height. Cards differ by a line or two, which the gap between two rows has room for; one with many
+ * ports, a URL and volumes can be taller than that, so Arrange measures them.
+ */
 export const CARD_HEIGHT = 150
 /** Between two cards of a row. */
 const GAP_X = 48
 /** Between two rows. */
 const GAP_Y = 48
+/** The least that Arrange leaves below a card taller than usual: the next card's badge sticks out above it. */
+const LEAST_GAP_Y = 20
 /** Between Arrange's columns, wider so the arrows between them have room. */
 const COLUMN_GAP = 120
 /** Cards per row where the page places cards itself. */
@@ -40,7 +45,7 @@ export interface CanvasReference {
 
 /**
  * Every card's place: a saved one where there is one, else the next cell of a grid that starts below the saved
- * ones, in the services' order. Those are shown, not saved: dragging a card or Arrange saves.
+ * ones, in the services' order. Those are shown, not saved: the first drop (dropPlaces) or Arrange saves them.
  */
 export function placeNodes(services: readonly CanvasService[]): Map<string, Point> {
   const out = new Map<string, Point>()
@@ -65,14 +70,40 @@ export function placeNodes(services: readonly CanvasService[]): Map<string, Poin
   return out
 }
 
+/** A card as the canvas shows it (a React Flow node). */
+export interface ShownCard {
+  id: string
+  position: Point
+}
+
+/**
+ * What a drop saves: the moved cards, and where every card without a saved place is shown. Saving the moved ones alone
+ * would move all the others: their grid starts below the saved places (placeNodes). A service that is gone meanwhile
+ * is left out, as the server refuses the whole save for one it does not know.
+ */
+export function dropPlaces(
+  services: readonly CanvasService[],
+  shown: readonly ShownCard[],
+  moved: readonly ShownCard[],
+): ({ id: string } & Point)[] {
+  const shownAt = new Map(shown.map((n) => [n.id, n.position]))
+  const movedTo = new Map(moved.map((n) => [n.id, n.position]))
+  return services.flatMap((s) => {
+    const at = movedTo.get(s.id) ?? (s.canvas ? undefined : shownAt.get(s.id))
+    return at ? [{ id: s.id, x: Math.round(at.x), y: Math.round(at.y) }] : []
+  })
+}
+
 /**
  * Arrange: columns by references, so every arrow points right. A service that references nothing is in the right-most
  * column; one that does is a column left of the furthest-left service it references. A reference cycle is cut where
- * it closes. Within a column, cards keep the services' order.
+ * it closes. Within a column, cards keep the services' order. Rows are evenly spaced, except below a card too tall for
+ * its row: `height` gives a card's measured height, if it has one.
  */
 export function arrange(
   services: readonly CanvasService[],
   references: readonly CanvasReference[],
+  height: (id: string) => number | undefined = () => undefined,
 ): Map<string, Point> {
   const ids = new Set(services.map((s) => s.id))
   const deps = new Map<string, string[]>()
@@ -95,13 +126,15 @@ export function arrange(
   }
   for (const s of services) levelOf(s.id)
   const max = Math.max(0, ...level.values())
-  const rows = new Map<number, number>()
+  /** Where the next card of each column goes. */
+  const next = new Map<number, number>()
   const out = new Map<string, Point>()
   for (const s of services) {
     const column = max - (level.get(s.id) ?? 0)
-    const row = rows.get(column) ?? 0
-    rows.set(column, row + 1)
-    out.set(s.id, { x: column * (CARD_WIDTH + COLUMN_GAP), y: row * (CARD_HEIGHT + GAP_Y) })
+    const y = next.get(column) ?? 0
+    const tall = Math.ceil(height(s.id) ?? CARD_HEIGHT) + LEAST_GAP_Y
+    next.set(column, y + Math.max(CARD_HEIGHT + GAP_Y, tall))
+    out.set(s.id, { x: column * (CARD_WIDTH + COLUMN_GAP), y })
   }
   return out
 }

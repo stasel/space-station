@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { defaultSpec, type ServiceSpec } from '@space-station/shared'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
 import { createSession, validateSession } from '#/auth/sessions.ts'
 import { Bus } from '#/bus.ts'
@@ -92,6 +92,88 @@ describe('run()', () => {
       }),
     ).rejects.toThrow()
     expect(events).toEqual(['ready', 'late', 'rejected:AbortError'])
+  })
+
+  /** Runs a shell script that prints the PID of a child it leaves behind, which holds its pipes; that one is killed. */
+  async function withOrphan(
+    script: string,
+    opts: { onReady?: () => void; timeoutMs?: number; signal?: AbortSignal },
+  ) {
+    let orphan = 0
+    const t0 = Date.now()
+    try {
+      const r = await run('/bin/sh', ['-c', script], {
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs,
+        onLine: (l) => {
+          orphan = Number(l)
+          opts.onReady?.()
+        },
+      }).catch((err: Error) => err)
+      return { r, ms: Date.now() - t0 }
+    } finally {
+      try {
+        if (orphan) process.kill(orphan, 'SIGKILL')
+      } catch {
+        // already gone
+      }
+    }
+  }
+
+  it('ends a child at its timeout and says so, also when a grandchild holds the pipes', async () => {
+    const plain = await run('/bin/sh', ['-c', 'echo why >&2; exec sleep 30'], { timeoutMs: 300 })
+    expect(plain).toMatchObject({ code: 128, stderr: 'why\n', timedOut: true })
+
+    const { r, ms } = await withOrphan('sleep 30 & echo $!; wait', { timeoutMs: 300 })
+    expect(r).toMatchObject({ code: 128, timedOut: true })
+    expect(ms).toBeLessThan(6000)
+  })
+
+  it('never reads a child stopped at its timeout as a success, even when it ends with 0', async () => {
+    const r = await run('/bin/sh', ['-c', `trap 'exit 0' TERM; sleep 30 >/dev/null 2>&1 & wait`], {
+      timeoutMs: 300,
+    })
+    expect(r).toMatchObject({ code: 128, timedOut: true })
+  })
+
+  it('kills a child that ignores SIGTERM at its timeout', async () => {
+    // the timeout and the 10 seconds after it pass by the faked clock, each once the child has got that far
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const script = `process.on('SIGTERM', () => console.log('ignored')); setInterval(() => {}, 1000); console.log('up')`
+      const r = await run(node, ['-e', script], {
+        timeoutMs: 1000,
+        capture: true,
+        onLine: (line) => void vi.advanceTimersByTime(line === 'up' ? 1000 : 10_000),
+      })
+      expect(r).toMatchObject({ code: 128, timedOut: true, stdout: 'up\nignored\n' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the result of a child that exited in time, whose grandchild holds the pipes past the timeout', async () => {
+    const { r, ms } = await withOrphan('sleep 30 & echo $!; exit 0', { timeoutMs: 500 })
+    expect(r).toEqual({ code: 0, stdout: '', stderr: '' })
+    expect(ms).toBeLessThan(6000)
+  })
+
+  it('takes a cancel after the child has exited, while a grandchild holds the pipes', async () => {
+    const ac = new AbortController()
+    const { r, ms } = await withOrphan('sleep 30 & echo $!; exit 0', {
+      signal: ac.signal,
+      onReady: () => setTimeout(() => ac.abort(), 500),
+    })
+    expect(r).toMatchObject({ name: 'AbortError' })
+    expect(ms).toBeLessThan(6000)
+  })
+
+  it('starts nothing for a signal that is aborted already', async () => {
+    const lines: string[] = []
+    await expect(
+      run('/bin/sh', ['-c', 'echo started'], { signal: AbortSignal.abort(), onLine: (l) => lines.push(l) }),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+    expect(lines).toEqual([])
   })
 
   it('stops waiting for the pipes a grandchild still holds once a cancelled child has exited', async () => {
@@ -342,6 +424,25 @@ describe('containerLogStream()', () => {
   })
 })
 
+describe('containerLogStream() while following', () => {
+  it('passes lines that arrive close together on in a few batches, complete and in order', async () => {
+    const s = new PassThrough()
+    const batches: RuntimeLine[][] = []
+    const done = (async () => {
+      for await (const b of containerLogStream(fakeDocker(false, [s]), 'c1', { tail: 10, follow: true }))
+        batches.push(b)
+    })()
+    for (let i = 0; i < 100; i++) {
+      s.write(frame(1, msg(STAMP, `line ${i}\n`)))
+      await new Promise((r) => setTimeout(r, 1))
+    }
+    s.end()
+    await done
+    expect(batches.flat().map((l) => l.m)).toEqual(Array.from({ length: 100 }, (_, i) => `line ${i}`))
+    expect(batches.length).toBeLessThan(30)
+  })
+})
+
 // ── the deployments router: deploy log, runtime log, rollback preview ──────────────────────────────────────────
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {}, child: () => quiet }
@@ -366,6 +467,7 @@ const app = {
     whenDone: (id: string) => running.get(id) ?? Promise.resolve(),
     // no container state known: a rollback preview predicts 'recreate'
     states: { get: () => null },
+    status: () => ({ status: 'new', active: null, container: null, drift: null }),
   },
 } as unknown as App
 // a WebSocket checks its session on every call: a real one, in the throwaway database
@@ -529,6 +631,26 @@ describe('deployments.log', () => {
     ac.abort()
   })
 
+  it('sends a burst of lines in a few messages, complete and in order, with the end last', async () => {
+    const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
+    const id = deployment(svc, 1, { status: 'building', started_at: Date.now() })
+    const log = new DeploymentLogger(app, id)
+    const sub = reader(await ws().deployments.log({ id }))
+    await sub.until(1)
+    const lines = Array.from({ length: 900 }, (_, i) => `line ${i}`)
+    for (let i = 0; i < 3; i++) {
+      for (const l of lines.slice(i * 300, (i + 1) * 300)) log.sys(l)
+      await sleep(5)
+    }
+    log.sys('last')
+    bus.deploymentDone(id)
+    log.close()
+    await sub.done
+    expect(sub.items.flatMap((i) => i.lines.map((l) => l.m))).toEqual([...lines, 'last'])
+    expect(sub.items.length).toBeLessThan(15)
+    expect(sub.items.map((i) => i.done)).toEqual([...sub.items.slice(1).map(() => false), true])
+  })
+
   it('ends at once for a finished deployment and for one that never ran', async () => {
     const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
     const old = deployment(svc, 1, { status: 'superseded', started_at: 1, finished_at: 2 })
@@ -676,6 +798,105 @@ describe('deployments.runtimeLog', () => {
     expect(sub.items[2]?.lines.map((l) => l.m)).toEqual(['listening on :8080'])
     ac.abort()
     await sub.done
+  })
+
+  it("follows a service's first deployment while it runs, and not one queued behind it", async () => {
+    const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
+    deployment(svc, 1, { status: 'failed', container_id: 'ctr0', container_name: 'api-1' })
+    deployment(svc, 2, { status: 'deploying', container_id: 'ctr5', container_name: 'api-2' })
+    deployment(svc, 3, { status: 'queued' })
+    const c = fakeContainer()
+    docker = c.docker
+    const ac = new AbortController()
+    const sub = reader(await ws(ac.signal).deployments.runtimeLog({ serviceId: svc }))
+    await waitFor(() => c.streams.length === 1)
+    c.streams[0]?.write(frame(1, msg(STAMP, 'migrating\n')))
+    await sub.until(1)
+    expect(sub.items).toEqual([{ lines: [{ t: T, s: 'out', m: 'migrating' }], note: null }])
+    ac.abort()
+    await sub.done
+  })
+
+  it('says there is no deployment yet only before the first one', async () => {
+    const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
+    const sub = reader(await ws().deployments.runtimeLog({ serviceId: svc }))
+    await sub.done
+    expect(sub.items).toEqual([{ lines: [], note: 'No deployment yet' }])
+  })
+
+  it('shows what the newest deployment printed when none ever succeeded', async () => {
+    const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
+    deployment(svc, 1, { status: 'failed', container_name: 'api-1' })
+    deployment(svc, 2, { status: 'failed', container_id: 'ctr6', container_name: 'api-2' })
+    const c = fakeContainer()
+    c.states.push({ Status: 'exited', Running: false, Restarting: false })
+    docker = c.docker
+    const sub = reader(await ws().deployments.runtimeLog({ serviceId: svc }))
+    await waitFor(() => c.streams.length === 1)
+    c.streams[0]?.write(frame(2, msg(STAMP, 'DATABASE_URL is not set\n')))
+    c.streams[0]?.end()
+    await sub.done
+    expect(sub.items).toEqual([
+      { lines: [{ t: T, s: 'err', m: 'DATABASE_URL is not set' }], note: null },
+      { lines: [], note: 'Container stopped' },
+    ])
+  })
+
+  it('names the only deployment, and what became of it, when it never had a container', async () => {
+    for (const [status, note] of [
+      ['failed', 'Deployment #1 failed before its container was created'],
+      ['cancelled', 'Deployment #1 was cancelled before its container was created'],
+    ] as const) {
+      const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
+      deployment(svc, 1, { status, finished_at: 2 })
+      const sub = reader(await ws().deployments.runtimeLog({ serviceId: svc }))
+      await sub.done
+      expect(sub.items).toEqual([{ lines: [], note }])
+    }
+  })
+
+  it('tells the sheet which deployment it shows, so the Logs tab opens a new stream when that changes', async () => {
+    const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
+    const logged = async () => (await api.services.get({ id: svc })).loggedDeployment?.seq ?? null
+    const activate = (id: string) => {
+      setDeployment(id, { status: 'active' })
+      db.run('UPDATE services SET active_deployment_id = :d WHERE id = :s', { d: id, s: svc })
+    }
+    expect(await logged()).toBeNull()
+    // the first deployment, from the moment it is queued; not one queued behind it
+    const one = deployment(svc, 1, { status: 'queued' })
+    expect(await logged()).toBe(1)
+    setDeployment(one, { status: 'deploying' })
+    const two = deployment(svc, 2, { status: 'queued' })
+    expect(await logged()).toBe(1)
+    // it fails: the one behind it is next; when that fails too, its output stays
+    setDeployment(one, { status: 'failed' })
+    expect(await logged()).toBe(2)
+    setDeployment(two, { status: 'failed' })
+    expect(await logged()).toBe(2)
+    // a later first success is the same stream from its start on
+    const three = deployment(svc, 3, { status: 'building' })
+    expect(await logged()).toBe(3)
+    activate(three)
+    expect(await logged()).toBe(3)
+    // a redeploy leaves the running container's stream alone until it takes over, and when it fails
+    const four = deployment(svc, 4, { status: 'deploying' })
+    expect(await logged()).toBe(3)
+    setDeployment(four, { status: 'failed' })
+    expect(await logged()).toBe(3)
+    const five = deployment(svc, 5, { status: 'deploying' })
+    activate(five)
+    expect(await logged()).toBe(5)
+  })
+
+  it('stays with a failed first deployment when the one queued behind it was cancelled before it started', async () => {
+    const svc = service(defaultSpec({ type: 'image', image: 'nginx:1' }))
+    const logged = async () => (await api.services.get({ id: svc })).loggedDeployment?.seq ?? null
+    const one = deployment(svc, 1, { status: 'deploying', started_at: 1 })
+    const two = deployment(svc, 2, { status: 'queued' })
+    setDeployment(two, { status: 'cancelled' })
+    setDeployment(one, { status: 'failed' })
+    expect(await logged()).toBe(1)
   })
 
   it('says a deployment never had a container rather than that it was removed', async () => {

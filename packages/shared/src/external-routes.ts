@@ -1,16 +1,14 @@
 import { z } from 'zod'
-import { idSchema, subdomainSchema } from './ids.ts'
+import { idSchema, LABEL_RE, subdomainSchema } from './ids.ts'
 
 /**
  * Hostnames the proxy forwards to an address outside Docker: a device or server on the LAN, such as a second Pi-hole
  * or a UniFi controller in a VM. The code calls them external routes; the Domains page calls them LAN hosts.
  */
 
-const HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
-
 /** Whether `host` is a DNS name of LAN-style labels (kuma, kuma.lan): letters, digits and dashes, dot-separated. */
 function isHostname(host: string): boolean {
-  return host.length <= 253 && host.split('.').every((l) => HOST_LABEL_RE.test(l))
+  return host.length <= 253 && host.split('.').every((l) => LABEL_RE.test(l))
 }
 
 const isIpv4 = (s: string) => z.ipv4().safeParse(s).success
@@ -33,7 +31,7 @@ export function normalizeExternalTarget(input: string): string | null {
 }
 
 /** The host of a `host:port` target, without the brackets of an IPv6 address. */
-const hostOf = (target: string) => target.slice(0, target.lastIndexOf(':')).replace(/^\[(.*)\]$/, '$1')
+export const hostOf = (target: string) => target.slice(0, target.lastIndexOf(':')).replace(/^\[(.*)\]$/, '$1')
 
 /**
  * Why a target (as normalizeExternalTarget leaves it) can never be a device on the LAN: the proxy dials it from its
@@ -90,4 +88,3 @@ export const externalRouteInputSchema = z.object({
   /** The target speaks HTTPS; the proxy does not verify its certificate (LAN devices have self-signed ones). */
   upstreamTls: z.boolean().default(false),
 })
-export type ExternalRouteInput = z.input<typeof externalRouteInputSchema>

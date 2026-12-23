@@ -42,6 +42,7 @@ import { useDebounced } from '@/hooks/use-debounced'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { guessIcon, ServiceIcon } from '@/lib/icons'
 import {
+  emptiedProjectProblem,
   isEnvFile,
   limitsText,
   placeholderCount,
@@ -73,9 +74,9 @@ docker run -d -p 8080:80 nginx:1.27`
  * Import a Compose file or `docker run` commands as staged services, into a new project or the one given. The text
  * is previewed as it is typed or pasted (`imports.preview`, a quarter of a second after the last change): each
  * service with what it maps, mounts and sets, and what is done another way or left out, warnings and what is left
- * out in view, the rest behind its info button. Stage sends the same input (`imports.stage`), and the server plans it
- * again, so what was shown is what is staged. Nothing deploys: a new project opens with its staged services, an
- * existing one shows them on its canvas, to review and deploy as usual.
+ * out in view, the rest behind its info button. Stage waits for the preview of what is on screen and sends the same
+ * input (`imports.stage`), and the server plans it again, so what was shown is what is staged. Nothing deploys: a new
+ * project opens with its staged services, an existing one shows them on its canvas, to review and deploy as usual.
  */
 export function ImportDialog({
   open,
@@ -97,7 +98,8 @@ export function ImportDialog({
   const [slug, setSlug] = useState<string | null>(null)
   const [exclude, setExclude] = useState<string[]>([])
   const [generateSecrets, setGenerateSecrets] = useState(true)
-  const [plan, setPlan] = useState<Plan | null>(null)
+  /** The latest preview, and the input it is for (as JSON). It stays on screen while the next one loads. */
+  const [preview, setPreview] = useState<{ for: string; plan: Plan } | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -114,7 +116,7 @@ export function ImportDialog({
     const body = JSON.parse(settled) as ImportInput
     const n = ++sent.current
     if (!body.text.trim()) {
-      setPlan(null)
+      setPreview(null)
       setPreviewError(null)
       setPreviewing(false)
       return
@@ -124,7 +126,7 @@ export function ImportDialog({
       .mutate(body)
       .then((p) => {
         if (n !== sent.current) return
-        setPlan(p)
+        setPreview({ for: settled, plan: p })
         setPreviewError(null)
       })
       .catch((err: unknown) => {
@@ -135,11 +137,20 @@ export function ImportDialog({
       })
   }, [settled, open])
 
-  // the preview of what is on screen: an older one while the text changes would offer to stage what it no longer says
-  const current = settled === JSON.stringify(input) ? plan : null
+  const plan = preview?.plan ?? null
+  // the preview of what is on screen: an older one while the text changes, or while the next preview is on its way,
+  // would offer to stage what it no longer says
+  const current = preview?.for === JSON.stringify(input) ? preview.plan : null
   const shownName = name ?? plan?.project.name ?? ''
   const shownSlug = slug ?? (name === null ? (plan?.project.slug ?? '') : slugify(shownName))
-  const blocked = previewError ?? stageBlocked(text, current)
+  // an emptied field is said here (the server reads it as one not typed); the rest is the server's to say
+  const emptied = project || !text.trim() ? null : emptiedProjectProblem(name, slug)
+  const nameEmptied = !!emptied && name !== null && !name.trim()
+  const projectProblem = emptied ?? (text.trim() ? plan?.project.problem : null)
+  const blocked = previewError ?? emptied ?? stageBlocked(text, current)
+  // the server's rule, applied here too: a box that waited for the next preview would still look ticked to a second
+  // click made before it, which then unticks it again
+  const included = (s: PlanService) => !!s.spec && !exclude.includes(s.key)
   const placeholders = plan ? placeholderCount(plan) : 0
 
   const reset = () => {
@@ -150,7 +161,7 @@ export function ImportDialog({
     setSlug(null)
     setExclude([])
     setGenerateSecrets(true)
-    setPlan(null)
+    setPreview(null)
   }
 
   const stage = useMutation(
@@ -170,11 +181,22 @@ export function ImportDialog({
   )
 
   const readFile = async (file: File) => {
-    const content = await file.text()
+    let content: string
+    try {
+      content = await file.text()
+    } catch {
+      // a folder dropped on the text, or a file that is gone or not readable
+      toastError(new Error(`Could not read ${file.name}`))
+      return
+    }
     if (isEnvFile(file.name)) {
       setEnv(content)
       setShowEnv(true)
-    } else setText(content)
+      return
+    }
+    setText(content)
+    // what was unticked belongs to the file before: a service of the same name in this one is another
+    setExclude([])
   }
 
   const icons = Object.fromEntries(
@@ -284,7 +306,7 @@ export function ImportDialog({
           <div className="flex min-h-0 flex-col overflow-y-auto p-5">
             {!project && (
               <div className="mb-5 grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-3">
-                <Field>
+                <Field data-invalid={nameEmptied}>
                   <FieldLabel htmlFor="import-name">Project</FieldLabel>
                   <Input
                     id="import-name"
@@ -293,7 +315,7 @@ export function ImportDialog({
                     onChange={(e) => setName(e.target.value)}
                   />
                 </Field>
-                <Field data-invalid={!!plan?.project.problem && !!text.trim()}>
+                <Field data-invalid={!!projectProblem && !nameEmptied}>
                   <LabelInfo
                     htmlFor="import-slug"
                     label="Slug"
@@ -308,9 +330,7 @@ export function ImportDialog({
                     onChange={(e) => setSlug(e.target.value)}
                   />
                 </Field>
-                {plan?.project.problem && text.trim() && (
-                  <FieldError className="col-span-2 -mt-1">{plan.project.problem}</FieldError>
-                )}
+                {projectProblem && <FieldError className="col-span-2 -mt-1">{projectProblem}</FieldError>}
               </div>
             )}
 
@@ -328,7 +348,7 @@ export function ImportDialog({
                 <div className="mb-2 flex items-center gap-2">
                   <h3 className="font-medium text-sm">Services</h3>
                   <span className="text-muted-foreground text-sm">
-                    {plan.services.filter((s) => s.included).length} of {plan.services.length}
+                    {plan.services.filter(included).length} of {plan.services.length}
                   </span>
                   {previewing && <Spinner className="size-3.5 text-muted-foreground" />}
                 </div>
@@ -337,6 +357,7 @@ export function ImportDialog({
                     <ServiceRow
                       key={s.key}
                       service={s}
+                      included={included(s)}
                       icon={icons[s.key] ?? 'box'}
                       generateSecrets={generateSecrets}
                       onToggle={(on) =>
@@ -462,11 +483,14 @@ function NoteLine({ note }: { note: Note | { level: 'error'; text: string } }) {
 
 function ServiceRow({
   service: s,
+  included,
   icon,
   generateSecrets,
   onToggle,
 }: {
   service: PlanService
+  /** Ticked now; the plan's own `included` is from the last preview. */
+  included: boolean
   icon: string
   generateSecrets: boolean
   onToggle: (on: boolean) => void
@@ -532,16 +556,16 @@ function ServiceRow({
             {l.key} = {l.to}
           </Fact>
         )),
-        generateSecrets && s.included && s.placeholders.length > 0 && (
+        generateSecrets && included && s.placeholders.length > 0 && (
           <SecretChip key="generated">{s.placeholders.join(', ')} generated</SecretChip>
         ),
       ].filter(Boolean)
     : []
   return (
-    <div className={cn('rounded-lg border bg-card/40 p-3', !s.included && 'opacity-60')}>
+    <div className={cn('rounded-lg border bg-card/40 p-3', !included && 'opacity-60')}>
       <div className="flex items-center gap-3">
         <Checkbox
-          checked={s.included}
+          checked={included}
           disabled={!spec}
           onCheckedChange={(on) => onToggle(on === true)}
           aria-label={`Import ${s.key}`}

@@ -89,6 +89,11 @@ export interface GateInput {
   /** Host header for HTTP probes (the hostname of the first HTTP address, else localhost). */
   probeHost: string
   imageHasHealthcheck: boolean
+  /**
+   * Whether the container's last restart followed an OOM kill, as the state tracker saw it: Docker drops the mark, and
+   * the exit code, when it starts the next run.
+   */
+  lastRestartOom?: () => boolean
   log: LogSink
   signal: AbortSignal
 }
@@ -236,10 +241,19 @@ export async function healthGate(g: GateInput): Promise<GateResult> {
     await sleep(1000, signal)
     const info = await container.inspect()
     if (info.State.OOMKilled) return { ok: false, reason: 'The container ran out of memory (OOM killed)' }
-    if (info.RestartCount > restarts || !info.State.Running || info.State.Restarting)
+    if (!info.State.Running || info.State.Restarting)
       return {
         ok: false,
         reason: `The container crashed during the watch period (exit code ${info.State.ExitCode})`,
+      }
+    // Docker runs it again already (after 100 ms when it had run for 10 s): the exit code it reports now is the new
+    // run's, always 0
+    if (info.RestartCount > restarts)
+      return {
+        ok: false,
+        reason: g.lastRestartOom?.()
+          ? 'The container ran out of memory (OOM killed)'
+          : 'The container crashed during the watch period and Docker restarted it: see its output',
       }
   }
   log.sys('No crashes')

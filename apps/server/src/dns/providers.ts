@@ -39,6 +39,8 @@ async function getJson(
   signal?: AbortSignal,
   init: { method?: 'POST' | 'DELETE'; body?: unknown } = {},
 ): Promise<ApiResult> {
+  const timeout = AbortSignal.timeout(TIMEOUT_MS)
+  const limit = signal ? AbortSignal.any([signal, timeout]) : timeout
   const res = await fetch(url, {
     method: init.method ?? 'GET',
     headers: {
@@ -48,18 +50,24 @@ async function getJson(
       ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    signal: signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)])
-      : AbortSignal.timeout(TIMEOUT_MS),
+    signal: limit,
   })
   let body: unknown = null
   try {
     body = await res.json()
   } catch {
+    // the time ran out, or the request was cancelled, while the body came in: no answer, not an empty one
+    limit.throwIfAborted()
     // non-JSON error page, or no body (204)
   }
   return { status: res.status, body }
 }
+
+/**
+ * Said of a 200 whose body is no JSON (a captive portal's page, say): read as an answer, it would be an account
+ * without zones, and a token nobody checked would pass.
+ */
+const unreadable = (provider: string) => `${provider} answered without a readable body`
 
 function why(err: unknown): string {
   const e = err as Error & { cause?: { code?: string } }
@@ -170,8 +178,9 @@ const digitalocean: DnsProvider = {
       if (r.status === 403) return { ok: false, message: 'The token lacks the domain scopes (403).' }
       if (r.status !== 200) return { ok: false, message: `DigitalOcean answered ${r.status}` }
       const body = r.body as { meta?: { total?: number }; domains?: { name?: string }[] } | null
-      const count = plural(body?.meta?.total ?? 0, 'domain')
-      const zone = body?.domains?.[0]?.name
+      if (!body) return { ok: false, message: unreadable('DigitalOcean') }
+      const count = plural(body.meta?.total ?? 0, 'domain')
+      const zone = body.domains?.[0]?.name
       if (!zone)
         return {
           ok: true,
@@ -214,7 +223,11 @@ const digitalocean: DnsProvider = {
         signal,
       )
       if (r.status !== 200) throw new Error(`DigitalOcean answered ${r.status}`)
-      const body = r.body as { domains?: { name: string }[]; links?: { pages?: { next?: string } } }
+      const body = r.body as {
+        domains?: { name: string }[]
+        links?: { pages?: { next?: string } }
+      } | null
+      if (!body) throw new Error(unreadable('DigitalOcean'))
       out.push(...(body.domains ?? []).map((d) => d.name))
       if (!body.links?.pages?.next) break
     }
@@ -257,8 +270,9 @@ const cloudflare: DnsProvider = {
         result?: { id?: string; name?: string }[]
         result_info?: { total_count?: number }
       } | null
-      const count = plural(list?.result_info?.total_count ?? list?.result?.length ?? 0, 'zone')
-      const first = list?.result?.find((z) => z.id && z.name)
+      if (!list) return { ok: false, message: unreadable('Cloudflare') }
+      const count = plural(list.result_info?.total_count ?? list.result?.length ?? 0, 'zone')
+      const first = list.result?.find((z) => z.id && z.name)
       if (!first?.id || !first.name)
         return {
           ok: true,
@@ -296,7 +310,8 @@ const cloudflare: DnsProvider = {
         signal,
       )
       if (r.status !== 200) throw new Error(`Cloudflare answered ${r.status}`)
-      const body = r.body as { result?: { name: string }[]; result_info?: { total_pages?: number } }
+      const body = r.body as { result?: { name: string }[]; result_info?: { total_pages?: number } } | null
+      if (!body) throw new Error(unreadable('Cloudflare'))
       out.push(...(body.result ?? []).map((z) => z.name))
       if (page >= (body.result_info?.total_pages ?? 1)) break
     }

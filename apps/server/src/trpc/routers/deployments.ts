@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { setTimeout as delay } from 'node:timers/promises'
 import {
   canStartFirst,
   diffSpecs,
@@ -12,7 +11,7 @@ import {
 import { z } from 'zod'
 import type { App } from '#/app.ts'
 import { channel, type LogLine } from '#/bus.ts'
-import { deploymentSecrets, domainNames, resolveEnv, secretsFor } from '#/core/env.ts'
+import { deploymentSecrets, domainNames, resolveEnv, secretsFor, secretTexts } from '#/core/env.ts'
 import { globalSecrets } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
@@ -25,24 +24,29 @@ import {
   listServices,
   type Service,
 } from '#/core/records.ts'
-import { secretValues } from '#/core/specs.ts'
+import { ownVariable, secretValues } from '#/core/specs.ts'
 import { isNotFound } from '#/docker/client.ts'
 import { containerLogStream, type RuntimeLine } from '#/docker/logs.ts'
-import { rollbackProblems } from '#/engine/apply.ts'
+import { changedEnvKeys, restoredDependsOn, rollbackProblems } from '#/engine/apply.ts'
+import { sleep } from '#/engine/locks.ts'
 import { readDeploymentLog, runtimeLogFile } from '#/engine/logger.ts'
 import { createRedactor } from '#/security/redact.ts'
 import { fail, notFound, protectedProcedure, router } from '../init.ts'
-import { deploymentSummary, requireService } from '../views.ts'
+import { deploymentSummary, loggedDeployment, requireProject, requireService } from '../views.ts'
 
 /** How often a runtime log checks on a deployment without a container yet, or on a stopped container. */
 const POLL_MS = 1500
 
-/** Waits, or less when the signal aborts (never throws). */
-const pause = (ms: number, signal: AbortSignal | undefined) =>
-  delay(ms, undefined, { signal }).catch(() => undefined)
-
-/** Container output of a deployment whose container is gone (or never existed). */
-function savedRuntimeLog(app: App, d: DeploymentRow, tail: number): { lines: RuntimeLine[]; note: string } {
+/**
+ * Container output of a deployment whose container is gone (or never existed). `chosen`: the user opened this
+ * deployment; the Logs tab's (loggedDeployment) is not one they picked, so there the note says which it is.
+ */
+function savedRuntimeLog(
+  app: App,
+  d: DeploymentRow,
+  tail: number,
+  chosen: boolean,
+): { lines: RuntimeLine[]; note: string } {
   const file = runtimeLogFile(app, d.id)
   if (existsSync(file)) {
     const lines = readFileSync(file, 'utf8')
@@ -52,16 +56,14 @@ function savedRuntimeLog(app: App, d: DeploymentRow, tail: number): { lines: Run
     return { lines: lines.slice(-tail), note: 'The container was removed; showing its saved last lines' }
   }
   // container_name stays when retention removes the container
-  return {
-    lines: [],
-    note: d.container_name ? 'The container was removed' : 'This deployment has no container',
-  }
+  if (d.container_name) return { lines: [], note: 'The container was removed' }
+  if (chosen || (d.status !== 'failed' && d.status !== 'cancelled'))
+    return { lines: [], note: 'This deployment has no container' }
+  const how = d.status === 'failed' ? 'failed' : 'was cancelled'
+  return { lines: [], note: `Deployment #${d.seq} ${how} before its container was created` }
 }
 
 const logInput = z.object({ id: idSchema, kind: z.enum(['deploy', 'build']).default('deploy') })
-
-/** Variables the panel sets itself whose value is only known when the deploy runs: never a difference. */
-const UNTRACKED_ENV = new Set(['SPACE_STATION_GIT_SHA'])
 
 /** The service's variables that are secret now: in its applied settings or in its staged ones. */
 const secretKeysNow = (svc: Service): Set<string> =>
@@ -70,8 +72,6 @@ const secretKeysNow = (svc: Service): Set<string> =>
       Object.entries(spec?.variables ?? {}).flatMap(([k, v]) => (v.secret ? [k] : [])),
     ),
   )
-
-const own = (vars: Variables, key: string) => (Object.hasOwn(vars, key) ? vars[key] : undefined)
 
 /**
  * A settings diff of two snapshots as the browser may see it today. A variable that is secret now (`secretKeys`)
@@ -89,8 +89,8 @@ function hideSecrets(
     const out = { ...c }
     if (c.section === 'variables' && secretKeys.has(c.label)) {
       out.secret = true
-      const b = own(before, c.label)
-      const a = own(after, c.label)
+      const b = ownVariable(before, c.label)
+      const a = ownVariable(after, c.label)
       // only its flags changed (plain → secret): the texts name the flags, not the value
       if (!b || !a || b.value !== a.value) {
         out.before = b ? SECRET_MASK : null
@@ -115,7 +115,8 @@ export const deploymentsRouter = router({
           l: input.limit,
         },
       )
-      return rows.map((r) => ({ ...deploymentSummary(r), active: r.id === svc.activeDeploymentId }))
+      const secret = secretTexts(ctx.app, requireProject(ctx.app, svc.projectId), svc.slug)
+      return rows.map((r) => ({ ...deploymentSummary(r, secret), active: r.id === svc.activeDeploymentId }))
     }),
 
   get: protectedProcedure.input(z.object({ id: idSchema })).query(({ ctx, input }) => {
@@ -151,7 +152,7 @@ export const deploymentsRouter = router({
     for (const s of steps) if (s.detail) s.detail = redact(s.detail)
     const prevSpec = prev ? deploymentSettings(app, prev) : null
     return {
-      ...deploymentSummary(d),
+      ...deploymentSummary(d, secretTexts(app, project, svc.slug, services)),
       /** Names downloaded logs. */
       serviceSlug: svc.slug,
       active: d.id === svc.activeDeploymentId,
@@ -182,8 +183,15 @@ export const deploymentsRouter = router({
     const { app } = ctx
     const d = getDeployment(app, input.id) ?? notFound('Deployment')
     const ch = channel<LogLine[] | 'done'>(signal)
+    /** The batch still waiting to be sent: a burst of lines (a chatty build step) is one message, not one each. */
+    let open: LogLine[] | null = null
     const offLine = app.bus.onDeploymentLog(d.id, (l) => {
-      if (l.k === input.kind) ch.push([l])
+      if (l.k !== input.kind) return
+      if (open) open.push(l)
+      else {
+        open = [l]
+        ch.push(open)
+      }
     })
     const offDone = app.bus.onDeploymentDone(d.id, () => ch.push('done'))
     try {
@@ -206,6 +214,7 @@ export const deploymentsRouter = router({
           yield { lines: [], done: true }
           return
         }
+        if (item === open) open = null
         const fresh = item.filter((l) => l.n > last)
         if (fresh.length) {
           last = fresh.at(-1)?.n ?? last
@@ -219,10 +228,10 @@ export const deploymentsRouter = router({
   }),
 
   /**
-   * Container output of a deployment (or of the active one), following new lines while it runs. It keeps following
-   * across stops and restarts (a crash its restart policy undoes, Restart, Stop then Start): each time the container
-   * runs again the log is re-opened where it left off. While the deployment still pulls or builds, it waits for the
-   * container to be created.
+   * Container output of a deployment, following new lines while it runs; without a `deploymentId`, of the one the
+   * Logs tab shows (loggedDeployment). It keeps following across stops and restarts (a crash its restart policy
+   * undoes, Restart, Stop then Start): each time the container runs again the log is re-opened where it left off.
+   * While the deployment still pulls or builds, it waits for the container to be created.
    */
   runtimeLog: protectedProcedure
     .input(
@@ -235,16 +244,16 @@ export const deploymentsRouter = router({
     .subscription(async function* ({ ctx, input, signal }) {
       const { app } = ctx
       const svc = requireService(app, input.serviceId)
-      const id = input.deploymentId ?? svc.activeDeploymentId ?? ''
-      let d = getDeployment(app, id)
+      let d = input.deploymentId ? getDeployment(app, input.deploymentId) : loggedDeployment(app, svc)
       if (!d) {
         yield { lines: [] as RuntimeLine[], note: 'No deployment yet' as string | null }
         return
       }
+      const id = d.id
       if (!d.container_id && IN_PROGRESS_DEPLOYMENT.has(d.status)) {
         yield { lines: [], note: 'Waiting for the container to be created…' }
         while (d && !d.container_id && IN_PROGRESS_DEPLOYMENT.has(d.status)) {
-          await pause(POLL_MS, signal)
+          await sleep(POLL_MS, signal)
           if (signal?.aborted) return
           d = getDeployment(app, id)
         }
@@ -253,7 +262,7 @@ export const deploymentsRouter = router({
       }
       const containerId = d.container_id
       if (!containerId) {
-        yield savedRuntimeLog(app, d, input.tail)
+        yield savedRuntimeLog(app, d, input.tail, !!input.deploymentId)
         return
       }
       const gone = { lines: [], note: 'The container no longer exists' }
@@ -329,7 +338,7 @@ export const deploymentsRouter = router({
             note = text
             yield { lines: [], note }
           }
-          await pause(POLL_MS, signal)
+          await sleep(POLL_MS, signal)
           if (signal?.aborted) return
         }
         if (note !== null) {
@@ -337,7 +346,7 @@ export const deploymentsRouter = router({
           yield { lines: [], note: null }
         }
         // a stream that ended at once on a running container: don't spin
-        if (Date.now() - opened < POLL_MS) await pause(POLL_MS, signal)
+        if (Date.now() - opened < POLL_MS) await sleep(POLL_MS, signal)
         if (lastT !== undefined) {
           since = lastT
           tail = undefined
@@ -370,8 +379,13 @@ export const deploymentsRouter = router({
         ...globalSecrets(app),
         ...secretValues(targetSpec.variables),
       ].filter((v) => v.length >= 4)
+      // without the dependencies the rollback leaves out, which the warnings name (rollbackProblems)
+      const restored = {
+        ...targetSpec,
+        dependsOn: restoredDependsOn(app, svc, targetSpec.dependsOn).dependsOn,
+      }
       const changes = hideSecrets(
-        diffSpecs(svc.spec, targetSpec, { domainName: (id) => domains.get(id) }),
+        diffSpecs(svc.spec, restored, { domainName: (id) => domains.get(id) }),
         svc.spec?.variables ?? {},
         targetSpec.variables,
         secretKeysNow(svc),
@@ -389,9 +403,8 @@ export const deploymentsRouter = router({
       const isSecret = (key: string) =>
         Boolean(svc.spec?.variables[key]?.secret || targetSpec.variables[key]?.secret) ||
         [now[key], then[key]].some((v) => v !== undefined && secrets.some((sv) => v.includes(sv)))
-      const env = [...new Set([...Object.keys(now), ...Object.keys(then)])]
-        .filter((key) => !UNTRACKED_ENV.has(key) && !listed.has(key) && now[key] !== then[key])
-        .sort()
+      const env = changedEnvKeys(now, then)
+        .filter((key) => !listed.has(key))
         .map((key) => ({
           key,
           kind: (now[key] === undefined ? 'added' : then[key] === undefined ? 'removed' : 'changed') as

@@ -37,17 +37,22 @@ export function loadVars(box: SecretBox, json: string | null): Variables | null 
   return openVariables(box, JSON.parse(json) as Variables)
 }
 
-export type VariableView = { key: string; value: string | null; secret: boolean; buildArg: boolean }
+/** A variable of a map by name: a name like constructor must not find an Object.prototype member. */
+export function ownVariable(vars: Variables | null | undefined, key: string): Variables[string] | undefined {
+  return vars && Object.hasOwn(vars, key) ? vars[key] : undefined
+}
 
-/** What the API returns: secret values are never sent to the browser (revealing one is a separate, audited call). */
-export function viewVariables(vars: Variables): VariableView[] {
-  return Object.entries(vars)
-    .map(([key, v]) => ({ key, value: v.secret ? null : v.value, secret: v.secret, buildArg: v.buildArg }))
-    .sort((a, b) => a.key.localeCompare(b.key))
+/** The plain values of a variable map by name, for the resolver (packages/shared/src/variables.ts). */
+export function plainValues(vars: Variables): Record<string, string> {
+  // no prototype: a variable name is never mistaken for an Object.prototype member
+  const out: Record<string, string> = Object.create(null)
+  for (const [k, v] of Object.entries(vars)) out[k] = v.value
+  return out
 }
 
 export type SpecView = Omit<ServiceSpec, 'variables'>
 
+/** What the API returns of a spec. Its variables are a call of their own (variables.list), which masks the secrets. */
 export function viewSpec(spec: ServiceSpec): SpecView {
   const { variables: _omit, ...rest } = spec
   return rest

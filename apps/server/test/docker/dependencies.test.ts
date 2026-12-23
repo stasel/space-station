@@ -91,12 +91,12 @@ describe('Depends on', () => {
       "SELECT action, target, detail FROM audit_log WHERE action IN ('service.start', 'service.stop') ORDER BY id",
     )
     expect(audit.map((a) => `${a.action} ${a.target} ${a.detail}`.trim())).toEqual([
-      'service.stop web via db',
-      'service.stop api via db',
-      'service.stop db',
-      'service.start db via web',
-      'service.start api via web',
-      'service.start web',
+      `service.stop ${project}/web via db`,
+      `service.stop ${project}/api via db`,
+      `service.stop ${project}/db`,
+      `service.start ${project}/db via web`,
+      `service.start ${project}/api via web`,
+      `service.start ${project}/web`,
     ])
   })
 })

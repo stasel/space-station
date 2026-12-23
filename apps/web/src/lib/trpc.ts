@@ -109,15 +109,26 @@ function callsOutside(path: string): boolean {
   )
 }
 
+/**
+ * A query whose input can be long: every reference of a table, with the values of a draft's variables they reach.
+ * A query's input is in its URL, and one over the batch's `maxURLLength` is never sent, so this one is a POST with the
+ * input in its body (`allowMethodOverride` in the server's http/server.ts).
+ */
+const hasLongInput = (path: string): boolean => path === 'variables.resolve'
+
 export const trpcClient = createTRPCClient<AppRouter>({
   links: [
     splitLink({
       condition: (op) => op.type === 'subscription',
       true: wsLink({ client: wsClient }),
       false: splitLink({
-        condition: (op) => op.context.skipBatch === true || callsOutside(op.path),
-        true: httpLink({ url: '/api/trpc', headers: sessionKeyHeaders }),
-        false: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000, headers: sessionKeyHeaders }),
+        condition: (op) => hasLongInput(op.path),
+        true: httpLink({ url: '/api/trpc', headers: sessionKeyHeaders, methodOverride: 'POST' }),
+        false: splitLink({
+          condition: (op) => op.context.skipBatch === true || callsOutside(op.path),
+          true: httpLink({ url: '/api/trpc', headers: sessionKeyHeaders }),
+          false: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000, headers: sessionKeyHeaders }),
+        }),
       }),
     }),
   ],

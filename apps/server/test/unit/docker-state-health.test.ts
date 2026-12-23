@@ -58,6 +58,10 @@ class StatesDocker {
   streams: PassThrough[] = []
   /** Containers whose inspect Docker does not answer (it holds their lock while their start hangs). */
   hung = new Set<string>()
+  /** Containers whose inspect Docker answers with this error (their files are damaged, say). */
+  broken = new Map<string, Error>()
+  /** Containers whose inspect waits for this. */
+  slow = new Map<string, Promise<void>>()
 
   add(id: string, serviceId: string, over: Partial<FakeContainer> = {}) {
     this.containers.set(id, {
@@ -95,6 +99,9 @@ class StatesDocker {
               ),
             ),
           )
+        await this.slow.get(id)
+        const broken = this.broken.get(id)
+        if (broken) throw broken
         const c = this.containers.get(id)
         if (!c) throw dockerError(404, 'no such container')
         return {
@@ -231,6 +238,52 @@ describe('the 60 s reconcile and the re-list after a reconnect', () => {
     await states.refresh()
     expect(states.get('stuck')?.state).toBe('running')
     expect(changes).toEqual(['svc_a', 'svc_b'])
+  })
+
+  it('go on without a container whose inspect Docker answers with an error, on the same event stream', async () => {
+    const { docker, states, changes } = statesSetup()
+    docker.add('a', 'svc_a')
+    docker.add('gone', 'svc_c')
+    await states.refresh()
+    docker.add('bad', 'svc_b')
+    docker.broken.set('bad', dockerError(500, 'RWLayer of container bad is unexpectedly nil'))
+    docker.containers.delete('gone')
+    Object.assign(docker.containers.get('a') as FakeContainer, { state: 'exited', exitCode: 1 })
+    changes.length = 0
+    await states.start()
+    expect(changes.sort()).toEqual(['svc_a', 'svc_c'])
+    expect(states.get('a')?.state).toBe('exited')
+    expect(states.get('gone')).toBeNull()
+    expect(states.get('bad')).toBeNull()
+    expect(warned).toEqual(['Docker cannot inspect a container'])
+    // the stream stays: events still arrive on it
+    expect(docker.streams).toHaveLength(1)
+    expect(docker.streams[0]?.destroyed).toBe(false)
+
+    // a connection that failed says nothing about one container: the refresh fails
+    docker.broken.set('bad', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+    await expect(states.refresh()).rejects.toThrow('ECONNREFUSED')
+  })
+
+  it('keep a container that a deploy started while their inspects ran', async () => {
+    const { docker, states } = statesSetup()
+    docker.add('a', 'svc_a')
+    let answer = () => {}
+    docker.slow.set('a', new Promise<void>((r) => (answer = r)))
+    const refresh = states.refresh()
+    await flush()
+    // not in the list the refresh read
+    docker.add('b', 'svc_b')
+    await states.inspect('b')
+    answer()
+    await refresh
+    expect(states.get('a')?.state).toBe('running')
+    expect(states.get('b')?.state).toBe('running')
+
+    // removed since: the next one forgets it
+    docker.containers.delete('b')
+    await states.refresh()
+    expect(states.get('b')).toBeNull()
   })
 
   it('keep going when a listener throws, and stay silent once stopped', async () => {
@@ -531,7 +584,7 @@ function gateSetup(deploy: Partial<ServiceSpec['deploy']>) {
   const lines: string[] = []
   const log = { sys: (s: string) => lines.push(s), err: (s: string) => lines.push(s) }
   const app = { log: quiet, instanceId: 'dsh-test' } as unknown as App
-  const run = () =>
+  const run = (extra: { lastRestartOom?: () => boolean } = {}) =>
     healthGate({
       app,
       docker: docker as unknown as Docker,
@@ -541,6 +594,7 @@ function gateSetup(deploy: Partial<ServiceSpec['deploy']>) {
       imageHasHealthcheck: false,
       log: log as unknown as DeploymentLogger,
       signal: new AbortController().signal,
+      ...extra,
     })
   return { docker, lines, run, app }
 }
@@ -610,6 +664,32 @@ describe('the health gate on a container in restart backoff', () => {
       reason: 'The container crashed during the watch period (exit code 1)',
     })
   })
+
+  it('names no exit code in the watch when Docker runs the container again already', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    for (const [oom, reason] of [
+      [false, 'The container crashed during the watch period and Docker restarted it: see its output'],
+      // Docker cleared its own mark with the new run; the state tracker saw the kill
+      [true, 'The container ran out of memory (OOM killed)'],
+    ] as const) {
+      const { docker, run } = gateSetup({
+        healthcheck: { type: 'uptime', seconds: 5 },
+        healthTimeoutSeconds: 60,
+        watchSeconds: 10,
+      })
+      // the exit code of the new run: Docker sets it back to 0 as it starts it
+      docker.next = (call) => ({
+        Running: true,
+        Restarting: false,
+        StartedAt: ago(60_000),
+        RestartCount: call <= 2 ? 0 : 1,
+        ExitCode: 0,
+      })
+      const result = run({ lastRestartOom: () => oom })
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(await result).toEqual({ ok: false, reason })
+    }
+  })
 })
 
 describe('the HTTP probe helper', () => {
@@ -662,7 +742,7 @@ interface StatsContainer {
 class StatsDocker {
   running: StatsContainer[] = []
   /** Runs while Docker reads a container's stats (Docker waits for its next reading: 1–2 s, or more on a busy host). */
-  reading: (id: string) => Promise<void> = async () => {}
+  reading: (id: string, signal?: AbortSignal) => Promise<void> = async () => {}
 
   async listContainers() {
     return this.running.map((c) => ({ Id: c.id, Labels: { [LABEL.serviceId]: c.serviceId } }))
@@ -670,8 +750,8 @@ class StatsDocker {
 
   getContainer(id: string) {
     return {
-      stats: async () => {
-        await this.reading(id)
+      stats: async (opts?: { abortSignal?: AbortSignal }) => {
+        await this.reading(id, opts?.abortSignal)
         const c = this.running.find((x) => x.id === id)
         if (!c) throw dockerError(404, 'no such container')
         return {
@@ -730,6 +810,42 @@ describe('metrics while a start-first deploy runs two containers of a service', 
     await sampler.tick()
     expect(writes).toHaveLength(1)
     expect(writes[0]).toMatchObject({ s: 'svc_w', mem: 380 * MB, rx: (10 + 20 + 10) * MB, tx: 10 * MB })
+  })
+})
+
+describe('metrics while Docker does not answer for one container', () => {
+  it('leave that container out once its deadline passes, and go on for the others', async () => {
+    const { docker, sampler } = samplerSetup()
+    docker.running = [
+      { id: 'good', serviceId: 'svc_g', cpu: 40, mem: 300 * MB, rx: 0, tx: 0 },
+      { id: 'hung', serviceId: 'svc_h', cpu: 10, mem: 100 * MB, rx: 0, tx: 0 },
+    ]
+    const deadlines: { ms: number; ac: AbortController }[] = []
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const ac = new AbortController()
+      deadlines.push({ ms, ac })
+      return ac.signal
+    })
+    cleanup.push(() => timeout.mockRestore())
+    docker.reading = (id, signal) =>
+      id !== 'hung'
+        ? Promise.resolve()
+        : new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)))
+    const tick = sampler.tick()
+    await flush()
+    // the list, then each container's stats
+    expect(deadlines.map((d) => d.ms)).toEqual([CALL_TIMEOUT_MS, CALL_TIMEOUT_MS, CALL_TIMEOUT_MS])
+    for (const d of deadlines) d.ac.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+    await tick
+    expect(sampler.current('svc_g')).toMatchObject({ cpu: 40, mem: 300 * MB })
+    expect(sampler.current('svc_h')).toBeNull()
+
+    // the next tick runs, and reads both once Docker answers again
+    docker.reading = async () => {}
+    vi.advanceTimersByTime(10_000)
+    await sampler.tick()
+    expect(sampler.recent('svc_g')).toHaveLength(2)
+    expect(sampler.current('svc_h')).toMatchObject({ cpu: 10 })
   })
 })
 

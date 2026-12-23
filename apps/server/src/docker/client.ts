@@ -82,9 +82,11 @@ export interface DockerConnection {
 }
 
 /**
- * How long the one-shot Docker calls that the panel's start waits on (the version, and the container states' list
- * and inspects) may take. A daemon that takes the connection but never answers, or an inspect that waits for a
- * container whose start hangs (Docker holds the container's lock meanwhile), must not keep the panel from listening.
+ * How long the one-shot Docker calls may take that something waits on for the whole server: the panel's start (the
+ * version, and the container states' list and inspects), and the checks that repeat and wait for the last one (the
+ * metrics, the drift check). A daemon that takes the connection but never answers, or an inspect that waits for a
+ * container whose start hangs (Docker holds the container's lock meanwhile), must not keep the panel from listening,
+ * nor end the metrics of every service.
  * Streams (events, logs, archives) have no deadline: a modem-wide timeout would cut them.
  */
 export const CALL_TIMEOUT_MS = 15_000
@@ -95,6 +97,9 @@ export function isTimeout(err: unknown): boolean {
   return e?.name === 'TimeoutError' || (e?.name === 'AbortError' && e.cause?.name === 'TimeoutError')
 }
 
+/** What an error says of a call that ran past CALL_TIMEOUT_MS. */
+export const noAnswerInTime = `Docker did not answer within ${CALL_TIMEOUT_MS / 1000} s`
+
 export async function connectDocker(dockerHost: string | undefined): Promise<DockerConnection> {
   const ep = await resolveEndpoint(dockerHost)
   const probe = new Docker(ep.options)
@@ -103,8 +108,7 @@ export async function connectDocker(dockerHost: string | undefined): Promise<Doc
     abortSignal: AbortSignal
   }) => Promise<Docker.DockerVersion>
   const v = await version({ abortSignal: AbortSignal.timeout(CALL_TIMEOUT_MS) }).catch((err: unknown) => {
-    if (isTimeout(err))
-      throw new Error(`Docker did not answer within ${CALL_TIMEOUT_MS / 1000} s`, { cause: err })
+    if (isTimeout(err)) throw new Error(noAnswerInTime, { cause: err })
     throw err
   })
   if (compareApiVersions(v.ApiVersion, API_MIN) < 0)
@@ -136,6 +140,22 @@ export function isNotFound(err: unknown): boolean {
 export function isConflict(err: unknown): boolean {
   return (err as { statusCode?: number } | null)?.statusCode === 409
 }
+
+/**
+ * Why a call got no answer from Docker at all (no connection, a connection that broke, a deadline that passed); null for
+ * an error Docker answered with, which carries the HTTP status, and for one that is not about the connection.
+ */
+export function noAnswerReason(err: unknown): string | null {
+  if (isTimeout(err)) return noAnswerInTime
+  const e = err as { statusCode?: number; code?: unknown } | null
+  // the system's own codes (ECONNREFUSED, ENOENT for a socket that is gone…), not Node's ERR_…
+  if (e?.statusCode !== undefined || typeof e?.code !== 'string' || !/^E(?!RR_)/.test(e.code)) return null
+  // a connection tried at several addresses fails with an error without a message of its own
+  return dockerErrorMessage(err) || e.code
+}
+
+/** An image id as Docker's own tools print it: its first 12 characters, without `sha256:`. */
+export const shortId = (id: string): string => id.replace(/^sha256:/, '').slice(0, 12)
 
 export function dockerErrorMessage(err: unknown): string {
   const e = err as { json?: { message?: string }; reason?: string; message?: string } | null

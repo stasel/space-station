@@ -1,5 +1,4 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
-import { connectDocker } from '../apps/server/src/docker/client.ts'
 import { isOurs, LABEL } from '../apps/server/src/docker/labels.ts'
 import { CONTAINER_TIMEOUT, DEPLOY_TIMEOUT, RUN } from './fixtures.ts'
 import {
@@ -18,15 +17,16 @@ import {
   stageImageService,
   stubMutation,
   stubQuery,
+  toast,
   withSignedInPage,
 } from './helpers.ts'
-import { readState } from './instance.ts'
+import { dockerApi, readState } from './instance.ts'
 
 /**
  * Back up now and Clean up (stubbed) on the System page, and parts of the UI that only had server-side tests: the exposed ports of a service's
  * image and the port scan in its settings, the HTTP health check port they suggest, staging its port mappings and
  * HTTP addresses apart (host network mode too), the resource limit sliders, the capability pickers, the drift badge
- * and banner with their fixes, the controls on a service's General tab, and the build log of a GitHub deployment. Its
+ * and banner with their fixes, the controls in a service's sheet, and the build log of a GitHub deployment. Its
  * own project; the services, the project and their containers are removed at the end (the e2e panel removes the rest).
  */
 test.describe.configure({ mode: 'serial' })
@@ -63,10 +63,6 @@ const STUB_DOMAIN_ROW = {
 /** The tiny public repository apps/server/test/docker/github.test.ts builds: busybox httpd on port 8000. */
 const REPO = 'crccheck/docker-hello-world'
 const REPO_SERVICE = 'docker-hello-world'
-
-async function dockerApi() {
-  return (await connectDocker(process.env.SPACE_STATION_DOCKER_HOST ?? process.env.DOCKER_HOST)).docker
-}
 
 /**
  * The container of a service's active deployment in this spec's project, found by the labels of the e2e panel
@@ -120,13 +116,6 @@ async function setRestartPolicy(page: Page, service: string, name: string): Prom
 /** A settings section of the service sheet, by its title. */
 const settingsSection = (sheet: Locator, title: string) =>
   sheet.locator('section').filter({ has: sheet.page().getByRole('heading', { name: title, exact: true }) })
-
-/** A toast, by its text. */
-const toast = (page: Page, text: string | RegExp) =>
-  page
-    .getByRole('region', { name: /^Notifications/ })
-    .getByRole('listitem')
-    .filter({ hasText: text })
 
 /** The drift banner of a service sheet. */
 const driftBanner = (sheet: Locator) =>

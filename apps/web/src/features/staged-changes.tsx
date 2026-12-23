@@ -24,7 +24,7 @@ import { useReturnFocus } from '@/hooks/use-return-focus'
 import { plural } from '@/lib/format'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
-import { cn } from '@/lib/utils'
+import { cn, IS_MAC } from '@/lib/utils'
 
 type Summary = RouterOutputs['changes']['summary']
 type Item = Summary['items'][number]
@@ -49,9 +49,6 @@ const STRATEGY: Record<
 /** Why a service with no change of its own is redeployed. */
 const REDEPLOY_WHY =
   "A variable it references changed (a shared, server-wide or another service's one), so what its variables, image name or mounts resolve to changes."
-
-/** Cmd+Enter deploys on a Mac, Ctrl+Enter elsewhere (the dialog takes both). */
-const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.userAgent)
 
 const KIND_LABEL: Record<Item['kind'], string> = {
   create: 'New service',
@@ -82,30 +79,44 @@ export function StagedBar({
       onError: (e) => toastError(e),
     }),
   )
-  if (count === 0) return null
+  if (count === 0) {
+    // an open confirm goes with what it was about (another tab deployed it), not back up with the next staged change
+    if (confirmDiscard) setConfirmDiscard(false)
+    return null
+  }
   return (
     <>
       <div className="pointer-events-none sticky bottom-6 z-10 mt-8 flex justify-center">
-        {/* clickable again, but not under an open menu: a click that closes the menu stops there */}
-        <div className="pointer-events-auto-unless-modal flex items-center gap-3 rounded-full border border-staged/40 bg-popover/95 py-1.5 pr-1.5 pl-4 shadow-lg shadow-staged/10 backdrop-blur animate-in fade-in slide-in-from-bottom-4">
-          <span className="relative flex size-2">
-            <span className="absolute inline-flex size-full animate-ping rounded-full bg-staged opacity-60" />
-            <span className="relative inline-flex size-2 rounded-full bg-staged" />
-          </span>
-          <span className="font-medium text-sm">{plural(count, 'staged change')}</span>
-          {errors > 0 && (
-            <span className="inline-flex items-center gap-1 text-destructive text-xs">
-              <CircleAlert className="size-3.5" />
-              {plural(errors, 'problem')}
+        {/* clickable again, but not under an open menu: a click that closes the menu stops there. Where it has no room
+            for one row (a phone), the buttons go below the counts */}
+        <div className="pointer-events-auto-unless-modal flex flex-wrap items-center justify-center gap-x-3 rounded-3xl border border-staged/40 bg-popover/95 py-1.5 pr-1.5 pl-4 shadow-lg shadow-staged/10 backdrop-blur animate-in fade-in slide-in-from-bottom-4">
+          <div className="flex items-center gap-3">
+            <span className="relative flex size-2">
+              <span className="absolute inline-flex size-full animate-ping rounded-full bg-staged opacity-60" />
+              <span className="relative inline-flex size-2 rounded-full bg-staged" />
             </span>
-          )}
-          <Button size="sm" variant="ghost" className="rounded-full" onClick={() => setConfirmDiscard(true)}>
-            Discard
-          </Button>
-          <Button size="sm" className="rounded-full bg-staged hover:bg-staged/85" onClick={onReview}>
-            <Rocket />
-            Review &amp; deploy
-          </Button>
+            <span className="font-medium text-sm">{plural(count, 'staged change')}</span>
+            {errors > 0 && (
+              <span className="inline-flex items-center gap-1 text-destructive text-xs">
+                <CircleAlert className="size-3.5" />
+                {plural(errors, 'problem')}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="rounded-full"
+              onClick={() => setConfirmDiscard(true)}
+            >
+              Discard
+            </Button>
+            <Button size="sm" className="rounded-full bg-staged hover:bg-staged/85" onClick={onReview}>
+              <Rocket />
+              Review &amp; deploy
+            </Button>
+          </div>
         </div>
       </div>
       <ConfirmDialog
@@ -146,6 +157,8 @@ export function ReviewDialog({
             : 'Changes applied',
         )
         for (const e of r.deleteErrors) toast.error(`Could not delete ${e}`)
+        // its deletion was taken back while the changes were applied
+        for (const c of r.keptClashes) toast.error(`Kept ${c}`)
         // the service is gone in both cases; only the volume is left
         for (const v of r.volumeErrors)
           toast.error(`Deleted ${v.service}, but could not remove its volume ${v.volume}`)
@@ -259,7 +272,7 @@ export function ReviewDialog({
                     <Button
                       size="xs"
                       variant="ghost"
-                      disabled={discardShared.isPending}
+                      disabled={discardShared.isPending || deploy.isPending}
                       onClick={() => discardShared.mutate({ projectId })}
                     >
                       <Undo2 />
@@ -274,7 +287,7 @@ export function ReviewDialog({
                 </ItemBlock>
               )}
               {data.items.map((item) => (
-                <ReviewItem key={`${item.kind}-${item.serviceId}`} item={item} />
+                <ReviewItem key={`${item.kind}-${item.serviceId}`} item={item} deploying={deploy.isPending} />
               ))}
             </>
           )}
@@ -292,7 +305,8 @@ export function ReviewDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Close
           </Button>
-          {/* the shortcut is the button's hover text, not a line in the footer */}
+          {/* the shortcut is the button's hover text, not a line in the footer: Cmd+Enter on a Mac, Ctrl+Enter
+              elsewhere (the dialog takes both) */}
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -318,7 +332,8 @@ export function ReviewDialog({
   )
 }
 
-function ReviewItem({ item }: { item: Item }) {
+/** `deploying`: the deploy was sent, so nothing listed can be taken back here (the deletes run before it answers). */
+function ReviewItem({ item, deploying }: { item: Item; deploying: boolean }) {
   const discard = useMutation(trpc.services.discard.mutationOptions({ onError: (e) => toastError(e) }))
   const undelete = useMutation(trpc.services.unstageDelete.mutationOptions({ onError: (e) => toastError(e) }))
   // a new service, or one without a running deployment, has no old container to start next to or to stop (null)
@@ -359,7 +374,7 @@ function ReviewItem({ item }: { item: Item }) {
           <Button
             size="xs"
             variant="ghost"
-            disabled={discard.isPending || undelete.isPending}
+            disabled={deploying || discard.isPending || undelete.isPending}
             onClick={() =>
               item.kind === 'delete'
                 ? undelete.mutate({ id: item.serviceId })

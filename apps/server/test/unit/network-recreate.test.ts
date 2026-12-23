@@ -96,6 +96,12 @@ class FakeDocker {
   containers: FakeContainer[] = []
   /** What a create of this network name throws, once. */
   createErrors = new Map<string, Error>()
+  /** What a connect of this container throws, every time. */
+  connectErrors = new Map<string, Error>()
+  /** Containers whose next inspect gets no answer, as with a connection that drops once. */
+  dropped = new Set<string>()
+  /** Called with a network's name once Docker has created it. */
+  onCreated: (name: string) => void = () => {}
   /** Held before each network create, when set. */
   createGate: Promise<void> | null = null
   /** Held before a container start, when set. */
@@ -156,6 +162,8 @@ class FakeDocker {
         const n = find()
         const c = this.#container(o.Container)
         this.calls.push(`connect ${c.Name} ${n.Name}`)
+        const err = this.connectErrors.get(c.Name)
+        if (err) throw err
         if (c.endpoints[n.Name] && c.State === 'running')
           throw dockerError(403, `endpoint with name ${c.Name} already exists in network ${n.Name}`)
         c.endpoints[n.Name] = {
@@ -207,6 +215,7 @@ class FakeDocker {
       next: 1,
     }
     this.networks.push(n)
+    this.onCreated(n.Name)
     return { id: n.Id }
   }
 
@@ -248,6 +257,8 @@ class FakeDocker {
       inspect: async () => {
         this.#alive()
         const c = this.#container(id)
+        if (this.dropped.delete(c.Name))
+          throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
         return {
           Id: c.Id,
           Name: `/${c.Name}`,
@@ -898,7 +909,7 @@ describe('when Docker refuses the new networks', () => {
     await expect(api.networks.recreate({ kind: 'project', id: s.pid })).rejects.toMatchObject({
       code: 'BAD_REQUEST',
       message: expect.stringContaining(
-        `Could not recreate the networks: Docker refused to create p-shop_names with the addresses ${NEW.names}: Pool overlaps with other one on this address space`,
+        `Could not recreate the networks: Docker refused to create p-shop_names with the addresses ${NEW.names}: Pool overlaps with other one on this address space\nThey were put back as Docker had them, with every container on them;`,
       ),
     })
     // the old addresses, on networks created again (the new p-shop went)
@@ -923,6 +934,112 @@ describe('when Docker refuses the new networks', () => {
       action: 'network.recreate_failed',
       target: 'shop',
       detail: expect.stringContaining('put back as they were'),
+    })
+  })
+
+  it('says which container Docker would not put back, not that every one is on them', async () => {
+    const s = shop()
+    fake.createErrors.set('p-shop', dockerError(403, 'Pool overlaps with other one on this address space'))
+    fake.connectErrors.set('shop-db-1', dockerError(500, 'no available IPv4 addresses on this network'))
+    const err = await api.networks.recreate({ kind: 'project', id: s.pid }).catch((e: Error) => e)
+    const lines = (err as Error).message.split('\n')
+    expect(lines).toContain(
+      'They were put back as Docker had them; the settings stay saved, so they still differ from Docker.',
+    )
+    expect(lines).toContainEqual(
+      expect.stringMatching(
+        /^Not put back: Could not connect shop-db-1 to p-shop: no available IPv4 addresses on this network/,
+      ),
+    )
+    // the others went on, and Docker answered: nothing is left to finish
+    expect(Object.keys(s.api2.endpoints).sort()).toEqual(['p-shop', 'p-shop_names'])
+    expect(markers()).toEqual([])
+  })
+
+  it('puts the other containers back when Docker drops one call, and keeps the marker for that one', async () => {
+    const s = shop()
+    fake.createErrors.set('p-shop', dockerError(403, 'Pool overlaps with other one on this address space'))
+    // both old networks are created again, then one connection drops
+    fake.onCreated = (name) => {
+      if (name === 'p-shop_names') fake.dropped.add('shop-api-1')
+    }
+    await expect(api.networks.recreate({ kind: 'project', id: s.pid })).rejects.toThrow(
+      'Putting the networks back as they were failed too: Could not inspect shop-api-1: read ECONNRESET',
+    )
+    fake.onCreated = () => {}
+    expect(Object.keys(s.api1.endpoints)).toEqual([])
+    for (const c of [s.api2, s.db1])
+      expect(Object.keys(c.endpoints).sort()).toEqual(['p-shop', 'p-shop_names'])
+    expect(markers()).toEqual([{ network: 'p-shop', phase: 'forward' }])
+
+    await resumeNetworkRecreates(app)
+    expect(Object.keys(s.api1.endpoints)).toEqual(['p-shop'])
+    expect(markers()).toEqual([])
+  })
+
+  it('keeps the marker when Docker goes away before the containers are back on the old networks', async () => {
+    const s = shop()
+    fake.createErrors.set('p-shop', dockerError(403, 'Pool overlaps with other one on this address space'))
+    // both old networks are created again, then the daemon stops
+    fake.onCreated = (name) => {
+      if (name === 'p-shop_names') fake.dead = true
+    }
+    await expect(api.networks.recreate({ kind: 'project', id: s.pid })).rejects.toMatchObject({
+      message: expect.stringMatching(
+        /Putting the networks back as they were failed too: Could not inspect shop-api-1: connect ECONNREFUSED[\s\S]*neither recreated nor as they were/,
+      ),
+    })
+    expect(Object.keys(s.api2.endpoints)).toEqual([])
+    expect(markers()).toEqual([{ network: 'p-shop', phase: 'forward' }])
+
+    // Docker is back: the recreate goes through, with every container on the new networks
+    fake.dead = false
+    fake.onCreated = () => {}
+    await resumeNetworkRecreates(app)
+    expect(fake.network('p-shop')).toMatchObject({ IPAM: { Config: [{ Subnet: NEW.containers }] } })
+    expect(Object.keys(s.api1.endpoints)).toEqual(['p-shop'])
+    for (const c of [s.api2, s.db1])
+      expect(Object.keys(c.endpoints).sort()).toEqual(['p-shop', 'p-shop_names'])
+    expect(markers()).toEqual([])
+    expect((await api.projects.network({ id: s.pid })).state.state).toBe('in-sync')
+  })
+})
+
+describe('finishing a recreate after a subnet or a gateway was cleared', () => {
+  /** A recreate that created the new `p-shop`, with the block's addresses, and then lost Docker. */
+  async function stuck(gateway: string) {
+    const s = shop()
+    await api.projects.setNetwork({ id: s.pid, settings: { subnet: BLOCK, gateway } })
+    fake.onCreated = () => {
+      fake.dead = true
+    }
+    await expect(api.networks.recreate({ kind: 'project', id: s.pid })).rejects.toThrow(
+      'neither recreated nor as they were',
+    )
+    fake.dead = false
+    fake.onCreated = () => {}
+    expect(fake.network('p-shop')).toMatchObject({
+      IPAM: { Config: [{ Subnet: NEW.containers, Gateway: gateway }] },
+    })
+    return s
+  }
+
+  it('does not keep a network with the subnet that was cleared since', async () => {
+    const s = await stuck('10.42.7.1')
+    await api.projects.setNetwork({ id: s.pid, settings: {} })
+    const result = await api.networks.recreate({ kind: 'project', id: s.pid })
+    expect(result.state).toMatchObject({ state: 'in-sync', differences: [] })
+    expect(fake.network('p-shop')?.IPAM.Config[0]?.Subnet).not.toBe(NEW.containers)
+    expect(Object.keys(s.api2.endpoints).sort()).toEqual(['p-shop', 'p-shop_names'])
+  })
+
+  it('does not keep a network with the gateway that was cleared since', async () => {
+    const s = await stuck('10.42.7.5')
+    await api.projects.setNetwork({ id: s.pid, settings: { subnet: BLOCK } })
+    const result = await api.networks.recreate({ kind: 'project', id: s.pid })
+    expect(result.state).toMatchObject({ state: 'in-sync', differences: [] })
+    expect(fake.network('p-shop')).toMatchObject({
+      IPAM: { Config: [{ Subnet: NEW.containers, Gateway: '10.42.7.1' }] },
     })
   })
 })
@@ -1185,13 +1302,13 @@ describe('at start', () => {
     expect(listAudit(db, 1)[0]?.detail).not.toContain('started again')
   })
 
-  /** Makes Docker refuse to start any container, as a host port taken since would. */
-  function refuseStarts(): () => void {
+  /** Makes Docker refuse to start any container, as a host port taken since would (`why` is called first). */
+  function refuseStarts(why = () => dockerError(500, 'port is already allocated')): () => void {
     const start = fake.getContainer.bind(fake)
     fake.getContainer = (id: string) => ({
       ...start(id),
       start: async () => {
-        throw dockerError(500, 'port is already allocated')
+        throw why()
       },
     })
     return () => {
@@ -1216,6 +1333,39 @@ describe('at start', () => {
       restore()
     }
     expect(s.api2.State).toBe('exited')
+  })
+
+  it('reports a container that cannot start as another network of it is gone', async () => {
+    const s = await cutShort()
+    s.api2.State = 'exited'
+    // a shared network it is on was pruned: Docker answers the start with 404 while the container is still there
+    const restore = refuseStarts(() => dockerError(404, 'network s-data not found'))
+    try {
+      expect(await api.networks.recreate({ kind: 'project', id: s.pid })).toMatchObject({
+        started: [],
+        notStarted: ['shop-api-2: network s-data not found'],
+      })
+    } finally {
+      restore()
+    }
+    expect(listAudit(db, 1)[0]?.detail).toContain('could not start shop-api-2: network s-data not found')
+  })
+
+  it('has nothing to report of a container removed just before its start', async () => {
+    const s = await cutShort()
+    s.api2.State = 'exited'
+    const restore = refuseStarts(() => {
+      fake.containers = fake.containers.filter((c) => c !== s.api2)
+      return dockerError(404, `No such container: ${s.api2.Id}`)
+    })
+    try {
+      expect(await api.networks.recreate({ kind: 'project', id: s.pid })).toMatchObject({
+        started: [],
+        notStarted: [],
+      })
+    } finally {
+      restore()
+    }
   })
 
   it("Recreate network's error, when it puts the networks back, says what it could not start", async () => {

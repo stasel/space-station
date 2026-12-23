@@ -12,8 +12,8 @@
  *   one (`DB_PASSWORD: ${{db.POSTGRES_PASSWORD}}`), so the two stay one value, and the canvas draws the arrow.
  * - A secret whose value is a placeholder (`changeme`, `example`, `<your password>`) is replaced with a random value
  *   when asked (`generateSecrets`), the same value wherever the file had the same placeholder. Only when every place
- *   the placeholder appears is a whole secret's value: a placeholder also written inside another value (a URL) or in
- *   a plain variable is left, with a warning to change it.
+ *   the placeholder appears is a whole secret's value: a placeholder also written inside another value (a URL), in a
+ *   plain variable or in a command (`redis-server --requirepass changeme`) is left, with a warning to change it.
  * - Host ports another service (or Space station, or the proxy) already maps get a warning; the review refuses them.
  *
  * The preview echoes no secret value: the browser has the text it sent, and what the import generated it never sees.
@@ -21,11 +21,14 @@
 import { randomBytes } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import {
+  type DotenvResult,
   hasReferences,
   idSchema,
   looksSecret,
   MAX_DEPENDENCIES,
+  MAX_PORTS,
   type Mount,
+  numberedSlug,
   parseDotenv,
   type ServiceSpec,
   SLUG_RE,
@@ -39,18 +42,23 @@ import type { App } from '#/app.ts'
 import {
   effectiveSpec,
   getProject,
+  insertService,
   listAllServices,
-  listServices,
   type Project,
-  saveDraft,
   saveSharedDraft,
 } from '#/core/records.ts'
-import { newProjectSlugProblem, newServiceSlugProblem } from '#/core/slugs.ts'
+import { newProjectSlugProblem, newServiceSlugProblem, takenSlugs } from '#/core/slugs.ts'
 import { usage } from '#/core/usage.ts'
 import { volumesRoot } from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
 import { newId } from '#/ids.ts'
-import { type DraftService, type ImportDraft, type ImportNote, ImportParseError } from './common.ts'
+import {
+  type DraftService,
+  type ImportDraft,
+  type ImportNote,
+  ImportParseError,
+  Interpolator,
+} from './common.ts'
 import { translateCompose } from './compose.ts'
 import { hasDockerRun, translateDockerRun } from './docker-run.ts'
 
@@ -192,7 +200,10 @@ function takenVolumeNames(app: App): Set<string> {
   return taken
 }
 
-/** The host ports in use, `8080/tcp` → who maps it. */
+/**
+ * The host ports in use, `8080/tcp` → who maps it. The proxy's are never free, as in the review (hostPortConflicts),
+ * also while there is no domain and it does not run.
+ */
 function hostPortsInUse(app: App): Map<string, string> {
   const used = new Map<string, string>()
   for (const s of listAllServices(app)) {
@@ -206,13 +217,39 @@ function hostPortsInUse(app: App): Map<string, string> {
     for (const m of spec.ports) used.set(`${m.hostPort}/${m.protocol}`, `${p?.slug ?? '?'}/${s.slug}`)
   }
   used.set(`${app.cfg.port}/tcp`, 'Space station')
-  const domains = app.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM domains')?.n ?? 0
-  if (domains > 0) {
-    used.set(`${app.cfg.caddyHttpPort}/tcp`, 'the proxy')
-    used.set(`${app.cfg.caddyHttpsPort}/tcp`, 'the proxy')
-    used.set(`${app.cfg.caddyHttpsPort}/udp`, 'the proxy')
-  }
+  used.set(`${app.cfg.caddyHttpPort}/tcp`, 'the proxy')
+  used.set(`${app.cfg.caddyHttpsPort}/tcp`, 'the proxy')
+  used.set(`${app.cfg.caddyHttpsPort}/udp`, 'the proxy')
   return used
+}
+
+/**
+ * The pasted .env as Compose reads one: a `${NAME}` in a value is filled in from the values above it, also one that is
+ * set again further down, but not in single quotes or after a \$. A value that cannot be read so stays as it is written.
+ */
+function composeEnv(parsed: DotenvResult, notes: ImportNote[]): Map<string, string> {
+  const env = new Map<string, string>()
+  /** Names whose last value uses a variable with none: a name set twice has one note at most. */
+  const unfilled = new Set<string>()
+  for (const { key, value, template } of parsed.assignments) {
+    const interp = new Interpolator(env)
+    let filled = value
+    unfilled.delete(key)
+    try {
+      filled = interp.substitute(template)
+      if (interp.missing.size) unfilled.add(key)
+    } catch (err) {
+      if (!(err instanceof ImportParseError)) throw err
+    }
+    env.set(key, filled)
+  }
+  // the variable's own name, not the one missing: that may be the end of a password with a $ in it
+  for (const key of unfilled)
+    notes.push({
+      level: 'warn',
+      text: `.env: ${key} uses a variable with no value above it, read as empty: put the value in single quotes to keep its $`,
+    })
+  return env
 }
 
 function fullPlan(app: App, raw: ImportInput): FullPlan {
@@ -220,7 +257,10 @@ function fullPlan(app: App, raw: ImportInput): FullPlan {
   const notes: ImportNote[] = []
   const parsedEnv = parseDotenv(input.env)
   for (const e of parsedEnv.errors) notes.push({ level: 'warn', text: `.env line ${e.line}: ${e.message}` })
-  const env = new Map(parsedEnv.entries.map((e) => [e.key, e.value]))
+  // docker run --env-file takes the values as they are written
+  const env = hasDockerRun(input.text)
+    ? new Map(parsedEnv.entries.map((e) => [e.key, e.value]))
+    : composeEnv(parsedEnv, notes)
 
   const existing = input.target.kind === 'existing' ? getProject(app, input.target.projectId) : null
   if (input.target.kind === 'existing' && !existing) throw new ImportError('That project is gone')
@@ -271,22 +311,21 @@ function fullPlan(app: App, raw: ImportInput): FullPlan {
 
   // ── slugs
   const exclude = new Set(input.exclude)
-  const takenSlugs = new Set(existing ? listServices(app, existing.id).map((s) => s.slug) : [])
+  const serverSlugs = takenSlugs(app)
+  /** Of the project's services, and of those of the file named so far. */
+  const slugs = new Set(serverSlugs.filter((s) => s.projectId === existing?.id).map((s) => s.slug))
   const target = { id: existing?.id ?? null, slug: project.slug }
   const slugOf = new Map<string, string>()
   for (const svc of draft.services) {
     const base = slugify(svc.key) || 'service'
-    let slug = base
-    for (
-      let n = 2;
-      takenSlugs.has(slug) || (SLUG_RE.test(project.slug) && newServiceSlugProblem(app, target, slug));
-      n++
-    ) {
-      const suffix = `-${n}`
-      slug = `${base.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
-      if (n > 99) break
-    }
-    takenSlugs.add(slug)
+    const refused = (slug: string) =>
+      slugs.has(slug) ||
+      (SLUG_RE.test(project.slug) && newServiceSlugProblem(app, target, slug, serverSlugs) !== null)
+    // up to a limit: what is refused can be the project's part of the names, whatever the service is called
+    let n = 1
+    while (n < 100 && refused(numberedSlug(base, n))) n++
+    const slug = numberedSlug(base, n)
+    slugs.add(slug)
     slugOf.set(svc.key, slug)
   }
 
@@ -414,10 +453,26 @@ function fullPlan(app: App, raw: ImportInput): FullPlan {
   for (const s of included)
     for (const [key, v] of Object.entries((s.spec as ServiceSpec).variables))
       values.push({ value: v.value, secret: v.secret, mark: () => s.placeholders.push(key), where: s, key })
+  /** The words a service runs: text like any other, so a secret made up for a placeholder in them would not reach it. */
+  const commands = included.flatMap((where) => {
+    const { command, entrypoint, healthcheck: check } = (where.spec as ServiceSpec).deploy
+    return [
+      { where, what: 'start command', words: command ?? [] },
+      { where, what: 'entrypoint', words: entrypoint ?? [] },
+      { where, what: 'health check command', words: check.type === 'command' ? check.command : [] },
+    ]
+  })
   const placeholders = new Set<string>()
   const warned = new Set<string>()
   for (const p of new Set(values.filter((v) => v.secret && isPlaceholder(v.value)).map((v) => v.value))) {
-    const safe = values.every((v) => !v.value.includes(p) || (v.value === p && v.secret))
+    const inCommands = commands.filter((c) => c.words.some((w) => w.includes(p)))
+    const safe =
+      !inCommands.length && values.every((v) => !v.value.includes(p) || (v.value === p && v.secret))
+    for (const c of inCommands)
+      c.where.notes.push({
+        level: 'warn',
+        text: `Its ${c.what} has ${p} in it: where that is the same secret, change it there too`,
+      })
     for (const v of values)
       if (v.value === p && v.secret) {
         if (safe) v.mark()
@@ -446,10 +501,14 @@ function fullPlan(app: App, raw: ImportInput): FullPlan {
   for (const s of included) {
     const r = serviceSpecSchema.safeParse(s.spec)
     if (!r.success) s.errors = r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
-    for (const m of (s.spec as ServiceSpec).ports) {
+    const { ports } = s.spec as ServiceSpec
+    // an input's limit, which the schema of a stored spec leaves out
+    if (ports.length > MAX_PORTS)
+      s.errors.push(`More than ${MAX_PORTS} port mappings: import fewer, or use host network mode`)
+    for (const m of ports) {
       const k = `${m.hostPort}/${m.protocol}`
       const who = used.get(k) ?? mappedHere.get(k)
-      if (who) s.notes.push({ level: 'warn', text: `Host port ${k} is taken by ${who}` })
+      if (who && who !== s.slug) s.notes.push({ level: 'warn', text: `Host port ${k} is taken by ${who}` })
       else mappedHere.set(k, s.slug)
     }
   }
@@ -513,14 +572,13 @@ export function applyImport(app: App, raw: ImportInput, who: { actor: string; ip
       Object.entries(vars).map(([k, v]) => [k, v.secret ? { ...v, value: value(v.value) } : v]),
     )
 
-  const t = Date.now()
   let projectId = existing?.id ?? ''
   app.db.tx(() => {
     if (!existing) {
       projectId = newId()
       app.db.run(
         `INSERT INTO projects (id, slug, name, description, created_at, updated_at) VALUES (:id, :slug, :name, '', :t, :t)`,
-        { id: projectId, slug: plan.project.slug, name: plan.project.name, t },
+        { id: projectId, slug: plan.project.slug, name: plan.project.name, t: Date.now() },
       )
     }
     const fresh = plan.shared.filter((s) => s.origin !== 'existing')
@@ -540,21 +598,16 @@ export function applyImport(app: App, raw: ImportInput, who: { actor: string; ip
       )?.n ?? 0
     for (const s of chosen) {
       const spec = s.spec as ServiceSpec
-      const id = newId()
-      app.db.run(
-        `INSERT INTO services (id, project_id, slug, name, icon, icon_color, position, created_at, updated_at)
-         VALUES (:id, :p, :slug, :name, :icon, '', :pos, :t, :t)`,
-        {
-          id,
-          p: projectId,
-          slug: s.slug,
-          name: s.key.slice(0, 64),
-          icon: input.icons[s.key] ?? '',
-          pos: ++position,
-          t,
-        },
-      )
-      saveDraft(app, id, { ...spec, variables: withValues(spec.variables) })
+      insertService(app, {
+        projectId,
+        slug: s.slug,
+        name: s.key.slice(0, 64),
+        icon: input.icons[s.key] ?? '',
+        iconColor: '',
+        position: ++position,
+        canvas: null,
+        draft: { ...spec, variables: withValues(spec.variables) },
+      })
     }
   })
 

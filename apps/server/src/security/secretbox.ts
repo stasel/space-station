@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { syncPath } from '#/db/migrate.ts'
 import type { Settings } from '#/db/settings.ts'
 
 const PREFIX = 'v1.'
@@ -36,24 +37,32 @@ export class SecretBox {
   }
 }
 
-/** Reads the master key file; null when there is none. */
-export function loadMasterKey(file: string): Buffer | null {
+/** Reads the master key file; null when there is none, 'damaged' when it holds no 32-byte base64 key. */
+export function loadMasterKey(file: string): Buffer | 'damaged' | null {
   if (!existsSync(file)) return null
   const key = Buffer.from(readFileSync(file, 'utf8').trim(), 'base64')
-  if (key.length !== 32) throw new Error(`${file} does not contain a 32-byte base64 key`)
-  return key
+  return key.length === 32 ? key : 'damaged'
 }
 
-/** Writes a new random master key (mode 0600). Never replaces an existing file. */
+/**
+ * Writes a new random master key (mode 0600). Never replaces an existing file. It is on the disk before this returns:
+ * the caller seals values with it next, and a power loss must not leave them without their key.
+ */
 export function createMasterKey(file: string): Buffer {
   mkdirSync(dirname(file), { recursive: true })
   const key = randomBytes(32)
   writeFileSync(file, `${key.toString('base64')}\n`, { mode: 0o600, flag: 'wx' })
   chmodSync(file, 0o600)
+  syncPath(file)
+  try {
+    syncPath(dirname(file))
+  } catch {
+    // a file system that cannot sync a folder: the key is written, only its name may not survive a power loss
+  }
   return key
 }
 
-/** The master key file is missing or does not belong to the database: the panel must not start. */
+/** The master key file is missing, damaged or does not belong to the database: the panel must not start. */
 export class MasterKeyError extends Error {
   override name = 'MasterKeyError'
 }
@@ -67,11 +76,20 @@ const RESTORE_HINT =
  * values that no single key opens:
  * - the key file is only created while the database has no settings.keyCheck (a first run), and the check is sealed
  *   with it then, before any other value;
- * - a key file that is there must open the check.
+ * - a key file that is there must hold a key, and open the check. A damaged one is never replaced here, not even while
+ *   nothing was sealed with it (a first start cut short): the file could be a key put at the wrong place.
  */
 export function openSecretBox(file: string, settings: Settings): { box: SecretBox; created: boolean } {
   const check = settings.get('keyCheck')
   let key = loadMasterKey(file)
+  if (key === 'damaged')
+    throw new MasterKeyError(
+      `The master key ${file} is damaged: it does not contain a 32-byte base64 key. ${
+        check
+          ? RESTORE_HINT
+          : 'This database has nothing encrypted with it yet. If you have the right key, put it in this file; otherwise move the file away, and the next start creates a new key.'
+      }`,
+    )
   const created = !key
   if (!key) {
     if (check)

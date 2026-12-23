@@ -2,7 +2,7 @@ import { mkdtempSync } from 'node:fs'
 import { type AddressInfo, createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { SESSION_KEY_HEADER } from '@space-station/shared'
+import { IN_PROGRESS_DEPLOYMENT, SESSION_KEY_HEADER } from '@space-station/shared'
 import { createTRPCClient, httpLink } from '@trpc/client'
 import { type Panel, startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
@@ -104,14 +104,12 @@ export async function bootPanel(env: Record<string, string> = {}): Promise<Harne
   }
 }
 
-const IN_PROGRESS = new Set(['queued', 'building', 'deploying'])
-
 /** Polls until the deployment has finished and returns its final state. */
 export async function waitForDeployment(h: Harness, id: string, timeoutMs = 240_000) {
   const until = Date.now() + timeoutMs
   while (Date.now() < until) {
     const d = await h.api.deployments.get.query({ id })
-    if (!IN_PROGRESS.has(d.status ?? '')) return d
+    if (!IN_PROGRESS_DEPLOYMENT.has(d.status)) return d
     await new Promise((r) => setTimeout(r, 500))
   }
   throw new Error(`Deployment ${id} did not finish in time`)

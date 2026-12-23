@@ -1,5 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import { FirstLineReader, parsePidLine, TERMINAL_START } from '#/docker/terminal.ts'
+import { Duplex } from 'node:stream'
+import type Docker from 'dockerode'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  containerStopped,
+  FirstLineReader,
+  openTerminal,
+  parsePidLine,
+  TERMINAL_START,
+} from '#/docker/terminal.ts'
 
 // The start of a terminal's shell (docker/terminal.ts): the script prints the shell's PID on its first line, which the
 // server reads off the TTY's output, however Docker cut it into chunks, and never passes on to the browser.
@@ -60,11 +68,93 @@ describe('parsePidLine', () => {
   })
 })
 
+describe('openTerminal', () => {
+  /** An exec whose connection the test writes to, ends or breaks. */
+  async function opened() {
+    const stream = new Duplex({ read() {}, write: (_chunk, _enc, cb) => cb() })
+    const container = {
+      exec: async () => ({
+        start: async () => stream,
+        inspect: async () => ({ Running: false, ExitCode: 0 }),
+      }),
+    } as unknown as Docker.Container
+    const opening = openTerminal({} as Docker, container, { cols: 80, rows: 24, root: false })
+    stream.push('42\r\n/ # ')
+    const t = await opening
+    let text = ''
+    t.output.on('data', (c: Buffer) => {
+      text += c.toString()
+    })
+    const ended = new Promise<void>((r) => t.output.once('end', r))
+    return { stream, t, ended, text: () => text }
+  }
+
+  it('ends its output with the shell', async () => {
+    const { stream, t, ended, text } = await opened()
+    expect(t.pid).toBe(42)
+    stream.push('exit\r\n')
+    stream.push(null)
+    await ended
+    expect(text()).toBe('/ # exit\r\n')
+    expect(await t.exited).toBe(0)
+  })
+
+  it('ends its output when the connection to Docker breaks, so the browser is told', async () => {
+    const { stream, t, ended, text } = await opened()
+    stream.destroy(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
+    await ended
+    expect(text()).toBe('/ # ')
+    expect(await t.exited).toBe(0)
+  })
+})
+
 describe('TERMINAL_START', () => {
   it('prints the PID first, then becomes bash or sh in the same process', () => {
     expect(TERMINAL_START.startsWith('echo "$$";')).toBe(true)
     // `exec` keeps the PID: the one printed is the shell the terminal talks to, and the one end() signals
     expect(TERMINAL_START).toContain('exec bash')
     expect(TERMINAL_START).toMatch(/exec sh$/)
+  })
+})
+
+describe('containerStopped', () => {
+  beforeEach(() => void vi.useFakeTimers())
+  afterEach(() => void vi.useRealTimers())
+
+  const STARTED = '2026-01-01T10:00:00Z'
+  type State = { Running: boolean; StartedAt: string }
+  const up: State = { Running: true, StartedAt: STARTED }
+  const down: State = { Running: false, StartedAt: STARTED }
+
+  /** What it says of a container whose inspects answer `states` in turn (the last one from then on), and the asks. */
+  async function ask(states: (State | Error)[], code: number | null) {
+    let asked = 0
+    const container = {
+      inspect: async () => {
+        const state = states[Math.min(asked++, states.length - 1)]
+        if (state instanceof Error) throw state
+        return { State: state }
+      },
+    } as unknown as Docker.Container
+    const answer = containerStopped(container, STARTED, code)
+    await vi.runAllTimersAsync()
+    return { stopped: await answer, asked }
+  }
+
+  it('asks again after a killed shell, as Docker records the stop a moment later', async () => {
+    expect(await ask([up, up, down], 137)).toEqual({ stopped: true, asked: 3 })
+    expect(await ask([up, down], null)).toEqual({ stopped: true, asked: 2 })
+  })
+
+  it('says a container that goes on running did not stop, at once unless the shell was killed', async () => {
+    expect(await ask([up], 0)).toEqual({ stopped: false, asked: 1 })
+    const killed = await ask([up], 137)
+    expect(killed.stopped).toBe(false)
+    expect(killed.asked).toBeGreaterThan(1)
+  })
+
+  it('takes one that is gone, or started again since, as stopped', async () => {
+    expect((await ask([new Error('no such container')], 137)).stopped).toBe(true)
+    expect((await ask([{ Running: true, StartedAt: '2026-01-01T11:00:00Z' }], 137)).stopped).toBe(true)
   })
 })

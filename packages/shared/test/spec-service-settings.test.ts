@@ -70,6 +70,56 @@ describe('a tmpfs on the path of another mount', () => {
   })
 })
 
+describe('what Docker refuses when it creates the container', () => {
+  const refused = (spec: ServiceSpec) => {
+    // a stored spec still loads
+    expect(serviceSpecObject.safeParse(spec).success).toBe(true)
+    return issues(spec)
+  }
+
+  it('a relative working directory', () => {
+    const withDir = (workingDir: string) => ({ ...base, deploy: { ...base.deploy, workingDir } })
+    expect(refused(withDir('app'))).toEqual([['deploy.workingDir', 'Use an absolute path starting with /']])
+    expect(deployIssues(withDir('./app').deploy).map((i) => i.field)).toEqual(['workingDir'])
+    expect(issues(withDir(''))).toEqual([])
+    expect(issues(withDir('/app'))).toEqual([])
+  })
+
+  it('a mount on /, however it is spelled', () => {
+    const message = 'Docker cannot mount on /: use a path below it'
+    const spec: ServiceSpec = {
+      ...base,
+      mounts: [
+        { type: 'volume', volume: 'data', target: '/', readOnly: false },
+        { type: 'bind', source: '/srv', target: '//./', readOnly: true },
+      ],
+      advanced: { ...base.advanced, tmpfs: [{ target: '/', sizeMb: null }] },
+    }
+    expect(refused(spec)).toEqual([
+      ['mounts.0.target', message],
+      ['mounts.1.target', message],
+      ['advanced.tmpfs.0.target', message],
+    ])
+    // the whole file system of the server is a source Docker takes
+    const root: Mount = { type: 'bind', source: '/', target: '/host', readOnly: true }
+    expect(issues({ ...base, mounts: [root] })).toEqual([])
+  })
+
+  it('an extra host without an IP address', () => {
+    const withHosts = (...extraHosts: string[]) => ({
+      ...base,
+      advanced: { ...base.advanced, extraHosts },
+    })
+    expect(refused(withHosts('ok:10.0.0.5', 'nas:not.an.ip', 'old:010.0.0.1'))).toEqual([
+      ['advanced.extraHosts.1', 'not.an.ip is not an IP address: use one, or host-gateway for the server'],
+      ['advanced.extraHosts.2', '010.0.0.1 is not an IP address: use one, or host-gateway for the server'],
+    ])
+    expect(
+      issues(withHosts('host.docker.internal:host-gateway', 'v6:fd00::10', 'lo:::1', 'm:::ffff:10.0.0.5')),
+    ).toEqual([])
+  })
+})
+
 describe('an uptime health check', () => {
   const withHealth = (healthcheck: Healthcheck, healthTimeoutSeconds: number): ServiceSpec => ({
     ...base,
@@ -83,7 +133,11 @@ describe('an uptime health check', () => {
     ])
     expect(issues(withHealth({ type: 'uptime', seconds: 60 }, 60))).toHaveLength(1)
     expect(
-      deployIssues({ healthcheck: { type: 'uptime', seconds: 180 }, healthTimeoutSeconds: 120 }),
+      deployIssues({
+        healthcheck: { type: 'uptime', seconds: 180 },
+        healthTimeoutSeconds: 120,
+        workingDir: '',
+      }),
     ).toEqual([{ field: 'healthTimeoutSeconds', message }])
   })
 

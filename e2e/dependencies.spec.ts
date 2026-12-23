@@ -1,6 +1,14 @@
 import { expect, type Locator, type Page, test } from '@playwright/test'
 import { CONTAINER_TIMEOUT, DEPLOY_TIMEOUT, RUN } from './fixtures.ts'
-import { call, expectOnline, openProject, openService, serviceCard, withSignedInPage } from './helpers.ts'
+import {
+  call,
+  closeSheet,
+  expectOnline,
+  openProject,
+  openService,
+  serviceCard,
+  withSignedInPage,
+} from './helpers.ts'
 
 // Depends on (features/depends-on-picker.tsx, the Start and Stop dialogs in features/service-actions.tsx): web is made
 // to depend on db in its General tab, which stages it and draws a dashed arrow that turns solid once deployed; Stop on
@@ -51,11 +59,6 @@ test.afterAll(async ({ browser }) => {
 
 /** The sheet's controls, in its header. */
 const controls = (sheet: Locator) => sheet.getByRole('group', { name: 'Controls' })
-
-async function closeSheet(sheet: Locator) {
-  await sheet.getByRole('button', { name: 'Close', exact: true }).click()
-  await expect(sheet).toBeHidden()
-}
 
 /** The canvas's one arrow, by its title. */
 const arrow = (page: Page) => page.locator('.react-flow__edge')

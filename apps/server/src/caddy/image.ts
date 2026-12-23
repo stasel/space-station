@@ -81,6 +81,8 @@ export async function prepareImage(
       },
     )
     if (signal.aborted) throw new Error('Cancelled')
+    if (res.timedOut)
+      throw new Error('Building the Caddy image was stopped after 30 minutes, the longest it may take')
     if (res.code !== 0) {
       const last = res.stderr.trim().split('\n').slice(-3).join(' ').trim()
       throw new Error(`Building the Caddy image failed (exit ${res.code}): ${last || 'see the build log'}`)

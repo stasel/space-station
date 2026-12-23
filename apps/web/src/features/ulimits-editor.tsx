@@ -6,13 +6,15 @@ import {
   ulimitIssues,
 } from '@space-station/shared'
 import { Plus, Trash2 } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useId, useRef } from 'react'
 import { EmptyHint, InfoTip } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { useRowFocus } from '@/hooks/use-row-focus'
+import { useRowKeys } from '@/hooks/use-row-keys'
 
 /** Every row has valid numbers (an empty or invalid field is NaN) and no name is listed twice. */
 export function ulimitsValid(ulimits: readonly Ulimit[]): boolean {
@@ -60,33 +62,20 @@ export function UlimitsEditor({ ulimits, onChange }: { ulimits: Ulimit[]; onChan
   const id = useId()
   const rowsRef = useRef<HTMLDivElement>(null)
   const addRef = useRef<HTMLButtonElement>(null)
-  /** After an add or a remove, the row whose name select takes the focus (-1: the Add button). */
-  const [focusRow, setFocusRow] = useState<number | null>(null)
-  useEffect(() => {
-    if (focusRow === null) return
-    const select =
-      focusRow >= 0 ? rowsRef.current?.querySelectorAll<HTMLElement>('[data-ulimit-name]')[focusRow] : null
-    ;(select ?? addRef.current)?.focus()
-    setFocusRow(null)
-  }, [focusRow])
-
-  /**
-   * A key per row that stays with it when a row above is removed, so a field never shows the text typed into the
-   * row it replaced (both invalid: NaN). Rows replaced from outside (Reset) get the keys of their positions.
-   */
-  const keys = useRef<number[]>([])
-  const lastKey = useRef(0)
-  while (keys.current.length < ulimits.length) keys.current.push(++lastKey.current)
-  keys.current.length = ulimits.length
+  // the row's name select, after an add as after a remove
+  const { focusRow, removed } = useRowFocus(
+    (i) => rowsRef.current?.querySelectorAll<HTMLElement>('[data-ulimit-name]')[i],
+    addRef,
+  )
+  const { keys, removeKey } = useRowKeys(ulimits.length)
 
   const used = new Set(ulimits.map((u) => u.name))
   const next = ADD_ORDER.find((n) => !used.has(n))
   const update = (i: number, u: Ulimit) => onChange(ulimits.map((x, j) => (j === i ? u : x)))
   const remove = (i: number) => {
-    keys.current.splice(i, 1)
+    removeKey(i)
     onChange(ulimits.filter((_, j) => j !== i))
-    // the row that takes its place, or the one before it, or the Add button
-    setFocusRow(ulimits.length > 1 ? Math.min(i, ulimits.length - 2) : -1)
+    removed(i, ulimits.length)
   }
 
   return (
@@ -104,7 +93,7 @@ export function UlimitsEditor({ ulimits, onChange }: { ulimits: Ulimit[]; onChan
               invalid(field) ? `${row}-error ${row}-hint` : `${row}-hint`
             return (
               <fieldset
-                key={keys.current[i]}
+                key={keys[i]}
                 aria-label={`Ulimit ${u.name}`}
                 className="min-w-0 rounded-lg border bg-card/40 px-3 py-2"
               >
@@ -206,7 +195,7 @@ export function UlimitsEditor({ ulimits, onChange }: { ulimits: Ulimit[]; onChan
         onClick={() => {
           if (!next) return
           onChange([...ulimits, { name: next, soft: Number.NaN, hard: Number.NaN }])
-          setFocusRow(ulimits.length)
+          focusRow(ulimits.length)
         }}
       >
         <Plus />

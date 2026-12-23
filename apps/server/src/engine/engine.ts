@@ -15,19 +15,23 @@ import {
 } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { deploymentSecrets, domainNames, resolvedImageRef, resolveEnv } from '#/core/env.ts'
+import { deploymentSecrets, domainNames, resolvedImageRef, resolveEnv, secretImageName } from '#/core/env.ts'
 import { builtImageRepo, EDGE_NETWORK, isNamesNetwork, volumeName } from '#/core/naming.ts'
 import {
   type DeploymentRow,
   type DeployTrigger,
   deploymentEnv,
+  deploymentSettings,
   deploymentSpec,
   getDeployment,
   getProject,
   getService,
+  IN_PROGRESS_SQL,
+  INTERRUPTED_ERROR,
   listServices,
   type Project,
   type Service,
+  serviceLabel,
   updateDeployment,
 } from '#/core/records.ts'
 import {
@@ -52,22 +56,24 @@ import {
   volumePath,
 } from '#/core/volume-storage.ts'
 import { audit } from '#/db/audit.ts'
-import { dockerErrorMessage, isConflict, isNotFound } from '#/docker/client.ts'
+import { dockerErrorMessage, isConflict, isNotFound, shortId } from '#/docker/client.ts'
 import { knownGpuCards } from '#/docker/gpu-cards.ts'
 import { gpuHint } from '#/docker/host.ts'
-import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
+import { isOurs, LABEL } from '#/docker/labels.ts'
 import { tailContainerLogs } from '#/docker/logs.ts'
 import type { ContainerStates } from '#/docker/state.ts'
 import { claimVolumeDelete, removeStaleHelpers } from '#/docker/volume-backup.ts'
 import { getCommit } from '#/github/api.ts'
 import { buildFromGitHub } from '#/github/build.ts'
 import { lsRemoteHeads } from '#/github/git.ts'
+import { githubToken } from '#/github/token.ts'
 import { newId } from '#/ids.ts'
 import { createRedactor } from '#/security/redact.ts'
 import { DriftChecker, type DriftReport } from './drift.ts'
 import { type GateResult, healthGate } from './health.ts'
-import { beginImageWork, markImageUsed, trackPulledImage } from './image-tracking.ts'
+import { beginImageWork, markImageUsed, recordSecretNames, trackPulledImage } from './image-tracking.ts'
 import {
+  hasHealthcheck,
   type ImageInfo,
   inspectImage,
   PullError,
@@ -82,7 +88,6 @@ import {
   ensureServiceInfra,
   type NamesSync,
   retainedContainer,
-  serviceLabel,
   syncNames,
   VolumeRefusedError,
   withServiceVolumes,
@@ -196,6 +201,11 @@ export interface EnqueueOptions {
   /** GitHub sources: build this commit (trigger 'commit') instead of the branch head. */
   commit?: string
   /**
+   * Image sources: the digest an update (trigger 'update') is for, as the check found it. When its pull fails, only a
+   * local copy with this digest is used in its place.
+   */
+  digest?: string
+  /**
    * A redeploy nobody asked for (an apply changed what the service's variables resolve to, elsewhere): a service that
    * is stopped when it runs (Stop clicked while it was queued too) stays stopped. It gets its new container, which
    * runs once the service is started.
@@ -211,8 +221,17 @@ const STRATEGY_TEXT: Record<DeployStrategy, string> = {
   recreate: 'stop the old container, then start the new one (brief downtime)',
 }
 
+/** For a stop: a container that is stopped already, or gone, is down as asked. */
 const ignore304 = (err: unknown) => {
   if ((err as { statusCode?: number }).statusCode !== 304 && !isNotFound(err)) throw err
+}
+
+/**
+ * For a start: only a container that runs already is as asked. Docker answers 404 when the container, or a network it
+ * is on, is gone (`docker system prune` removes both): nothing runs then, so that is an error.
+ */
+const ignoreRunning = (err: unknown) => {
+  if ((err as { statusCode?: number }).statusCode !== 304) throw err
 }
 
 /**
@@ -225,12 +244,42 @@ const withDockerHint = (app: App, err: unknown): unknown => {
   return hint ? new DeployError(`${message}. ${hint}`) : err
 }
 
+/**
+ * What a start or restart of an existing container failed with: Docker's error with its hint (withDockerHint), or a
+ * DeployError that says to redeploy when the container, or a network it is on, is gone, which only a new container
+ * mends.
+ */
+const startError = (app: App, err: unknown): unknown => {
+  const hinted = withDockerHint(app, err)
+  return hinted === err && isNotFound(err)
+    ? new DeployError(
+        `Docker cannot start the container: ${dockerErrorMessage(err)}. Redeploy the service to create it again.`,
+      )
+    : hinted
+}
+
+/** Starts a container a deployment left stopped; one that runs already is as asked. Throws a startError. */
+async function startExisting(app: App, container: Docker.Container): Promise<void> {
+  try {
+    await container.start().catch(ignoreRunning)
+  } catch (err) {
+    throw startError(app, err)
+  }
+}
+
 /** The previous container a recreate stopped, put back as it was when the deploy fails. */
 interface StoppedPrevious {
   container: Docker.Container
   spec: ServiceSpec
   /** Running (or restarting) before the deploy stopped it. */
   wasRunning: boolean
+}
+
+/** The Host header of an HTTP health check: the service's main hostname, or localhost without one. */
+function probeHostOf(app: App, spec: ServiceSpec): string {
+  const route = primaryRoute(spec)
+  const domain = route && domainNames(app).get(route.domainId)
+  return domain ? hostnameFor(route.subdomain, domain) : 'localhost'
 }
 
 /** Whether Caddy routes hostnames to the service's container: bridge mode, an HTTP address on an existing domain. */
@@ -306,6 +355,8 @@ export class Engine {
   readonly #done = new Map<string, Promise<void>>()
   /** Start/stop/restart/delete in flight, per service (deployments show through their own rows). */
   readonly #actions = new Map<string, number>()
+  /** Services whose delete has begun (deleteService): a staged deletion cannot be taken back any more. */
+  readonly #deleting = new Set<string>()
   /** Services whose locks exclusive() holds, with how many holds each: busy meanwhile, their status unchanged. */
   readonly #exclusive = new Map<string, number>()
   /** Services whose interrupted deployments are being recovered, with how many recoveries each has queued. */
@@ -344,7 +395,11 @@ export class Engine {
     return this.#done.get(deploymentId) ?? Promise.resolve()
   }
 
-  /** Runs a start/stop/restart/delete under the service's lock; the service shows as busy meanwhile. */
+  /**
+   * Runs a start/stop/restart/delete under the service's lock; the service shows as busy meanwhile. Pages are told once
+   * it is over, also when it failed: by then the desired state and the restart policy may have changed, and a page that
+   * looked while it ran shows the service as deploying.
+   */
   async #action<T>(serviceId: string, fn: () => Promise<T>): Promise<T> {
     this.#actions.set(serviceId, (this.#actions.get(serviceId) ?? 0) + 1)
     try {
@@ -353,9 +408,15 @@ export class Engine {
       const n = (this.#actions.get(serviceId) ?? 1) - 1
       if (n > 0) this.#actions.set(serviceId, n)
       else this.#actions.delete(serviceId)
-      this.#forgetDrift(serviceId)
+      this.drift.forget(serviceId)
+      this.#changedById(serviceId)
       this.#syncPendingNames(serviceId)
     }
+  }
+
+  /** The service is being deleted now: not only staged for deletion, or waiting for its lock. */
+  deleting(serviceId: string): boolean {
+    return this.#deleting.has(serviceId)
   }
 
   /** A service with a deployment, an action or a recovery in flight in this process. */
@@ -479,6 +540,13 @@ export class Engine {
     let error: string | null = null
     /** The image name and mounts as resolved (their `${{…}}` references): what image_ref and mounts record. */
     let resolved: { image: string | null; mounts: string | null } | null = null
+    // now, as the references are resolved: an apply can take the variable away while this deployment waits or pulls
+    const secretName = secretImageName(
+      app,
+      project.id,
+      svc.slug,
+      (opts.from ? deploymentSettings(app, opts.from) : svc.spec)?.source,
+    )
     if (opts.from) {
       spec = deploymentSpec(app, opts.from)
       env = deploymentEnv(app, opts.from)
@@ -558,9 +626,12 @@ export class Engine {
       .run(serviceId, async () => {
         if (opts.after) await Promise.race([opts.after.catch(() => {}), stopWaiting.promise])
         this.#waiting.delete(id)
-        await this.#run(id, opts, pending)
+        await this.#run(id, opts, pending, secretName)
       })
-      .catch((err) => app.log.error({ err, deployment: id }, 'deployment crashed'))
+      .catch((err) => {
+        app.log.error({ err, deployment: id }, 'deployment crashed')
+        this.#failCrashed(svc, id, err)
+      })
     this.#done.set(id, done)
     void done.finally(() => {
       this.#waiting.delete(id)
@@ -569,6 +640,24 @@ export class Engine {
       this.activeChanged(serviceId)
     })
     return id
+  }
+
+  /**
+   * Fails a deployment that threw outside #run's own error handling (its log file could not be opened, say) and is
+   * still recorded as in progress: the service would read as deploying, and refuse a redeploy, until the next start.
+   * Never throws: on a shutdown the database may be closed already, and the next start fails it as interrupted.
+   */
+  #failCrashed(svc: Service, id: string, err: unknown): void {
+    const app = this.#app
+    this.#running.delete(id)
+    try {
+      if (!IN_PROGRESS_DEPLOYMENT.has(getDeployment(app, id)?.status ?? 'failed')) return
+      updateDeployment(app, id, { status: 'failed', error: dockerErrorMessage(err), finished_at: Date.now() })
+      app.bus.deploymentDone(id)
+      this.#changed(svc, id)
+    } catch (e) {
+      app.log.warn({ err: e, deployment: id }, 'cannot record that a deployment crashed')
+    }
   }
 
   /**
@@ -613,7 +702,13 @@ export class Engine {
     timer.abort()
   }
 
-  async #run(id: string, opts: EnqueueOptions, pendingEnv?: Record<string, string>): Promise<void> {
+  /** `secretName`: the image name as written, when it reached a secret as the deployment was queued. */
+  async #run(
+    id: string,
+    opts: EnqueueOptions,
+    pendingEnv: Record<string, string> | undefined,
+    secretName: string | null,
+  ): Promise<void> {
     const app = this.#app
     if (this.#closing) return
     const dep = getDeployment(app, id)
@@ -692,8 +787,13 @@ export class Engine {
       env = source.env
       updateDeployment(app, id, { image_id: image.id, repo_digest: image.repoDigest })
       // the deployment names its image now, which keeps it from the cleanup; a tracked image's week starts again
-      // (a rollback or a kept image is used without a pull)
-      markImageUsed(app, image.id)
+      // (a rollback or a kept image is used without a pull). A name that reaches a secret is kept as written with it,
+      // also one whose variable was made secret since this deployment was queued
+      markImageUsed(
+        app,
+        image.id,
+        secretName ?? secretImageName(app, project.id, svc.slug, deploymentSettings(app, dep).source),
+      )
       releaseSource()
       checkpoint()
 
@@ -750,7 +850,7 @@ export class Engine {
           // e.g. cancelled while the previous container took its time to stop: the new one never runs
           checkpoint()
         }
-        const created = await steps.run('create', async () => {
+        const { container: created, name } = await steps.run('create', async () => {
           const options = containerCreateOptions({
             instanceId: app.instanceId,
             projectSlug: project.slug,
@@ -768,7 +868,7 @@ export class Engine {
           log.sys(`Creating container ${options.name}`)
           // Docker mounts a volume already here when it copies the image's files into it (an empty volume); under the
           // volumes' locks, so a delete of one never lands between their check and this
-          return withServiceVolumes(
+          const container = await withServiceVolumes(
             app,
             spec,
             (l) => log.sys(l),
@@ -777,12 +877,11 @@ export class Engine {
                 throw withDockerHint(app, err)
               }),
           )
+          return { container, name: options.name }
         })
         newContainer = created
-        updateDeployment(app, id, {
-          container_id: created.id,
-          container_name: (await created.inspect()).Name.replace(/^\//, ''),
-        })
+        // before any other Docker call: retention and the recovery find a container by its deployment's record only
+        updateDeployment(app, id, { container_id: created.id, container_name: name })
         checkpoint()
         if (!stayStopped) {
           await steps.run('start', async () => {
@@ -791,12 +890,6 @@ export class Engine {
             })
             log.sys('Container started')
           })
-          const domains = domainNames(app)
-          const route = primaryRoute(spec)
-          const probeHost =
-            route && domains.get(route.domainId)
-              ? hostnameFor(route.subdomain, domains.get(route.domainId) ?? '')
-              : 'localhost'
           // a failed (or cancelled) health check is the step that failed
           await steps.run('health', async () => {
             const gate = await healthGate({
@@ -804,8 +897,9 @@ export class Engine {
               docker,
               containerId: created.id,
               spec,
-              probeHost,
+              probeHost: probeHostOf(app, spec),
               imageHasHealthcheck: image.hasHealthcheck,
+              lastRestartOom: () => !!this.states.get(created.id)?.lastRestartOom,
               log,
               signal: ac.signal,
             })
@@ -917,7 +1011,7 @@ export class Engine {
             // runs again; a stopped service's container keeps 'no' (as stop() leaves it), so a reboot never starts it
             if (restore.wasRunning || svc.desiredState === 'running') {
               await restore.container.update({ RestartPolicy: restartPolicyFor(restore.spec) })
-              await restore.container.start().catch(ignore304)
+              await restore.container.start().catch(ignoreRunning)
               log.sys('The previous deployment was restarted')
             } else log.sys('The previous deployment stays stopped, as the service was before this deployment')
           } catch (e) {
@@ -969,8 +1063,7 @@ export class Engine {
     const { opts, log, signal, prev } = c
     if (c.spec.source.type !== 'github') throw new DeployError('Not a GitHub source')
     const src = c.spec.source
-    const sealed = app.settings.get('githubToken')
-    const token = sealed ? app.box.open(sealed) : null
+    const token = githubToken(app)
     let commit: { sha: string; message: string | null; author: string | null } | null = null
 
     if (opts.from) {
@@ -1015,12 +1108,12 @@ export class Engine {
         const head = await getCommit(src.repo, src.branch, token, signal)
         commit = { sha: head.sha, message: head.message, author: head.author }
       } catch (err) {
-        // the API may be rate limited; git itself still knows the branch head
-        const heads = await lsRemoteHeads(src.repo, token, signal).catch(() => {
+        // the API may be rate limited; git itself still knows the branch head (or the tag's commit: the API takes both)
+        const heads = await lsRemoteHeads(src.repo, token, signal, { tags: true }).catch(() => {
           throw new DeployError(err instanceof Error ? err.message : String(err))
         })
         const head = heads.find((h) => h.name === src.branch)
-        if (!head) throw new DeployError(`There is no branch ${src.branch} in ${src.repo}`)
+        if (!head) throw new DeployError(`There is no branch or tag ${src.branch} in ${src.repo}`)
         commit = { sha: head.sha, message: null, author: null }
       }
     }
@@ -1074,6 +1167,10 @@ export class Engine {
    * The image of an image-source deployment, with the reference a pull fetched it by (`pulledRef`); null when it is
    * an image Docker already had, the local copy a failed pull fell back to and a pull that found it up to date
    * included. Only a pulled image is tracked for the cleanup (engine/image-tracking.ts).
+   *
+   * An update is there to install a newer image: when its pull fails, the local copy is mostly the image that runs
+   * already, or one a rollback left behind, and it fails here, with the running container untouched. It goes on only
+   * with a copy that is the image it is for (`opts.digest`), which another service's pull brought.
    */
   async #resolveImage(
     docker: Docker,
@@ -1084,7 +1181,6 @@ export class Engine {
     log: DeploymentLogger,
     signal: AbortSignal,
   ): Promise<{ info: ImageInfo; pulledRef: string | null }> {
-    const short = (id: string) => id.replace(/^sha256:/, '').slice(0, 12)
     // An image whose tag a later pull moved reports no repo digest on the containerd image store, so the digest
     // already recorded for the same image id is carried forward: a rollback can still re-pull it once it is pruned.
     const withDigest = (info: ImageInfo, known: DeploymentRow): ImageInfo =>
@@ -1092,7 +1188,7 @@ export class Engine {
     if (opts.from) {
       let info = opts.from.image_id ? await inspectImage(docker, opts.from.image_id) : null
       if (info) {
-        log.sys(`Using image ${short(info.id)} from deployment #${opts.from.seq}`)
+        log.sys(`Using image ${shortId(info.id)} from deployment #${opts.from.seq}`)
         return { info: withDigest(info, opts.from), pulledRef: null }
       }
       if (opts.from.repo_digest) {
@@ -1109,7 +1205,7 @@ export class Engine {
     if (sameSource && opts.trigger === 'apply' && prev?.image_id) {
       const info = await inspectImage(docker, prev.image_id)
       if (info) {
-        log.sys(`Keeping the current image ${ref} (${short(info.id)}). Redeploy pulls a newer one.`)
+        log.sys(`Keeping the current image ${ref} (${shortId(info.id)}). Redeploy pulls a newer one.`)
         return { info: withDigest(info, prev), pulledRef: null }
       }
     }
@@ -1124,10 +1220,14 @@ export class Engine {
     }
     const { info, fallback, fetched } = pulled
     if (fallback !== null) {
-      log.err(`Pull failed (${fallback}); using the local image ${short(info.id)}`)
+      // on the containerd image store the image's id is the tag's digest
+      const wanted =
+        !!opts.digest && (info.id === opts.digest || !!info.repoDigest?.endsWith(`@${opts.digest}`))
+      if (opts.trigger === 'update' && !wanted) throw new DeployError(`Pull failed: ${fallback}`)
+      log.err(`Pull failed (${fallback}); using the local image ${shortId(info.id)}`)
       return { info, pulledRef: null }
     }
-    log.sys(`Image ${short(info.id)}${info.repoDigest ? ` · ${info.repoDigest}` : ''}`)
+    log.sys(`Image ${shortId(info.id)}${info.repoDigest ? ` · ${info.repoDigest}` : ''}`)
     return { info, pulledRef: fetched ? ref : null }
   }
 
@@ -1167,7 +1267,7 @@ export class Engine {
       await syncNames(this.#app, prev.id, { spec, projectSlug: project.slug, serviceSlug: svc.slug }),
     )
     if (!info.State.Running && !stayStopped) {
-      await c.start().catch(ignore304)
+      await startExisting(this.#app, c)
       log.sys('Started the container')
     }
   }
@@ -1200,12 +1300,12 @@ export class Engine {
       : null
     const rows = app.db.all<DeploymentRow>(
       `SELECT * FROM deployments WHERE service_id = :s AND container_id IS NOT NULL AND id != :a
-       AND status NOT IN ('queued', 'building', 'deploying') ORDER BY seq DESC`,
+       AND status NOT IN (${IN_PROGRESS_SQL}) ORDER BY seq DESC`,
       { s: serviceId, a: svc.activeDeploymentId ?? '' },
     )
     // the latest one that ended: deployments still queued behind it do their own retention
     const latest = app.db.get<{ id: string }>(
-      `SELECT id FROM deployments WHERE service_id = :s AND status NOT IN ('queued', 'building', 'deploying')
+      `SELECT id FROM deployments WHERE service_id = :s AND status NOT IN (${IN_PROGRESS_SQL})
        ORDER BY seq DESC LIMIT 1`,
       { s: serviceId },
     )
@@ -1240,10 +1340,10 @@ export class Engine {
        JOIN services s ON s.id = d.service_id
        LEFT JOIN deployments a ON a.id = s.active_deployment_id
        WHERE d.container_id IS NOT NULL AND d.id != COALESCE(a.id, '') AND d.container_id IS NOT a.container_id
-         AND d.status NOT IN ('queued', 'building', 'deploying')
+         AND d.status NOT IN (${IN_PROGRESS_SQL})
          AND NOT (d.status IN ('failed', 'cancelled') AND d.seq = (
            SELECT MAX(x.seq) FROM deployments x
-           WHERE x.service_id = d.service_id AND x.status NOT IN ('queued', 'building', 'deploying')))`,
+           WHERE x.service_id = d.service_id AND x.status NOT IN (${IN_PROGRESS_SQL})))`,
     )
     for (const { service_id: serviceId } of services) {
       if (this.#closing) return
@@ -1260,7 +1360,8 @@ export class Engine {
    * Removes the container of an inactive deployment after saving its last log lines (the deployment's view shows
    * them), with its anonymous volumes: Docker makes one for each folder the image declares as VOLUME that no mount
    * covers, unlabelled, and nothing else would ever remove it (named volumes stay). An image the panel built for the
-   * deployment goes with it; a rollback rebuilds the commit.
+   * deployment goes with it; a rollback rebuilds the commit. A live update hands its container on to the next
+   * deployment, so every deployment that ran in it is recorded as without one; `d`, the latest, keeps the log lines.
    */
   async #removeInactive(
     docker: Docker,
@@ -1281,11 +1382,20 @@ export class Engine {
     } catch (err) {
       if (!isNotFound(err)) throw err
     }
-    updateDeployment(app, d.id, {
-      container_id: null,
-      status: d.status === 'superseded' ? 'removed' : d.status,
-    })
-    if (d.image_ref && d.image_id) await this.#removeBuiltTag(docker, serviceId, d.image_ref, d.image_id)
+    const ranInIt = app.db.all<DeploymentRow>(
+      'SELECT * FROM deployments WHERE service_id = :s AND container_id = :c ORDER BY seq DESC',
+      { s: serviceId, c: containerId },
+    )
+    /** The image each tag names: a live update of a GitHub service tags the same image again. */
+    const tags = new Map<string, string>()
+    for (const r of ranInIt) {
+      updateDeployment(app, r.id, {
+        container_id: null,
+        status: r.status === 'superseded' ? 'removed' : r.status,
+      })
+      if (r.image_ref && r.image_id) tags.set(r.image_ref, r.image_id)
+    }
+    for (const [ref, imageId] of tags) await this.#removeBuiltTag(docker, serviceId, ref, imageId)
   }
 
   /**
@@ -1574,8 +1684,8 @@ export class Engine {
   }
 
   /**
-   * Starts the service's active container. `via`: the service whose start this one is part of, as one it depends on
-   * (engine/dependencies.ts), said in the audit entry.
+   * Starts the service's active container; a DeployError when it, or a network it is on, is gone. `via`: the service
+   * whose start this one is part of, as one it depends on (engine/dependencies.ts), said in the audit entry.
    */
   async start(serviceId: string, actor: string, opts: { via?: string } = {}): Promise<void> {
     await this.#action(serviceId, async () => {
@@ -1584,15 +1694,14 @@ export class Engine {
       const { container, spec } = this.#activeContainer(svc)
       this.#app.db.run(`UPDATE services SET desired_state = 'running' WHERE id = :id`, { id: serviceId })
       await this.#setRestartPolicy(container, restartPolicyFor(spec))
-      await container
-        .start()
-        .catch(ignore304)
-        .catch((err) => {
-          throw withDockerHint(this.#app, err)
-        })
+      await startExisting(this.#app, container)
       await this.states.inspect(container.id)
-      audit(this.#app.db, { actor, action: 'service.start', target: svc.slug, detail: viaDetail(opts.via) })
-      this.#changed(svc)
+      audit(this.#app.db, {
+        actor,
+        action: 'service.start',
+        target: serviceLabel(this.#app, serviceId),
+        detail: viaDetail(opts.via),
+      })
     })
   }
 
@@ -1610,8 +1719,12 @@ export class Engine {
       await this.#setRestartPolicy(container, { Name: 'no' })
       await container.stop({ t: spec.deploy.stopTimeoutSeconds }).catch(ignore304)
       await this.states.inspect(container.id)
-      audit(this.#app.db, { actor, action: 'service.stop', target: svc.slug, detail: viaDetail(opts.via) })
-      this.#changed(svc)
+      audit(this.#app.db, {
+        actor,
+        action: 'service.stop',
+        target: serviceLabel(this.#app, serviceId),
+        detail: viaDetail(opts.via),
+      })
     })
   }
 
@@ -1626,18 +1739,15 @@ export class Engine {
     if (!svc) return { ok: false, reason: 'Service not found' }
     const { container, spec } = this.#activeContainer(svc)
     const info = await container.inspect()
-    const domains = domainNames(app)
-    const route = primaryRoute(spec)
-    const domain = route ? domains.get(route.domainId) : undefined
     const say = (m: string) => app.log.debug({ service: svc.slug }, m)
     return healthGate({
       app,
       docker: app.docker.get().docker,
       containerId: container.id,
       spec: { ...spec, deploy: { ...spec.deploy, watchSeconds: 0 } },
-      probeHost: route && domain ? hostnameFor(route.subdomain, domain) : 'localhost',
+      probeHost: probeHostOf(app, spec),
       // the image's HEALTHCHECK is in the container's config when it has one
-      imageHasHealthcheck: !!info.Config?.Healthcheck?.Test?.length,
+      imageHasHealthcheck: hasHealthcheck(info.Config),
       log: { sys: say, out: say, err: say },
       signal: new AbortController().signal,
     })
@@ -1651,11 +1761,10 @@ export class Engine {
       this.#app.db.run(`UPDATE services SET desired_state = 'running' WHERE id = :id`, { id: serviceId })
       await this.#setRestartPolicy(container, restartPolicyFor(spec))
       await container.restart({ t: spec.deploy.stopTimeoutSeconds }).catch((err) => {
-        throw withDockerHint(this.#app, err)
+        throw startError(this.#app, err)
       })
       await this.states.inspect(container.id)
-      audit(this.#app.db, { actor, action: 'service.restart', target: svc.slug })
-      this.#changed(svc)
+      audit(this.#app.db, { actor, action: 'service.restart', target: serviceLabel(this.#app, serviceId) })
     })
   }
 
@@ -1734,17 +1843,31 @@ export class Engine {
    * asked, the volumes it was deployed with that no other service uses, with their folders (removeUnusedVolumes).
    * Volumes are server-wide, so a service of any project that uses one keeps it (core/usage.ts); so does a service
    * whose settings cannot be read, as it may. Only objects this install labelled are touched: a same-named volume it
-   * did not create is kept. Once the service's row is gone, a volume that cannot be removed is logged and reported in
-   * the result and the audit entry, never thrown. Returns the volumes kept and those that could not be removed, each
-   * as `<volume> (<why>)`. Takes the service's own lock: never call it under that lock (KeyedMutex is not reentrant);
-   * the project delete (engine/projects.ts) calls it under the project's lock only.
+   * did not create is kept. Once the service's row is gone, nothing is thrown, as the callers would report a service
+   * that is still there: a volume that cannot be removed is logged and reported in the result and the audit entry,
+   * its deployment logs and built images are logged (the clean-up removes built images that no deployment uses).
+   * Returns the volumes kept and those that could not be removed, each as `<volume> (<why>)`. Takes the service's own
+   * lock: never call it under that lock (KeyedMutex is not reentrant); the project delete (engine/projects.ts) calls
+   * it under the project's lock only.
+   *
+   * `staged`: an apply runs a staged deletion. Until the lock is there (the other deletes of the apply and a deploy of
+   * this service can take minutes) the user may take it back (Keep service) or stage it again, with its volumes or
+   * without. So the row decides then, not `withVolumes`, and a service that is kept is left alone. From that moment
+   * `deleting` is true, and staging refuses what it could no longer hold to.
    */
-  async deleteService(serviceId: string, withVolumes: boolean, actor: string): Promise<DeleteResult> {
+  async deleteService(
+    serviceId: string,
+    withVolumes: boolean,
+    actor: string,
+    opts: { staged?: boolean } = {},
+  ): Promise<DeleteResult> {
     const app = this.#app
     let result: DeleteResult = { keptVolumes: [], failedVolumes: [] }
-    await this.#action(serviceId, async () => {
+    const run = async () => {
       const svc = getService(app, serviceId)
-      if (!svc) return
+      if (!svc || (opts.staged && !svc.pendingDelete)) return
+      if (opts.staged) withVolumes = svc.pendingDelete === 2
+      this.#deleting.add(serviceId)
       const project = getProject(app, svc.projectId)
       const { docker } = app.docker.get()
       // read while its deployments are still there: the names its references resolved to when deployed count
@@ -1795,10 +1918,20 @@ export class Engine {
       const deploymentIds = app.db.all<{ id: string }>('SELECT id FROM deployments WHERE service_id = :s', {
         s: serviceId,
       })
+      recordSecretNames(app)
       app.db.run('DELETE FROM services WHERE id = :id', { id: serviceId })
-      for (const d of deploymentIds) removeDeploymentLogs(app, d.id)
+      for (const d of deploymentIds) {
+        try {
+          removeDeploymentLogs(app, d.id)
+        } catch (err) {
+          app.log.warn({ err, deployment: d.id }, 'cannot remove a log of a deleted service')
+        }
+      }
       if (project)
-        await this.#untagBuiltImages(docker, serviceId, builtImageRepo(project.slug, svc.slug), refs)
+        await this.#untagBuiltImages(docker, serviceId, builtImageRepo(project.slug, svc.slug), refs).catch(
+          (err) =>
+            app.log.warn({ err, service: svc.slug }, 'cannot remove the built images of a deleted service'),
+        )
       // only volumes it was deployed with: a mount that was only staged never held its data. The service's row is
       // gone, so it no longer counts as a user of them.
       const { kept, failed } = reportVolumes(
@@ -1822,7 +1955,9 @@ export class Engine {
       app.bus.change({ kind: 'project', projectId: svc.projectId })
       app.bus.change({ kind: 'volumes' })
       await this.routesChanged()
-    })
+    }
+    // the mark goes under the lock, before another delete of the service could set its own
+    await this.#action(serviceId, () => run().finally(() => this.#deleting.delete(serviceId)))
     return result
   }
 
@@ -1842,9 +1977,7 @@ export class Engine {
     const app = this.#app
     // deployments this process runs are not interrupted (Docker reconnected while the panel was up)
     const rows = app.db
-      .all<DeploymentRow>(
-        `SELECT * FROM deployments WHERE status IN ('queued', 'building', 'deploying') ORDER BY seq`,
-      )
+      .all<DeploymentRow>(`SELECT * FROM deployments WHERE status IN (${IN_PROGRESS_SQL}) ORDER BY seq`)
       .filter((d) => !this.#done.has(d.id) && !this.#claimed.has(d.id))
     const byService = new Map<string, DeploymentRow[]>()
     for (const d of rows) {
@@ -1918,7 +2051,7 @@ export class Engine {
       } finally {
         updateDeployment(app, d.id, {
           status: 'failed',
-          error: 'Interrupted by a Space station restart',
+          error: INTERRUPTED_ERROR,
           finished_at: Date.now(),
         })
         log?.close()
@@ -1986,7 +2119,7 @@ export class Engine {
     }
     if (!state || state === 'running' || state === 'restarting') return
     try {
-      await c.start().catch(ignore304)
+      await c.start().catch(ignoreRunning)
       log.sys(`Restarted the previous deployment #${active.seq}`)
     } catch (err) {
       app.log.warn({ err, container: id }, 'cannot start the active container again')
@@ -2155,11 +2288,5 @@ export class Engine {
       id: serviceId,
     })
     if (row) this.#changed({ id: serviceId, projectId: row.project_id }, deploymentId)
-  }
-
-  /** Every container of this panel instance (used by the System page and dev:reset). */
-  async listManagedContainers(): Promise<Docker.ContainerInfo[]> {
-    const { docker } = this.#app.docker.get()
-    return docker.listContainers({ all: true, filters: instanceFilter(this.#app.instanceId) })
   }
 }

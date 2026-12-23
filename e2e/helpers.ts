@@ -97,6 +97,20 @@ export async function openService(page: Page, project: ProjectRef, name: string)
   return sheet
 }
 
+/** Closes the service sheet by its Close button, as a mouse user does. */
+export async function closeSheet(sheet: Locator): Promise<void> {
+  await sheet.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(sheet).toBeHidden()
+}
+
+/** A toast, by its text. */
+export function toast(page: Page, text: string | RegExp): Locator {
+  return page
+    .getByRole('region', { name: /^Notifications/ })
+    .getByRole('listitem')
+    .filter({ hasText: text })
+}
+
 /**
  * Stages a service from a Docker image through the New service dialog of a project. Continue really pulls the image
  * (a registry that fails leaves the copy Docker has, with a warning), so the wait is PULL_TIMEOUT; specs that only

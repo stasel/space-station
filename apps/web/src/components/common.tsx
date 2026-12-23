@@ -366,45 +366,64 @@ export function LabelInfo({
   )
 }
 
+/** For the trigger of a tooltip with nothing to say now: keeps Radix's own hover and focus handlers from opening it. */
+const KEEP_CLOSED = {
+  onPointerMove: (e: PointerEvent) => e.preventDefault(),
+  onFocus: (e: FocusEvent) => e.preventDefault(),
+}
+
 /**
  * A button that cannot act now and says why: it stays focusable and hoverable but does nothing (aria-disabled, not
  * disabled: a disabled button takes neither focus nor hover, so no tooltip could show), looks dimmed, and gives the
  * reason in a tooltip, which a tap opens too, and as its accessible description. With `blocked` null it is the plain
- * button. Takes the Button's props; `onClick` runs only while it is not blocked.
+ * button, with `hint` in its tooltip if there is one. Takes the Button's props; `onClick` runs only while it is not
+ * blocked.
+ *
+ * Both are the same elements in the same places, so React keeps the button itself when `blocked` comes or goes: a
+ * button often blocks itself as it is pressed (its action runs), and one put in its place would not have the focus.
  */
 export function BlockedButton({
   blocked,
+  hint,
   onClick,
   className,
   ...props
-}: Omit<ComponentProps<typeof Button>, 'disabled'> & { blocked: string | null }) {
+}: Omit<ComponentProps<typeof Button>, 'disabled'> & { blocked: string | null; hint?: string }) {
   const id = useId()
   const tip = useTapTooltip()
-  if (!blocked) return <Button className={className} onClick={onClick} {...props} />
+  const text = blocked ?? hint
+  // the reason is gone while it showed: closed, or the next one would open by itself
+  if (!text && tip.root.open) tip.root.onOpenChange(false)
   return (
     <>
       <Tooltip {...tip.root}>
-        <TooltipTrigger asChild>
+        <TooltipTrigger asChild {...(!text && KEEP_CLOSED)}>
           <Button
             {...props}
-            aria-disabled
-            aria-describedby={id}
-            className={cn('cursor-not-allowed opacity-50', className)}
-            {...tip.trigger}
+            {...(blocked
+              ? {
+                  'aria-disabled': true,
+                  'aria-describedby': id,
+                  className: cn('cursor-not-allowed opacity-50', className),
+                  ...tip.trigger,
+                }
+              : { className, onClick })}
           />
         </TooltipTrigger>
-        <TooltipContent className="max-w-xs">{blocked}</TooltipContent>
+        {text && <TooltipContent className="max-w-xs">{text}</TooltipContent>}
       </Tooltip>
-      <span id={id} className="sr-only">
-        {blocked}
-      </span>
+      {blocked && (
+        <span id={id} className="sr-only">
+          {blocked}
+        </span>
+      )}
     </>
   )
 }
 
 /**
  * An icon button of a table row, named after the action and what it acts on (`label`), with that name in a tooltip.
- * When the action is not possible it is a BlockedButton: the tooltip and the description give the reason instead.
+ * When the action is not possible, the tooltip and the description give the reason instead (BlockedButton).
  * `action` marks the button for a page's focus handling (the Delete of the next row, once a row is deleted).
  */
 export function RowAction({
@@ -420,21 +439,18 @@ export function RowAction({
   onClick: () => void
   children: ReactNode
 }) {
-  if (blocked)
-    return (
-      <BlockedButton size="icon-sm" variant="ghost" aria-label={label} data-action={action} blocked={blocked}>
-        {children}
-      </BlockedButton>
-    )
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button size="icon-sm" variant="ghost" aria-label={label} data-action={action} onClick={onClick}>
-          {children}
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
-    </Tooltip>
+    <BlockedButton
+      size="icon-sm"
+      variant="ghost"
+      aria-label={label}
+      data-action={action}
+      blocked={blocked}
+      hint={label}
+      onClick={onClick}
+    >
+      {children}
+    </BlockedButton>
   )
 }
 

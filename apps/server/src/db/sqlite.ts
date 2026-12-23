@@ -1,6 +1,24 @@
+import { chmodSync, closeSync, existsSync, openSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite'
 
 export type Params = Record<string, SQLInputValue | boolean | undefined>
+
+/**
+ * Keeps a database file to its owner (0600). The data folder's own mode may let every user of the server in (Docker
+ * creates a missing one as 0755), and the database holds password hashes, sessions and plain variables. Called before
+ * SQLite opens the file: SQLite would create it as the umask allows, and gives its -wal and -shm the file's own mode.
+ * Those a crash left behind are tightened too.
+ */
+export function ownerOnly(file: string): void {
+  // only when it is missing: closing any handle on a file drops this process's SQLite locks on it
+  if (!existsSync(file)) closeSync(openSync(file, 'a', 0o600))
+  for (const f of [file, `${file}-wal`, `${file}-shm`])
+    try {
+      chmodSync(f, 0o600)
+    } catch {
+      // not there, or not ours to change (another owner, a file system without modes): no reason not to start
+    }
+}
 
 /**
  * A thin wrapper over node:sqlite: cached prepared statements, typed row helpers and nested transactions.
@@ -54,7 +72,9 @@ export class Db {
       this.raw.exec(depth === 0 ? 'COMMIT' : `RELEASE ${sp}`)
       return result
     } catch (err) {
-      this.raw.exec(depth === 0 ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`)
+      // On a full disk or an I/O error SQLite has already rolled the whole transaction back: a ROLLBACK would fail, and
+      // its error would hide the one that says why
+      if (this.raw.isTransaction) this.raw.exec(depth === 0 ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`)
       throw err
     } finally {
       this.#depth--

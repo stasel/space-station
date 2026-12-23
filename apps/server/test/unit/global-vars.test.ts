@@ -96,7 +96,7 @@ function fixture(
     /** The image name and mounts as written, and what the deployment resolved them to. */
     image?: string
     mounts?: Mount[]
-    deployed?: { imageRef: string; mounts: Mount[] }
+    deployed?: { imageRef: string; mounts: Mount[]; repoDigest?: string }
   } = {},
 ) {
   n++
@@ -124,11 +124,13 @@ function fixture(
   if (opts.deployedEnv) {
     const deploymentId = `dep_gv_${String(n).padStart(6, '0')}`
     db.run(
-      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, image_ref, mounts, container_name, created_at)
-       VALUES (:id, :s, 1, 'active', :trigger, :spec, :env, :ref, :mounts, 'c', :at)`,
+      `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, image_ref, repo_digest, mounts,
+         container_name, created_at)
+       VALUES (:id, :s, 1, 'active', :trigger, :spec, :env, :ref, :digest, :mounts, 'c', :at)`,
       {
         id: deploymentId,
         ref: opts.deployed?.imageRef ?? 'nginx:1',
+        digest: opts.deployed?.repoDigest ?? null,
         mounts: opts.deployed ? JSON.stringify(opts.deployed.mounts) : null,
         s: serviceId,
         trigger: opts.trigger ?? 'apply',
@@ -181,6 +183,25 @@ describe('the server-wide variables editor', () => {
 
     await api.variables.remove({ target: GLOBAL, key: 'TOKEN' })
     expect((await api.variables.list({ target: GLOBAL })).map((r) => r.key)).toEqual(['TZ'])
+  })
+
+  it('writes down which images were deployed under a name one made secret, before it goes', async () => {
+    await api.variables.upsert({ target: GLOBAL, key: 'TAG', value: 's3cr3t', secret: true })
+    const written = 'quay.io/acme/app:${{global.TAG}}'
+    const { serviceId } = fixture({}, { deployedEnv: {}, image: written })
+    db.run("UPDATE deployments SET image_id = 'sha256:a' WHERE service_id = :s", { s: serviceId })
+    db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at)
+       VALUES ('sha256:a', 'quay.io/acme/app:s3cr3t', 'pulled', 1)`,
+    )
+    // its settings name another image since, so nothing uses the variable any more
+    db.run('UPDATE services SET spec = :spec WHERE id = :s', {
+      s: serviceId,
+      spec: storeSpec(box, defaultSpec({ type: 'image', image: 'nginx:1' })),
+    })
+    await api.variables.remove({ target: GLOBAL, key: 'TAG' })
+    expect(loadGlobalVars(app)).toEqual({})
+    expect(db.all('SELECT written FROM tracked_images')).toEqual([{ written }])
   })
 
   it('takes a pasted .env file, keeping secrets it leaves out', async () => {
@@ -394,6 +415,209 @@ describe('server-wide variables in use', () => {
     // one nothing references goes
     await api.variables.remove({ target: GLOBAL, key: 'FREE' })
     expect(Object.keys(loadGlobalVars(app))).toEqual(['HOME_TZ'])
+  })
+
+  it('refuses to remove or rename one that another server-wide variable references', async () => {
+    const save = async (text: string) =>
+      api.variables.saveRaw({
+        target: GLOBAL,
+        text,
+        base: (await api.variables.raw({ target: GLOBAL })).base,
+      })
+    await save(
+      'HOST=example.com\nA.PORT=80\nURL=https://${{HOST}}:${{global.A.PORT}}/${{HOST}}\nLINK=${{URL}}\n',
+    )
+    const { slug } = fixture({ BASE: '${{global.URL}}' })
+    const used = 'HOST is used by server-wide URL\nRemove those references first.'
+    await expect(api.variables.remove({ target: GLOBAL, key: 'HOST' })).rejects.toThrow(used)
+    await expect(
+      api.variables.upsert({ target: GLOBAL, key: 'DOMAIN', previousKey: 'HOST', value: 'example.com' }),
+    ).rejects.toThrow(used)
+    await expect(
+      save('A.PORT=80\nURL=https://${{HOST}}:${{global.A.PORT}}/\nLINK=${{URL}}\n'),
+    ).rejects.toThrow(used)
+    // a name with a dot, and one that both a project and another server-wide variable use
+    await expect(api.variables.remove({ target: GLOBAL, key: 'A.PORT' })).rejects.toThrow(
+      'A.PORT is used by server-wide URL',
+    )
+    await expect(api.variables.remove({ target: GLOBAL, key: 'URL' })).rejects.toThrow(
+      `URL is used by ${slug}/api, server-wide LINK`,
+    )
+    expect(Object.keys(loadGlobalVars(app)).sort()).toEqual(['A.PORT', 'HOST', 'LINK', 'URL'])
+    // renamed with its reference in one save, and removed with it, nothing breaks
+    await save('DOMAIN=example.com\nURL=https://${{DOMAIN}}/\n')
+    expect(Object.keys(loadGlobalVars(app)).sort()).toEqual(['DOMAIN', 'URL'])
+  })
+
+  it("never shows what a secret in an image name or a mount resolves to, in the review or a deployment's image", async () => {
+    await api.variables.upsert({ target: GLOBAL, key: 'TAG', value: 'sekret-1', secret: true })
+    await api.variables.upsert({ target: GLOBAL, key: 'ROOT', value: '/srv/hidden-old', secret: true })
+    // a plain one that has the secret's value in it
+    await api.variables.upsert({ target: GLOBAL, key: 'MEDIA', value: '${{ROOT}}/media' })
+    const written: Mount[] = [
+      { type: 'bind', source: '${{global.MEDIA}}', target: '/media', readOnly: false },
+      { type: 'bind', source: '${{global.OPEN}}', target: '/open', readOnly: false },
+    ]
+    await api.variables.upsert({ target: GLOBAL, key: 'OPEN', value: '/srv/open-1' })
+    const { projectId, serviceId } = fixture(
+      {},
+      {
+        deployedEnv: {},
+        image: 'nginx:${{global.TAG}}',
+        mounts: written,
+        deployed: {
+          imageRef: 'nginx:sekret-1',
+          mounts: [
+            { type: 'bind', source: '/srv/hidden-old/media', target: '/media', readOnly: false },
+            { type: 'bind', source: '/srv/open-1', target: '/open', readOnly: false },
+          ],
+        },
+      },
+    )
+    await api.variables.upsert({ target: GLOBAL, key: 'TAG', value: 'sekret-2', secret: true })
+    await api.variables.upsert({ target: GLOBAL, key: 'ROOT', value: '/srv/hidden-new', secret: true })
+    await api.variables.upsert({ target: GLOBAL, key: 'OPEN', value: '/srv/open-2' })
+    const summary = await api.changes.summary({ projectId })
+    expect(JSON.stringify(summary)).not.toMatch(/sekret|hidden/)
+    const masked = { kind: 'changed', before: null, after: 'resolved value changes', secret: true }
+    expect(summary.items[0]?.changes.filter((c) => c.section !== 'variables')).toEqual([
+      { section: 'source', label: 'Image', impact: 'restart', ...masked },
+      { section: 'mounts', label: 'Host folder at /media', impact: 'restart', ...masked },
+      {
+        section: 'mounts',
+        label: 'Host folder at /open',
+        kind: 'changed',
+        before: '/srv/open-1 → /open',
+        after: '/srv/open-2 → /open',
+        impact: 'restart',
+      },
+    ])
+
+    // its deployments and its page name the image as written
+    const [dep] = await api.deployments.list({ serviceId })
+    expect(dep).toMatchObject({ imageRef: null, source: 'nginx:${{global.TAG}}' })
+    expect((await api.deployments.get({ id: dep?.id ?? '' })).imageRef).toBeNull()
+    expect((await api.services.get({ id: serviceId })).activeDeployment?.imageRef).toBeNull()
+    // made plain, it is no secret any more
+    await api.variables.upsert({ target: GLOBAL, key: 'TAG', value: 'sekret-2' })
+    expect((await api.deployments.list({ serviceId }))[0]?.imageRef).toBe('nginx:sekret-1')
+  })
+
+  it('sends only the digest of a pulled image whose repository has a secret in its name', async () => {
+    await api.variables.upsert({ target: GLOBAL, key: 'REG', value: 'registry.hidden', secret: true })
+    const digest = `@sha256:${'a'.repeat(64)}`
+    const { serviceId } = fixture(
+      {},
+      {
+        deployedEnv: {},
+        image: '${{global.REG}}/app:1',
+        deployed: {
+          imageRef: 'registry.hidden/app:1',
+          repoDigest: `registry.hidden/app${digest}`,
+          mounts: [],
+        },
+      },
+    )
+    const read = async () => {
+      const [dep] = await api.deployments.list({ serviceId })
+      return [
+        dep,
+        await api.deployments.get({ id: dep?.id ?? '' }),
+        (await api.services.get({ id: serviceId })).activeDeployment,
+      ]
+    }
+    const hidden = await read()
+    expect(JSON.stringify(hidden)).not.toContain('registry.hidden')
+    expect(hidden.map((d) => d?.repoDigest)).toEqual([digest, digest, digest])
+    // made plain, it is no secret any more
+    await api.variables.upsert({ target: GLOBAL, key: 'REG', value: 'registry.hidden' })
+    expect((await read()).map((d) => d?.repoDigest)).toEqual(Array(3).fill(`registry.hidden/app${digest}`))
+  })
+
+  it('hides what a mount had from a secret that a staged edit makes plain', async () => {
+    const { projectId } = fixture(
+      {},
+      {
+        deployedEnv: {},
+        mounts: [{ type: 'bind', source: '${{shared.ROOT}}', target: '/data', readOnly: false }],
+        deployed: {
+          imageRef: 'nginx:1',
+          mounts: [{ type: 'bind', source: '/srv/hidden', target: '/data', readOnly: false }],
+        },
+      },
+    )
+    db.run('UPDATE projects SET shared_vars = :v WHERE id = :id', {
+      v: storeVars(box, { ROOT: { value: '/srv/hidden', secret: true, buildArg: false } }),
+      id: projectId,
+    })
+    await api.variables.upsert({ target: { kind: 'shared', projectId }, key: 'ROOT', value: '/srv/open' })
+    const summary = await api.changes.summary({ projectId })
+    expect(JSON.stringify(summary)).not.toContain('hidden')
+    expect(summary.items[0]?.changes.filter((c) => c.section === 'mounts')).toMatchObject([
+      { before: null, after: 'resolved value changes', secret: true },
+    ])
+  })
+
+  it('warns about a mount that reaches a secret by its text as written', async () => {
+    await api.variables.upsert({ target: GLOBAL, key: 'CONF', value: '/etc/hidden', secret: true })
+    await api.variables.upsert({ target: GLOBAL, key: 'RUN', value: '/srv/hidden-run', secret: true })
+    // a plain one that has the secret's value in it
+    await api.variables.upsert({ target: GLOBAL, key: 'SOCKET', value: '${{RUN}}/docker.sock' })
+    await api.variables.upsert({ target: GLOBAL, key: 'DATA', value: 'hidden-data', secret: true })
+    await api.variables.upsert({ target: GLOBAL, key: 'OPEN', value: '/etc/open' })
+    const bind = (source: string, target: string): Mount => ({
+      type: 'bind',
+      source,
+      target,
+      readOnly: false,
+    })
+    const data: Mount = { type: 'volume', volume: '${{global.DATA}}', target: '/data', readOnly: false }
+    const { projectId } = fixture(
+      {},
+      { mounts: [bind('${{global.CONF}}', '/conf'), data], draft: { A: '1' } },
+    )
+    await api.services.create({
+      projectId,
+      name: 'web',
+      source: { type: 'image', image: 'nginx:1' },
+      mounts: [
+        bind('${{global.CONF}}/app', '/conf'),
+        bind('${{global.SOCKET}}', '/docker.sock'),
+        bind('${{global.OPEN}}', '/open'),
+        data,
+      ],
+    })
+    const summary = await api.changes.summary({ projectId })
+    expect(JSON.stringify(summary)).not.toContain('hidden')
+    const warnings = (slug: string) =>
+      summary.items.find((i) => i.slug === slug)?.warnings.map((w) => w.message)
+    expect(warnings('web')).toEqual([
+      '${{global.CONF}}/app is a sensitive host path',
+      '${{global.SOCKET}} is the Docker socket: the container can control Docker and is root-equivalent on the host',
+      // one that reaches no secret, as it resolves
+      '/etc/open is a sensitive host path',
+      'Volume ${{global.DATA}} is also mounted by api: they read and write the same files',
+    ])
+    // what its applied settings had is not warned about again, only that web shares the volume now
+    expect(warnings('api')).toEqual([
+      'Volume ${{global.DATA}} is also mounted by web: they read and write the same files',
+    ])
+  })
+
+  it('names no secret value in the error of a path or an image name it does not fit', async () => {
+    await api.variables.upsert({ target: GLOBAL, key: 'PASS', value: 'hunter2-secret', secret: true })
+    const { projectId } = fixture(
+      {},
+      {
+        deployedEnv: {},
+        mounts: [{ type: 'bind', source: '${{global.PASS}}', target: '/data', readOnly: false }],
+      },
+    )
+    const summary = await api.changes.summary({ projectId })
+    expect(JSON.stringify(summary)).not.toContain('hunter2')
+    expect(JSON.stringify(summary)).toContain(
+      '${{global.PASS}} resolves to a secret value: Use an absolute path starting with /',
+    )
   })
 
   it('keeps a secret server-wide value out of every deployment log, as written and as resolved', async () => {

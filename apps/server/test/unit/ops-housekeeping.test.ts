@@ -20,12 +20,13 @@ import { createSession, listSessions, purgeExpiredSessions, validateSession } fr
 import { startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
 import { audit, listAudit, pruneAudit } from '#/db/audit.ts'
+import { DataFolderInUseError } from '#/db/data-lock.ts'
 import { migrate, nightlyBackup, nightlyBackupFile } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { MasterKeyError, openSecretBox } from '#/security/secretbox.ts'
 
-// the real calls, watched: in what order a database copy is synced and renamed
+// the real calls, watched: in what order a database copy is synced and renamed, and that a new key is synced
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>()
   return { ...fs, fsyncSync: vi.fn(fs.fsyncSync), renameSync: vi.fn(fs.renameSync) }
@@ -102,6 +103,47 @@ describe('master key', () => {
     writeKey(t.keyFile, randomBytes(32))
     expect(() => openSecretBox(t.keyFile, new Settings(t.db))).toThrow(/does not belong to this database/)
     expect(new Settings(t.db).get('keyCheck')).toBe(check)
+  })
+
+  it('is on the disk before anything is sealed with it', () => {
+    const t = freshDb()
+    const settings = new Settings(t.db)
+    const sync = vi.mocked(fsyncSync)
+    sync.mockClear()
+    const set = vi.spyOn(settings, 'set')
+    openSecretBox(t.keyFile, settings)
+    // the file, then the folder that holds its name
+    expect(sync).toHaveBeenCalledTimes(2)
+    expect(set.mock.calls.map(([key]) => key)).toEqual(['keyCheck'])
+    expect(set.mock.invocationCallOrder[0]).toBeGreaterThan(
+      sync.mock.invocationCallOrder[1] ?? Number.POSITIVE_INFINITY,
+    )
+  })
+
+  it('that is empty or cut short is refused with what to do, and never replaced', () => {
+    for (const content of ['', `${randomBytes(16).toString('base64')}\n`]) {
+      const t = freshDb()
+      const open = () => openSecretBox(t.keyFile, new Settings(t.db))
+      // a first start that a power cut ended: nothing was sealed with the key yet
+      writeFileSync(t.keyFile, content)
+      expect(open).toThrow(MasterKeyError)
+      expect(open).toThrow(
+        /master\.key is damaged: .* move the file away, and the next start creates a new key/,
+      )
+      rmSync(t.keyFile)
+      const { box } = open()
+
+      // damaged later, with values sealed: only the right key helps
+      const check = new Settings(t.db).get('keyCheck')
+      writeFileSync(t.keyFile, content)
+      expect(open).toThrow(MasterKeyError)
+      expect(open).toThrow(
+        /master\.key is damaged: .* Put back the master\.key that belongs to this database/,
+      )
+      expect(readFileSync(t.keyFile, 'utf8')).toBe(content)
+      expect(new Settings(t.db).get('keyCheck')).toBe(check)
+      expect(box.open(check ?? '')).toMatch(/key check/)
+    }
   })
 })
 
@@ -214,6 +256,36 @@ describe('panel start', () => {
     await expect(start(dir)).rejects.toThrow(MasterKeyError)
     expect(existsSync(join(dir, 'master.key'))).toBe(false)
   })
+
+  it('is refused on a data folder another Space station uses, before it touches anything there', async () => {
+    const dir = tempDir()
+    const first = await start(dir)
+    try {
+      expect(statSync(join(dir, 'space-station.lock')).mode & 0o777).toBe(0o600)
+      // a deployment in flight: a start takes it for one that a restart interrupted, and fails it
+      const { db } = first.app
+      db.exec(`
+        INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES ('p1', 'shop', 'Shop', 0, 0);
+        INSERT INTO services (id, project_id, slug, name, created_at, updated_at) VALUES ('s1', 'p1', 'api', 'Api', 0, 0);
+        INSERT INTO deployments (id, service_id, seq, status, trigger, spec, env, created_at)
+          VALUES ('d1', 's1', 1, 'deploying', 'apply', '{}', '{}', 0);`)
+      const refused = await start(dir).catch((err: unknown) => err)
+      expect(refused).toBeInstanceOf(DataFolderInUseError)
+      expect((refused as Error).message).toContain(`is running on the data folder ${dir}. Stop it first`)
+      // the Docker install's setting: the compose files do not pass the other one on
+      expect((refused as Error).message).toContain('SPACE_STATION_HOST_DATA_DIR')
+      expect(db.get('SELECT status FROM deployments')).toEqual({ status: 'deploying' })
+      db.exec('DELETE FROM deployments; DELETE FROM services; DELETE FROM projects')
+    } finally {
+      await first.close()
+    }
+    // free again after the close, and after a start that failed
+    const key = readFileSync(join(dir, 'master.key'))
+    rmSync(join(dir, 'master.key'))
+    await expect(start(dir)).rejects.toThrow(MasterKeyError)
+    writeFileSync(join(dir, 'master.key'), key)
+    await (await start(dir)).close()
+  }, 15_000)
 
   it("purges expired sessions and keeps today's database copy", async () => {
     const dir = tempDir()

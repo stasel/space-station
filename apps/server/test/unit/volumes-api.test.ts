@@ -639,6 +639,22 @@ describe('volumes.storage', () => {
     const down = setup({ docker: false })
     await expect(down.api.volumes.storage()).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' })
   })
+
+  it('says Docker is unavailable, rather than blame the folder, when it went away after the start', async () => {
+    const s = setup()
+    s.app.docker.unreachable = 'connect ENOENT /var/run/docker.sock'
+    const unavailable = {
+      code: 'PRECONDITION_FAILED',
+      message: 'Docker is unavailable: connect ENOENT /var/run/docker.sock',
+    }
+    await expect(s.api.volumes.storage()).rejects.toMatchObject(unavailable)
+    await expect(s.api.volumes.list()).rejects.toMatchObject(unavailable)
+    expect(mocks.helperRuns).toBe(0)
+
+    s.app.docker.unreachable = null
+    expect(await s.api.volumes.storage()).toMatchObject({ error: null })
+    expect(await s.api.volumes.list()).toEqual([])
+  })
 })
 
 describe('volumes.delete', () => {

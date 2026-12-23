@@ -136,6 +136,16 @@ export function LoginPage() {
         storeSessionKey(sessionKey)
         resetRealtime()
         await qc.invalidateQueries()
+        // A browser that keeps no cookies or site data for this address drops the session it was just given. The app
+        // would send it back here without a word, so say it instead
+        const state = await qc.fetchQuery(trpc.auth.state.queryOptions())
+        if (!state.user) {
+          form.setError('root', {
+            message:
+              'This browser did not keep the sign-in. Allow cookies and site data for this address, then try again.',
+          })
+          return
+        }
         const target =
           search.redirect?.startsWith('/') && !search.redirect.startsWith('//')
             ? search.redirect

@@ -24,6 +24,12 @@ import { SecretBox } from '#/security/secretbox.ts'
 // a successful Caddy start waits 1.5 s to see that it stays up
 const SLOW = { timeout: 20_000 }
 
+// what the code waits for on purpose (a container that must stay up, the old one's last requests) takes no real time
+vi.mock('#/engine/locks.ts', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('#/engine/locks.ts')>()
+  return { ...mod, sleep: (ms: number, signal?: AbortSignal) => mod.sleep(Math.min(ms, 20), signal) }
+})
+
 // the image with the DNS modules is never built for real: a build here runs until the test lets it finish
 const builds = vi.hoisted(() => ({
   started: [] as string[],
@@ -98,6 +104,8 @@ interface FakeContainer {
   endpoints: string[]
   networks: Record<string, { IPAddress: string }>
   running: boolean
+  /** Crashing in a loop: Docker then says Running and Restarting, until it is stopped. */
+  restarting: boolean
   exitCode: number
   logs: string[]
   files: Map<string, string>
@@ -123,6 +131,11 @@ class FakeDocker {
   probeInvalid: string | null = null
   /** Output of `caddy validate` run inside the running Caddy, when it should fail. */
   execInvalid: string | null = null
+  /** The `caddy reload` commands run in Caddy, in order. */
+  readonly reloads: string[][] = []
+  /** When set, Docker does not answer an inspect of a container, or a read of its log. */
+  inspectError: Error | null = null
+  logsError: Error | null = null
   restartGate: Promise<void> | null = null
   restartError: Error | null = null
   #seq = 0
@@ -148,6 +161,7 @@ class FakeDocker {
       endpoints: [],
       networks: {},
       running: false,
+      restarting: false,
       exitCode: 0,
       logs: [],
       files: new Map(),
@@ -172,12 +186,13 @@ class FakeDocker {
     return {
       id: ref,
       async inspect() {
+        if (fake.inspectError) throw fake.inspectError
         const c = get()
         return {
           Id: c.id,
           Name: `/${c.name}`,
           Config: { Labels: c.labels, Image: c.image, Tty: true },
-          State: { Running: c.running, Restarting: false, ExitCode: c.exitCode },
+          State: { Running: c.running, Restarting: c.restarting, ExitCode: c.exitCode },
           NetworkSettings: { Networks: structuredClone(c.networks) },
         }
       },
@@ -197,6 +212,8 @@ class FakeDocker {
           return
         }
         c.running = true
+        // Caddy exits on an empty config file, and Docker starts it again and again
+        c.restarting = c.configVolume && fake.configVolume.get('space-station.json') === ''
         for (const n of c.endpoints) c.networks[n] = { IPAddress: `172.30.0.${++fake.#ip}` }
       },
       async stop() {
@@ -204,6 +221,7 @@ class FakeDocker {
         if (!c.running) throw dockerErr(304, 'container already stopped')
         fake.stopped.push(c.id)
         c.running = false
+        c.restarting = false
         for (const n of Object.keys(c.networks)) c.networks[n] = { IPAddress: '' }
       },
       async restart() {
@@ -235,6 +253,7 @@ class FakeDocker {
         return { StatusCode: get().exitCode }
       },
       async logs() {
+        if (fake.logsError) throw fake.logsError
         return Buffer.from(
           get()
             .logs.map((l) => `2026-01-01T00:00:00.000Z ${l}\n`)
@@ -256,6 +275,8 @@ class FakeDocker {
         } else if (cmd === 'caddy' && a === 'validate' && fake.execInvalid) {
           out = fake.execInvalid
           code = 1
+        } else if (cmd === 'caddy' && a === 'reload') {
+          fake.reloads.push(Cmd)
         } else if (cmd === 'mv' && b && d) {
           const from = b.slice('/config/'.length)
           fake.configVolume.set(d.slice('/config/'.length), fake.configVolume.get(from) ?? '')
@@ -602,7 +623,211 @@ describe('Caddy status', SLOW, () => {
     fake.restartError = dockerErr(500, 'cannot restart container')
     caddy.restart()
     await vi.waitFor(() => expect(caddy.status().state).toBe('error'))
-    expect(caddy.status().error).toContain('cannot restart container')
+    // Docker's own words, without dockerode's "(HTTP code 500)"
+    expect(caddy.status().error).toBe('cannot restart container')
+  })
+
+  it('Retry reloads a running Caddy even with the config it has; a routine apply does not', async () => {
+    fake.images.add(STOCK_IMAGE)
+    await caddy.apply()
+    const before = caddyContainer()
+    await caddy.apply()
+    expect(fake.reloads).toEqual([])
+
+    const forced = ['caddy', 'reload', '--config', '/config/space-station.next.json', '--force']
+    expect(await caddy.apply({ recreate: true })).toEqual({ live: true })
+    expect(fake.reloads).toEqual([forced])
+    expect(caddyContainer()).toMatchObject({ id: before.id, running: true })
+    // only that once
+    await caddy.apply()
+    expect(fake.reloads).toHaveLength(1)
+
+    // one that fails is still owed: the next try reloads, though the config is the same
+    fake.execInvalid = 'Error: something is off'
+    expect((await caddy.apply({ recreate: true })).live).toBe(false)
+    fake.execInvalid = null
+    await caddy.apply()
+    expect(fake.reloads).toEqual([forced, forced])
+
+    // pressed while another apply is under way
+    const running = caddy.apply()
+    await new Promise((r) => setImmediate(r))
+    await Promise.all([running, caddy.apply({ recreate: true })])
+    expect(fake.reloads).toEqual([forced, forced, forced])
+
+    // a changed config needs no force
+    addDomain('other.example')
+    await caddy.apply()
+    expect(fake.reloads.at(-1)).toEqual(forced.slice(0, -1))
+  })
+
+  it('says so when the container stops between applies, without starting it, and recovers with it', async () => {
+    fake.images.add(STOCK_IMAGE)
+    await caddy.apply()
+    await caddy.check()
+    expect(caddy.status()).toMatchObject({ state: 'running', error: null })
+
+    // `docker stop` by hand
+    const c = caddyContainer()
+    c.running = false
+    await caddy.check()
+    const error =
+      "The proxy's container is not running, so its hostnames do not answer. Press Retry to start it."
+    expect(caddy.status()).toMatchObject({ state: 'error', error })
+    await caddy.check()
+    expect(caddy.status()).toMatchObject({ state: 'error', error })
+    expect(c.running).toBe(false)
+
+    // started again by hand, with another address
+    c.running = true
+    c.networks[INTERNAL_NETWORK] = { IPAddress: '172.30.0.77' }
+    await caddy.check()
+    expect(app.trustedProxies.has('172.30.0.77')).toBe(true)
+    await vi.waitFor(() => expect(caddy.status()).toMatchObject({ state: 'running', error: null }))
+
+    // removed by hand
+    fake.containers.delete(c.id)
+    await caddy.check()
+    expect(caddy.status()).toMatchObject({ state: 'error', error })
+    // Retry makes a new one
+    await caddy.apply({ recreate: true })
+    expect(caddy.status()).toMatchObject({ state: 'running', error: null })
+    expect(caddyContainer().running).toBe(true)
+  })
+
+  it('does not call a Caddy that crashes in a loop running, in a check or an apply', async () => {
+    fake.images.add(STOCK_IMAGE)
+    await caddy.apply()
+    const c = caddyContainer()
+    c.restarting = true
+    await caddy.check()
+    expect(caddy.status()).toMatchObject({
+      state: 'error',
+      error: expect.stringContaining("The proxy's container keeps restarting"),
+    })
+    const result = await caddy.apply()
+    expect(result.live).toBe(false)
+    expect(result.error).toContain('keeps restarting')
+    expect(caddy.status().state).toBe('error')
+
+    c.restarting = false
+    await caddy.check()
+    await vi.waitFor(() => expect(caddy.status()).toMatchObject({ state: 'running', error: null }))
+  })
+
+  it('Retry starts a Caddy that crashes in a loop afresh, with the current config', async () => {
+    fake.images.add(STOCK_IMAGE)
+    await caddy.apply()
+    const c = caddyContainer()
+    const config = fake.configVolume.get('space-station.json')
+    expect(config).toContain('example.com')
+    // a power cut left the file empty
+    fake.configVolume.set('space-station.json', '')
+    c.restarting = true
+    await caddy.check()
+    // a routine apply (a deploy, an automatic try) leaves the loop to Docker
+    expect((await caddy.apply()).live).toBe(false)
+    expect(fake.stopped).toEqual([])
+    expect(caddy.status().error).toContain('Press Retry')
+
+    expect(await caddy.apply({ recreate: true })).toEqual({ live: true })
+    expect(fake.stopped).toEqual([c.id])
+    expect(fake.configVolume.get('space-station.json')).toBe(config)
+    expect(caddyContainer()).toMatchObject({ id: c.id, running: true, restarting: false })
+    expect(caddy.status()).toMatchObject({ state: 'running', error: null })
+  })
+
+  it('the check leaves the status alone when Docker does not answer, and waits for a restart', async () => {
+    fake.images.add(STOCK_IMAGE)
+    await caddy.apply()
+    fake.inspectError = dockerErr(500, 'daemon is busy')
+    await caddy.check()
+    expect(caddy.status()).toMatchObject({ state: 'running', error: null })
+    fake.inspectError = null
+
+    // the container is down while Space station itself restarts it
+    let release = () => {}
+    fake.restartGate = new Promise<void>((r) => {
+      release = r
+    })
+    caddy.restart()
+    caddyContainer().running = false
+    const checked = caddy.check()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(caddy.status().state).toBe('starting')
+    release()
+    await checked
+    expect(caddy.status()).toMatchObject({ state: 'running', error: null })
+  })
+
+  it("masks a DNS key's token in Caddy's errors, in the status and in the log", async () => {
+    fake.images.add(DNS_IMAGE)
+    addDomain('dns.example', 'dns01', addKey())
+    const logged = vi.spyOn(quiet, 'error').mockImplementation(() => {})
+    try {
+      // the config is checked in the running Caddy, or in a new one before it replaces the old
+      await caddy.apply()
+      const refused = "Error: loading module: API token 'cf-secret-token' appears invalid"
+      fake.execInvalid = refused
+      addDomain('other.example')
+      await caddy.apply()
+      expect(caddy.status().error).toBe(
+        "The new proxy config is invalid: loading module: API token '••••••' appears invalid",
+      )
+      fake.execInvalid = null
+      fake.probeInvalid = refused
+      app.settings.set('serverLanIp', '192.168.1.5')
+      await caddy.apply()
+      expect(caddy.status().error).toContain("API token '••••••' appears invalid")
+      const errors = (logged.mock.calls as unknown as [{ err: Error }][]).map(([o]) => o.err.message)
+      expect(errors).toHaveLength(2)
+      expect(errors.join('\n')).not.toContain('cf-secret-token')
+    } finally {
+      logged.mockRestore()
+    }
+  })
+
+  it("serves the other services when one service's running deployment cannot be read, and says which", async () => {
+    fake.images.add(STOCK_IMAGE)
+    app.settings.set('serverLanIp', '192.168.1.5')
+    const domainId = app.db.get<{ id: string }>('SELECT id FROM domains')?.id ?? ''
+    app.db.run(
+      `INSERT INTO projects (id, slug, name, created_at, updated_at) VALUES ('prj_1', 'shop', 'shop', 1, 1)`,
+    )
+    for (const [n, slug] of ['web', 'api'].entries()) {
+      const spec = storeSpec(app.box, {
+        ...defaultSpec({ type: 'image', image: 'nginx:alpine' }),
+        routes: [{ domainId, subdomain: slug, containerPort: 80, bufferRequests: false, http3: true }],
+      })
+      app.db.run(
+        `INSERT INTO services (id, project_id, slug, name, spec, created_at, updated_at)
+         VALUES (:id, 'prj_1', :slug, :slug, :spec, :n, 1)`,
+        { id: `svc_${n}`, slug, spec, n },
+      )
+      app.db.run(
+        `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, container_name, created_at)
+         VALUES (:id, :s, 1, 'active', 'apply', :spec, :c, 1)`,
+        { id: `dep_${n}`, s: `svc_${n}`, spec, c: `shop-${slug}-1` },
+      )
+      app.db.run('UPDATE services SET active_deployment_id = :d WHERE id = :s', {
+        d: `dep_${n}`,
+        s: `svc_${n}`,
+      })
+    }
+    app.db.run(`UPDATE deployments SET spec = '{broken' WHERE id = 'dep_0'`)
+    expect(await caddy.apply()).toEqual({ live: true })
+    expect(caddy.status()).toMatchObject({
+      state: 'running',
+      error: null,
+      routes: 2,
+      warnings: [
+        'The current deployment of shop/web cannot be read, so the proxy serves the HTTP addresses of its settings instead.',
+      ],
+    })
+    const config = fake.configVolume.get('space-station.json')
+    expect(config).toContain('shop-web-1:80')
+    expect(config).toContain('shop-api-1:80')
+    await caddy.refreshCertificates()
   })
 
   it('stop() waits for the step that runs now, and starts no other', async () => {
@@ -726,6 +951,19 @@ describe('the Caddy image', SLOW, () => {
       logKind: 'build',
     })
     expect(caddyContainer()).toMatchObject({ id: stock.id, image: STOCK_IMAGE, running: true })
+  })
+
+  it('is still shown as being built after an apply failed meanwhile', async () => {
+    fake.images.add(STOCK_IMAGE)
+    await caddy.apply()
+    addDomain('dns.example', 'dns01', addKey())
+    fake.execInvalid = 'Error: something is off'
+    await caddy.apply()
+    // the clean-up keeps the build cache by these two (engine/cleanup.ts)
+    expect(caddy.status()).toMatchObject({ state: 'error', activity: BUILDING, logKind: 'build' })
+    fake.execInvalid = null
+    await finishBuild()
+    expect(caddy.status()).toMatchObject({ state: 'running', activity: null, image: DNS_IMAGE })
   })
 
   it('is built as soon as a DNS key is added, before any domain, and the first domain starts Caddy on it', async () => {
@@ -921,6 +1159,59 @@ describe('certificate status', () => {
     })
     await caddy.refreshCertificates()
     expect(statusOf()).toEqual({ cert_status: 'issued', cert_expires_at: renewed, cert_error: null })
+  })
+
+  it('keeps an error whose line newer ones pushed out of the log, until Caddy got the certificate', async () => {
+    const notAfter = Date.now() + 25 * DAY
+    storeCert('*.example.com', notAfter)
+    log(failure('*.example.com', '401 Unable to authenticate you'))
+    const other = addDomain('other.example')
+    log(failure('*.other.example', 'timed out'))
+    await caddy.refreshCertificates()
+    const failing = {
+      cert_status: 'issued',
+      cert_expires_at: notAfter,
+      cert_error: 'could not get certificate from issuer: 401 Unable to authenticate you',
+    }
+    const failed = {
+      cert_status: 'error',
+      cert_expires_at: null,
+      cert_error: 'could not get certificate from issuer: timed out',
+    }
+    expect(statusOf()).toEqual(failing)
+    expect(statusOf(other)).toEqual(failed)
+
+    // thousands of lines later, or in the log of a new container
+    running.logs = []
+    await caddy.refreshCertificates()
+    expect(statusOf()).toEqual(failing)
+    expect(statusOf(other)).toEqual(failed)
+    // a log that cannot be read says nothing either
+    fake.logsError = dockerErr(500, 'log driver failed')
+    await caddy.refreshCertificates()
+    expect(statusOf()).toEqual(failing)
+    fake.logsError = null
+
+    // a success in the log ends it, and so does a newer certificate whose success line is gone already
+    log({
+      level: 'info',
+      logger: 'tls.obtain',
+      msg: 'certificate obtained successfully',
+      identifier: '*.other.example',
+    })
+    storeCert('*.other.example', notAfter)
+    const renewed = Date.now() + 90 * DAY
+    storeCert('*.example.com', renewed)
+    await caddy.refreshCertificates()
+    expect(statusOf()).toEqual({ cert_status: 'issued', cert_expires_at: renewed, cert_error: null })
+    expect(statusOf(other)).toEqual({ cert_status: 'issued', cert_expires_at: notAfter, cert_error: null })
+  })
+
+  it("masks a DNS key's token in the errors it stores", async () => {
+    addKey()
+    log(failure('*.example.com', 'token cf-secret-token was refused'))
+    await caddy.refreshCertificates()
+    expect(statusOf()?.cert_error).toBe('could not get certificate from issuer: token •••••• was refused')
   })
 
   it('ignores errors from before the domain or its DNS key last changed', async () => {

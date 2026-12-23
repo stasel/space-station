@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { LIVE_MS, liveWindow, withGaps, withLive } from '../../../web/src/features/metrics-ticks.ts'
+import {
+  bytesTick,
+  LIVE_MS,
+  liveWindow,
+  percentTick,
+  withGaps,
+  withLive,
+} from '../../../web/src/features/metrics-ticks.ts'
 
 // The metrics charts drew a straight line through the time no container ran (a stopped service, the minutes between
 // a cancelled deploy and the next one), as if the service had run at the last values all along.
@@ -66,5 +73,42 @@ describe('withLive', () => {
     expect(withLive(samples, [])).toEqual(samples)
     expect(withLive([], samples)).toEqual(samples)
     expect(withLive([], [])).toEqual([])
+  })
+})
+
+// The value axes said "2%, 1%, 1%, 0%, 0%" and "2 MB, 2 MB, 1 MB" for a small service: labels rounded to whole units.
+describe('axis labels', () => {
+  /** The steps Recharts puts between an axis's ticks (getAdaptiveStep): twentieths of a power of ten. */
+  const steps = (from: number, to: number) => {
+    const out: number[] = []
+    for (let power = from; power <= to; power++)
+      for (let i = 1; i <= 20; i++) out.push(Number((i * 0.05 * 10 ** power).toPrecision(4)))
+    return out
+  }
+  /** An axis has five ticks, from 0 up. */
+  const ticks = (step: number) => [0, 1, 2, 3, 4].map((i) => Number((i * step).toPrecision(6)))
+
+  it('writes the ticks of an idle service out', () => {
+    expect(ticks(0.5).map(percentTick)).toEqual(['0%', '0.5%', '1%', '1.5%', '2%'])
+    expect(ticks(12.5).map(percentTick)).toEqual(['0%', '12.5%', '25%', '37.5%', '50%'])
+    expect(ticks(300).map(percentTick)).toEqual(['0%', '300%', '600%', '900%', '1200%'])
+    expect(ticks(650_000).map(bytesTick)).toEqual(['0 B', '635 KB', '1.2 MB', '1.9 MB', '2.5 MB'])
+    expect(ticks(0.5 * 1024 ** 2).map(bytesTick)).toEqual(['0 B', '512 KB', '1 MB', '1.5 MB', '2 MB'])
+    expect(ticks(30e6).map(bytesTick)).toEqual(['0 B', '29 MB', '57 MB', '86 MB', '114 MB'])
+  })
+
+  it('never gives two ticks of an axis the same label', () => {
+    // 0.01% of a core to 32 cores
+    for (const step of steps(-2, 3)) {
+      const labels = ticks(step).map(percentTick)
+      expect(new Set(labels).size, labels.join(', ')).toBe(5)
+      // nor rounds one
+      expect(labels.map((l) => Number.parseFloat(l))).toEqual(ticks(step))
+    }
+    // a byte (a second) to terabytes
+    for (const step of steps(0, 12)) {
+      const labels = ticks(step).map(bytesTick)
+      expect(new Set(labels).size, labels.join(', ')).toBe(5)
+    }
   })
 })

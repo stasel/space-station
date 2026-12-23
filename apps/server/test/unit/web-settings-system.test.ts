@@ -216,16 +216,20 @@ function fakeDocker(state: FakeState) {
         state.networks.splice(state.networks.indexOf(n), 1)
       },
     }),
-    df: async () => {
-      calls.push('df')
-      return { BuildCache: state.buildCache ?? [] }
-    },
     modem: {
-      // requests dockerode has no method for (the build cache prune): the path tells what was asked
+      // requests dockerode has no method for, or drops the options of (the build cache prune, and its size, recorded
+      // as 'df'): the path tells what was asked
       dial: (
         opts: { path: string; method: string; options?: object },
         cb: (err: Error | null, data?: unknown) => void,
       ) => {
+        if (opts.path.startsWith('/system/df')) {
+          calls.push('df')
+          // without the type Docker would size every image, container and volume of the host too
+          expect(opts.options).toEqual({ type: 'build-cache' })
+          queueMicrotask(() => cb(null, { BuildCache: state.buildCache ?? [] }))
+          return
+        }
         calls.push(`dial ${opts.method} ${opts.path} ${JSON.stringify(opts.options ?? {})}`)
         queueMicrotask(() => cb(null, { SpaceReclaimed: state.reclaim ?? 0 }))
       },
@@ -1686,8 +1690,11 @@ describe('the cleanup pass', () => {
     /** Each pass lists the images once: the number of automatic runs so far. */
     const passes = (docker: ReturnType<typeof fakeDocker>) =>
       docker.calls.filter((c) => c.startsWith('listImages')).length
-    function schedule() {
+    /** `lastRunAgo`: a cleanup ran that long before the start, by the faked clock (the real one goes on meanwhile). */
+    function schedule(lastRunAgo?: number) {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+      if (lastRunAgo !== undefined)
+        app.settings.set('lastCleanup', { at: Date.now() - lastRunAgo, removed: 0, freed: 0 })
       const s = startCleanupSchedule(capp)
       cleanup.push(() => void s.stop())
       return s
@@ -1724,8 +1731,7 @@ describe('the cleanup pass', () => {
     it('waits for the day to be up after a run under 20 hours ago, not after an older one', async () => {
       const docker = fakeDocker({ images: [], containers: [] })
       connect(docker)
-      app.settings.set('lastCleanup', { at: Date.now() - 19 * HOUR, removed: 0, freed: 0 })
-      let s = schedule()
+      let s = schedule(19 * HOUR)
       await vi.advanceTimersByTimeAsync(FIRST_CLEANUP_DELAY_MS)
       expect(passes(docker)).toBe(0)
       await vi.advanceTimersByTimeAsync(5 * HOUR - FIRST_CLEANUP_DELAY_MS - 1)
@@ -1734,15 +1740,13 @@ describe('the cleanup pass', () => {
       expect(passes(docker)).toBe(1)
       await s.stop()
 
-      app.settings.set('lastCleanup', { at: Date.now() - 21 * HOUR, removed: 0, freed: 0 })
-      s = schedule()
+      s = schedule(21 * HOUR)
       await vi.advanceTimersByTimeAsync(FIRST_CLEANUP_DELAY_MS)
       expect(passes(docker)).toBe(2)
       await s.stop()
 
       // a clock set back: the last run looks like the future, and still a day at most is waited
-      app.settings.set('lastCleanup', { at: Date.now() + 30 * 24 * HOUR, removed: 0, freed: 0 })
-      schedule()
+      schedule(-30 * 24 * HOUR)
       await vi.advanceTimersByTimeAsync(CLEANUP_EVERY_MS)
       expect(passes(docker)).toBe(3)
     })

@@ -10,7 +10,6 @@ import {
   deepEqual,
   defaultHttpCheckPort,
   deployIssues,
-  formatShellWords,
   type GithubSource,
   type Gpus,
   GROUP_RE,
@@ -21,7 +20,6 @@ import {
   MAX_ROUTES,
   type Mount,
   type Networking,
-  parseShellWords,
   type Resources,
   resourceIssues,
   restartPolicies,
@@ -34,7 +32,7 @@ import {
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link, useLocation } from '@tanstack/react-router'
 import { Check, CopyPlus, ExternalLink, Pencil, Trash2 } from 'lucide-react'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Code, CopyButton, InfoTip, LabelInfo } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
@@ -78,9 +76,10 @@ import {
 import { UlimitsEditor, ulimitsValid } from '@/features/ulimits-editor'
 import { useReportUnstaged } from '@/features/unstaged-edits'
 import { ReferenceInput, useServiceFieldReferences } from '@/features/variable-suggest'
-import { listText, neededBy } from '@/lib/dependencies'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
+import { neededBy } from '@/lib/dependencies'
 import { exposedPortsEmpty, exposedPortsOrigin, knownPorts, scanMatchesImage } from '@/lib/exposed-ports'
-import { dateTime } from '@/lib/format'
+import { dateTime, listText } from '@/lib/format'
 import {
   cpuLimitProblem,
   cpuScale,
@@ -105,8 +104,20 @@ import {
   stagedRoutes,
 } from '@/lib/port-drafts'
 import { RESOURCES_SECTION_ID } from '@/lib/resources'
+import {
+  commandText,
+  devicesText,
+  editedCommand,
+  lines,
+  readCommand,
+  readDevices,
+  readRecord,
+  readTmpfs,
+  recordText,
+  tmpfsText,
+} from '@/lib/settings-text'
 import { toastError } from '@/lib/toast-error'
-import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
+import { errorMessage, queryClient, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
 export type ServiceDetail = RouterOutputs['services']['get']
@@ -121,27 +132,40 @@ type SectionName =
   | 'advanced'
   | 'dependsOn'
 
-/** Like JSON, but tells NaN (invalid number text) apart from null (an empty field). */
-const fingerprint = (v: unknown) =>
-  JSON.stringify(v, (_key, x) => (typeof x === 'number' && Number.isNaN(x) ? 'NaN' : x))
+/**
+ * For a save's onSuccess to return: the save then stays pending until the sheet has the settings it stored, when the
+ * section starts again from them. SectionCard takes no edits meanwhile, as they would be lost then. It resolves when
+ * the refetch fails too.
+ */
+const refetchService = (id: string) =>
+  queryClient.invalidateQueries({ queryKey: trpc.services.get.queryKey({ id }) })
 
 /**
  * Stages one section. `edits` is what the user edits in it: a rejected stage's error stays only until it changes,
- * which also covers Reset.
+ * which also covers Reset. An edit on its way does not hold the sheet open (SectionCard), so once the section is gone,
+ * its refusal is said in a toast.
  */
 function useStage(edits: unknown) {
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   const stage = useMutation(
     trpc.services.update.mutationOptions({
-      // the staged bar at the bottom of the project shows where to review and deploy it
-      onSuccess: () => toast.success('Change staged'),
+      onSuccess: (_result, { id }) => {
+        // the staged bar at the bottom of the project shows where to review and deploy it
+        toast.success('Change staged')
+        return refetchService(id)
+      },
+      onError: (e) => {
+        if (!mounted.current) toastError(e)
+      },
     }),
   )
-  const { reset } = stage
-  const key = fingerprint(edits)
-  // biome-ignore lint/correctness/useExhaustiveDependencies: clears the error whenever the edits change
-  useEffect(() => {
-    reset()
-  }, [key, reset])
+  useForgetOnEdit(stage.reset, edits, stage.isPending)
   return stage
 }
 
@@ -177,6 +201,7 @@ function SectionCard({
   valid = true,
   invalidText = 'Fix the highlighted fields',
   pending,
+  saved,
   error,
   onSave,
   onReset,
@@ -200,7 +225,10 @@ function SectionCard({
   valid?: boolean
   /** What the footer says while the edits cannot be staged. */
   invalidText?: string
+  /** The edits are on their way, or stored and being fetched: the settings take no others until that is done. */
   pending?: boolean
+  /** The server has stored these edits. They only still count as `dirty` when fetching the settings failed. */
+  saved?: boolean
   error?: string | null
   onSave?: () => void
   onReset?: () => void
@@ -211,10 +239,12 @@ function SectionCard({
   /** A part of its own under the settings, which their edits leave alone (the Source section's updates). */
   extra?: ReactNode
 }) {
-  // the sheet marks the tab of a section with edits not staged yet, and asks before it throws them away
-  useReportUnstaged(title, !!dirty)
+  const unsaved = !!dirty && !saved
+  // the sheet marks the tab of a section with edits not staged yet, and asks before it throws them away: not for those
+  // the server is getting now
+  useReportUnstaged(title, unsaved && !pending)
   return (
-    <section id={id} className={cn('rounded-xl border bg-card/40', dirty && 'border-primary/40')}>
+    <section id={id} className={cn('rounded-xl border bg-card/40', unsaved && 'border-primary/40')}>
       <header className="px-5 pt-4">
         <div className="flex items-center gap-2">
           <h3
@@ -231,10 +261,12 @@ function SectionCard({
         </div>
         {description && <p className="mt-0.5 text-muted-foreground text-sm">{description}</p>}
       </header>
-      <div className="px-5 py-4">{children}</div>
+      <div className="px-5 py-4" inert={pending}>
+        {children}
+      </div>
       {extra && <div className="border-t px-5 py-4">{extra}</div>}
       {/* only while there is something to stage: an unchanged section must not offer to send itself again */}
-      {dirty && onSave && (
+      {unsaved && onSave && (
         <footer className="flex flex-wrap items-center justify-end gap-2 rounded-b-xl border-t bg-muted/20 px-5 py-2.5">
           {error ? (
             <span className="mr-auto whitespace-pre-line text-destructive text-xs">{error}</span>
@@ -243,7 +275,7 @@ function SectionCard({
               {valid ? 'Not staged yet' : invalidText}
             </span>
           )}
-          <Button size="sm" variant="ghost" onClick={onReset}>
+          <Button size="sm" variant="ghost" disabled={pending} onClick={onReset}>
             Reset
           </Button>
           <Button size="sm" disabled={!valid || pending} onClick={onSave}>
@@ -257,42 +289,50 @@ function SectionCard({
 }
 
 export function GeneralSection({ service }: { service: ServiceDetail }) {
-  const [name, setName] = useState(service.name)
-  const [icon, setIcon] = useState(service.icon)
-  const [iconColor, setIconColor] = useState(service.iconColor)
+  const stored = { name: service.name, icon: service.icon, iconColor: service.iconColor }
+  const [d, setD] = useDraft(stored)
+  const { icon, iconColor } = d
+  const name = d.name.trim()
   const rename = useMutation(
     trpc.services.rename.mutationOptions({
-      onSuccess: () => toast.success('Saved'),
+      onSuccess: (_result, { id }) => {
+        toast.success('Saved')
+        return refetchService(id)
+      },
       onError: (e) => toastError(e),
     }),
   )
+  useForgetOnEdit(rename.reset, d)
   // name, icon and colour save together, as one rename (cosmetic: not staged)
-  const dirty = name.trim() !== service.name || icon !== service.icon || iconColor !== service.iconColor
+  const dirty = name !== service.name || icon !== service.icon || iconColor !== service.iconColor
   return (
     <SectionCard
       title="General"
       dirty={dirty}
-      valid={name.trim().length > 0}
+      valid={name.length > 0}
+      invalidText="Enter a name first"
       pending={rename.isPending}
+      saved={rename.isSuccess}
       saveLabel="Save"
-      onSave={() => rename.mutate({ id: service.id, name: name.trim(), icon, iconColor })}
-      onReset={() => {
-        setName(service.name)
-        setIcon(service.icon)
-        setIconColor(service.iconColor)
-      }}
+      onSave={() => rename.mutate({ id: service.id, name, icon, iconColor })}
+      onReset={() => setD(stored)}
     >
       <div className="flex flex-wrap items-end gap-3">
         <IconPicker
           icon={icon}
           color={iconColor}
           seed={service.slug}
-          onIconChange={setIcon}
-          onColorChange={setIconColor}
+          onIconChange={(icon) => setD({ ...d, icon })}
+          onColorChange={(iconColor) => setD({ ...d, iconColor })}
         />
         <Field className="w-64">
           <FieldLabel htmlFor="svc-name">Name</FieldLabel>
-          <Input id="svc-name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+          <Input
+            id="svc-name"
+            value={d.name}
+            maxLength={64}
+            onChange={(e) => setD({ ...d, name: e.target.value })}
+          />
         </Field>
       </div>
       <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
@@ -345,6 +385,7 @@ export function DependenciesSection({ service, initial }: { service: ServiceDeta
       staged={isStaged(service, 'dependsOn')}
       dirty={dirty}
       pending={stage.isPending}
+      saved={stage.isSuccess}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'dependsOn', value: deps } })}
       onReset={() => setDeps(initial)}
@@ -399,7 +440,9 @@ export function SourceSection({
       staged={isStaged(service, 'source')}
       dirty={dirty}
       valid={valid}
+      invalidText={source.type === 'image' ? 'Enter an image first' : undefined}
       pending={stage.isPending}
+      saved={stage.isSuccess}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'source', value: source } })}
       onReset={() => setSource(initial)}
@@ -409,6 +452,7 @@ export function SourceSection({
           <Button
             size="sm"
             variant={editing ? 'ghost' : 'outline'}
+            disabled={stage.isPending}
             onClick={() => {
               if (editing) setSource(initial)
               setEditing(!editing)
@@ -549,7 +593,8 @@ export function PortsSections({
   // the exposed ports add their HTTP addresses through the list, which asks for a domain first when there is none
   const addresses = useRef<HttpAddressesHandle>(null)
   const forwarding = useRef<PortForwardingHandle>(null)
-  const stagePorts = useStage(mappings)
+  // host network mode counts as an edit too: the same lines then stage as others (stagedMappings)
+  const stagePorts = useStage([mappings, hostMode])
   const stageRoutes = useStage(routes)
   const portsOk = mappingsValid(mappings, hostMode)
   // an address on a domain removed since is refused by the server: not offered to stage
@@ -580,6 +625,8 @@ export function PortsSections({
         ]
           .filter(Boolean)
           .join(' ')}
+        // its buttons add lines to the two sections under it, which take no edits while they are staged
+        pending={stagePorts.isPending || stageRoutes.isPending}
       >
         <ExposedPorts
           exposed={image.data ?? NO_PORTS}
@@ -612,6 +659,7 @@ export function PortsSections({
         dirty={differs(service, { ports: stagedMappings(mappings, hostMode) })}
         valid={portsOk}
         pending={stagePorts.isPending}
+        saved={stagePorts.isSuccess}
         error={stagePorts.error ? errorMessage(stagePorts.error) : null}
         onSave={() =>
           portsOk &&
@@ -636,6 +684,7 @@ export function PortsSections({
         dirty={differs(service, { routes: stagedRoutes(routes) })}
         valid={routesOk}
         pending={stageRoutes.isPending}
+        saved={stageRoutes.isSuccess}
         error={stageRoutes.error ? errorMessage(stageRoutes.error) : null}
         onSave={() =>
           routesOk &&
@@ -676,7 +725,10 @@ function goToPortMappings(index: number) {
 
 export function NetworkingSection({ service, initial }: { service: ServiceDetail; initial: Networking }) {
   const [net, setNet] = useState<Networking>(initial)
-  const networks = useQuery(trpc.networks.list.queryOptions())
+  // the shared networks to go back to when host network mode, which has none, is switched on and off again
+  const bridgeShared = useRef(initial.shared)
+  // Docker may be slow to answer: the sheet's other queries don't wait for it (the addresses below neither)
+  const networks = useQuery(trpc.networks.list.queryOptions(undefined, UNBATCHED))
   const stage = useStage(net)
   const dirty = differs(service, { networking: net })
   // the server checks host network mode against the staged port mappings: said here before Stage changes is pressed
@@ -690,9 +742,13 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
       valid={portProblems.length === 0}
       invalidText="Change the port mappings first"
       pending={stage.isPending}
+      saved={stage.isSuccess}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'networking', value: net } })}
-      onReset={() => setNet(initial)}
+      onReset={() => {
+        setNet(initial)
+        bridgeShared.current = initial.shared
+      }}
     >
       <div className="space-y-4">
         <ServiceAddresses serviceId={service.id} />
@@ -749,7 +805,10 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
             id="host-mode"
             checked={net.mode === 'host'}
             aria-describedby={portProblems.length ? 'host-mode-hint host-mode-ports' : 'host-mode-hint'}
-            onCheckedChange={(v) => setNet({ mode: v ? 'host' : 'bridge', shared: v ? [] : net.shared })}
+            onCheckedChange={(v) => {
+              if (v) bridgeShared.current = net.shared
+              setNet(v ? { mode: 'host', shared: [] } : { mode: 'bridge', shared: bridgeShared.current })
+            }}
           />
         </Field>
         {/* always there, so a screen reader reads the block when switching host network mode on brings it */}
@@ -793,7 +852,7 @@ export function NetworkingSection({ service, initial }: { service: ServiceDetail
  * without a container or in host network mode; the reason when Docker cannot be asked.
  */
 function ServiceAddresses({ serviceId }: { serviceId: string }) {
-  const addresses = useQuery(trpc.services.addresses.queryOptions({ id: serviceId }))
+  const addresses = useQuery(trpc.services.addresses.queryOptions({ id: serviceId }, UNBATCHED))
   const data = addresses.data
   if (!data) return null
   if (data.unavailable) return <p className="text-muted-foreground text-sm">{data.unavailable}</p>
@@ -854,6 +913,7 @@ export function MountsSection({ service, initial }: { service: ServiceDetail; in
       dirty={dirty}
       valid={mountsValid(mounts)}
       pending={stage.isPending}
+      saved={stage.isSuccess}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'mounts', value: mounts } })}
       onReset={() => setMounts(initial)}
@@ -869,17 +929,12 @@ export function MountsSection({ service, initial }: { service: ServiceDetail; in
   )
 }
 
-function words(v: string[] | null): string {
-  return v ? formatShellWords(v) : ''
-}
-
-function tryWords(text: string): { value: string[] | null; error: string | null } {
-  if (!text.trim()) return { value: null, error: null }
-  try {
-    return { value: parseShellWords(text), error: null }
-  } catch (err) {
-    return { value: null, error: (err as Error).message }
-  }
+/**
+ * A command as shell words: one line that grows with its text, for a script of several lines in quotes. An <input>
+ * would drop the line breaks.
+ */
+function CommandField(props: Omit<ComponentProps<typeof Textarea>, 'rows' | 'className'>) {
+  return <Textarea rows={1} className="min-h-8 py-[5px] font-mono" {...props} />
 }
 
 export function DeploySection({ service, initial }: { service: ServiceDetail; initial: DeploySettings }) {
@@ -887,16 +942,16 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
   // an HTTP check of a service with neither port mappings nor HTTP addresses goes to a port its image exposes or its
   // container was found listening on, rather than to 80 (at 127.0.0.1 too: the probe shares the container's network)
   const { image, scanned } = useServicePorts(service.id)
-  const [cmd, setCmd] = useState(words(initial.command))
-  const [entry, setEntry] = useState(words(initial.entrypoint))
-  const [hcCmd, setHcCmd] = useState(
-    initial.healthcheck.type === 'command' ? words(initial.healthcheck.command) : '',
-  )
+  // null until typed in: the stored command as it is (editedCommand)
+  const [cmd, setCmd] = useState<string | null>(null)
+  const [entry, setEntry] = useState<string | null>(null)
+  const storedHcCmd = initial.healthcheck.type === 'command' ? commandText(initial.healthcheck.command) : ''
+  const [hcCmd, setHcCmd] = useState(storedHcCmd)
   const stage = useStage([d, cmd, entry, hcCmd])
 
-  const c = tryWords(cmd)
-  const e = tryWords(entry)
-  const h = tryWords(hcCmd)
+  const c = editedCommand(cmd, initial.command)
+  const e = editedCommand(entry, initial.entrypoint)
+  const h = readCommand(hcCmd)
   const hc: Healthcheck =
     d.healthcheck.type === 'command' ? { ...d.healthcheck, command: h.value ?? [] } : d.healthcheck
   const next: DeploySettings = {
@@ -919,8 +974,13 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
   /** No field holds text that cannot be read: a command that does not parse, or NaN in a number field. */
   const readable =
     !c.error && !e.error && (hc.type !== 'command' || !h.error) && nums.every((n) => Number.isFinite(n))
-  const timeoutIssue = deployIssues(next).find((i) => i.field === 'healthTimeoutSeconds')
-  const valid = readable && (hc.type !== 'command' || hc.command.length > 0) && !timeoutIssue
+  const issues = deployIssues(next)
+  const timeoutIssue = issues.find((i) => i.field === 'healthTimeoutSeconds')
+  const workingDirIssue = issues.find((i) => i.field === 'workingDir')
+  // no mistake to highlight: the footer says to enter one
+  const commandMissing = hc.type === 'command' && !h.error && hc.command.length === 0
+  const mistakes = !readable || issues.length > 0
+  const valid = !mistakes && !commandMissing
   // unreadable text is left out of next (a command that does not parse is null, like the image default): it is an
   // edit too. Stored settings that break a rule are not: they show the rule's error, but nothing to stage until
   // edited
@@ -950,14 +1010,16 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
       staged={isStaged(service, 'deploy')}
       dirty={dirty}
       valid={valid}
+      invalidText={mistakes ? undefined : 'Enter the health check command first'}
       pending={stage.isPending}
+      saved={stage.isSuccess}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'deploy', value: next } })}
       onReset={() => {
         setD(initial)
-        setCmd(words(initial.command))
-        setEntry(words(initial.entrypoint))
-        setHcCmd(initial.healthcheck.type === 'command' ? words(initial.healthcheck.command) : '')
+        setCmd(null)
+        setEntry(null)
+        setHcCmd(storedHcCmd)
       }}
     >
       <FieldGroup className="grid gap-4 sm:grid-cols-2">
@@ -968,23 +1030,22 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
             info="Split like a shell, without a shell: quotes group words; `$VARS` are not expanded."
             descriptionId="dep-cmd-info"
           />
-          <Input
+          <CommandField
             id="dep-cmd"
-            className="font-mono"
             placeholder="(image default)"
             aria-describedby="dep-cmd-info"
-            value={cmd}
+            value={c.text}
             onChange={(ev) => setCmd(ev.target.value)}
           />
           {c.error && <FieldError>{c.error}</FieldError>}
         </Field>
         <Field data-invalid={!!e.error}>
           <FieldLabel htmlFor="dep-entry">Entrypoint</FieldLabel>
-          <Input
+          <CommandField
             id="dep-entry"
-            className="font-mono"
-            placeholder="(image default)"
-            value={entry}
+            // stored as [] by an import: Docker runs without the image's
+            placeholder={e.value?.length === 0 ? '(none)' : '(image default)'}
+            value={e.text}
             onChange={(ev) => setEntry(ev.target.value)}
           />
           {e.error && <FieldError>{e.error}</FieldError>}
@@ -999,15 +1060,17 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
             onChange={(ev) => setD({ ...d, user: ev.target.value.trim() })}
           />
         </Field>
-        <Field>
+        <Field data-invalid={!!workingDirIssue}>
           <FieldLabel htmlFor="dep-wd">Working directory</FieldLabel>
           <Input
             id="dep-wd"
             className="font-mono"
             placeholder="(image default)"
+            aria-invalid={!!workingDirIssue}
             value={d.workingDir}
             onChange={(ev) => setD({ ...d, workingDir: ev.target.value.trim() })}
           />
+          {workingDirIssue && <FieldError>{workingDirIssue.message}</FieldError>}
         </Field>
         <Field>
           <FieldLabel>Restart policy</FieldLabel>
@@ -1033,7 +1096,7 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
             <NumberInput
               id="dep-retries"
               value={d.maxRetries}
-              onValueChange={(v) => setD({ ...d, maxRetries: v ?? 0 })}
+              onValueChange={(v) => setD({ ...d, maxRetries: v ?? Number.NaN })}
             />
           </Field>
         )}
@@ -1048,7 +1111,7 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
             id="dep-stop"
             aria-describedby="dep-stop-info"
             value={d.stopTimeoutSeconds}
-            onValueChange={(v) => setD({ ...d, stopTimeoutSeconds: v ?? 0 })}
+            onValueChange={(v) => setD({ ...d, stopTimeoutSeconds: v ?? Number.NaN })}
           />
         </Field>
         <Field>
@@ -1128,8 +1191,7 @@ export function DeploySection({ service, initial }: { service: ServiceDetail; in
           )}
           {hc.type === 'command' && (
             <div className="grid gap-2">
-              <Input
-                className="font-mono"
+              <CommandField
                 placeholder="pg_isready -U postgres"
                 aria-label="Health check command"
                 value={hcCmd}
@@ -1263,6 +1325,7 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
       dirty={dirty}
       valid={valid}
       pending={stage.isPending}
+      saved={stage.isSuccess}
       error={stage.error ? errorMessage(stage.error) : null}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'resources', value: r } })}
       onReset={() => setR(initial)}
@@ -1352,75 +1415,34 @@ export function ResourcesSection({ service, initial }: { service: ServiceDetail;
   )
 }
 
-const lines = (v: string) =>
-  v
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-
-function kv(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const l of lines(text)) {
-    const i = l.indexOf('=')
-    if (i > 0) out[l.slice(0, i).trim()] = l.slice(i + 1).trim()
-    else out[l] = ''
-  }
-  return out
-}
-
-const kvText = (r: Record<string, string>) =>
-  Object.entries(r)
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n')
-
-/** tmpfs lines are "path" or "path:size in MB". Lines in any other form are returned as invalid, never guessed. */
-function parseTmpfs(text: string): { value: Advanced['tmpfs']; invalid: string[] } {
-  const value: Advanced['tmpfs'] = []
-  const invalid: string[] = []
-  for (const l of lines(text)) {
-    const m = /^([^:]+?)\s*(?::\s*(\d+))?$/.exec(l)
-    const sizeMb = m?.[2] === undefined ? null : Number(m[2])
-    if (!m?.[1] || (sizeMb !== null && !(Number.isSafeInteger(sizeMb) && sizeMb > 0))) invalid.push(l)
-    else value.push({ target: m[1], sizeMb })
-  }
-  return { value, invalid }
-}
-
 export function AdvancedSection({ service, initial }: { service: ServiceDetail; initial: Advanced }) {
   const [privileged, setPrivileged] = useState(initial.privileged)
   // as stored: a picker adds and removes names, never rewrites one (CAP_NET_ADMIN stays CAP_NET_ADMIN)
   const [capAdd, setCapAdd] = useState<string[]>(initial.capAdd)
   const [capDrop, setCapDrop] = useState<string[]>(initial.capDrop)
-  const [devices, setDevices] = useState(
-    initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'),
-  )
+  const [devices, setDevices] = useState(devicesText(initial.devices))
   const [gpus, setGpus] = useState<Gpus>(initial.gpus)
   const [groups, setGroups] = useState(initial.groupAdd.join('\n'))
   const [hosts, setHosts] = useState(initial.extraHosts.join('\n'))
-  const [tmpfs, setTmpfs] = useState(
-    initial.tmpfs.map((t) => (t.sizeMb ? `${t.target}:${t.sizeMb}` : t.target)).join('\n'),
-  )
-  const [sysctls, setSysctls] = useState(kvText(initial.sysctls))
-  const [labels, setLabels] = useState(kvText(initial.labels))
+  const [tmpfs, setTmpfs] = useState(tmpfsText(initial.tmpfs))
+  const [sysctls, setSysctls] = useState(recordText(initial.sysctls))
+  const [labels, setLabels] = useState(recordText(initial.labels))
   const stage = useStage([privileged, capAdd, capDrop, devices, gpus, groups, hosts, tmpfs, sysctls, labels])
 
-  const tmpfsLines = parseTmpfs(tmpfs)
+  const tmpfsLines = readTmpfs(tmpfs)
   const groupLines = lines(groups)
   const badGroups = groupLines.filter((g) => !GROUP_RE.test(g))
   const next: Advanced = {
     privileged,
     capAdd,
     capDrop,
-    devices: lines(devices).map((l) => {
-      const [hostPath = '', containerPath, permissions] = l.split(':')
-      return { hostPath, containerPath: containerPath || hostPath, permissions: permissions || 'rwm' }
-    }),
+    devices: readDevices(devices, initial.devices),
     gpus,
     groupAdd: groupLines.filter((g) => GROUP_RE.test(g)),
     extraHosts: lines(hosts),
     tmpfs: tmpfsLines.value,
-    sysctls: kv(sysctls),
-    labels: kv(labels),
+    sysctls: readRecord(sysctls, initial.sysctls),
+    labels: readRecord(labels, initial.labels),
   }
   const capWarnings = capabilityWarnings({ privileged, capAdd, capDrop })
   // "Choose GPUs…" with none chosen yet is no mistake to highlight: the field and the footer say to choose one
@@ -1434,13 +1456,13 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
     setPrivileged(initial.privileged)
     setCapAdd(initial.capAdd)
     setCapDrop(initial.capDrop)
-    setDevices(initial.devices.map((d) => `${d.hostPath}:${d.containerPath}:${d.permissions}`).join('\n'))
+    setDevices(devicesText(initial.devices))
     setGpus(initial.gpus)
     setGroups(initial.groupAdd.join('\n'))
     setHosts(initial.extraHosts.join('\n'))
-    setTmpfs(initial.tmpfs.map((t) => (t.sizeMb ? `${t.target}:${t.sizeMb}` : t.target)).join('\n'))
-    setSysctls(kvText(initial.sysctls))
-    setLabels(kvText(initial.labels))
+    setTmpfs(tmpfsText(initial.tmpfs))
+    setSysctls(recordText(initial.sysctls))
+    setLabels(recordText(initial.labels))
   }
   const area = (
     id: string,
@@ -1478,6 +1500,7 @@ export function AdvancedSection({ service, initial }: { service: ServiceDetail; 
       dirty={dirty}
       valid={valid}
       pending={stage.isPending}
+      saved={stage.isSuccess}
       error={stage.error ? errorMessage(stage.error) : null}
       invalidText={textValid ? 'Choose at least one GPU first' : undefined}
       onSave={() => stage.mutate({ id: service.id, change: { section: 'advanced', value: next } })}
@@ -1619,7 +1642,7 @@ export function DuplicateSection({
 
 /**
  * Deleting the service, staged like any change (a never-deployed one goes at once), or taking a staged deletion back.
- * Stop and start are not here: they are everyday controls, at the top of the General tab.
+ * Stop and start are not here: they are everyday controls, in the sheet's header (features/service-controls.tsx).
  */
 export function DangerZone({ service, onDeleted }: { service: ServiceDetail; onDeleted: () => void }) {
   const [open, setOpen] = useState(false)

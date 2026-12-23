@@ -1,6 +1,6 @@
 import { type DeploymentStatus, IN_PROGRESS_DEPLOYMENT } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { useBlocker } from '@tanstack/react-router'
+import { CatchBoundary, type ErrorComponentProps, useBlocker } from '@tanstack/react-router'
 import {
   ChartLine,
   ExternalLink,
@@ -40,7 +40,6 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DeploymentsTab, RuntimeLog } from '@/features/deployments'
-import { MetricsTab } from '@/features/metrics'
 import { ShownSource } from '@/features/reference-text'
 import {
   heldControl,
@@ -54,8 +53,9 @@ import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } fr
 import { UnstagedEditsContext } from '@/features/unstaged-edits'
 import { UpdateArrows } from '@/features/update-arrows'
 import { useReturnFocus } from '@/hooks/use-return-focus'
+import { isMissingChunk, lazyPart, whenIdle } from '@/lib/code-chunks'
 import { ServiceIcon } from '@/lib/icons'
-import { CONTROL_RUNNING } from '@/lib/service-actions'
+import { CONTROL_RUNNING, redeployBlocked } from '@/lib/service-actions'
 import {
   EDIT_TABS,
   SERVICE_TAB_LABELS,
@@ -82,6 +82,10 @@ const TAB_ICONS: Record<ServiceTab, LucideIcon> = {
 /** xterm.js and the tab around it come in a chunk of their own, on the tab's first visit. */
 const ServiceTerminal = lazy(() => import('@/features/service-terminal'))
 
+/** The charts library is heavy too, but the tab is an everyday one: its chunk is loaded ahead, once the browser is idle. */
+const MetricsTab = lazyPart(() => import('@/features/metrics').then((m) => m.MetricsTab))
+whenIdle(() => void MetricsTab.preload())
+
 type Reporter = (section: string, dirty: boolean) => void
 
 type At = { pathname: string; search: unknown }
@@ -92,14 +96,14 @@ function leavesService({ current, next }: { current: At; next: At }): boolean {
   return next.pathname !== current.pathname || service(next) !== service(current)
 }
 
+/** The focus ring of a panel that is a Tab stop: Radix makes it one, the generated styles hide its focus. */
+const VIEW_PANEL = 'rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50'
+
 /**
  * A service's side sheet: its name, status and addresses with the banners, then the tabs (lib/service-tabs.ts). The
  * tab lives in the URL (`?tab=`). The settings tabs keep edits that are not staged yet across tab switches, mark the
  * tabs that hold them, and ask before the sheet closes and throws them away.
  */
-/** The focus ring of a panel that is a Tab stop: Radix makes it one, the generated styles hide its focus. */
-const VIEW_PANEL = 'rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50'
-
 export function ServiceSheet({
   serviceId,
   tab,
@@ -157,6 +161,13 @@ export function ServiceSheet({
     enableBeforeUnload: hasUnstaged,
     withResolver: true,
   })
+  // the edits it asks about can go while it asks (staged or discarded in another tab, which starts their section
+  // again): nothing is left to throw away, so the sheet does what the user asked for
+  const { proceed } = leaving
+  const nothingLeft = unstaged.size === 0
+  useEffect(() => {
+    if (nothingLeft) proceed?.()
+  }, [nothingLeft, proceed])
   // a deploy, a redeploy or a banner's View logs shows the deployment on its tab
   const showDeployment = (id: string) => {
     onTab('deployments')
@@ -401,15 +412,21 @@ export function ServiceSheet({
                 />
               </TabsContent>
               <TabsContent value="metrics" className={VIEW_PANEL}>
-                {tab === 'metrics' && !s.isNew && <MetricsTab serviceId={s.id} />}
+                {tab === 'metrics' && !s.isNew && (
+                  <ChunkTab>
+                    <MetricsTab serviceId={s.id} />
+                  </ChunkTab>
+                )}
               </TabsContent>
               <TabsContent value="logs" className={VIEW_PANEL}>
                 {tab === 'logs' && !s.isNew && (
                   <RuntimeLog
-                    key={s.activeDeployment?.id ?? 'none'}
+                    // a stream ends with its deployment: another one to show (loggedDeployment on the server) opens
+                    // a new one. A redeploy of a running service is not that yet: its old container still logs
+                    key={s.loggedDeployment?.id ?? 'none'}
                     serviceId={s.id}
                     // named as the deployment's own download: <service>-<seq>-<log>.log
-                    fileName={`${s.slug}-${s.activeDeployment?.seq ?? 'none'}-container.log`}
+                    fileName={`${s.slug}-${s.loggedDeployment?.seq ?? 'none'}-container.log`}
                     className="h-[calc(100vh-15rem)]"
                   />
                 )}
@@ -422,9 +439,9 @@ export function ServiceSheet({
                 className="data-[state=inactive]:hidden"
               >
                 {visited.has('terminal') && !s.isNew && (
-                  <Suspense fallback={<Loading />}>
+                  <ChunkTab>
                     <ServiceTerminal serviceId={s.id} />
-                  </Suspense>
+                  </ChunkTab>
                 )}
               </TabsContent>
               <TabsContent
@@ -442,6 +459,36 @@ export function ServiceSheet({
         )}
       </SheetContent>
     </Sheet>
+  )
+}
+
+/**
+ * A tab whose code is a chunk of its own, loading or failed. Its file can be missing: the server was upgraded since
+ * the page was opened, or gives no answer. Then only the tab says so; without a boundary here the whole page would be
+ * replaced, and the edits in the sheet lost.
+ */
+function ChunkTab({ children }: { children: ReactNode }) {
+  return (
+    <CatchBoundary getResetKey={() => 'tab'} errorComponent={ChunkTabError}>
+      <Suspense fallback={<Loading />}>{children}</Suspense>
+    </CatchBoundary>
+  )
+}
+
+/** Only a reload helps (lib/code-chunks.ts), and it is the user's to press: it throws unstaged edits away. */
+function ChunkTabError({ error }: ErrorComponentProps) {
+  return (
+    <div className="flex flex-col items-start gap-2 text-sm">
+      <p className="font-medium">This tab could not be loaded</p>
+      <p className="whitespace-pre-line text-muted-foreground">
+        {isMissingChunk(error)
+          ? 'Space station may have been updated since this page was opened'
+          : errorMessage(error)}
+      </p>
+      <Button size="sm" variant="outline" onClick={() => window.location.reload()}>
+        Reload the page
+      </Button>
+    </div>
   )
 }
 
@@ -610,7 +657,7 @@ function ServiceBanner({
  * a stop when the container of a stopped service was started outside the panel (a redeploy would start the service).
  * A redeploy always starts the service: for a stopped one its button says so. Items a redeploy does not fix
  * (`fixable: false`, their message says what does) offer no redeploy. The stop and the redeploy are the service's
- * controls (useServiceActions), as on the General tab and the card's menu: while one of them runs, wherever it was
+ * controls (useServiceActions), as in the sheet's header and the card's menu: while one of them runs, wherever it was
  * started (useRunningControl), the fixes wait and say what runs.
  */
 function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployment: (id: string) => void }) {
@@ -674,11 +721,11 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
               Stop to fix
             </Button>
           ) : redeployFixes ? (
-            // blocked by a staged deletion with its reason (as the card menu gives it), not natively disabled
+            // blocked with its reason (a staged deletion, as the card menu gives it), not natively disabled
             <BlockedButton
               size="xs"
               variant="outline"
-              blocked={s.pendingDelete > 0 ? 'Deletion staged: keep the service first' : null}
+              blocked={redeployBlocked(s)}
               {...heldControl(held, () => redeploy.mutate({ id: s.id }))}
               aria-describedby={held ? `${id}-running` : undefined}
             >

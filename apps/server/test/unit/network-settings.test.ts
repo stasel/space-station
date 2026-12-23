@@ -470,7 +470,10 @@ describe('a project network', () => {
     // stored, but Docker could not say whether its networks exist with other addresses: never plain "saved"
     const cleared = await api.projects.setNetwork({ id, settings: { subnet: '' } })
     expect(cleared.outcome).toBe('unchecked')
-    expect(cleared.state.state).toBe('unknown')
+    expect(cleared.state).toMatchObject({
+      state: 'unknown',
+      error: 'Docker is unavailable: connect ENOENT /var/run/docker.sock',
+    })
     expect(listAudit(db, 1)[0]?.detail).toBe(
       "subnet 10.20.0.0/24 → Docker's choice; not checked against Docker, which could not be asked",
     )

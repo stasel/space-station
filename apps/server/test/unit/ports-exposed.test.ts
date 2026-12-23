@@ -14,8 +14,9 @@ import { TRPCError } from '@trpc/server'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { saveDraft, saveSpec } from '#/core/records.ts'
-import { storeSpec } from '#/core/specs.ts'
+import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
+import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
@@ -259,6 +260,32 @@ describe('ports.exposed: an image source', () => {
       ref: 'redis:latest',
       id: 'sha256:old',
     })
+  })
+})
+
+describe('ports.exposed: an image name with references', () => {
+  const REG = 'registry.hidden'
+  const written = '${{shared.REG}}/app:1'
+  const shared = (secret: boolean) =>
+    app.db.run(`UPDATE projects SET shared_vars = :v WHERE id = 'prj_1'`, {
+      v: storeVars(app.box, { REG: { value: REG, secret, buildArg: false } }),
+    })
+
+  it('finds the image by what the name resolves to, and names it as written when that reaches a secret', async () => {
+    Object.assign(app, { settings: new Settings(app.db) })
+    fake.add('sha256:app', ['8080/tcp'], `${REG}/app:1`)
+    const staged = addService({ draft: image(written) })
+    const deployed = addService({ spec: image(written) })
+    deploy(deployed, image(written), { imageId: 'sha256:app', imageRef: `${REG}/app:1` })
+    const read = async () => [(await exposed(staged)).image, (await exposed(deployed)).image]
+
+    shared(true)
+    expect(await read()).toEqual([
+      { origin: 'local', ref: written, id: 'sha256:app', commit: null },
+      { origin: 'deployment', ref: written, id: 'sha256:app', commit: null },
+    ])
+    shared(false)
+    expect(await read()).toMatchObject([{ ref: `${REG}/app:1` }, { ref: `${REG}/app:1` }])
   })
 })
 

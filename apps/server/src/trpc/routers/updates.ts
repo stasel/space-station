@@ -1,6 +1,6 @@
 import { idSchema } from '@space-station/shared'
 import { z } from 'zod'
-import { getProject, type Service } from '#/core/records.ts'
+import { serviceLabel } from '#/core/records.ts'
 import { audit } from '#/db/audit.ts'
 import {
   checkAll,
@@ -22,13 +22,8 @@ const checkHoursSchema = z
   .int()
   .refine((h) => (UPDATE_CHECK_HOURS as readonly number[]).includes(h), 'Not one of the offered intervals')
 
-function target(svc: Service, app: Parameters<typeof getProject>[0]): string {
-  const project = getProject(app, svc.projectId)
-  return project ? `${project.slug}/${svc.slug}` : svc.slug
-}
-
 export const updatesRouter = router({
-  /** Settings → Updates: how often the checks run, when automatic updates run, and the last pass of each. */
+  /** Settings → Updates: how often the checks run, when automatic updates run, and the last pass of the checks. */
   settings: protectedProcedure.query(({ ctx }) => {
     const s = ctx.app.settings
     return {
@@ -39,12 +34,8 @@ export const updatesRouter = router({
       savedTimeZone: s.get('updateTimeZone'),
       serverTimeZone: serverTimeZone(),
       lastCheck: s.get('lastUpdateCheck'),
-      lastAuto: s.get('lastAutoUpdate'),
       /** False for a start that checks nothing on its own (test, e2e, smoke): Check now still works. */
       scheduled: ctx.app.updateScheduled,
-      autoServices:
-        ctx.app.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM service_updates WHERE auto_update = 1')?.n ??
-        0,
     }
   }),
 
@@ -110,7 +101,7 @@ export const updatesRouter = router({
       audit(ctx.app.db, {
         actor: ctx.user.username,
         action: 'service.auto_update',
-        target: target(svc, ctx.app),
+        target: serviceLabel(ctx.app, svc.id),
         detail: input.enabled ? 'on' : 'off',
         ip: ctx.ip,
       })

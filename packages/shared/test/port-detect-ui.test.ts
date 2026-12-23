@@ -23,17 +23,6 @@ describe('isLikelyHttpPort', () => {
 })
 
 describe('suggestHttpPort', () => {
-  it("suggests the proxied row's own port, even when a likelier one exists", () => {
-    expect(suggestHttpPort(tcp(80, 8080), { port: 9000, protocol: 'tcp' })).toBe(9000)
-    expect(suggestHttpPort([], { port: 1234, protocol: 'tcp' })).toBe(1234)
-  })
-
-  it('looks past an own port that cannot be HTTP: UDP or well-known non-HTTP', () => {
-    expect(suggestHttpPort(tcp(5432, 8080), { port: 5432, protocol: 'tcp' })).toBe(8080)
-    expect(suggestHttpPort(tcp(3000), { port: 3000, protocol: 'udp' })).toBe(3000)
-    expect(suggestHttpPort(tcp(6379), { port: 6379, protocol: 'tcp' })).toBeNull()
-  })
-
   it('prefers 80, 8080, 3000, 8000, 5000, 8081, 4000 in that order among several ports', () => {
     expect(HTTP_PORT_PREFERENCE).toEqual([80, 8080, 3000, 8000, 5000, 8081, 4000])
     // each preferred port beats every port after it, whatever order the candidates come in
@@ -45,15 +34,13 @@ describe('suggestHttpPort', () => {
     expect(suggestHttpPort(tcp(8443, 4000))).toBe(4000)
   })
 
-  it('never points a subdomain at an HTTPS port it was not put on: the proxy forwards plain HTTP', () => {
+  it('never points a subdomain at an HTTPS port: the proxy forwards plain HTTP', () => {
     // caddy or nginx with 80 in the table: the spare 443 speaks TLS
     expect(suggestHttpPort(tcp(443))).toBeNull()
     expect(suggestHttpPort(tcp(443, 8443))).toBeNull()
     expect(suggestHttpPort([...tcp(443), ...udp(443)])).toBeNull()
     expect(suggestHttpPort(tcp(443, 80))).toBe(80)
     expect(suggestHttpPort(tcp(8443, 9000))).toBe(9000)
-    // a row the user put on 443 keeps it
-    expect(suggestHttpPort(tcp(80), { port: 443, protocol: 'tcp' })).toBe(443)
   })
 
   it('takes the only candidate, but does not guess among several unknown ports', () => {
@@ -63,10 +50,7 @@ describe('suggestHttpPort', () => {
   })
 
   it('never suggests a well-known non-HTTP port or a UDP port', () => {
-    for (const p of Object.keys(NON_HTTP_PORTS).map(Number)) {
-      expect(suggestHttpPort(tcp(p))).toBeNull()
-      expect(suggestHttpPort([], { port: p, protocol: 'tcp' })).toBeNull()
-    }
+    for (const p of Object.keys(NON_HTTP_PORTS).map(Number)) expect(suggestHttpPort(tcp(p))).toBeNull()
     // gitea: SSH and the web UI
     expect(suggestHttpPort(tcp(22, 3000))).toBe(3000)
     expect(suggestHttpPort(udp(80, 8080))).toBeNull()
@@ -75,7 +59,6 @@ describe('suggestHttpPort', () => {
 
   it('is null for no candidates, and ignores invalid numbers', () => {
     expect(suggestHttpPort([])).toBeNull()
-    expect(suggestHttpPort([], null)).toBeNull()
     expect(suggestHttpPort(tcp(0, 70000, 1.5))).toBeNull()
     expect(suggestHttpPort(tcp(0, 8080))).toBe(8080)
   })

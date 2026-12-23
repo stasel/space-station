@@ -116,6 +116,8 @@ test('a LAN host forwards a hostname to a device, over HTTPS when a pasted URL s
   await edit.getByRole('switch', { name: 'The device speaks HTTPS' }).click()
   await edit.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(edit).toBeHidden()
+  // opened from the menu, whose item is gone: the focus goes back to the menu's button
+  await expect(row.getByRole('button', { name: `Actions for unifi.${DOMAIN}` })).toBeFocused()
   await expect(row).toContainText('http://10.0.1.11:80')
   await expect(row).not.toContainText('certificate not checked')
 
@@ -163,6 +165,8 @@ test('a server-wide variable is saved at once, and lists the services that refer
 
 test('the command palette opens the server-wide variables', async ({ page }) => {
   await page.goto('/projects')
+  // the layout, which listens for the shortcut, loads after the page's load event
+  await expect(page.getByRole('button', { name: 'Search and run commands' })).toBeVisible()
   await page.keyboard.press('ControlOrMeta+k')
   await page.getByRole('combobox').fill('server-wide')
   await page.getByRole('option', { name: 'Server-wide variables' }).click()

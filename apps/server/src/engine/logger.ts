@@ -106,7 +106,7 @@ export class DeploymentLogger implements LogSink {
   readonly #count: Record<LogKind, number> = { deploy: 0, build: 0 }
   /** Per log, the lines past its first MAX_LINES that are held back: written before its next line, or at close. */
   readonly #tail: Record<LogKind, Tail> = { deploy: new Tail(), build: new Tail() }
-  #redact: (s: string) => string
+  readonly #redact: (s: string) => string
   /** Closed: its fd number may already belong to another file or socket, so nothing is written any more. */
   #closed = false
   /** The build log: the output of a GitHub source's image build. */
@@ -125,10 +125,6 @@ export class DeploymentLogger implements LogSink {
     this.#n = existing.at(-1)?.n ?? 0
     for (const l of existing) this.#count[l.k]++
     this.#fd = openSync(deploymentLogFile(app, deploymentId), 'a', 0o600)
-  }
-
-  setRedactor(redact: (s: string) => string): void {
-    this.#redact = redact
   }
 
   /**

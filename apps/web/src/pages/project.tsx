@@ -68,10 +68,21 @@ export function ProjectPage() {
     },
   ]
 
+  // A request can answer after the user left (a deploy first waits for the staged deletions). What it opens or closes
+  // is this project's, so it does nothing then: the router would take them off the page they went to.
+  const shownSlug = useRef<string | null>(null)
+  useEffect(() => {
+    shownSlug.current = projectSlug
+    return () => {
+      shownSlug.current = null
+    }
+  }, [projectSlug])
+  const stillHere = () => shownSlug.current === projectSlug
   // The open sheet, its tab, the review and the shared variables live in the URL. Changing only them keeps the page
   // where it is scrolled to: the router scrolls every new location to the top.
-  const setSearch = (update: (prev: typeof search) => typeof search) =>
-    navigate({ search: update, resetScroll: false })
+  const setSearch = async (update: (prev: typeof search) => typeof search) => {
+    if (stillHere()) await navigate({ search: update, resetScroll: false })
+  }
   // a service just staged (a new one, a duplicate) opens: the effect below closes the sheet of a service the list
   // doesn't have yet, so the list is refetched first
   const openStaged = async (slug: string, tab?: 'environment') => {
@@ -83,6 +94,7 @@ export function ProjectPage() {
   const openDuplicate = async (slug: string, inProject: string) => {
     if (inProject === projectSlug) return openStaged(slug)
     await qc.invalidateQueries({ queryKey: trpc.projects.get.queryKey({ slug: inProject }) })
+    if (!stillHere()) return
     await navigate({
       to: '/projects/$projectSlug',
       params: { projectSlug: inProject },
@@ -151,7 +163,9 @@ export function ProjectPage() {
     </div>
   )
   const stagedBar = p && (
+    // one per project: its open confirm must not go on with the project switched to
     <StagedBar
+      key={p.id}
       projectId={p.id}
       count={p.stagedCount}
       errors={p.stagedErrors}
@@ -324,6 +338,7 @@ export function ProjectPage() {
             />
           )}
           <ReviewDialog
+            key={`review-${p.id}`}
             projectId={p.id}
             open={!!search.review}
             onOpenChange={(o) => setSearch((prev) => ({ ...prev, review: o || undefined }))}

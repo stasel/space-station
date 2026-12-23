@@ -6,13 +6,15 @@
 import {
   CAP_NAME_RE,
   defaultSpec,
-  ENV_KEY_RE,
+  envKeySchema,
   type Gpus,
   GROUP_RE,
+  type Healthcheck,
   isCdiName,
   isGpuId,
   MAX_GPU_COUNT,
   MAX_GPU_IDS,
+  MAX_PORTS,
   type PortMapping,
   restartPolicies,
   type ServiceSpec,
@@ -109,7 +111,9 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*/
  *
  * In a variable's value (`reference`), a name becomes a reference to the project's shared variable of that name, with
  * the value it would have had: what was one value in the Compose file stays one value, editable in one place. Anywhere
- * else (`substitute`: the image, ports, paths, commands) the value is written in, as Compose would.
+ * else (`substitute`: the image, ports, paths, commands) the value is written in, as Compose would. Compose fills in
+ * each place on its own, so a place whose default differs from the shared variable's value gets its default written in.
+ * A place without a default, which Compose would leave empty, gets the shared variable's default too (`borrowed`).
  */
 export class Interpolator {
   readonly #env: ReadonlyMap<string, string>
@@ -118,6 +122,10 @@ export class Interpolator {
   readonly missing = new Set<string>()
   /** `${NAME:?message}`s with no value, by name. */
   readonly required = new Map<string, string>()
+  /** Names with another default than their shared variable's value somewhere: written in there. */
+  readonly conflicting = new Set<string>()
+  /** Names with a default in one place and neither a value nor a default in another: both get the default. */
+  readonly borrowed = new Set<string>()
 
   constructor(env: ReadonlyMap<string, string>) {
     this.#env = env
@@ -130,6 +138,11 @@ export class Interpolator {
   /** For a variable's value: a plain `${NAME}`, with or without a default, becomes `${{shared.NAME}}`. */
   reference(text: string): string {
     return this.#run(text, true)
+  }
+
+  /** For a variable listed without a value (`- DEBUG`, `-e DEBUG`): the .env's, a reference where the name can be one. */
+  named(name: string): string {
+    return NAME.exec(name)?.[0] === name ? this.reference(`\${${name}}`) : (this.#env.get(name) ?? '')
   }
 
   /** A variable's value with the references `reference` put in it written out: for a setting read from one. */
@@ -156,7 +169,16 @@ export class Interpolator {
       if (op === ':?' || op === '?') this.required.set(name, arg.trim())
     }
     if (asReference) {
-      if (!this.shared.has(name)) this.shared.set(name, { value: resolved, origin })
+      const known = this.shared.get(name)
+      // the first place may have had no value where a later one has a default
+      const upgrade = known?.origin === 'missing' && origin === 'default' && resolved !== ''
+      if (upgrade || (known?.origin === 'default' && known.value !== '' && origin === 'missing'))
+        this.borrowed.add(name)
+      if (!known || upgrade) this.shared.set(name, { value: resolved, origin })
+      else if (origin === 'default' && known.value !== resolved) {
+        this.conflicting.add(name)
+        return resolved
+      }
       return `\${{shared.${name}}}`
     }
     if (origin === 'missing') this.missing.add(name)
@@ -216,12 +238,18 @@ export class Interpolator {
 
 const UNITS: Record<string, number> = { '': 1, b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }
 
-/** `512m`, `1.5g`, `2GB`, `1048576` (bytes) in whole MB; null when it is no size. */
+/** A whole number, which may be text too; null when it is none. */
+export function int(v: unknown): number | null {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*[-+]?\d+\s*$/.test(v) ? Number(v) : null
+  return Number.isSafeInteger(n) ? n : null
+}
+
+/** `512m`, `1.5g`, `2GB`, `1GiB`, `1048576` (bytes) in whole MB; null when it is no size. */
 export function sizeMb(value: unknown): number | null {
   if (typeof value === 'number')
     return Number.isFinite(value) && value > 0 ? Math.round(value / 1024 ** 2) : null
   if (typeof value !== 'string') return null
-  const m = /^\s*(\d+(?:\.\d+)?)\s*([bkmgt]?)b?\s*$/i.exec(value)
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([bkmgt]?)i?b?\s*$/i.exec(value)
   if (!m) return null
   const bytes = Number(m[1]) * (UNITS[(m[2] ?? '').toLowerCase()] ?? 1)
   return bytes > 0 ? Math.max(1, Math.round(bytes / 1024 ** 2)) : null
@@ -244,6 +272,25 @@ export function durationSeconds(value: unknown): number | null {
     rest = rest.slice(m[0].length)
   }
   return Math.round(total)
+}
+
+/**
+ * A command health check as Space station runs one, and the health timeout it needs: Space station gives up after its
+ * health timeout, so at least the start period and the retries Docker would wait. The timeout is null where the default
+ * is enough. An interval that is not given is Docker's 30 seconds, and the retries are its 3.
+ */
+export function commandCheck(
+  command: string[],
+  interval: number | null,
+  startPeriod: number | null,
+  retries: number | null,
+): { check: Healthcheck; timeout: number | null } {
+  const intervalSeconds = Math.min(300, Math.max(1, interval ?? 30))
+  const wait = (startPeriod ?? 0) + intervalSeconds * (retries !== null && retries > 0 ? retries : 3)
+  return {
+    check: { type: 'command', command, intervalSeconds },
+    timeout: wait > 120 ? Math.min(3600, wait) : null,
+  }
 }
 
 /** `unless-stopped`, `on-failure:5` and the rest; null when it is none of Docker's. */
@@ -289,12 +336,12 @@ export function extraHost(name: string, ip?: string): string | null {
 }
 
 /** A variable's name as Space station takes it. */
-export const validKey = (key: string): boolean => ENV_KEY_RE.test(key) && key.length <= 255
+export const validKey = (key: string): boolean => envKeySchema.safeParse(key).success
 
 // ── Ports ─────────────────────────────────────────────────────────────────────
 
 /** More ports than this in one range are left out: a mapping each would crowd the service, and Space station's limit. */
-export const MAX_RANGE = 64
+export const MAX_RANGE = MAX_PORTS
 
 const portNumber = (s: string): number | null => {
   const n = Number(s)
@@ -383,6 +430,24 @@ export function shortPort(spec: string): ParsedPorts {
   return { mappings, notes }
 }
 
+/**
+ * Adds mappings to a service's, but one equal to a mapping it has: a file that publishes a port on IPv4 and on IPv6
+ * (`0.0.0.0:80:80` and `[::]:80:80`) means one here, where both are Space station's default address.
+ */
+export function addMappings(ports: PortMapping[], mappings: readonly PortMapping[]): void {
+  for (const m of mappings)
+    if (
+      !ports.some(
+        (p) =>
+          p.hostPort === m.hostPort &&
+          p.containerPort === m.containerPort &&
+          p.protocol === m.protocol &&
+          p.hostIp === m.hostIp,
+      )
+    )
+      ports.push(m)
+}
+
 // ── Mounts ────────────────────────────────────────────────────────────────────
 
 /** A name for a volume made of a path's last two segments: `./data/db` → `data-db`, `/var/lib/mysql` → `lib-mysql`. */
@@ -398,9 +463,38 @@ export function pathVolumeBase(path: string): string {
 export type ExternalVolume = (name: string) => string | null
 
 /**
- * A mount's source as written: an absolute path is a host folder; a relative one (`./config`, `../media`, `~/x`) is
- * a folder next to the file, whose place on this server nobody knows, so it becomes a volume (a folder in Space
- * station's data folder) to copy the files into; anything else names a volume.
+ * A source that is a path whose place on this server nobody knows: a relative one (`./config`, `../media`, `~/x`), or
+ * one a shell would have finished in a `docker run` (`$(pwd)/data`, `$HOME/x`, `$DATA`), with the working folder and
+ * the home folder written as `.` and `~`. Null for an absolute path or a volume's name, which cannot have a `$` in it.
+ */
+function unplacedPath(source: string): string | null {
+  const path = source
+    .replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|`pwd`)(?=\/|$)/i, '.')
+    .replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, '~')
+  return /^(?:\.{1,2}|~)(?:\/|$)|^[$`]/.test(path) ? path : null
+}
+
+/** A name only a file has. Not every name with a dot: `/etc/nginx/conf.d` is a folder. */
+const FILE_NAME =
+  /\.(?:conf|cfg|cnf|ini|jsonc?|ya?ml|toml|xml|env|properties|sh|sql|txt|crt|cer|pem|key|js|ts|py|php|lua|html?|css|htpasswd|db|sqlite3?|template|tmpl|rules|hcl)$|^(?:Caddyfile|Corefile|crontab|enabled_plugins|\.gitconfig|\.htpasswd)$/i
+
+/**
+ * Why a mount is left out that puts one file from next to the Compose file in the container
+ * (`./nginx.conf:/etc/nginx/nginx.conf`); null for any other. The volume its source would become is always a folder,
+ * and Docker refuses to mount a folder over a file of the image.
+ */
+export function singleFileNote(source: string, target: string, written: string): ImportNote | null {
+  if (unplacedPath(source) === null || !FILE_NAME.test(target.split('/').at(-1) ?? '')) return null
+  return {
+    level: 'skip',
+    text: `Volume ${written} mounts a single file: put it on the server and add it as a host folder mount with its full path`,
+  }
+}
+
+/**
+ * A mount's source as written: an absolute path is a host folder; one nobody knows the place of (unplacedPath) is a
+ * folder next to the file, so it becomes a volume (a folder in Space station's data folder) to copy the files into;
+ * anything else names a volume.
  */
 export function mountFromSource(
   source: string,
@@ -409,11 +503,12 @@ export function mountFromSource(
   external: ExternalVolume,
 ): DraftMount {
   if (source.startsWith('/')) return { type: 'bind', source, target, readOnly }
-  if (/^(\.{1,2}|~)(\/|$)/.test(source))
+  const path = unplacedPath(source)
+  if (path !== null)
     return {
       type: 'volume',
-      origin: `path:${source.replace(/\/+$/, '')}`,
-      base: pathVolumeBase(source),
+      origin: `path:${path.replace(/\/+$/, '')}`,
+      base: pathVolumeBase(path),
       external: false,
       from: source,
       target,
@@ -459,6 +554,8 @@ export function shortVolume(
   const [source = '', target = '', options = ''] = parts
   if (parts.length > 3 || !target.startsWith('/'))
     return { mount: null, notes: [{ level: 'skip', text: `Volume ${spec} could not be read` }] }
+  const file = singleFileNote(source, target, spec)
+  if (file) return { mount: null, notes: [file] }
   const opts = options.split(',').filter(Boolean)
   const readOnly = opts.includes('ro')
   const unknown = opts.filter((o) => !['ro', 'rw', 'z', 'Z', 'nocopy'].includes(o))

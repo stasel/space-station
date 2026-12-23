@@ -4,7 +4,16 @@ import { Link } from '@tanstack/react-router'
 import { CircleAlert, Download, Trash2 } from 'lucide-react'
 import { type ReactNode, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Code, ConfirmDialog, CopyButton, EmptyHint, InfoTip, Loading, RowAction } from '@/components/common'
+import {
+  Code,
+  ConfirmDialog,
+  CopyButton,
+  EmptyHint,
+  InfoTip,
+  LoadError,
+  Loading,
+  RowAction,
+} from '@/components/common'
 import { PageBody, PageHeader, PageTitle } from '@/components/page'
 import { TonePill } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -98,7 +107,8 @@ export function VolumesPage() {
           description={
             folder && (
               <span className="flex flex-wrap items-center gap-1">
-                Stored in <Code>{folder}</Code>
+                {/* a path has no spaces to break at: without this a long one is wider than a phone's screen */}
+                Stored in <Code className="wrap-anywhere">{folder}</Code>
                 <CopyButton value={folder} label="Copy the folder's path" />
                 {storageError && <span className="text-xs">(as Space station sees it)</span>}
                 {!storageError && storage.data?.from && FOUND[storage.data.from] && (
@@ -139,8 +149,9 @@ export function VolumesPage() {
         )}
         {list.isPending ? (
           <Loading />
-        ) : list.error ? (
-          <p className="text-destructive text-sm">{errorMessage(list.error)}</p>
+        ) : !list.data ? (
+          // failed before it ever loaded; a failed refetch keeps what is on screen
+          <LoadError error={list.error} retrying={list.isFetching} onRetry={() => void list.refetch()} />
         ) : list.data.length === 0 ? (
           // a volume is added on a service's Volumes tab and created on deploy: there is no action here
           <EmptyHint>No volumes yet. Add one on a service's Volumes tab.</EmptyHint>
@@ -343,7 +354,7 @@ function DeleteNotes({ volume }: { volume: Vol }) {
   const path = folder ? (
     <>
       {' '}
-      <Code>{folder}</Code>
+      <Code className="wrap-anywhere">{folder}</Code>
     </>
   ) : null
   return (
@@ -362,8 +373,8 @@ function DeleteNotes({ volume }: { volume: Vol }) {
       {volume.state === 'elsewhere' &&
         (volume.boundTo ? (
           <p>
-            Its Docker volume keeps its files in <Code>{volume.boundTo}</Code>: they stay there, as removing a
-            Docker volume bound to a folder leaves the folder as it is.
+            Its Docker volume keeps its files in <Code className="wrap-anywhere">{volume.boundTo}</Code>: they
+            stay there, as removing a Docker volume bound to a folder leaves the folder as it is.
           </p>
         ) : (
           <p>Its Docker volume keeps its files in Docker: they are deleted with it, for good.</p>

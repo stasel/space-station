@@ -5,18 +5,18 @@ import { join } from 'node:path'
 import { defaultSpec, type ServiceSpec } from '@space-station/shared'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
-import { getProject, getService, saveDraft, saveSpec } from '#/core/records.ts'
+import { getProject, getService, listServices, saveDraft, saveSpec } from '#/core/records.ts'
 import { storeSpec } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
-import { ApplyError, applyStaged, stagedSummary } from '#/engine/apply.ts'
+import { ApplyError, applyStaged, derivedRedeploys, stagedSummary } from '#/engine/apply.ts'
 import { Engine } from '#/engine/engine.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
 // The cross-service checks of stagedSummary / applyStaged that apply-summary.test.ts and host-ports.test.ts leave
-// out: a hostname another project still serves, and host ports by address and protocol. A throwaway database; Docker
-// is a stub that only lists containers.
+// out: a hostname another project still serves, a deployment that cannot be read, and host ports by address and
+// protocol. A throwaway database; Docker is a stub that only lists containers.
 
 const quiet = {
   info() {},
@@ -226,6 +226,36 @@ describe('a hostname that a service of another project still serves', () => {
     const b = addStaged(shop, 'b', web('shop'))
     expect(await errorsOf(shop, a)).toEqual([])
     expect(await errorsOf(shop, b)).toEqual([])
+  })
+})
+
+describe('a running deployment that cannot be read', () => {
+  it('does not stop the review and the apply of another project', async () => {
+    const blog = addProject('blog')
+    const pg = addDeployed(blog, 'pg', web('blog'))
+    app.db.run(`UPDATE deployments SET spec = '{"source":42}' WHERE service_id = :s`, { s: pg })
+    const shop = addProject('shop')
+    const site = addStaged(shop, 'site', web('shop'))
+    const other = addStaged(shop, 'other', web('blog'))
+    expect(await errorsOf(shop, site)).toEqual([])
+    // its applied settings still claim their hostnames
+    expect(await errorsOf(shop, other)).toEqual(['blog.example.com is already used by blog/pg'])
+    saveDraft(app, other, spec())
+    app.engine.enqueue = (serviceId) => `dep-${serviceId}`
+    app.engine.whenDone = async () => {}
+    expect((await applyStaged(app, shop, 'admin')).deploymentIds).toEqual([`dep-${site}`, `dep-${other}`])
+  })
+
+  it('does not stop the review of its own project, nor what counts the redeploys (the projects list)', async () => {
+    const shop = addProject('shop')
+    const a = addDeployed(shop, 'a', spec())
+    addDeployed(shop, 'b', spec())
+    app.db.run("UPDATE deployments SET env = 'not sealed'")
+    saveDraft(app, a, web('a'))
+    const summary = await stagedSummary(app, must(getProject(app, shop)))
+    expect(summary.items.map((i) => [i.kind, i.slug, i.errors])).toEqual([['update', 'a', []]])
+    const project = must(getProject(app, shop))
+    expect(derivedRedeploys(app, project, listServices(app, shop))).toEqual(new Map())
   })
 })
 

@@ -1,4 +1,4 @@
-/** The time axis of the metrics charts (metrics.tsx). No imports: the unit tests load it outside the web app. */
+/** The axes of the metrics charts (metrics.tsx). No imports: the unit tests load it outside the web app. */
 
 export type MetricsRange = '10m' | '1h' | '6h' | '24h' | '7d'
 
@@ -42,6 +42,29 @@ export function timeTickFormatter(
       : { weekday: 'short', hour: '2-digit' }),
   })
   return (t) => format.format(t)
+}
+
+/**
+ * A CPU axis label. Recharts puts five ticks at even steps from 0, and a step has two digits at most (0.5, 0.65, 25):
+ * three digits write each tick out, where whole percents would show the ticks of an idle service as 2%, 2%, 1%, 1%.
+ */
+export function percentTick(v: number): string {
+  return `${Number(v.toPrecision(3))}%`
+}
+
+/**
+ * A label of an axis in bytes: whole numbers from 10 of a unit on, two digits below that (1.5 MB, not 2 MB). A tick is
+ * a third or more above the one before it, so no two labels of one axis are the same.
+ */
+export function bytesTick(v: number): string {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let n = v
+  let u = 0
+  while (n >= 1024 && u < units.length - 1) {
+    n /= 1024
+    u++
+  }
+  return `${n < 10 ? Number(n.toPrecision(2)) : Math.round(n)} ${units[u]}`
 }
 
 /** A break in a chart's lines: Recharts does not join the points on either side of a point without values. */

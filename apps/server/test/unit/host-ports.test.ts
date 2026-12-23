@@ -226,6 +226,27 @@ describe('running containers of this Space station', () => {
     expect(await errorsOf(a, y)).toEqual(['Host port 8080/tcp is already used by service x'])
   })
 
+  it("counts a container started by hand from an image built for the service: it isn't the service's", async () => {
+    // Docker copies the image's labels onto it: role image, with the service's id
+    const byHand = (serviceId: string): FakeContainer => {
+      const c = running(serviceId, 'x', 8080)
+      return { ...c, Names: ['/my-test'], Labels: { ...c.Labels, 'space-station.role': 'image' } }
+    }
+    const a = addProject('a')
+    const x = addApplied(a, 'x', spec())
+    saveDraft(app, x, publishing(8080))
+    containers = [byHand(x)]
+    setDocker()
+    expect(await errorsOf(a, x)).toEqual(['Host port 8080/tcp is already used by container my-test'])
+    await expectRefused(a, x, /already used by container my-test/)
+
+    // nor does the delete of the service free its port
+    saveDraft(app, x, null)
+    stageDelete(x)
+    const y = addStaged(a, 'y', publishing(8080))
+    expect(await errorsOf(a, y)).toEqual(['Host port 8080/tcp is already used by container my-test'])
+  })
+
   it("skips the containers of the services being applied: they're replaced", async () => {
     const a = addProject('a')
     const y = addApplied(a, 'y', publishing(8080))

@@ -45,28 +45,25 @@
  * nothing works on is left, the networks' report says so (unfinishedRecreate); while a run works on one, it says
  * "being recreated" (recreating, engine/networks.ts markRecreating) and a recreate is refused.
  */
-import {
-  formatCidr,
-  type NetworkSettings,
-  parseCidr,
-  type SubnetHalves,
-  settingsHalves,
-} from '@space-station/shared'
+import { type NetworkSettings, type SubnetHalves, settingsHalves } from '@space-station/shared'
 import type Docker from 'dockerode'
-import { type App, DockerUnavailableError } from '#/app.ts'
+import type { App } from '#/app.ts'
 import { isNamesNetwork } from '#/core/naming.ts'
-import { deploymentSpec, getDeployment } from '#/core/records.ts'
+import { deploymentSpec, getDeployment, serviceLabel } from '#/core/records.ts'
 import { usage } from '#/core/usage.ts'
 import { audit } from '#/db/audit.ts'
 import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
 import { isOurs, LABEL } from '#/docker/labels.ts'
 import { ServicesBusyError } from './engine.ts'
-import { networkCreateOptions, serviceLabel } from './infra.ts'
+import { networkCreateOptions } from './infra.ts'
 import { withNetworkLocks, withProjectLocks } from './locks.ts'
 import {
   checkNetworkProblems,
+  cleanCidr,
   type DockerNetworkInfo,
+  dockerErrorText,
   dockerNamesOf,
+  ipv4Config,
   isRecreating,
   listDockerNetworks,
   markRecreating,
@@ -208,18 +205,9 @@ async function inspectNetwork(docker: Docker, name: string): Promise<InspectedNe
   }
 }
 
-const cleanCidr = (text: string | undefined | null): string | null => {
-  const c = text ? parseCidr(text) : null
-  return c ? formatCidr(c) : null
-}
-
-/** The IPv4 entry of a network's IPAM (a network with IPv6 has one more). */
-const ipv4Of = (info: DockerNetworkInfo) =>
-  (info.IPAM?.Config ?? []).find((c) => cleanCidr(c.Subnet) !== null) ?? null
-
 /** The network as Docker has it, as a shape to create it again with. */
 function shapeOf(name: string, info: InspectedNetwork): NetworkShape {
-  const v4 = ipv4Of(info)
+  const v4 = ipv4Config(info)
   const subnet = cleanCidr(v4?.Subnet)
   const ipRange = cleanCidr(v4?.IPRange)
   return {
@@ -237,10 +225,15 @@ function shapeOf(name: string, info: InspectedNetwork): NetworkShape {
   }
 }
 
-/** Whether a network Docker has is what `shape` asks for (any addresses, when it leaves them to Docker). */
+/**
+ * Whether a network Docker has is what `shape` asks for: any addresses, when it leaves them to Docker, but not those
+ * earlier settings gave (the labels record them, settingsLabels), which networkState reports as differing too.
+ */
 function hasShape(info: DockerNetworkInfo, shape: NetworkShape): boolean {
   if (!!info.Internal !== (isNamesNetwork(shape.name) || shape.internal)) return false
-  const v4 = ipv4Of(info)
+  for (const label of [LABEL.subnet, LABEL.gateway])
+    if ((info.Labels?.[label] ?? null) !== (shape.labels[label] ?? null)) return false
+  const v4 = ipv4Config(info)
   if (!shape.ipam) return !cleanCidr(v4?.IPRange)
   return (
     cleanCidr(v4?.Subnet) === cleanCidr(shape.ipam.Subnet) &&
@@ -348,7 +341,9 @@ async function emptyNetwork(
  * left them: a network that is not the one wanted is emptied and removed (going forward, the networks as they were
  * always are; going back, those as they were are kept), a missing one is created, and every container of the marker
  * that still exists is put back on the networks it was on, with its aliases. Going forward anything that fails throws,
- * so the caller rolls back; going back, a container that cannot be put back is reported and the rest go on.
+ * so the caller rolls back. Going back, a container that cannot be put back is reported and the rest go on; when Docker
+ * did not answer for one of them (a dropped connection, or it went away) this throws after the last, so the marker
+ * stays and that container is put back later.
  */
 async function converge(app: App, m: RecreateMarker, phase: Phase): Promise<string[]> {
   const { docker } = app.docker.get()
@@ -395,9 +390,14 @@ async function converge(app: App, m: RecreateMarker, phase: Phase): Promise<stri
     live.set(name, created.id)
   }
   const failed: string[] = []
+  /** Going back: the calls Docker did not answer. */
+  const unanswered: Error[] = []
   const fail = (what: string, err: unknown) => {
-    if (phase === 'forward') throw new Error(`${what}: ${dockerErrorMessage(err)}`, { cause: err })
-    failed.push(`${what}: ${dockerErrorMessage(err)}`)
+    const e = new Error(`${what}: ${dockerErrorMessage(err)}`, { cause: err })
+    if (phase === 'forward') throw e
+    // only an answer from Docker has a statusCode; a lost connection has none
+    if (typeof (err as { statusCode?: unknown } | null)?.statusCode !== 'number') unanswered.push(e)
+    failed.push(e.message)
   }
   for (const c of m.containers) {
     let info: Docker.ContainerInspectInfo
@@ -439,6 +439,8 @@ async function converge(app: App, m: RecreateMarker, phase: Phase): Promise<stri
       }
     }
   }
+  // the first says enough: with Docker gone, every container's call fails the same way
+  if (unanswered[0]) throw unanswered[0]
   return failed
 }
 
@@ -459,6 +461,16 @@ const startsDetail = (d: Pick<Driven, 'started' | 'notStarted'>): string[] => [
   d.notStarted.length ? `could not start ${d.notStarted.join(', ')}` : '',
 ]
 
+/** Whether Docker still has the container; true when it cannot say, so that what went wrong is reported. */
+const stillThere = (docker: Docker, id: string): Promise<boolean> =>
+  docker
+    .getContainer(id)
+    .inspect()
+    .then(
+      () => true,
+      (err) => !isNotFound(err),
+    )
+
 /**
  * Once the networks are back (the new ones, or the old ones put back): starts each container of the marker that ran
  * when the recreate began and is stopped now, when it is its service's active container and the service should run
@@ -477,7 +489,7 @@ async function startAgain(app: App, m: RecreateMarker): Promise<Pick<Driven, 'st
   try {
     docker = app.docker.get().docker
   } catch (err) {
-    return { started, notStarted: wanted.map((c) => `${c.name}: ${errorText(err)}`) }
+    return { started, notStarted: wanted.map((c) => `${c.name}: ${dockerErrorText(err)}`) }
   }
   for (const c of wanted) {
     try {
@@ -500,9 +512,9 @@ async function startAgain(app: App, m: RecreateMarker): Promise<Pick<Driven, 'st
       // the service's status, at once rather than with Docker's event
       await app.engine.states.inspect(info.Id).catch(() => null)
     } catch (err) {
-      // removed meanwhile: nothing to start
-      if (isNotFound(err)) continue
-      notStarted.push(`${c.name}: ${errorText(err)}`)
+      // removed meanwhile: nothing to start. A start is answered 404 too when another network of the container is gone
+      if (isNotFound(err) && !(await stillThere(docker, c.id))) continue
+      notStarted.push(`${c.name}: ${dockerErrorText(err)}`)
     }
   }
   if (notStarted.length)
@@ -530,7 +542,7 @@ async function drive(app: App, m: RecreateMarker): Promise<Driven> {
       await converge(app, m, 'forward')
       applied = true
     } catch (err) {
-      error = errorText(err)
+      error = dockerErrorText(err)
       m.phase = 'rollback'
       writeMarker(app, m)
     }
@@ -554,13 +566,10 @@ async function drive(app: App, m: RecreateMarker): Promise<Driven> {
       app.log.error({ err: dbErr, network: m.network }, 'cannot keep the marker of a network recreate')
     }
     throw new StuckError(
-      `${error ? `${error}. ` : ''}Putting the networks back as they were failed too: ${errorText(err)}`,
+      `${error ? `${error}. ` : ''}Putting the networks back as they were failed too: ${dockerErrorText(err)}`,
     )
   }
 }
-
-const errorText = (err: unknown): string =>
-  err instanceof DockerUnavailableError ? `Docker is unavailable: ${err.message}` : dockerErrorMessage(err)
 
 // ── planning ─────────────────────────────────────────────────────────────────
 
@@ -656,7 +665,7 @@ async function plan(app: App, target: NetworkTarget, held?: ReadonlySet<string>)
   try {
     docker = app.docker.get().docker
   } catch (err) {
-    throw new RecreateError(errorText(err), 'PRECONDITION_FAILED')
+    throw new RecreateError(dockerErrorText(err), 'PRECONDITION_FAILED')
   }
   const marker = readMarker(app, names.network)
   let infos: Record<string, InspectedNetwork | null>
@@ -703,7 +712,7 @@ async function plan(app: App, target: NetworkTarget, held?: ReadonlySet<string>)
       })
     }
   } catch (err) {
-    throw new RecreateError(errorText(err), 'PRECONDITION_FAILED')
+    throw new RecreateError(dockerErrorText(err), 'PRECONDITION_FAILED')
   }
   const dockerNetworks = await listDockerNetworks(app)
   const state = networkState(app, target, settings, dockerNetworks)
@@ -952,7 +961,7 @@ async function run(app: App, p: Plan, who: { actor: string; ip?: string }): Prom
   try {
     m = await markerFor(app, p, who.actor)
   } catch (err) {
-    throw new RecreateError(errorText(err), 'PRECONDITION_FAILED')
+    throw new RecreateError(dockerErrorText(err), 'PRECONDITION_FAILED')
   }
   const done = markRecreating(app, m.network)
   try {
@@ -980,7 +989,7 @@ async function runMarker(
   try {
     driven = await drive(app, m)
   } catch (err) {
-    const why = err instanceof StuckError ? err.message : errorText(err)
+    const why = err instanceof StuckError ? err.message : dockerErrorText(err)
     audit(app.db, {
       actor: who.actor,
       action: 'network.recreate_failed',
@@ -1011,7 +1020,7 @@ async function runMarker(
     throw new RecreateError(
       [
         `Could not recreate the networks: ${driven.error}`,
-        'They were put back as Docker had them, with every container on them; the settings stay saved, so they still differ from Docker.',
+        `They were put back as Docker had them${driven.failed.length ? '' : ', with every container on them'}; the settings stay saved, so they still differ from Docker.`,
         driven.failed.length ? `Not put back: ${driven.failed.join('; ')}` : '',
         driven.started.length ? `Started again: ${driven.started.join(', ')}.` : '',
         driven.notStarted.length ? `Could not start: ${driven.notStarted.join('; ')}` : '',
@@ -1081,9 +1090,10 @@ function currentMarker(app: App, network: string): RecreateMarker | null {
  * it works on it; it takes no project or service lock (at start, the recovery holds some, and nothing it does needs
  * these networks to be finished first; a recovery that starts the same container meanwhile only makes one of the two
  * starts a no-op). A project delete takes the pair's network locks for its marker and networks, so it waits for this,
- * or this finds the marker gone. It also runs again on each reconnect to Docker, when the pages work. Audited like
- * the recreate, as its user. Never throws: a recreate it can neither finish nor put back is logged and its marker
- * stays for the next start.
+ * or this finds the marker gone. It runs once per start, at the first connection to Docker, which can come while the
+ * pages already work; Docker going away and coming back later does not run it again. Audited like the recreate, as its
+ * user. Never throws: a recreate it can neither finish nor put back is logged and its marker stays, for the next start
+ * or for Recreate network.
  */
 export async function resumeNetworkRecreates(app: App): Promise<void> {
   let markers: RecreateMarker[]

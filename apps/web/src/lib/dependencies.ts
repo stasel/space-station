@@ -5,6 +5,7 @@
  * everything staged. Pure, so the unit tests import it (no imports from the web app).
  */
 import { dependencyGraph, dependencyLoop } from '@space-station/shared'
+import { listText } from './format.ts'
 
 /** A service of the project, as the project page lists it. */
 export interface ProjectService {
@@ -32,12 +33,6 @@ export interface DependencyChoice {
   referenced: boolean
   /** Why it cannot be picked (a loop, a staged deletion), or null. A chosen one can always be taken out. */
   unavailable: string | null
-}
-
-/** "a", "a and b", "a, b and c". */
-export function listText(names: readonly string[]): string {
-  if (names.length <= 1) return names[0] ?? ''
-  return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
 }
 
 /**

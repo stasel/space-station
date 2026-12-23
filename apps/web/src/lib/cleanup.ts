@@ -5,6 +5,7 @@
  * Pure, so the unit tests import it (no imports from the web app).
  */
 import { formatBytes } from '@space-station/shared'
+import { listText, plural } from './format.ts'
 
 /** An image of the preview (engine/cleanup.ts CleanupImage). */
 export interface CleanupImageLike {
@@ -43,13 +44,6 @@ export interface CleanupOutcomeLike {
   networks: number
   freed: number
   buildCache: number | null
-}
-
-const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`
-
-/** "a, b and c". */
-function list(parts: string[]): string {
-  return parts.length < 2 ? (parts[0] ?? '') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`
 }
 
 /** Space station's own objects in the preview: what the button removes without a tick. */
@@ -153,5 +147,5 @@ export function outcomeText(o: CleanupOutcomeLike): string {
     o.buildCache !== null ? 'the build cache' : '',
   ].filter(Boolean)
   if (parts.length === 0) return 'Nothing was removed: what was listed is in use again or gone.'
-  return `Removed ${list(parts)}. Up to ${formatBytes(o.freed)} freed.`
+  return `Removed ${listText(parts)}. Up to ${formatBytes(o.freed)} freed.`
 }

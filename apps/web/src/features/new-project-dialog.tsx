@@ -1,7 +1,7 @@
 import { SLUG_HINT, SLUG_RE, slugify } from '@space-station/shared'
 import { useMutation } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { toast } from 'sonner'
 import { LabelInfo } from '@/components/common'
 import { Button } from '@/components/ui/button'
@@ -17,12 +17,17 @@ import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
+import { useLetGoOnClose } from '@/hooks/use-let-go-on-close'
+import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { errorMessage, trpc } from '@/lib/trpc'
 
 /**
  * Creates a project and opens it. The projects page and the command palette both use it; neither is a trigger of its
- * own, so closing it gives the focus back to what opened it (useReturnFocus).
+ * own, so closing it gives the focus back to what opened it (useReturnFocus). It stays mounted while closed, so each
+ * opening clears what the last one left: its text, and why its project was refused. Closed while it saves, the project
+ * is still created (the toast says so), but not opened.
  */
 export function NewProjectDialog({
   open,
@@ -46,16 +51,21 @@ export function NewProjectDialog({
   const slugProblem = slugOk ? null : effectiveSlug || name.trim() || slugTouched ? `${SLUG_HINT}.` : null
   const create = useMutation(
     trpc.projects.create.mutationOptions({
-      onSuccess: async (r) => {
-        onOpenChange(false)
-        setName('')
-        setSlug('')
-        setSlugTouched(false)
-        setDescription('')
-        toast.success('Project created')
-        await navigate({ to: '/projects/$projectSlug', params: { projectSlug: r.slug } })
-      },
+      onSuccess: () => toast.success('Project created'),
     }),
+  )
+  const { reset } = create
+  useLetGoOnClose(open, create)
+  useForgetOnEdit(reset, [name, effectiveSlug, description], create.isPending)
+  useOnOpen(
+    open,
+    useCallback(() => {
+      setName('')
+      setSlug('')
+      setSlugTouched(false)
+      setDescription('')
+      reset()
+    }, [reset]),
   )
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -63,7 +73,16 @@ export function NewProjectDialog({
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            if (name.trim() && slugOk) create.mutate({ name: name.trim(), slug: effectiveSlug, description })
+            if (!name.trim() || !slugOk) return
+            create.mutate(
+              { name: name.trim(), slug: effectiveSlug, description },
+              {
+                onSuccess: (r) => {
+                  onOpenChange(false)
+                  void navigate({ to: '/projects/$projectSlug', params: { projectSlug: r.slug } })
+                },
+              },
+            )
           }}
         >
           <DialogHeader>

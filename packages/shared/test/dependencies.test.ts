@@ -9,7 +9,6 @@ import {
   dependentsOf,
   describeNewService,
   diffSpecs,
-  directDependents,
   sameSpec,
   serviceSpecObject,
   serviceSpecSchema,
@@ -65,10 +64,6 @@ describe('dependentsOf', () => {
 
   it('is empty for a service nothing needs', () => {
     expect(dependentsOf(g, 'web')).toEqual([])
-  })
-
-  it('finds the direct ones apart', () => {
-    expect(directDependents(g, 'db').sort()).toEqual(['api', 'cache', 'worker'])
   })
 })
 

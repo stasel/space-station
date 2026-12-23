@@ -2,7 +2,8 @@
  * What the web app says about image updates (engine/updates.ts on the server): the arrows of the service card and the
  * sheet's header, the Updates part of the Source section and the Settings page's. Pure, so the unit tests import it.
  */
-import { plural } from './format.ts'
+import { hasReferences, normalizeImageRef, splitImageRef } from '@space-station/shared'
+import { listText, plural } from './format.ts'
 
 /** A service's updates as the server reports them (serviceCard's `update`). */
 export interface UpdateInfo {
@@ -11,6 +12,7 @@ export interface UpdateInfo {
   auto: boolean
   checkedAt: number | null
   available: boolean
+  deployed: boolean
   version: string | null
   message: string | null
   running: string | null
@@ -48,13 +50,26 @@ export function updateArrows(u: UpdateInfo | null | undefined): { tone: UpdateTo
 }
 
 /**
+ * The tag a check asks the registry about, "latest" for a name without one. `ref` is the name as it resolves, null when
+ * that reaches a secret: then the tag as written, or null when a reference can hold it (`acme/${{shared.APP}}`).
+ */
+export function checkedTag(ref: string | null, written: string): string | null {
+  const last = written.slice(written.lastIndexOf('/') + 1)
+  if (ref === null && !last.includes(':') && hasReferences(last)) return null
+  return splitImageRef(ref ?? normalizeImageRef(written)).tag ?? 'latest'
+}
+
+/**
  * The Updates part's lines: `update` is the update within the tag, beside its arrow, or null; `state` says what holds
- * without one ("Up to date") and is null with one; `running` is what runs now. `tag` is the tag the settings name
- * ("1.2"), for an update no more specific tag names.
+ * without one ("Up to date", or that the settings name another source than the one deployed: after a failed deploy, or
+ * a rollback or change of a variable in the image name). It is null with one,
+ * and after a failed check of a deployed source, which found nothing out (its error has a line of its own). `running` is
+ * what runs now. `tag` is the tag the settings name ("1.2"), for an update no more specific tag names; null when it is
+ * not known here (checkedTag).
  */
 export function updateState(
   u: UpdateInfo,
-  tag: string,
+  tag: string | null,
 ): { update: string | null; state: string | null; running: string | null } {
   const running = u.running ? `Runs ${u.kind === 'github' ? `commit ${u.running}` : u.running}` : null
   if (u.pinned)
@@ -68,12 +83,19 @@ export function updateState(
     return {
       update:
         u.kind === 'image' && !u.version
-          ? `A newer ${tag} image is available`
+          ? `A newer ${tag ? `${tag} ` : ''}image is available`
           : `Update available: ${updateTarget(u)}${u.message ? ` "${u.message}"` : ''}`,
       state: null,
       running,
     }
   if (u.checkedAt === null) return { update: null, state: 'Not checked yet', running: null }
+  if (!u.deployed)
+    return {
+      update: null,
+      state: `The service uses another ${u.kind === 'github' ? 'source' : 'image'} than its settings name now`,
+      running,
+    }
+  if (u.error) return { update: null, state: null, running }
   return { update: null, state: 'Up to date', running }
 }
 
@@ -84,7 +106,7 @@ export function updateState(
 export function newerText(u: Pick<UpdateInfo, 'newer' | 'pinned'>): string | null {
   if (u.pinned || u.newer.length === 0) return null
   if (u.newer.length === 1) return `${u.newer[0]} is out: change the tag to move to it`
-  return `${u.newer.slice(0, -1).join(', ')} and ${u.newer.at(-1)} are out: change the tag to move to one`
+  return `${listText(u.newer)} are out: change the tag to move to one`
 }
 
 /** The intervals Settings offers for the checks (UPDATE_CHECK_HOURS on the server). */

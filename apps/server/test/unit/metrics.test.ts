@@ -196,6 +196,22 @@ describe('deployment markers of the metrics charts', () => {
   })
 })
 
+describe('the limits on the charts', () => {
+  it('are the running deployment’s, and none when its settings cannot be read, as on the Resources page', async () => {
+    const { db, api, addService, addDeployment, addMinutes } = setup()
+    addService('svc_api_000001')
+    addMinutes('svc_api_000001', 5, { cpu: 7, mem: 100, rx: 60, tx: 0 })
+    addDeployment('svc_api_000001', 1, 'active', 'apply', 10, 10)
+    db.run(`UPDATE services SET active_deployment_id = 'dep_api_000001'`)
+    const none = { cpus: null, memoryMb: null }
+    expect((await api.service({ serviceId: 'svc_api_000001' })).limits).toEqual(none)
+    db.run(`UPDATE deployments SET spec = 'not a spec'`)
+    const got = await api.service({ serviceId: 'svc_api_000001' })
+    expect(got.limits).toEqual(none)
+    expect(got.points).toHaveLength(5)
+  })
+})
+
 describe('the metrics sampling interval', () => {
   it('is 10 s: the last hour reports it, longer ranges their grouping of stored minutes', async () => {
     const { api, addService } = setup()

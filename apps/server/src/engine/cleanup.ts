@@ -1,16 +1,18 @@
-import { formatBytes, normalizeImageRef } from '@space-station/shared'
+import { type DeploymentStatus, formatBytes, IN_PROGRESS_DEPLOYMENT } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { builtImageRepo, EDGE_NETWORK, INTERNAL_NETWORK } from '#/core/naming.ts'
+import { builtImageRepo } from '#/core/naming.ts'
+import { IN_PROGRESS_SQL } from '#/core/records.ts'
 import { audit } from '#/db/audit.ts'
-import { dockerErrorMessage, isConflict, isNotFound } from '#/docker/client.ts'
-import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
+import { dockerErrorMessage, isConflict, isNotFound, shortId } from '#/docker/client.ts'
+import { canonicalRef } from '#/docker/hub.ts'
+import { isOurs, LABEL } from '#/docker/labels.ts'
 import { helperInUse } from '#/docker/volume-backup.ts'
 import { buildRunning, tryBuildSlot } from '#/github/build.ts'
 import { ServicesBusyError } from './engine.ts'
-import { imageWorkRunning } from './image-tracking.ts'
+import { imageWorkRunning, unrecordedSecretNames } from './image-tracking.ts'
 import { withNetworkLocks } from './locks.ts'
-import { pairedNetwork } from './networks.ts'
+import { dockerNamesOf, pairedNetwork, pairOf } from './networks.ts'
 
 /**
  * The cleanup: one pass, shared by the automatic run (runAutomaticCleanup) and the System page's button
@@ -59,7 +61,7 @@ interface LeftoverContainer {
   volume: string | null
 }
 
-/** What `listImages` and `listContainers({ all: true })` answered, for a caller that has asked Docker already. */
+/** What `listImages` and `listContainers({ all: true })` answered. */
 interface Listed {
   images: Docker.ImageInfo[]
   containers: Docker.ContainerInfo[]
@@ -70,19 +72,17 @@ interface Listed {
  * - images it built that no deployment uses (the active one, or one that still has its container) or is deploying;
  * - stopped helper containers (probes, volume download helpers) left behind.
  * Never volumes (the Volumes page deletes those, with their checks), and never pulled images (they carry no panel
- * labels: the pass below handles those it tracked). `listed` saves asking Docker again; filtered here like Docker's
- * label filter would.
+ * labels: the pass below handles those it tracked). Filtered here, from the lists the survey already has.
  */
-async function findLeftovers(
+function findLeftovers(
   app: App,
-  listed?: Listed,
-): Promise<{ images: LeftoverImage[]; containers: LeftoverContainer[] }> {
-  const { docker } = app.docker.get()
+  listed: Listed,
+): { images: LeftoverImage[]; containers: LeftoverContainer[] } {
   const cutoff = Date.now() - LEFTOVER_AGE_MS
   const inUse = new Set<string>()
   for (const d of app.db.all<{ image_ref: string | null; image_id: string | null }>(
     `SELECT image_ref, image_id FROM deployments
-     WHERE container_id IS NOT NULL OR status IN ('queued', 'building', 'deploying')
+     WHERE container_id IS NOT NULL OR status IN (${IN_PROGRESS_SQL})
         OR id IN (SELECT active_deployment_id FROM services WHERE active_deployment_id IS NOT NULL)`,
   )) {
     if (d.image_ref) inUse.add(d.image_ref)
@@ -97,10 +97,7 @@ async function findLeftovers(
       .map((s) => [s.id, `${s.project}/${s.slug}`]),
   )
   const images: LeftoverImage[] = []
-  for (const img of listed?.images ??
-    (await docker.listImages({
-      filters: { label: [...instanceFilter(app.instanceId).label, `${LABEL.role}=image`] },
-    }))) {
+  for (const img of listed.images) {
     if (!isOurs(img.Labels, app.instanceId) || img.Labels[LABEL.role] !== 'image') continue
     const tags = cleanTags(img.RepoTags)
     const serviceId = img.Labels[LABEL.serviceId] ?? ''
@@ -122,11 +119,7 @@ async function findLeftovers(
     })
   }
   const containers: LeftoverContainer[] = []
-  for (const c of listed?.containers ??
-    (await docker.listContainers({
-      all: true,
-      filters: { label: [...instanceFilter(app.instanceId).label, `${LABEL.role}=probe`] },
-    }))) {
+  for (const c of listed.containers) {
     if (!isOurs(c.Labels, app.instanceId) || c.Labels[LABEL.role] !== 'probe') continue
     if (!['created', 'exited', 'dead'].includes(c.State) || c.Created * 1000 > cutoff) continue
     containers.push({
@@ -148,7 +141,7 @@ function deployingServices(app: App): Set<string> {
   return new Set(
     app.db
       .all<{ service_id: string }>(
-        `SELECT DISTINCT service_id FROM deployments WHERE status IN ('queued', 'building', 'deploying')`,
+        `SELECT DISTINCT service_id FROM deployments WHERE status IN (${IN_PROGRESS_SQL})`,
       )
       .map((r) => r.service_id),
   )
@@ -221,15 +214,6 @@ function cleanTags(tags: readonly string[] | null | undefined): string[] {
   return (tags ?? []).filter((t) => t && t !== '<none>:<none>')
 }
 
-/**
- * A reference as Docker lists it among an image's tags: `docker.io/library/nginx` is listed as `nginx`, and a
- * reference without a tag means `:latest`.
- */
-function canonicalRef(ref: string): string {
-  const r = normalizeImageRef(ref).replace(/^(docker\.io|index\.docker\.io|registry-1\.docker\.io)\//, '')
-  return r.startsWith('library/') ? r.slice('library/'.length) : r
-}
-
 /** An image any Space station built or labelled (its builds, the proxy's image): never one the cleanup pulled. */
 function labelledBySpaceStation(labels: Record<string, string> | null | undefined): boolean {
   return Object.keys(labels ?? {}).some((k) => k.startsWith('space-station.'))
@@ -247,17 +231,20 @@ function labelledBySpaceStation(labels: Record<string, string> | null | undefine
 function protectedImages(app: App): { ids: Set<string>; refs: Set<string> } {
   const ids = new Set<string>()
   const refs = new Set<string>()
-  for (const d of app.db.all<{ image_id: string | null; image_ref: string | null; status: string }>(
+  for (const d of app.db.all<{
+    image_id: string | null
+    image_ref: string | null
+    status: DeploymentStatus
+  }>(
     `SELECT image_id, image_ref, status FROM deployments
-     WHERE container_id IS NOT NULL OR status IN ('queued', 'building', 'deploying')
+     WHERE container_id IS NOT NULL OR status IN (${IN_PROGRESS_SQL})
         OR id IN (SELECT active_deployment_id FROM services WHERE active_deployment_id IS NOT NULL)
         OR id IN (SELECT rollback_of FROM deployments
-                  WHERE rollback_of IS NOT NULL AND status IN ('queued', 'building', 'deploying'))
+                  WHERE rollback_of IS NOT NULL AND status IN (${IN_PROGRESS_SQL}))
         OR (image_id IS NOT NULL AND repo_digest IS NULL AND git_sha IS NULL)`,
   )) {
     if (d.image_id) ids.add(d.image_id)
-    if (d.image_ref && ['queued', 'building', 'deploying'].includes(d.status))
-      refs.add(canonicalRef(d.image_ref))
+    if (d.image_ref && IN_PROGRESS_DEPLOYMENT.has(d.status)) refs.add(canonicalRef(d.image_ref))
   }
   const active = new Map(
     app.db
@@ -286,12 +273,17 @@ interface TrackedRow {
   kind: 'pulled' | 'backfill'
   first_seen_at: number
   unused_since: number | null
+  /** Its name as the settings have it, when that reaches a secret (migration 008). */
+  written: string | null
 }
 
 /** An image the cleanup would remove: pulled or backfill (tracked_images), or built (findLeftovers). */
 export interface CleanupImage {
   id: string
-  /** Its tags; empty when untagged. */
+  /**
+   * Its tags; empty when untagged. The name as the settings have it instead, when that reaches a secret: this goes to
+   * the browser and the audit log.
+   */
   tags: string[]
   size: number
   createdAt: number
@@ -317,6 +309,8 @@ interface Survey {
   pulled: CleanupImage[]
   /** Images deployed before tracking began, unused and unprotected now. */
   backfill: CleanupImage[]
+  /** Those of the two whose name reaches a secret, by id: what Docker says about them can hold its value. */
+  secretNames: Set<string>
   built: LeftoverImage[]
   containers: LeftoverContainer[]
   networks: OrphanNetwork[]
@@ -353,6 +347,8 @@ async function survey(app: App): Promise<Survey> {
   const rows = app.db.all<TrackedRow>('SELECT * FROM tracked_images')
   const pulled: CleanupImage[] = []
   const backfill: CleanupImage[] = []
+  const secretNames = new Set<string>()
+  const unrecorded = unrecordedSecretNames(app)
   const drop: string[] = []
   const used: string[] = []
   const unused: string[] = []
@@ -374,9 +370,11 @@ async function survey(app: App): Promise<Survey> {
     }
     if (row.unused_since === null) unused.push(row.image_id)
     const unusedSince = row.unused_since ?? now
+    const secretName = row.written ?? unrecorded.get(row.image_id)
+    if (secretName) secretNames.add(img.Id)
     const item: CleanupImage = {
       id: img.Id,
-      tags,
+      tags: secretName && tags.length ? [secretName] : tags,
       size: Math.max(0, img.Size ?? 0),
       createdAt: img.Created * 1000,
       source: row.kind,
@@ -386,11 +384,13 @@ async function survey(app: App): Promise<Survey> {
     if (row.kind === 'backfill') backfill.push(item)
     else pulled.push(item)
   }
-  const leftovers = await findLeftovers(app, { images, containers })
+  const leftovers = findLeftovers(app, { images, containers })
   return {
     pulled,
     backfill,
-    // the previous version of a service built from GitHub stays too: a rollback reuses it instead of building again
+    secretNames,
+    // The previous version of a service built from GitHub is normally gone already: its image goes with its container
+    // (engine.ts #removeInactive), and a rollback builds the commit again. One that is still here is left alone.
     built: leftovers.images.filter((i) => !protectedIds.has(i.id)),
     containers: leftovers.containers,
     networks: await orphanNetworks(app, docker, networks, now),
@@ -426,8 +426,6 @@ function keepBooks(app: App, s: Survey): void {
 
 // ── orphan networks ─────────────────────────────────────────────────────────
 
-const PAIR_NAME = /^([ps])-([a-z0-9-]+)(_names)?$/
-
 /**
  * Whether a network stays: an orphan is a network of this install that is a project or shared network (or the
  * `_names` twin of one; never the proxy's two) whose project or shared network record is gone, with no recreate of
@@ -440,21 +438,17 @@ function keepNetwork(
   created: number,
 ): boolean {
   if (!isOurs(labels, app.instanceId) || labels?.[LABEL.role] !== 'network') return true
-  if (name === EDGE_NETWORK || name === INTERNAL_NETWORK) return true
-  const m = PAIR_NAME.exec(name)
-  if (!m) return true
-  const [, kind, slug] = m
+  const pair = pairOf(name)
+  if (!pair) return true
+  const { kind, slug } = pair
   const record =
-    kind === 'p'
+    kind === 'project'
       ? app.db.get('SELECT 1 AS x FROM projects WHERE slug = :slug', { slug })
       : app.db.get('SELECT 1 AS x FROM networks WHERE slug = :slug', { slug })
   if (record) return true
-  if (app.db.get('SELECT 1 AS x FROM network_recreates WHERE network = :n', { n: `${kind}-${slug}` }))
-    return true
-  if (
-    app.db.get(`SELECT 1 AS x FROM deployments WHERE status IN ('queued', 'building', 'deploying') LIMIT 1`)
-  )
-    return true
+  const { network } = dockerNamesOf(pair)
+  if (app.db.get('SELECT 1 AS x FROM network_recreates WHERE network = :network', { network })) return true
+  if (app.db.get(`SELECT 1 AS x FROM deployments WHERE status IN (${IN_PROGRESS_SQL}) LIMIT 1`)) return true
   return !(Number.isFinite(created) && Date.now() - created > ORPHAN_NETWORK_AGE_MS)
 }
 
@@ -642,10 +636,28 @@ function buildCacheBusy(app: App): string | null {
   return null
 }
 
-/** What emptying the build cache frees at most: Docker's records that are neither in use nor shared. */
+interface BuildCacheUsage {
+  BuildCache?: { Size?: number; InUse?: boolean; Shared?: boolean }[] | null
+}
+
+/**
+ * What emptying the build cache frees at most: Docker's records that are neither in use nor shared. Asks for the
+ * build cache alone: without a type Docker also walks every container's files and every volume of the host, which
+ * takes seconds and more. dockerode's df drops its options, hence the request by hand.
+ */
 async function buildCacheSize(docker: Docker): Promise<number> {
-  const df = (await docker.df()) as { BuildCache?: { Size?: number; InUse?: boolean; Shared?: boolean }[] }
-  return (df.BuildCache ?? []).reduce((a, b) => a + (b.InUse || b.Shared ? 0 : Math.max(0, b.Size ?? 0)), 0)
+  const df = await new Promise<BuildCacheUsage | null>((resolve, reject) =>
+    docker.modem.dial(
+      {
+        path: '/system/df?',
+        method: 'GET',
+        options: { type: 'build-cache' },
+        statusCodes: { 200: true, 500: 'server error' },
+      },
+      (err: unknown, data: unknown) => (err ? reject(err) : resolve(data as BuildCacheUsage | null)),
+    ),
+  )
+  return (df?.BuildCache ?? []).reduce((a, b) => a + (b.InUse || b.Shared ? 0 : Math.max(0, b.Size ?? 0)), 0)
 }
 
 /**
@@ -711,7 +723,10 @@ export async function whenCleanupDone(app: App): Promise<void> {
 export interface CleanupOutcome {
   /** What was removed, by name. */
   removed: string[]
-  /** What Docker refused for another reason than being in use (that keeps it silently), with its message. */
+  /**
+   * What Docker refused for another reason than being in use (that keeps it silently), with its message; without it for
+   * an image whose name reaches a secret, as that message names the image.
+   */
   kept: string[]
   images: number
   containers: number
@@ -728,8 +743,6 @@ interface Extras {
   buildCache: boolean
 }
 
-const shortId = (id: string) => id.replace(/^sha256:/, '').slice(0, 12)
-
 async function pass(app: App, extras: Extras | null): Promise<CleanupOutcome> {
   const s = await survey(app)
   keepBooks(app, s)
@@ -743,20 +756,28 @@ async function pass(app: App, extras: Extras | null): Promise<CleanupOutcome> {
     buildCache: null,
   }
   /** Runs one removal; false when the object stays (in use, busy, changed meanwhile, or refused). */
-  const attempt = async (label: string, fn: () => Promise<boolean>): Promise<boolean> => {
+  const attempt = async (
+    label: string,
+    fn: () => Promise<boolean>,
+    why: (err: unknown) => string = dockerErrorMessage,
+  ): Promise<boolean> => {
     try {
       if (!(await fn())) return false
       out.removed.push(label)
       return true
     } catch (err) {
       // in use (Docker's 409) or its services busy: kept until the next run, silently
-      if (!isConflict(err) && !(err instanceof ServicesBusyError))
-        out.kept.push(`${label}: ${dockerErrorMessage(err)}`)
+      if (!isConflict(err) && !(err instanceof ServicesBusyError)) out.kept.push(`${label}: ${why(err)}`)
       return false
     }
   }
-  const image = async (label: string, size: number, fn: () => Promise<boolean>) => {
-    if (await attempt(label, fn)) {
+  const image = async (
+    label: string,
+    size: number,
+    fn: () => Promise<boolean>,
+    why?: (err: unknown) => string,
+  ) => {
+    if (await attempt(label, fn, why)) {
       out.images++
       out.freed += size
     }
@@ -772,7 +793,13 @@ async function pass(app: App, extras: Extras | null): Promise<CleanupOutcome> {
   // given) takes every pulled image nothing uses now; the automatic pass those unused for over a week
   if (!s.otherInstance)
     for (const img of extras ? [...s.pulled, ...s.backfill] : s.pulled.filter((i) => dueNow(i.unusedSince)))
-      await image(img.tags[0] ?? shortId(img.id), img.size, () => removeTrackedImage(app, img, !!extras))
+      await image(
+        img.tags[0] ?? shortId(img.id),
+        img.size,
+        () => removeTrackedImage(app, img, !!extras),
+        // Docker's own message names the image
+        s.secretNames.has(img.id) ? () => 'Docker did not remove it' : undefined,
+      )
   for (const n of s.networks) if (await attempt(n.name, () => removeOrphanNetwork(app, n))) out.networks++
 
   if (extras?.untagged.length && s.otherInstance) out.kept.push(`Untagged images: ${OTHER_INSTANCE}`)

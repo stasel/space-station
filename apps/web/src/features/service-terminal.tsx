@@ -19,6 +19,7 @@ import {
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import { useEffect, useId, useRef, useState } from 'react'
+import { copyText } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { readSessionKey } from '@/lib/session-key'
@@ -35,15 +36,13 @@ import {
   userSwitch,
 } from '@/lib/terminal'
 import { sessionEnded } from '@/lib/trpc'
-import { cn } from '@/lib/utils'
+import { cn, IS_MAC } from '@/lib/utils'
 
 type State =
   | { kind: 'connecting' }
   | { kind: 'ready'; user: string; containerUser: string }
   | { kind: 'ended'; text: string }
   | { kind: 'error'; message: string }
-
-const isMac = () => /Macintosh|Mac OS X|iPhone|iPad/.test(navigator.userAgent)
 
 export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
   const box = useRef<HTMLDivElement>(null)
@@ -58,7 +57,6 @@ export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
   const [session, setSession] = useState(0)
   const [state, setState] = useState<State>({ kind: 'connecting' })
   const hintId = useId()
-  const [mac] = useState(isMac)
 
   // one xterm.js for the tab's life, opened once the bundled font is in: it measures the font as it opens
   useEffect(() => {
@@ -95,7 +93,7 @@ export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
         created.onBinary((d) => send(binaryBytes(d)))
         created.onResize(({ cols, rows }) => send(JSON.stringify({ type: 'resize', cols, rows })))
         created.attachCustomKeyEventHandler((e) => {
-          if (leavesTerminal(e, mac)) {
+          if (leavesTerminal(e, IS_MAC)) {
             if (e.type === 'keydown') {
               e.preventDefault()
               el.closest('[role="dialog"]')
@@ -104,11 +102,12 @@ export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
             }
             return false
           }
-          const clip = clipboardKey(e, mac)
+          const clip = clipboardKey(e, IS_MAC)
           if (clip === 'copy') {
             if (e.type === 'keydown' && created.hasSelection()) {
               e.preventDefault()
-              void navigator.clipboard.writeText(created.getSelection())
+              // over plain HTTP too, where the browser has no navigator.clipboard
+              void copyText(created.getSelection(), undefined, el)
             }
             return false
           }
@@ -130,7 +129,7 @@ export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
       observer?.disconnect()
       t?.dispose()
     }
-  }, [hintId, mac])
+  }, [hintId])
 
   // a socket, and a shell, per session: a new one for the other user, New terminal and Try again
   // biome-ignore lint/correctness/useExhaustiveDependencies: `session` is what New terminal and Try again change
@@ -232,7 +231,7 @@ export default function ServiceTerminal({ serviceId }: { serviceId: string }) {
         </div>
       </div>
       <p id={hintId} className="sr-only">
-        Press {leaveKeyName(mac)} to leave the terminal.
+        Press {leaveKeyName(IS_MAC)} to leave the terminal.
       </p>
       {/* xterm.js names its own input ("Terminal input"); the hint above is that input's description */}
       <div ref={box} data-terminal className="min-h-0 flex-1 overflow-hidden px-2 py-1.5" />

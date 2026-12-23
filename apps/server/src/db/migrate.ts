@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import type { FastifyBaseLogger } from 'fastify'
+import { ownerOnly } from './sqlite.ts'
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('./migrations/', import.meta.url))
 
@@ -36,12 +37,14 @@ function loadMigrations(): Migration[] {
 }
 
 /**
- * Applies pending migrations on a dedicated connection.
+ * Applies pending migrations on a dedicated connection. It is the first to open the database, so it also keeps the file
+ * to its owner (ownerOnly).
  * - The DB is copied with VACUUM INTO before anything changes (only when it already holds data).
  * - Foreign keys are switched off before BEGIN (SQLite ignores the pragma inside a transaction) so table
  *   rebuilds don't cascade, then foreign_key_check must come back clean before COMMIT.
  */
 export function migrate(dbFile: string, backupDir: string, log: FastifyBaseLogger): void {
+  ownerOnly(dbFile)
   const db = new DatabaseSync(dbFile, { timeout: 10_000 })
   try {
     db.exec(
@@ -77,7 +80,8 @@ export function migrate(dbFile: string, backupDir: string, log: FastifyBaseLogge
         db.exec('COMMIT')
         log.info({ migration: m.name }, 'migration applied')
       } catch (err) {
-        db.exec('ROLLBACK')
+        // SQLite may have rolled back itself, on a full disk say (see Db.tx)
+        if (db.isTransaction) db.exec('ROLLBACK')
         throw new Error(`Migration ${m.name} failed: ${(err as Error).message}`, { cause: err })
       }
     }
@@ -154,7 +158,7 @@ export function manualBackupFile(backupDir: string, now = new Date()): string {
 }
 
 /** fsync of a file, or of a folder for the names in it. */
-function syncPath(path: string): void {
+export function syncPath(path: string): void {
   const fd = openSync(path, 'r')
   try {
     fsyncSync(fd)

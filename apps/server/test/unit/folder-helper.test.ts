@@ -14,12 +14,12 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type Docker from 'dockerode'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   emptyFolderAsRoot,
   removeLocalFolder,
   rootHelperProblem,
-  type runFolderHelper,
+  runFolderHelper,
 } from '#/docker/folder-helper.ts'
 
 // The root helper that removes files Space station's own process may not (a container wrote them as root or another
@@ -55,6 +55,52 @@ function rootHelper(calls: HelperCall[]): Run {
     return { code: 0, stdout: '', stderr: '' }
   }
 }
+
+describe('runFolderHelper', () => {
+  /** A Docker whose helper's start never answers, and whose remove waits for that start, as both take its lock. */
+  function hangingDocker() {
+    const calls: { call: string; signal: AbortSignal | undefined }[] = []
+    const hang = (call: string, o?: { abortSignal?: AbortSignal }) => {
+      calls.push({ call, signal: o?.abortSignal })
+      return new Promise<never>((_, reject) =>
+        o?.abortSignal?.addEventListener('abort', () => reject(o.abortSignal?.reason)),
+      )
+    }
+    const hanging = {
+      getImage: () => ({ inspect: async () => ({ Id: 'sha256:busybox', RepoDigests: [], Config: {} }) }),
+      createContainer: async (o: { abortSignal?: AbortSignal }) => {
+        calls.push({ call: 'create', signal: o.abortSignal })
+        return {
+          start: (s?: { abortSignal?: AbortSignal }) => hang('start', s),
+          remove: (r?: { abortSignal?: AbortSignal }) => hang('remove', r),
+        }
+      },
+    }
+    return { calls, docker: hanging as unknown as Docker }
+  }
+
+  it('ends each of its calls at their deadline, the remove too, so a mount that is down holds nothing up', async () => {
+    const { docker, calls } = hangingDocker()
+    await expect(
+      runFolderHelper(docker, 'fh-test', {
+        hostPath: '/mnt/nas',
+        readOnly: true,
+        script: 'true',
+        callTimeoutMs: 30,
+      }),
+    ).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(calls.map((c) => c.call)).toEqual(['create', 'start', 'remove'])
+    // a deadline each: the remove's starts when the start's has passed
+    expect(new Set(calls.map((c) => c.signal)).size).toBe(3)
+  })
+
+  it('has no deadline unless asked: a deploy or a delete may wait for a busy server', async () => {
+    const { docker, calls } = hangingDocker()
+    void runFolderHelper(docker, 'fh-test', { hostPath: '/srv', readOnly: true, script: 'true' })
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls.map((c) => c.signal)).toEqual([undefined, undefined])
+  })
+})
 
 describe('emptyFolderAsRoot', () => {
   it('runs as root with only the capabilities that removing other users’ files takes, on a writable mount', async () => {

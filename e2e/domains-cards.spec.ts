@@ -1,6 +1,15 @@
-import { expect, type Page, test } from '@playwright/test'
+import { expect, type Locator, type Page, test } from '@playwright/test'
 import { RUN } from './fixtures.ts'
-import { call, endStubs, expectInfo, failQuery, query, stubQuery, withSignedInPage } from './helpers.ts'
+import {
+  call,
+  endStubs,
+  expectInfo,
+  failQuery,
+  query,
+  stubMutation,
+  stubQuery,
+  withSignedInPage,
+} from './helpers.ts'
 
 // The Domains page's cards around the domains themselves: the empty state, which offers only "Add domain", and a
 // list that does not load; the DNS API keys section, which shows once there is a key, with its key dialog; the key
@@ -480,6 +489,91 @@ test('with no HTTPS domain, the Space station address section says what it needs
   await expect(label).toHaveValue(`kept ${RUN}`)
   await certs.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(certs).toBeHidden()
+})
+
+test('a dialog opened again while its last save is still under way stays open once that is through', async ({
+  page,
+}) => {
+  /** Saves in the dialog `open` opens, cancels it before the answer, and opens it again before it comes. */
+  const reopened = async (o: {
+    mutation: string
+    data: unknown
+    open: () => Promise<void>
+    dialog: Locator
+    edit: () => Promise<void>
+    submit: string
+    /** The toast: what was sent is saved all the same. */
+    said: string
+  }) => {
+    let answer = () => {}
+    const held = new Promise<void>((done) => {
+      answer = done
+    })
+    await stubMutation(page, o.mutation, async () => {
+      await held
+      return o.data
+    })
+    const cancel = o.dialog.getByRole('button', { name: 'Cancel', exact: true })
+    await o.open()
+    await o.edit()
+    await o.dialog.getByRole('button', { name: o.submit, exact: true }).click()
+    await cancel.click()
+    await expect(o.dialog).toBeHidden()
+    await o.open()
+    await expect(o.dialog).toBeVisible()
+    answer()
+    await expect(page.getByText(o.said, { exact: true })).toBeVisible()
+    await cancel.click()
+    await expect(o.dialog).toBeHidden()
+  }
+
+  await page.goto('/domains')
+  const certs = page.getByRole('dialog', { name: `Certificates for ${DOMAIN}` })
+  await reopened({
+    mutation: 'domains.update',
+    data: { ok: true },
+    open: async () => {
+      await page.getByRole('button', { name: `Actions for ${DOMAIN}`, exact: true }).click()
+      await page.getByRole('menuitem', { name: 'Certificate settings' }).click()
+    },
+    dialog: certs,
+    edit: () => certs.getByRole('radio', { name: /^Plain HTTP/ }).click(),
+    submit: 'Save',
+    said: 'Saved',
+  })
+
+  await stubQuery(page, 'domains.credentials', [KEY])
+  await page.reload()
+  const key = page.getByRole('dialog', { name: 'Add a DNS API key' })
+  await reopened({
+    mutation: 'domains.createCredential',
+    data: { id: NEW_KEY.id, message: 'DigitalOcean took the token' },
+    open: () => page.getByRole('button', { name: 'Add key', exact: true }).click(),
+    dialog: key,
+    edit: async () => {
+      await key.getByRole('textbox', { name: 'Label', exact: true }).fill(NEW_KEY.label)
+      await key.getByLabel('API token', { exact: true }).fill(FAKE_TOKEN)
+    },
+    submit: 'Check and save',
+    said: 'DigitalOcean took the token',
+  })
+
+  await page.goto('/networks')
+  const network = page.getByRole('dialog', { name: 'New shared network' })
+  const name = network.getByLabel('Name', { exact: true })
+  await reopened({
+    mutation: 'networks.create',
+    data: { id: `cardsnet${RUN}`, warnings: [] },
+    open: async () => {
+      await page.getByRole('button', { name: 'New network' }).first().click()
+      // each opening starts empty
+      await expect(name).toHaveValue('')
+    },
+    dialog: network,
+    edit: () => name.fill(`cards-${RUN}`),
+    submit: 'Create network',
+    said: 'Network created',
+  })
 })
 
 test("Use sets Space station's address: Routes and the domain card show it, and its domain stays on HTTPS", async ({

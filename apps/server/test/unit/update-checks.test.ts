@@ -6,8 +6,15 @@ import { defaultSpec, githubSourceSchema, type ServiceSpec, type Source } from '
 import type { FastifyBaseLogger } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
-import { getService } from '#/core/records.ts'
-import { storeSpec } from '#/core/specs.ts'
+import {
+  getDeployment,
+  getProject,
+  getService,
+  INTERRUPTED_ERROR,
+  type Project,
+  type Service,
+} from '#/core/records.ts'
+import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
@@ -59,10 +66,16 @@ let registry: {
   pageSize: number
   created: Map<string, string>
   status: number
+  /** Tags whose manifest alone answers this status. */
+  failing: Map<string, number>
 }
+/** What happens while the registry takes its time over a tag's digest; it answers once this is done. */
+let meanwhile: ((tag: string) => unknown) | null
 let fetches: string[]
 let enqueued: { serviceId: string; trigger: string; actor: string }[]
 let busy: Set<string>
+/** What the deployment just enqueued does until it ends. */
+let onDeploy: ((serviceId: string) => void) | null
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'space-station-update-checks-'))
@@ -70,7 +83,16 @@ beforeEach(() => {
   migrate(file, join(dir, 'backups'), quiet)
   const db = new Db(file)
   images = new Map()
-  registry = { digests: new Map(), tags: [], pageSize: 1000, created: new Map(), status: 200 }
+  registry = {
+    digests: new Map(),
+    tags: [],
+    pageSize: 1000,
+    created: new Map(),
+    status: 200,
+    failing: new Map(),
+  }
+  meanwhile = null
+  onDeploy = null
   fetches = []
   enqueued = []
   busy = new Set()
@@ -98,7 +120,7 @@ beforeEach(() => {
       enqueued.push({ serviceId, trigger: o.trigger, actor: o.actor })
       return newId('dep')
     },
-    whenDone: async () => {},
+    whenDone: async () => onDeploy?.(enqueued.at(-1)?.serviceId ?? ''),
     busy: (id: string) => busy.has(id),
   } as never
   // a registry that needs no token, as Quay's and MCR's
@@ -128,6 +150,9 @@ beforeEach(() => {
       return registry.created.has(tag)
         ? Response.json({ config: { digest: `sha256:${tag}` } })
         : new Response(null, { status: 404 })
+    await meanwhile?.(tag)
+    const failing = registry.failing.get(tag)
+    if (failing) return new Response(null, { status: failing })
     const digest = registry.digests.get(tag)
     return digest
       ? new Response(null, { headers: { 'docker-content-digest': digest } })
@@ -191,17 +216,52 @@ function addService(o: {
   return id
 }
 
-/** A second deployment becomes the active one, as a deploy or a rollback leaves it. */
-function redeployed(serviceId: string): void {
+/**
+ * Another deployment of the service, by default one that becomes the active one, as a deploy or a rollback leaves it:
+ * of an image with the digest `digest`. One that `failed` or was `cancelled` leaves the active one as it was. Returns
+ * its id.
+ */
+function redeployed(
+  serviceId: string,
+  o: {
+    digest?: string
+    trigger?: string
+    rollbackOf?: string
+    failed?: boolean
+    cancelled?: boolean
+    gitSha?: string
+    error?: string
+  } = {},
+): string {
   const dep = newId('dep')
   const svc = getService(app, serviceId)
   app.db.run(
-    `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, created_at)
-     VALUES (:id, :s, 2, 'active', 'update', :spec, 1)`,
-    { id: dep, s: serviceId, spec: storeSpec(app.box, svc?.spec as ServiceSpec) },
+    `INSERT INTO deployments (id, service_id, seq, status, trigger, spec, image_id, repo_digest, git_sha, error, rollback_of, created_at)
+     SELECT :id, :s, MAX(seq) + 1, :status, :trigger, :spec, :image, :digest, :sha, :error, :rb, 1
+       FROM deployments WHERE service_id = :s`,
+    {
+      id: dep,
+      s: serviceId,
+      status: o.failed ? 'failed' : o.cancelled ? 'cancelled' : 'active',
+      trigger: o.trigger ?? 'update',
+      spec: storeSpec(app.box, svc?.spec as ServiceSpec),
+      image: o.digest ? `sha256:image-of-${o.digest}` : null,
+      digest: o.digest ? `x@${o.digest}` : null,
+      sha: o.gitSha ?? null,
+      error: o.error ?? null,
+      rb: o.rollbackOf ?? null,
+    },
   )
+  if (o.failed || o.cancelled) return dep
+  app.db.run(`UPDATE deployments SET status = 'removed' WHERE id = :d`, { d: svc?.activeDeploymentId })
   app.db.run('UPDATE services SET active_deployment_id = :d WHERE id = :s', { d: dep, s: serviceId })
+  return dep
 }
+
+/** The deployment addService recorded as the active one. */
+const firstDeployment = (serviceId: string): string =>
+  app.db.get<{ id: string }>('SELECT id FROM deployments WHERE service_id = :s AND seq = 1', { s: serviceId })
+    ?.id ?? ''
 
 function view(serviceId: string) {
   const svc = getService(app, serviceId)
@@ -295,6 +355,29 @@ describe('image checks', () => {
     expect(view(id)).toMatchObject({ available: true, version: '1.2.10', running: '1.2.9' })
   })
 
+  it('asks for the version again when a tag that may name it could not be asked', async () => {
+    registry.digests = new Map([
+      ['1.2', D('b')],
+      ['1.2.10', D('b')],
+      ['1.2.9', D('a')],
+    ])
+    registry.tags = ['1.2', '1.2.9', '1.2.10']
+    registry.failing = new Map([['1.2.10', 503]])
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    expect(await checkService(app, id)).toBe('available')
+    expect(view(id)?.version).toBeNull()
+    registry.failing.clear()
+    await checkService(app, id)
+    expect(view(id)?.version).toBe('1.2.10')
+    // a listed tag that is gone is an answer: the next check does not ask for it again
+    registry.digests = new Map([['1.2', D('c')]])
+    await checkService(app, id)
+    fetches = []
+    await checkService(app, id)
+    expect(view(id)).toMatchObject({ available: true, version: null })
+    expect(fetches.filter((f) => f.includes('/manifests/1.2.'))).toEqual([])
+  })
+
   it('counts a digest Docker knows the image by, or the image id of the containerd store, as running', async () => {
     registry.digests = new Map([['1.2', D('a')]])
     const byId = addService({ applied: spec(image(ref)), imageId: D('a') })
@@ -318,14 +401,35 @@ describe('image checks', () => {
   })
 
   it('claims no update while a failed deploy of other settings left the old deployment active', async () => {
-    registry.digests = new Map([['1.3', D('b')]])
+    registry.digests = new Map([
+      ['1.3', D('b')],
+      ['1.3.4', D('b')],
+    ])
+    registry.tags = ['1.3', '1.3.4']
     const id = addService({
       applied: spec(image('quay.io/acme/app:1.3')),
       deployed: spec(image(ref)),
       repoDigest: `x@${D('a')}`,
     })
     expect(await checkService(app, id)).toBe('current')
-    expect(view(id)?.available).toBe(false)
+    // nor that it runs what the tag of those settings names, and it says that they are not deployed
+    expect(view(id)).toMatchObject({ available: false, version: '1.3.4', running: null, deployed: false })
+    // a check that fails knows it too
+    registry.status = 429
+    expect(await checkService(app, id)).toBe('failed')
+    expect(view(id)).toMatchObject({ deployed: false })
+    // once the settings are deployed that holds no more, before the next check and after it
+    registry.status = 200
+    redeployed(id, { digest: D('b') })
+    expect(view(id)).toMatchObject({ deployed: true, checkedAt: null })
+    app.db.run(
+      'UPDATE deployments SET spec = (SELECT spec FROM services WHERE id = :s) WHERE service_id = :s',
+      {
+        s: id,
+      },
+    )
+    expect(await checkService(app, id)).toBe('current')
+    expect(view(id)).toMatchObject({ deployed: true, running: '1.3.4' })
   })
 
   it('keeps what it found when a check fails, and says why', async () => {
@@ -340,6 +444,51 @@ describe('image checks', () => {
       newer: ['2.0'],
       error: "quay.io's rate limit is used up; the next check tries again",
     })
+  })
+
+  it('does not say what an earlier deployment ran when the check of the one after it fails', async () => {
+    registry.digests = new Map([
+      ['1.2', D('a')],
+      ['1.2.9', D('a')],
+    ])
+    registry.tags = ['1.2', '1.2.9']
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    await checkService(app, id)
+    expect(view(id)?.running).toBe('1.2.9')
+    redeployed(id, { digest: D('b') })
+    registry.status = 429
+    expect(await checkService(app, id)).toBe('failed')
+    expect(view(id)).toMatchObject({ available: false, running: null, checkedAt: expect.any(Number) })
+  })
+
+  it('stores nothing for a service deleted during its check, and checks the others', async () => {
+    registry.digests = new Map([
+      ['1.2', D('b')],
+      ['1.3', D('b')],
+    ])
+    const gone = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    const other = addService({ applied: spec(image('quay.io/acme/app:1.3')), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, other, true)
+    meanwhile = (tag) => {
+      if (tag !== '1.2') return
+      app.db.run('DELETE FROM deployments WHERE service_id = :id', { id: gone })
+      app.db.run('DELETE FROM services WHERE id = :id', { id: gone })
+    }
+    expect(await runAutoUpdates(app)).toBe(1)
+    expect(enqueued.map((e) => e.serviceId)).toEqual([other])
+    expect(app.settings.get('lastUpdateCheck')).toMatchObject({ checked: 1, available: 1, failed: 0 })
+  })
+
+  it('leaves the newer facts of a check after a deploy when a slow one from before it ends', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    meanwhile = async () => {
+      meanwhile = null
+      redeployed(id, { digest: D('b') })
+      expect(await checkService(app, id)).toBe('current')
+    }
+    expect(await checkService(app, id)).toBe('skipped')
+    expect(view(id)).toMatchObject({ available: false, checkedAt: expect.any(Number) })
   })
 
   it('checks nothing for an image pinned to a digest, a service never applied, or one staged for deletion', async () => {
@@ -371,6 +520,119 @@ describe('image checks', () => {
   })
 })
 
+describe('an image name with references', () => {
+  /** A service on `quay.io/acme/app:${{shared.TAG}}`, whose shared variable TAG is 1.2. */
+  function templated(secret: boolean, name = 'quay.io/acme/app:${{shared.TAG}}'): string {
+    const id = addService({
+      applied: spec(image(name)),
+      deployed: spec(image('quay.io/acme/app:1.2')),
+      repoDigest: `x@${D('a')}`,
+    })
+    app.db.run('UPDATE projects SET shared_vars = :v WHERE id = :p', {
+      p: getService(app, id)?.projectId,
+      v: storeVars(app.box, {
+        TAG: { value: '1.2', secret, buildArg: false },
+        OWNER: { value: 'acme', secret, buildArg: false },
+        APP: { value: 'app:1.2', secret, buildArg: false },
+      }),
+    })
+    return id
+  }
+
+  it('is checked and shown as it resolves, with the services a list of cards has read already', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const id = templated(false)
+    expect(await checkService(app, id)).toBe('available')
+    expect(view(id)).toMatchObject({ available: true, ref: 'quay.io/acme/app:1.2' })
+    const svc = getService(app, id) as Service
+    const project = getProject(app, svc.projectId) as Project
+    const active = getDeployment(app, svc.activeDeploymentId ?? '')
+    // the project's own values, as the caller has them: nothing is read again
+    const known = { project: { ...project, shared: {} }, services: [svc] }
+    expect(serviceUpdate(app, svc, active, { project, services: [svc] })).toEqual(view(id))
+    expect(serviceUpdate(app, svc, active, known)?.available).toBe(false)
+  })
+
+  it('keeps what a secret in it says from the browser, in the reference and in the error', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const id = templated(true)
+    expect(await checkService(app, id)).toBe('available')
+    expect(view(id)).toMatchObject({ available: true, ref: null })
+    registry.digests.clear()
+    expect(await checkService(app, id)).toBe('failed')
+    expect(view(id)?.error).toBe('The registry has no such tag')
+  })
+
+  it('keeps it also when the variable was made secret after the check that failed', async () => {
+    const id = templated(false)
+    expect(await checkService(app, id)).toBe('failed')
+    expect(view(id)?.error).toContain('quay.io/acme/app:1.2')
+    app.db.run('UPDATE projects SET shared_vars = :v WHERE id = :p', {
+      p: getService(app, id)?.projectId,
+      v: storeVars(app.box, { TAG: { value: '1.2', secret: true, buildArg: false } }),
+    })
+    expect(view(id)).toMatchObject({ ref: null, error: 'The registry has no such tag' })
+    // the next check forgets the error with its short form
+    registry.digests = new Map([['1.2', D('b')]])
+    expect(await checkService(app, id)).toBe('available')
+    expect(view(id)?.error).toBeNull()
+  })
+
+  it('compares a name that does not resolve as written: a rollback can bring back one whose variable is gone', async () => {
+    const id = templated(false)
+    app.db.run('UPDATE projects SET shared_vars = :v WHERE id = :p', {
+      p: getService(app, id)?.projectId,
+      v: storeVars(app.box, {}),
+    })
+    // the rollback failed, so another image still runs
+    expect(await checkService(app, id)).toBe('failed')
+    const error = expect.stringContaining('The image name does not resolve')
+    expect(view(id)).toMatchObject({ deployed: false, error })
+    // it went in: its deployment has the settings as written, and the image they named then
+    app.db.run(
+      `UPDATE deployments SET image_ref = 'quay.io/acme/app:1.2',
+         spec = (SELECT spec FROM services WHERE id = :s) WHERE service_id = :s`,
+      { s: id },
+    )
+    expect(await checkService(app, id)).toBe('failed')
+    expect(view(id)).toMatchObject({ deployed: true, error })
+  })
+
+  it('leaves out the versions found from a tag that reaches a secret, and only those', async () => {
+    registry.digests = new Map([
+      ['1.2', D('b')],
+      ['1.2.10', D('b')],
+    ])
+    registry.tags = ['1.2', '1.2.10', '2.0']
+    const secretTag = templated(true)
+    expect(await checkService(app, secretTag)).toBe('available')
+    expect(view(secretTag)).toMatchObject({ available: true, version: null, running: null, newer: [] })
+    // nor what runs, when that is what the tag names
+    registry.digests = new Map([
+      ['1.2', D('a')],
+      ['1.2.10', D('a')],
+    ])
+    const upToDate = templated(true)
+    expect(await checkService(app, upToDate)).toBe('current')
+    expect(view(upToDate)?.running).toBeNull()
+    const plainTag = templated(false)
+    expect(await checkService(app, plainTag)).toBe('current')
+    expect(view(plainTag)?.running).toBe('1.2.10')
+    registry.digests = new Map([
+      ['1.2', D('b')],
+      ['1.2.10', D('b')],
+    ])
+    // the versions say nothing about a secret in another part of the name
+    const secretName = templated(true, 'quay.io/${{shared.OWNER}}/app:1.2')
+    expect(await checkService(app, secretName)).toBe('available')
+    expect(view(secretName)).toMatchObject({ ref: null, version: '1.2.10', newer: ['2.0'] })
+    // a name whose last part is one reference can have its tag in that
+    const secretEnd = templated(true, 'quay.io/acme/${{shared.APP}}')
+    expect(await checkService(app, secretEnd)).toBe('available')
+    expect(view(secretEnd)).toMatchObject({ ref: null, version: null, newer: [] })
+  })
+})
+
 describe('GitHub checks', () => {
   const source = githubSourceSchema.parse({ type: 'github', repo: 'acme/app', branch: 'main' })
   const SHA1 = '1'.repeat(40)
@@ -399,7 +661,7 @@ describe('GitHub checks', () => {
     heads.value = []
     const gone = addService({ applied: spec(source), gitSha: SHA1 })
     expect(await checkService(app, gone)).toBe('failed')
-    expect(view(gone)?.error).toBe('There is no branch main in acme/app')
+    expect(view(gone)?.error).toBe('There is no branch or tag main in acme/app')
   })
 })
 
@@ -428,6 +690,142 @@ describe('automatic updates', () => {
     await checkService(app, id)
     startUpdate(app, id, 'admin')
     expect(await runAutoUpdates(app)).toBe(0)
+  })
+
+  it('tries a version again whose image was never pulled, but not one that got its image and failed', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, id, true)
+    onDeploy = (s) => redeployed(s, { failed: true })
+    expect(await runAutoUpdates(app)).toBe(1)
+    // the pull failed; the next day it goes through, and the new container fails its health check
+    onDeploy = (s) => redeployed(s, { failed: true, digest: D('b') })
+    expect(await runAutoUpdates(app)).toBe(1)
+    expect(await runAutoUpdates(app)).toBe(0)
+  })
+
+  it('gives a version up after three pulls in a row that failed, and gives the next one its try', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, id, true)
+    // an index without an image for this server's platform: no pull of it ever goes through
+    onDeploy = (s) => redeployed(s, { failed: true })
+    const started: number[] = []
+    for (let day = 0; day < 6; day++) started.push(await runAutoUpdates(app))
+    expect(started).toEqual([1, 1, 1, 0, 0, 0])
+    expect(view(id)?.available).toBe(true)
+
+    // the publisher moves the tag on
+    registry.digests = new Map([['1.2', D('c')]])
+    onDeploy = (s) => redeployed(s, { digest: D('c') })
+    expect(await runAutoUpdates(app)).toBe(1)
+    expect(view(id)?.available).toBe(false)
+
+    // an update got its image, so the count starts over
+    registry.digests = new Map([['1.2', D('d')]])
+    onDeploy = (s) => redeployed(s, { failed: true })
+    expect(await runAutoUpdates(app)).toBe(1)
+    expect(await runAutoUpdates(app)).toBe(1)
+  })
+
+  it('tries a version again whose pull was cut short, but not one cancelled with its image there', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, id, true)
+    // Space station shut down during the pull
+    onDeploy = (s) => redeployed(s, { cancelled: true })
+    expect(await runAutoUpdates(app)).toBe(1)
+    onDeploy = (s) => redeployed(s, { cancelled: true, digest: D('b') })
+    expect(await runAutoUpdates(app)).toBe(1)
+    expect(await runAutoUpdates(app)).toBe(0)
+  })
+
+  it('builds a commit again whose build was cut short', async () => {
+    const source = githubSourceSchema.parse({ type: 'github', repo: 'acme/app', branch: 'main' })
+    heads.value = [{ name: 'main', sha: '2'.repeat(40) }]
+    const id = addService({ applied: spec(source), gitSha: '1'.repeat(40) })
+    setAutoUpdate(app, id, true)
+    // the commit is recorded before the build starts
+    onDeploy = (s) => redeployed(s, { cancelled: true, gitSha: '2'.repeat(40) })
+    expect(await runAutoUpdates(app)).toBe(1)
+    // a power cut during the build: the next start fails the deployment
+    onDeploy = (s) => redeployed(s, { failed: true, gitSha: '2'.repeat(40), error: INTERRUPTED_ERROR })
+    expect(await runAutoUpdates(app)).toBe(1)
+    expect(await runAutoUpdates(app)).toBe(1)
+  })
+
+  it('does not build a commit again whose build failed', async () => {
+    const source = githubSourceSchema.parse({ type: 'github', repo: 'acme/app', branch: 'main' })
+    heads.value = [{ name: 'main', sha: '2'.repeat(40) }]
+    const id = addService({ applied: spec(source), gitSha: '1'.repeat(40) })
+    setAutoUpdate(app, id, true)
+    onDeploy = (s) => redeployed(s, { failed: true, gitSha: '2'.repeat(40) })
+    expect(await runAutoUpdates(app)).toBe(1)
+    expect(await runAutoUpdates(app)).toBe(0)
+  })
+
+  it('leaves a service whose check just failed for another day', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, id, true)
+    await checkService(app, id)
+    registry.status = 429
+    expect(await runAutoUpdates(app)).toBe(0)
+    expect(view(id)?.available).toBe(true)
+    registry.status = 200
+    expect(await runAutoUpdates(app)).toBe(1)
+  })
+
+  it('never installs a version again that a rollback undid, however it got in', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    // a redeploy pulled it, and no update was ever started
+    const pulled = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, pulled, true)
+    redeployed(pulled, { digest: D('b'), trigger: 'redeploy' })
+    redeployed(pulled, { digest: D('a'), trigger: 'rollback', rollbackOf: firstDeployment(pulled) })
+    expect(await runAutoUpdates(app)).toBe(0)
+    expect(view(pulled)?.available).toBe(true)
+    // the tag moved between the check and the click on Update: the version recorded is not the one installed
+    const moved = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, moved, true)
+    await checkService(app, moved)
+    startUpdate(app, moved, 'admin')
+    registry.digests = new Map([['1.2', D('c')]])
+    redeployed(moved, { digest: D('c') })
+    redeployed(moved, { digest: D('a'), trigger: 'rollback', rollbackOf: firstDeployment(moved) })
+    enqueued = []
+    expect(await runAutoUpdates(app)).toBe(1)
+    // only the other service, for which c is new
+    expect(enqueued.map((e) => e.serviceId)).toEqual([pulled])
+  })
+
+  it('goes back to the version before when its publisher points the tag back at it', async () => {
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, id, true)
+    redeployed(id, { digest: D('b') })
+    registry.digests = new Map([['1.2', D('a')]])
+    expect(await runAutoUpdates(app)).toBe(1)
+  })
+
+  it('takes a rollback to other settings of the same version for no verdict on it', async () => {
+    const id = addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` })
+    setAutoUpdate(app, id, true)
+    // a variable edited, undone, then a newer image, which the publisher withdraws
+    redeployed(id, { digest: D('a'), trigger: 'apply' })
+    redeployed(id, { digest: D('a'), trigger: 'rollback', rollbackOf: firstDeployment(id) })
+    redeployed(id, { digest: D('b') })
+    registry.digests = new Map([['1.2', D('a')]])
+    expect(await runAutoUpdates(app)).toBe(1)
+  })
+
+  it('follows a switch turned off while the services before it update', async () => {
+    registry.digests = new Map([['1.2', D('b')]])
+    const services = [1, 2].map(() => addService({ applied: spec(image(ref)), repoDigest: `x@${D('a')}` }))
+    for (const id of services) setAutoUpdate(app, id, true)
+    onDeploy = (s) => {
+      for (const id of services) if (id !== s) setAutoUpdate(app, id, false)
+    }
+    expect(await runAutoUpdates(app)).toBe(1)
   })
 
   it('leaves a stopped or busy service for another day', async () => {

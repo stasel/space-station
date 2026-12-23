@@ -7,7 +7,7 @@ import {
   slugSchema,
 } from '@space-station/shared'
 import { z } from 'zod'
-import { domainNames } from '#/core/env.ts'
+import { domainNames, projectInputs } from '#/core/env.ts'
 import { getProjectBySlug, listServices, type ProjectRow, toProject } from '#/core/records.ts'
 import { serviceReferences } from '#/core/references.ts'
 import { newProjectSlugProblem } from '#/core/slugs.ts'
@@ -50,13 +50,14 @@ export const projectsRouter = router({
           ['crashed', 'crashing', 'oom', 'failed', 'unhealthy', 'missing'].includes(s),
         ).length,
         /** Services with an update within their tag (engine/updates.ts): the project card's arrow. */
-        updates: services.filter((s, i) => serviceUpdate(app, s, states[i]?.active ?? null)?.available)
-          .length,
+        updates: services.filter(
+          (s, i) => serviceUpdate(app, s, states[i]?.active ?? null, { project, services })?.available,
+        ).length,
         // a service redeployed for its resolved variables alone (a referenced service was rolled back) is staged too
         staged:
           services.filter((s) => s.draft || s.pendingDelete).length +
           (project.sharedDraft ? 1 : 0) +
-          derivedRedeploys(app, project, services, domains).size,
+          derivedRedeploys(app, project, services, projectInputs(app, project, services, domains)).size,
         // the slug seeds an Auto colour, as on the service cards, so an icon looks the same on both pages
         icons: services
           .slice(0, 6)

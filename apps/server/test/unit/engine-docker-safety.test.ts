@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { getEventListeners } from 'node:events'
 import {
   chmodSync,
   existsSync,
@@ -20,22 +21,24 @@ import {
   defaultSpec,
   type GithubSource,
   type ServiceSpec,
+  serviceSpecSchema,
 } from '@space-station/shared'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { Bus, type Change } from '#/bus.ts'
 import { builtImageRepo, volumeName } from '#/core/naming.ts'
-import { type DeploymentRow, getService, type Service } from '#/core/records.ts'
-import { storeSpec } from '#/core/specs.ts'
+import { type DeploymentRow, getProject, getService, type Service } from '#/core/records.ts'
+import { storeSpec, storeVars } from '#/core/specs.ts'
 import { listAudit } from '#/db/audit.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { baseLabels, LABEL } from '#/docker/labels.ts'
 import { ContainerStates } from '#/docker/state.ts'
+import { applyStaged, rollbackTo } from '#/engine/apply.ts'
 import { Engine } from '#/engine/engine.ts'
 import { ensureServiceInfra } from '#/engine/infra.ts'
-import { Semaphore } from '#/engine/locks.ts'
+import { Semaphore, sleep } from '#/engine/locks.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
 import { BUILD_KEY_LABEL, buildFromGitHub, buildKey } from '#/github/build.ts'
 import { SecretBox } from '#/security/secretbox.ts'
@@ -796,6 +799,32 @@ describe('deleting a service', () => {
     },
   )
 
+  it('finishes once the service is gone, whatever Docker or the disk refuses after that', async () => {
+    const { app, docker, engine, changes } = setup()
+    let rendered = 0
+    engine.routesChanged = async () => {
+      rendered++
+      return { live: true }
+    }
+    const spec = imageSpec('postgres:17', { mounts: [volumeMount('data')] })
+    addService(app, 'svc_db', 'db', spec, { active: 'dep_1' })
+    addDeployment(app, { id: 'dep_1', service_id: 'svc_db', seq: 1, status: 'active' }, spec)
+    docker.volumes.set(volumeName('data'), volume(app, 'data'))
+    docker.listImages = async () => {
+      throw dockerError(500, 'content digest not found')
+    }
+
+    expect(await engine.deleteService('svc_db', true, 'admin')).toEqual({
+      keptVolumes: [],
+      failedVolumes: [],
+    })
+    expect(app.db.get(`SELECT id FROM services WHERE id = 'svc_db'`)).toBeUndefined()
+    expect(docker.volumes.has(volumeName('data'))).toBe(false)
+    expect(listAudit(app.db, 1)[0]).toMatchObject({ action: 'service.delete', target: 'shop/db' })
+    expect(changes).toContainEqual({ kind: 'project', projectId: 'prj_shop' })
+    expect(rendered).toBe(1)
+  })
+
   it('keeps its volumes while another service cannot be read (it may use them)', async () => {
     const { app, docker, engine } = setup()
     addService(app, 'svc_db', 'db', imageSpec('postgres:17', { mounts: [volumeMount('data')] }))
@@ -854,6 +883,84 @@ describe('deleting a service', () => {
     })
     await engine.deleteService('svc_stuck', false, 'admin')
     expect(docker.calls.slice(-2)).toEqual(['container.remove c-stuck v', 'container.remove c-stuck force v'])
+  })
+
+  it('writes down the image names its own variables made secret, before they go with it', async () => {
+    const { app, engine } = setup()
+    const secret = { TAG: { value: 's3cr3t', secret: true, buildArg: false } }
+    addService(app, 'svc_db', 'db', imageSpec('postgres:17', { variables: secret }))
+    const web = imageSpec('quay.io/acme/app:${{db.TAG}}')
+    addService(app, 'svc_web', 'web', web)
+    addDeployment(
+      app,
+      { id: 'dep_web', service_id: 'svc_web', seq: 1, status: 'removed', image_id: 'sha256:a' },
+      web,
+    )
+    app.db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at)
+       VALUES ('sha256:a', 'quay.io/acme/app:s3cr3t', 'pulled', 1), ('sha256:b', 'nginx:1.29', 'pulled', 1)`,
+    )
+    await engine.deleteService('svc_db', false, 'admin')
+    expect(app.db.all('SELECT image_id, written FROM tracked_images ORDER BY image_id')).toEqual([
+      { image_id: 'sha256:a', written: 'quay.io/acme/app:${{db.TAG}}' },
+      { image_id: 'sha256:b', written: null },
+    ])
+  })
+
+  it('and those a variable made secret that the same apply, or a rollback, takes away', async () => {
+    const written = 'quay.io/acme/app:${{shared.TAG}}'
+    const own = 'quay.io/acme/job:${{TAG}}'
+    const { app, engine } = setup()
+    app.engine = engine
+    Object.assign(app.cfg, { port: 3000, caddyHttpPort: 80, caddyHttpsPort: 443 })
+    const TAG = { value: 's3cr3t', secret: true, buildArg: false }
+    app.db.run('UPDATE projects SET shared_vars = :v, shared_vars_draft = :d', {
+      v: storeVars(app.box, { TAG }),
+      d: storeVars(app.box, {}),
+    })
+    const web = imageSpec(written)
+    addService(app, 'svc_web', 'web', web)
+    addDeployment(
+      app,
+      { id: 'dep_web', service_id: 'svc_web', seq: 1, status: 'removed', image_id: 'sha256:a' },
+      web,
+    )
+    // job's name reached its own variable once; a rollback to #1 takes both away
+    const secret = imageSpec(own, { variables: { TAG } })
+    addService(app, 'svc_job', 'job', secret, { nextSeq: 3 })
+    addDeployment(
+      app,
+      { id: 'dep_1', service_id: 'svc_job', seq: 1, status: 'superseded', image_id: 'sha256:plain' },
+      imageSpec('nginx:1.29'),
+    )
+    addDeployment(
+      app,
+      { id: 'dep_2', service_id: 'svc_job', seq: 2, status: 'removed', image_id: 'sha256:b' },
+      secret,
+    )
+    app.db.run(
+      `INSERT INTO tracked_images (image_id, ref, kind, first_seen_at)
+       VALUES ('sha256:a', 'quay.io/acme/app:s3cr3t', 'pulled', 1), ('sha256:b', 'quay.io/acme/job:s3cr3t', 'pulled', 1)`,
+    )
+    const recorded = () =>
+      app.db
+        .all<{ written: string | null }>('SELECT written FROM tracked_images ORDER BY image_id')
+        .map((r) => r.written)
+    // the deploys themselves are not what this is about
+    engine.enqueue = () => 'dep_new'
+    engine.whenDone = async () => {}
+
+    // each on its own: what an earlier step wrote down is forgotten again
+    await rollbackTo(app, deployment(app, 'dep_1'), 'admin')
+    expect(getService(app, 'svc_job')?.spec?.variables).toEqual({})
+    expect(recorded()).toEqual([written, own])
+    app.db.run('UPDATE tracked_images SET written = NULL')
+
+    app.db.run(`UPDATE services SET pending_delete = 1 WHERE id = 'svc_web'`)
+    expect(await applyStaged(app, 'prj_shop', 'admin')).toMatchObject({ deleteErrors: [] })
+    expect(getService(app, 'svc_web')).toBeNull()
+    expect(getProject(app, 'prj_shop')?.shared).toEqual({})
+    expect(recorded()[0]).toBe(written)
   })
 
   it('never touches a container started by hand from an image Space station built for it', async () => {
@@ -942,6 +1049,134 @@ describe('deleting a service', () => {
   })
 })
 
+describe('a staged deletion, run by an apply', () => {
+  /**
+   * Services old and db, both staged for deletion with their volumes, and an apply that runs: it is stopping the
+   * container of old, which takes until `release`.
+   */
+  async function applying() {
+    const s = setup()
+    const { app, docker, engine, mine } = s
+    app.engine = engine
+    addService(app, 'svc_old', 'old', imageSpec('nginx:1'))
+    addService(app, 'svc_db', 'db', imageSpec('postgres:17', { mounts: [volumeMount('data')] }))
+    docker.containers.push({
+      Id: 'c-old',
+      Names: ['/shop-old-1'],
+      State: 'running',
+      Labels: mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_old' }),
+      Image: 'i',
+      volumes: [],
+    })
+    mkdirSync(join(app.cfg.dataDir, 'volumes', 'data'), { recursive: true })
+    docker.volumes.set(volumeName('data'), {
+      ...baseLabels(app.instanceId, 'volume'),
+      [LABEL.volume]: 'data',
+    })
+    // in this order: the deletes run in the order of the project page
+    app.db.run(`UPDATE services SET pending_delete = 2, position = CASE id WHEN 'svc_old' THEN 1 ELSE 2 END`)
+    const stopping = Promise.withResolvers<void>()
+    const stopped = Promise.withResolvers<void>()
+    const getContainer = docker.getContainer.bind(docker)
+    docker.getContainer = (id) => {
+      const c = getContainer(id)
+      return {
+        ...c,
+        stop: async (o) => {
+          stopping.resolve()
+          await stopped.promise
+          return c.stop(o)
+        },
+      }
+    }
+    const result = applyStaged(app, 'prj_shop', 'admin')
+    await stopping.promise
+    return { ...s, result, release: () => stopped.resolve() }
+  }
+  const stagedDeletes = (app: App) => app.db.all('SELECT slug, pending_delete FROM services ORDER BY slug')
+
+  it('is not run once it is taken back, also while the deletes before it run', async () => {
+    const { app, docker, engine, result, release } = await applying()
+    // old is on its way; db still waits for its turn, so Keep service is taken
+    expect([engine.deleting('svc_old'), engine.deleting('svc_db')]).toEqual([true, false])
+    app.db.run(`UPDATE services SET pending_delete = 0 WHERE id = 'svc_db'`)
+    release()
+    expect(await result).toEqual({
+      deploymentIds: [],
+      deleteErrors: [],
+      keptClashes: [],
+      keptVolumes: [],
+      volumeErrors: [],
+    })
+    expect(stagedDeletes(app)).toEqual([{ slug: 'db', pending_delete: 0 }])
+    expect([...docker.volumes.keys()]).toEqual([volumeName('data')])
+    expect(existsSync(join(app.cfg.dataDir, 'volumes', 'data'))).toBe(true)
+    expect(listAudit(app.db, 10).filter((a) => a.action === 'service.delete')).toHaveLength(1)
+    expect(engine.deleting('svc_old')).toBe(false)
+  })
+
+  it('says so when it is taken back and another service was given its hostname or host port', async () => {
+    const { app, docker, engine } = setup()
+    app.engine = engine
+    Object.assign(app.cfg, { port: 3000, caddyHttpPort: 80, caddyHttpsPort: 443 })
+    app.db.run(
+      `INSERT INTO domains (id, name, cert_mode, created_at, updated_at)
+       VALUES ('dom_example1', 'example.com', 'internal', 1, 1)`,
+    )
+    const base = imageSpec('nginx:1')
+    const reachable = serviceSpecSchema.parse({
+      ...base,
+      ports: [{ hostIp: '', hostPort: 8080, containerPort: 80, protocol: 'tcp' }],
+      routes: [{ id: 'rt_app00001', domainId: 'dom_example1', subdomain: 'app', containerPort: 80 }],
+    })
+    addService(app, 'svc_a', 'a', reachable)
+    addService(app, 'svc_c', 'c', base)
+    addService(app, 'svc_b', 'b', base, { draft: reachable })
+    app.db.run(`UPDATE services SET pending_delete = 1 WHERE id IN ('svc_a', 'svc_c')`)
+    // the deploy itself is not what this is about
+    engine.enqueue = () => 'dep_b'
+    engine.whenDone = async () => {}
+    // Keep service, while the apply waits for a's turn
+    const deleteService = engine.deleteService.bind(engine)
+    engine.deleteService = async (id, ...rest) => {
+      app.db.run(`UPDATE services SET pending_delete = 0 WHERE id = 'svc_a'`)
+      return deleteService(id, ...rest)
+    }
+    expect(await applyStaged(app, 'prj_shop', 'admin')).toMatchObject({
+      deploymentIds: ['dep_b'],
+      deleteErrors: [],
+      keptClashes: [
+        'a: Host port 8080/tcp is already used by service b',
+        'a: app.example.com is already used by shop/b',
+      ],
+    })
+    // the deletes after it still ran
+    expect(app.db.all('SELECT slug FROM services ORDER BY slug')).toEqual([{ slug: 'a' }, { slug: 'b' }])
+    expect(docker.calls).toEqual([])
+  })
+
+  it('keeps the volumes when it is staged again without them meanwhile', async () => {
+    const { app, docker, result, release } = await applying()
+    app.db.run(`UPDATE services SET pending_delete = 1 WHERE id = 'svc_db'`)
+    release()
+    await result
+    expect(stagedDeletes(app)).toEqual([])
+    expect([...docker.volumes.keys()]).toEqual([volumeName('data')])
+  })
+
+  it('can be taken back again after a delete that failed', async () => {
+    const { app, docker, engine } = setup()
+    addService(app, 'svc_db', 'db', imageSpec('postgres:17'))
+    app.db.run('UPDATE services SET pending_delete = 1')
+    docker.failLists = 1
+    await expect(engine.deleteService('svc_db', false, 'admin', { staged: true })).rejects.toThrow(
+      'daemon hiccup',
+    )
+    expect(engine.deleting('svc_db')).toBe(false)
+    expect(stagedDeletes(app)).toEqual([{ slug: 'db', pending_delete: 1 }])
+  })
+})
+
 // ── retention ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 describe('retention after a deploy', () => {
@@ -1006,6 +1241,52 @@ describe('retention after a deploy', () => {
       `image.remove ${repo}:2-abc1234`,
     ])
     expect(docker.images.map((i) => i.Id)).toEqual(['sha256:user'])
+  })
+
+  it('removes the tag of every deployment that ran in the container, so its built image goes with it', async () => {
+    const { app, docker, engine, mine } = setup()
+    const repo = builtImageRepo('shop', 'tools')
+    addService(app, 'svc_tools', 'tools', imageSpec('redis:7'), { active: 'dep_4', nextSeq: 5 })
+    // #2 and #3 were live updates of #1's container: each tagged the same build again
+    const refs = [1, 2, 3].map((seq) => `${repo}:${seq}-abc1234`)
+    for (let seq = 1; seq <= 4; seq++)
+      addDeployment(
+        app,
+        {
+          id: `dep_${seq}`,
+          service_id: 'svc_tools',
+          seq,
+          status: seq === 4 ? 'active' : 'superseded',
+          image_ref: refs[seq - 1] ?? 'redis:7',
+          image_id: seq === 4 ? 'sha256:redis' : 'sha256:built',
+          container_id: seq === 4 ? 'c4' : 'c1',
+        },
+        imageSpec('redis:7'),
+      )
+    for (const [Id, State, Image] of [
+      ['c1', 'exited', 'sha256:built'],
+      ['c4', 'running', 'sha256:redis'],
+    ] as const)
+      docker.containers.push({
+        Id,
+        Names: [`/shop-tools-${Id.slice(1)}`],
+        State,
+        Labels: mine({ [LABEL.role]: 'service', [LABEL.serviceId]: 'svc_tools' }),
+        Image,
+        volumes: [],
+      })
+    docker.images.push({
+      Id: 'sha256:built',
+      RepoTags: [...refs],
+      RepoDigests: [],
+      Labels: mine({ [LABEL.role]: 'image', [LABEL.serviceId]: 'svc_tools' }),
+    })
+    await engine.recoverInterrupted()
+    expect(docker.containers.map((c) => c.Id)).toEqual(['c4'])
+    expect(docker.images).toEqual([])
+    for (const seq of [1, 2, 3])
+      expect(deployment(app, `dep_${seq}`)).toMatchObject({ status: 'removed', container_id: null })
+    expect(deployment(app, 'dep_4')).toMatchObject({ status: 'active', container_id: 'c4' })
   })
 })
 
@@ -1532,6 +1813,21 @@ describe('the build slot', () => {
     await granted
     expect(ran).toBe(true)
     expect(sem.full).toBe(false)
+  })
+})
+
+describe('sleep', () => {
+  it('leaves no listener on the signal, and does not wait on one that has aborted already', async () => {
+    const ac = new AbortController()
+    for (let i = 0; i < 3; i++) await sleep(1, ac.signal)
+    expect(getEventListeners(ac.signal, 'abort')).toEqual([])
+
+    // an abort ends the wait early, and so does one from before it
+    const waiting = sleep(60_000, ac.signal)
+    ac.abort()
+    await waiting
+    await sleep(60_000, ac.signal)
+    expect(getEventListeners(ac.signal, 'abort')).toEqual([])
   })
 })
 

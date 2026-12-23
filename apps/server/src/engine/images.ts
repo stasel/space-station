@@ -1,6 +1,7 @@
-import { normalizeImageRef } from '@space-station/shared'
+import { normalizeImageRef, splitImageRef } from '@space-station/shared'
 import type Docker from 'dockerode'
 import { dockerErrorMessage, isNotFound } from '#/docker/client.ts'
+import { canonicalRef } from '#/docker/hub.ts'
 import { redactUrls } from '#/security/redact.ts'
 
 export interface ImageInfo {
@@ -14,13 +15,19 @@ export interface ImageInfo {
   volumes: string[]
 }
 
+/** Whether the config of an image, or of a container made from it, has a HEALTHCHECK (`HEALTHCHECK NONE` is none). */
+export function hasHealthcheck(
+  config: { Healthcheck?: { Test?: string[] } | null } | null | undefined,
+): boolean {
+  const test = config?.Healthcheck?.Test
+  return !!test?.length && test[0] !== 'NONE'
+}
+
 export async function inspectImage(docker: Docker, ref: string): Promise<ImageInfo | null> {
   try {
     const i = await docker.getImage(ref).inspect()
-    const repo =
-      normalizeImageRef(ref)
-        .split('@')[0]
-        ?.replace(/:[^/:]+$/, '') ?? ''
+    // as Docker lists it: the image may be known under other repositories too, each with a digest of its own
+    const repo = splitImageRef(canonicalRef(ref)).repository
     const digests = (i.RepoDigests ?? []) as string[]
     const cfg = (i.Config ?? {}) as {
       ExposedPorts?: Record<string, object> | null
@@ -37,7 +44,7 @@ export async function inspectImage(docker: Docker, ref: string): Promise<ImageIn
         const [port, proto] = k.split('/')
         return { port: Number(port), protocol: proto === 'udp' ? 'udp' : 'tcp' }
       }),
-      hasHealthcheck: !!cfg.Healthcheck?.Test?.length && cfg.Healthcheck.Test[0] !== 'NONE',
+      hasHealthcheck: hasHealthcheck(cfg),
       user: cfg.User ?? '',
       entrypoint: cfg.Entrypoint ?? null,
       cmd: cfg.Cmd ?? null,
@@ -185,7 +192,8 @@ export interface PulledImage {
  * The pull rule of deploys and of the New service dialog: pull the image; when that fails (the registry is down or
  * rate limited, or the tag was only ever built on this server), use the copy Docker already has, with the registry's
  * message as `fallback`. A cancelled pull never falls back. Without a local copy it fails (PullError 'failed') with
- * the registry's message. `fetched` tells a pull that brought an image from one that found it up to date.
+ * the registry's message. `fetched` tells a pull that brought an image from one that found it up to date. An update
+ * takes a fallback only when it is the image it is for (the engine's #resolveImage).
  */
 export async function pullOrLocal(docker: Docker, ref: string, opts: PullOptions = {}): Promise<PulledImage> {
   const full = normalizeImageRef(ref)

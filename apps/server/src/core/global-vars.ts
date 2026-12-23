@@ -15,7 +15,7 @@ import {
   type Variables,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
-import { openVariables, sealVariables } from './specs.ts'
+import { openVariables, plainValues, sealVariables } from './specs.ts'
 
 export function loadGlobalVars(app: App): Variables {
   // none where the settings have no map (a store that answers null for a key)
@@ -42,14 +42,6 @@ export function globalsChangedSince(app: App, names: Iterable<string>, since: nu
   return false
 }
 
-/** The plain values, for the resolver (packages/shared/src/variables.ts). */
-export function globalValues(vars: Variables): Record<string, string> {
-  // no prototype: a variable name is never mistaken for an Object.prototype member
-  const out: Record<string, string> = Object.create(null)
-  for (const [k, v] of Object.entries(vars)) out[k] = v.value
-  return out
-}
-
 /** A scope only globalSecrets uses: '@' is never part of a service slug, nor of a reference. */
 const GLOBAL_SECRETS_SCOPE = '@global-secrets'
 
@@ -65,7 +57,7 @@ export function globalSecrets(app: App): string[] {
   for (const k of keys) scope[k] = `\${{global.${k}}}`
   const { env } = resolveServiceEnv(GLOBAL_SECRETS_SCOPE, {
     shared: {},
-    global: globalValues(vars),
+    global: plainValues(vars),
     services: new Map([[GLOBAL_SECRETS_SCOPE, { vars: scope, builtins: {} }]]),
   })
   const out: string[] = []

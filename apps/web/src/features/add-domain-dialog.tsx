@@ -3,11 +3,12 @@
  * `DnsKeyField`) and the name. Self-contained: it loads what it needs, so the Domains page and other places (a
  * service's HTTP addresses, Space station's address) can open it and learn the new domain's id from `onAdded`. It
  * says the domain is added only once the domain list has it, so a caller that chooses it at once finds it there (an
- * HTTP address on an id the list lacks reads as one whose domain was removed).
+ * HTTP address on an id the list lacks reads as one whose domain was removed). Closed while it saves, the domain is
+ * still added (the toast says so), but the caller is not told: what the dialog was opened for was cancelled.
  */
 import { domainNameProblem } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { LabelInfo } from '@/components/common'
 import { Button } from '@/components/ui/button'
@@ -23,7 +24,9 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { DnsKeyField, ModePicker } from '@/features/dns-keys'
+import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
 import { useLeftField } from '@/hooks/use-left-field'
+import { useLetGoOnClose } from '@/hooks/use-let-go-on-close'
 import { useOnOpen } from '@/hooks/use-on-open'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { type CertMode, certModeNeedsKey } from '@/lib/dns-keys'
@@ -66,15 +69,20 @@ export function AddDomainDialog({
   })
   const create = useMutation(
     trpc.domains.create.mutationOptions({
-      onSuccess: async (r) => {
-        toast.success(`${name} added`)
+      onSuccess: async (_r, saved) => {
+        toast.success(`${saved.name} added`)
         // the lists have it before the caller chooses it; the mutation (and Add domain's spinner) waits meanwhile
         await queryClient.invalidateQueries({ queryKey: trpc.domains.list.queryKey() })
-        onAdded?.(r.id)
-        onOpenChange(false)
       },
     }),
   )
+  useLetGoOnClose(open, create)
+  useForgetOnEdit(create.reset, [name, mode, credentialId], create.isPending)
+  // the caller's handler as it is once the domain is there: what it edits may have changed while the domain was saved
+  const added = useRef(onAdded)
+  useEffect(() => {
+    added.current = onAdded
+  })
   // opened by a plain button (the Domains page's, later a service's), not a Trigger: the focus goes back to it
   const returnFocus = useReturnFocus(returnFocusTo)
   useOnOpen(open, () => {
@@ -99,7 +107,16 @@ export function AddDomainDialog({
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            if (ok) create.mutate({ name, certMode: mode, credentialId: needsKey ? credentialId : null })
+            if (!ok) return
+            create.mutate(
+              { name, certMode: mode, credentialId: needsKey ? credentialId : null },
+              {
+                onSuccess: (r) => {
+                  added.current?.(r.id)
+                  onOpenChange(false)
+                },
+              },
+            )
           }}
         >
           <DialogHeader>

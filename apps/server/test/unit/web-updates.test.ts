@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { type ServiceMenuInput, serviceMenu } from '../../../web/src/lib/service-actions.ts'
 import {
   autoWhen,
+  checkedTag,
   hourLabel,
   lastCheckText,
   newerText,
@@ -19,6 +20,7 @@ const none: UpdateInfo = {
   auto: false,
   checkedAt: 1,
   available: false,
+  deployed: true,
   version: null,
   message: null,
   running: null,
@@ -85,6 +87,44 @@ describe('the Updates part of Source', () => {
     })
     expect(updateState({ ...none, checkedAt: null }, '1.2').state).toBe('Not checked yet')
     expect(updateState({ ...none, pinned: true }, '1.2').state).toBe('Pinned to a digest: it never changes')
+  })
+
+  it('says that the settings name another source instead of "Up to date", also after a check that failed', () => {
+    const failedDeploy = { ...none, deployed: false }
+    const image = 'The service uses another image than its settings name now'
+    expect(updateState(failedDeploy, '18')).toEqual({ update: null, state: image, running: null })
+    expect(updateState({ ...failedDeploy, error: 'quay.io is unreachable' }, '18').state).toBe(image)
+    expect(updateState({ ...failedDeploy, kind: 'github', running: 'aaa1111' }, 'main')).toEqual({
+      update: null,
+      state: 'The service uses another source than its settings name now',
+      running: 'Runs commit aaa1111',
+    })
+  })
+
+  it('never says "Up to date" after a check that failed, whose error has a line of its own', () => {
+    const failed = { ...none, error: 'ghcr.io has no public repository ghcr.io/a/b' }
+    expect(updateState({ ...failed, running: '1.2.9' }, '1.2')).toEqual({
+      update: null,
+      state: null,
+      running: 'Runs 1.2.9',
+    })
+    // an update a check before it found still holds
+    expect(updateState({ ...failed, available: true, version: '1.2.10' }, '1.2').update).toBe(
+      'Update available: 1.2.10',
+    )
+    expect(updateState({ ...failed, checkedAt: null }, '1.2').state).toBe('Not checked yet')
+  })
+
+  it('names the tag the check asked about, or none when a secret can hold it', () => {
+    expect(checkedTag('nginx:1.29', 'nginx:${{shared.TAG}}')).toBe('1.29')
+    expect(checkedTag('nginx', 'nginx')).toBe('latest')
+    // no `ref`: the name reaches a secret
+    expect(checkedTag(null, 'quay.io:443/acme/app:${{shared.TAG}}')).toBe('${{shared.TAG}}')
+    expect(checkedTag(null, 'quay.io/${{shared.OWNER}}/app')).toBe('latest')
+    expect(checkedTag(null, 'quay.io/${{shared.OWNER}}/app:1.2')).toBe('1.2')
+    expect(checkedTag(null, 'quay.io/acme/${{shared.APP}}')).toBeNull()
+    expect(updateState({ ...none, available: true }, null).update).toBe('A newer image is available')
+    expect(updateState({ ...none, available: true }, '1.2').update).toBe('A newer 1.2 image is available')
   })
 
   it('names the versions beyond the tag in one sentence', () => {

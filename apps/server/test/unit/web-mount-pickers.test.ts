@@ -1,3 +1,4 @@
+import { defaultSpec, type Mount, serviceSpecSchema } from '@space-station/shared'
 import { describe, expect, it } from 'vitest'
 import {
   type FolderListing,
@@ -9,6 +10,7 @@ import {
   pickFolder,
   tidyFolder,
 } from '../../../web/src/lib/host-folders.ts'
+import { mountProblem } from '../../../web/src/lib/mount-drafts.ts'
 import {
   isExisting,
   lowerVolumeName,
@@ -19,8 +21,9 @@ import {
   volumeChoices,
 } from '../../../web/src/lib/volume-picker.ts'
 
-// The source fields of a mount (apps/web/src/lib/host-folders.ts, lib/volume-picker.ts): what the host folder field
-// looks up and suggests, and what the volume field offers and says under the row.
+// The mounts editor (apps/web/src/lib/mount-drafts.ts, lib/host-folders.ts, lib/volume-picker.ts): a path in the
+// container mounted twice, what the host folder field looks up and suggests, and what the volume field offers and says
+// under the row.
 
 const listing = (path: string, folders: string[], o: Partial<FolderListing> = {}): FolderListing => ({
   path,
@@ -29,6 +32,36 @@ const listing = (path: string, folders: string[], o: Partial<FolderListing> = {}
   truncated: false,
   problem: null,
   ...o,
+})
+
+describe('mounts beside each other', () => {
+  const at = (target: string, volume = 'data'): Mount => ({ type: 'volume', volume, target, readOnly: false })
+  const problems = (list: Mount[]) => list.map((_, i) => mountProblem(list, i))
+  const base = defaultSpec({ type: 'image', image: 'nginx:alpine' })
+  /** What the server says of the container paths. */
+  const refused = (mounts: Mount[]) =>
+    serviceSpecSchema.safeParse({ ...base, mounts }).error?.issues.map((i) => i.message) ?? []
+
+  it('say which path in the container is mounted twice, on the later row, in the words of the server', () => {
+    const bind: Mount = { type: 'bind', source: '/srv/conf', target: '//config/./', readOnly: true }
+    const list = [at('/config'), at('/data', 'files'), at('/config/', 'other'), bind]
+    expect(problems(list)).toEqual([null, null, '/config is mounted twice', '/config is mounted twice'])
+    expect(refused(list)).toEqual(['/config is mounted twice', '/config is mounted twice'])
+    // the same text with references is the same path, whatever it resolves to
+    const templated = [at('${{global.ROOT}}/a'), at('${{global.ROOT}}/a/')]
+    expect(problems(templated)).toEqual([null, ...refused(templated)])
+    expect(refused(templated)).toHaveLength(1)
+  })
+
+  it('say nothing of different paths, or of ones not filled in or not a path yet', () => {
+    expect(problems([at('/config'), at('/config/sub'), at('/Config')])).toEqual([null, null, null])
+    expect(problems([at(''), at(''), at('config'), at('config'), at('/a/..'), at('/a/..')])).toEqual(
+      Array(6).fill(null),
+    )
+    // every path starts as this one, which the server refuses for itself
+    expect(problems([at('/'), at('/')])).toEqual([null, null])
+    expect(mountProblem([], 0)).toBeNull()
+  })
 })
 
 describe('host folder field', () => {

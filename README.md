@@ -10,7 +10,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   with its progress and a Cancel button, to list its ports and fill in its volumes.
   Space station pulls without signing in to the registry, so pulls from Docker Hub fall under its limit for anonymous
   pulls, which is low. When the registry can't be reached, the copy the server already has is used, with a warning,
-  and deploys do the same.
+  and deploys do the same. An update uses that copy only when it is already the newer image; otherwise it fails, and
+  the running version stays.
 - **Duplicate a service** from its card's menu or its General tab: the copy is staged with every setting, secret
   variables included, even when the original was never deployed. It gets new empty volumes of its own. The copy can
   go to another project.
@@ -37,8 +38,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   arrow in the accent colour on the service card and its sheet shows it, and **Update** under its Source (or in its
   card's menu) deploys it, health-checked and rolled back like any deploy. A newer version beyond the tag, such as
   `18` for `17`, shows as a violet arrow: you move to it by changing the tag. Services can update
-  automatically, each with its own switch, once a day at an hour you choose; each new version is tried once. The
-  checks never pull, and private images are not checked ([details](docs/server-setup.md#image-updates)).
+  automatically, each with its own switch, once a day at an hour you choose; each new version is tried once, or up to
+  three times, a day apart, while its image cannot be pulled. The checks never pull, and private images are not
+  checked ([details](docs/server-setup.md#image-updates)).
 - **Drift detection**: every minute Space station compares each running container with its deployment (running or
   stopped, image, variables, limits, ports, mounts, networks and DNS names) and shows what changed behind its back,
   e.g. a `docker update` or `docker network disconnect` by hand, with a redeploy to fix it. It never changes anything
@@ -204,9 +206,10 @@ docs              server setup, architecture, development
   run at once.
 - Variables, DNS tokens and the GitHub token are encrypted with AES-256-GCM under a master key. The key is kept in its
   own file next to the database (`/data/master.key`), and neither the database nor its daily copies contain it: back
-  it up separately, and keep it out of copies of the database. When the key file of an existing database is missing
-  or doesn't belong to it, Space station refuses to start rather than create a new key.
-- The update checks ask the registries of the images in use, and GitHub, anonymously: no credentials are sent.
+  it up separately, and keep it out of copies of the database. When the key file of an existing database is missing,
+  damaged or doesn't belong to it, Space station refuses to start rather than create a new key.
+- The update checks ask the registries of the images in use anonymously: no credentials are sent. They ask GitHub with
+  your token when you connected one.
 - The Terminal tab is a shell in a service's container, behind the same session and Origin checks as the rest. Each
   terminal that opens is audited (with "as root" when root was chosen); what is typed is never stored or logged. On
   the direct port it travels as plain HTTP, like everything else there: use a domain with HTTPS off your own LAN.

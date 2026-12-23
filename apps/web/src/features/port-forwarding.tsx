@@ -13,12 +13,14 @@
  */
 import { MAX_PORTS, type PortProtocol } from '@space-station/shared'
 import { ArrowRight, Plus, Trash2, TriangleAlert } from 'lucide-react'
-import { type Ref, useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
+import { type Ref, useEffect, useId, useImperativeHandle, useRef } from 'react'
 import { EmptyHint } from '@/components/common'
 import { NumberInput } from '@/components/number-input'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { useRowFocus } from '@/hooks/use-row-focus'
+import { useRowKeys } from '@/hooks/use-row-keys'
 import {
   type DraftMapping,
   hostIpValid,
@@ -27,6 +29,7 @@ import {
   isPortNumber,
   mappingProblem,
   newMapping,
+  withContainerPort,
 } from '@/lib/port-drafts'
 
 function mappingName(m: DraftMapping, hostMode: boolean): string {
@@ -86,30 +89,17 @@ export function PortForwarding({
     field?.focus()
     if (forwarded) field?.select()
   }, [mappings, hostMode])
-  /** After a remove, the line whose first field takes the focus (-1: the Add button), so it does not drop to the page. */
-  const [focusRow, setFocusRow] = useState<number | null>(null)
-  useEffect(() => {
-    if (focusRow === null) return
-    const row =
-      focusRow >= 0 ? listRef.current?.querySelectorAll<HTMLElement>('[data-mapping]')[focusRow] : null
-    ;(row?.querySelector<HTMLElement>('input') ?? addRef.current)?.focus()
-    setFocusRow(null)
-  }, [focusRow])
-  /**
-   * A key per line that stays with it when a line above is removed, so a field never shows the text typed into the
-   * line it replaced (NumberInput keeps text that is no number). Lines replaced from outside (Reset) get the keys of
-   * their positions.
-   */
-  const keys = useRef<number[]>([])
-  const lastKey = useRef(0)
-  while (keys.current.length < mappings.length) keys.current.push(++lastKey.current)
-  keys.current.length = mappings.length
+  // after a remove: the line's first field
+  const { removed } = useRowFocus(
+    (i) => listRef.current?.querySelectorAll('[data-mapping]')[i]?.querySelector('input'),
+    addRef,
+  )
+  const { keys, removeKey } = useRowKeys(mappings.length)
   const update = (i: number, m: DraftMapping) => onChange(mappings.map((x, j) => (j === i ? m : x)))
   const remove = (i: number) => {
-    keys.current.splice(i, 1)
+    removeKey(i)
     onChange(mappings.filter((_, j) => j !== i))
-    // the line that takes its place, or the one before it, or the Add button
-    setFocusRow(mappings.length > 1 ? Math.min(i, mappings.length - 2) : -1)
+    removed(i, mappings.length)
   }
   return (
     <div ref={listRef} className="space-y-2">
@@ -140,7 +130,7 @@ export function PortForwarding({
       )}
       {mappings.map((m, i) => (
         <MappingRow
-          key={keys.current[i]}
+          key={keys[i]}
           mapping={m}
           hostMode={hostMode}
           serverLanIp={serverLanIp}
@@ -191,13 +181,7 @@ function MappingRow({
   const ipChoice = ipModeOf(m)
   const ipInvalid = !hostMode && !hostIpValid(m)
   const everywhere = m.hostIp === '0.0.0.0' || m.hostIp === '::'
-  // the host port follows the container port while they are the same, as a new mapping starts
-  const setContainerPort = (v: number | null) =>
-    onChange({
-      ...m,
-      containerPort: v,
-      hostPort: hostMode || m.hostPort === m.containerPort ? v : m.hostPort,
-    })
+  const setContainerPort = (v: number | null) => onChange(withContainerPort(m, v, hostMode))
   const protocol = (
     <Select value={m.protocol} onValueChange={(v) => onChange({ ...m, protocol: v as PortProtocol })}>
       <SelectTrigger size="sm" className="w-20" aria-label="Protocol">

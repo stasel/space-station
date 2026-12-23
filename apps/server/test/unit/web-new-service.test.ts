@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MAX_PORTS, MAX_ROUTES } from '@space-station/shared'
+import { MAX_PORTS, MAX_ROUTES, SLUG_HINT } from '@space-station/shared'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import { getService, listServices } from '#/core/records.ts'
@@ -10,6 +10,7 @@ import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
+import { type MountRow, mountRowsFor, serviceSlugProblem } from '../../../web/src/lib/new-service.ts'
 
 // A throwaway panel database: no Docker, no HTTP, only the routers and records.
 const dir = mkdtempSync(join(tmpdir(), 'panel-web-new-service-'))
@@ -162,5 +163,78 @@ describe('creating a service', () => {
     await expect(
       api.services.create({ projectId, name: 'Odd', iconColor: 'mauve' as never, source }),
     ).rejects.toThrow()
+  })
+})
+
+describe('the slug of a new service, or of a copy (apps/web/src/lib/new-service.ts)', () => {
+  const problem = (slug: string, o: Partial<Parameters<typeof serviceSlugProblem>[1]> = {}) =>
+    serviceSlugProblem(slug, { taken: false, project: 'This project', required: true, ...o })
+
+  it('says why it cannot be used: not a slug, taken in the project, or reserved for references', () => {
+    expect(problem('api-2')).toBeNull()
+    for (const slug of ['-api', 'api-', 'My API', 'a'.repeat(33)])
+      expect(problem(slug), slug).toBe(`${SLUG_HINT}.`)
+    expect(problem('api', { taken: true })).toBe('This project already has a service called api.')
+    expect(problem('api', { taken: true, project: 'Shop' })).toBe('Shop already has a service called api.')
+    expect(problem('shared')).toBe('"shared" is reserved for ${{shared.KEY}} references.')
+    expect(problem('global')).toBe('"global" is reserved for ${{global.KEY}} references.')
+  })
+
+  it('says the rule of an empty one only once there must be one', () => {
+    expect(problem('', { required: false })).toBeNull()
+    expect(problem('')).toBe(`${SLUG_HINT}.`)
+  })
+
+  it('refuses the slugs the server refuses', async () => {
+    const projectId = project()
+    const source = { type: 'image' as const, image: 'redis:7' }
+    await api.services.create({ projectId, name: 'API', slug: 'api', source })
+    for (const slug of ['api', 'shared', 'global', 'api-', 'web']) {
+      const staged = await api.services.create({ projectId, name: 'x', slug, source }).then(
+        () => true,
+        () => false,
+      )
+      expect(problem(slug, { taken: slug === 'api' }) === null, slug).toBe(staged)
+    }
+  })
+})
+
+describe('the mounts of the New service dialog (apps/web/src/lib/new-service.ts)', () => {
+  const volume = (name: string, target: string, readOnly = false) =>
+    ({ type: 'volume', volume: name, target, readOnly }) as const
+  const DATA = '/var/lib/postgresql/data'
+
+  it('gives each folder the image declares a volume of its own', () => {
+    expect(mountRowsFor([DATA, '/'])).toEqual([
+      { mount: volume('data', DATA), auto: 'data' },
+      { mount: volume('data', '/'), auto: 'data' },
+    ])
+    expect(mountRowsFor([])).toEqual([])
+  })
+
+  it('keeps what the user added or changed when the source is changed, and only that', () => {
+    const folder: MountRow = {
+      mount: { type: 'bind', source: '/srv/init', target: '/docker-entrypoint-initdb.d', readOnly: true },
+      auto: null,
+    }
+    const untouched = mountRowsFor([DATA])
+    // another tag of the image: its default mount again, once, with the host folder
+    expect(mountRowsFor([DATA], [...untouched, folder], [DATA])).toEqual([...untouched, folder])
+    // another image, or a repository: the default mount goes with the image it came from
+    expect(mountRowsFor(['/data'], [...untouched, folder], [DATA])).toEqual([
+      { mount: volume('data', '/data'), auto: 'data' },
+      folder,
+    ])
+    expect(mountRowsFor([], [...untouched, folder], [DATA])).toEqual([folder])
+  })
+
+  it('keeps a default mount the user changed, in place of the default for its path', () => {
+    const renamed: MountRow = { mount: volume('shop-db', DATA), auto: null }
+    expect(mountRowsFor([DATA], [renamed], [DATA])).toEqual([renamed])
+    // still on its default volume name, which goes on following the slug
+    const readOnly: MountRow = { mount: volume('data', DATA, true), auto: 'data' }
+    expect(mountRowsFor([DATA], [readOnly], [DATA])).toEqual([readOnly])
+    const moved: MountRow = { mount: volume('data', '/var/lib/postgresql'), auto: 'data' }
+    expect(mountRowsFor(['/var/lib/postgresql'], [moved], [DATA])).toEqual([moved])
   })
 })

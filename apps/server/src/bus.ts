@@ -18,6 +18,7 @@ export type Change =
   | { kind: 'cleanup' }
   /** An update check stored what it found (engine/updates.ts): the cards' arrows and the services' update sections. */
   | { kind: 'updates' }
+  /** Docker connected, stopped answering or answers again: anything a page shows can have changed. */
   | { kind: 'system' }
 
 /** Which log of a deployment a line belongs to: its deploy steps, or the output of its image build. */
