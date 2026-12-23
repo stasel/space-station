@@ -28,7 +28,7 @@ function AuthShell({
     <div className="canvas-dots flex min-h-svh items-center justify-center p-6">
       <div className="w-full max-w-sm">
         <div className="mb-6 flex items-center justify-center gap-2 font-semibold text-lg">
-          <BrandTile markClassName="size-4.5" />
+          <BrandTile />
           Space station
         </div>
         <Card>

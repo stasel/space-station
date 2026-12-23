@@ -108,6 +108,7 @@ before changing it.
 | code loaded in chunks, a missing chunk    | `apps/web/src/lib/code-chunks.ts`, `router.tsx`                          |
 | the built web app, compressed and served  | `apps/server/src/http/server.ts`, `apps/web/vite.config.ts`              |
 | the accent colour (theme), the favicon    | `packages/shared/src/theme.ts`, `core/theme.ts`, `lib/theme.ts` (web)    |
+| Space station's mark (its own icon)       | `shared/src/theme.ts` (`STATION_MARK`), `components/brand.tsx` (web)     |
 | the command palette, focus after it       | `components/command-palette.tsx`, `hooks/use-return-focus.ts` (web)      |
 | context menus: service card, canvas       | `features/service-card-menu.tsx`, `project-canvas-menu.tsx` (web)        |
 | the project canvas: places, arrows, zoom  | `features/project-canvas.tsx`, `lib/canvas.ts`, `core/references.ts`     |

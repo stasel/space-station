@@ -1441,7 +1441,8 @@ name proved to be this instance's (or there is none).
   for the sign-in page and other tabs, and `components/theme-sync.tsx` applies it. `styles.css` has one
   `[data-theme]` block per preset; the neutrals are grey with no hue, so the page stays near-black. The favicon
   follows the colour: `GET /api/favicon.svg?theme=<id>` draws it from the preset's hex values (`faviconSvg`), the
-  served `index.html` links it, and `lib/theme.ts` repoints the link when the colour changes.
+  served `index.html` links it, and `lib/theme.ts` repoints the link when the colour changes. The mark on it
+  (`STATION_MARK` in the same file) is the one `components/brand.tsx` draws in the app.
 - A service's icon (`ServiceIcon` in `lib/icons.tsx`) is drawn on a tile in its icon colour: one of twelve
   (`packages/shared/src/icon-color.ts`, stored in `services.icon_color`), or Auto (''), which hashes the slug onto the
   same twelve, so a service has one colour on every page (the Projects page gets the slug in `projects.list`'s

@@ -1,33 +1,25 @@
 /**
- * Space station's mark: two solar wings on a truss around a module, with a mast. Drawn like a lucide icon (24×24,
- * stroke 2, round caps) so it sits well next to them. The favicon draws the same shapes on a tile of the accent
- * colour (`faviconSvg` in packages/shared/src/theme.ts, and apps/web/public/favicon.svg, its copy for the default
- * colour); keep them in step.
+ * Space station's mark: a container with a planet's ring around it, in the text colour. The shapes are
+ * `STATION_MARK` in packages/shared/src/theme.ts, which the favicon draws too. Its box is 24×24 like a lucide icon's,
+ * so it takes the same size classes and sits next to them.
  */
+import { STATION_MARK } from '@space-station/shared'
 import { cn } from '@/lib/utils'
 
 export function StationMark({ className }: { className?: string }) {
   return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={cn('size-4 shrink-0', className)}
-    >
-      <rect x="2" y="5" width="5" height="14" rx="1" />
-      <rect x="17" y="5" width="5" height="14" rx="1" />
-      <rect x="10" y="8" width="4" height="8" rx="1" />
-      <path d="M7 12h3M14 12h3M12 4v4M12 16v4" />
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={cn('size-4 shrink-0', className)}>
+      <path d={STATION_MARK.container} fill="currentColor" />
+      <path d={STATION_MARK.ring} stroke="currentColor" strokeWidth={STATION_MARK.ringWidth} />
     </svg>
   )
 }
 
-/** The mark on the primary-coloured tile used in the sidebar header and on the sign-in page. */
-export function BrandTile({ className, markClassName }: { className?: string; markClassName?: string }) {
+/**
+ * The mark on the primary-coloured tile used in the sidebar header and on the sign-in page, as large on its tile as
+ * in the favicon.
+ */
+export function BrandTile({ className }: { className?: string }) {
   return (
     <span
       className={cn(
@@ -35,7 +27,8 @@ export function BrandTile({ className, markClassName }: { className?: string; ma
         className,
       )}
     >
-      <StationMark className={markClassName} />
+      {/* important: the sidebar's button sizes every svg inside it */}
+      <StationMark className="size-7!" />
     </span>
   )
 }

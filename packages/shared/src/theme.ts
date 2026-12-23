@@ -81,20 +81,30 @@ export const THEME_HEX: Record<ThemeColor, readonly [tile: string, mark: string]
 }
 
 /**
- * The favicon in a preset's colours: Space station's mark (components/brand.tsx draws the same shapes) on a tile of
- * the accent colour. apps/web/public/favicon.svg is this for the default colour, byte for byte (the Vite dev server
- * serves that file; the unit test checks it).
+ * Space station's mark, in a 24×24 box: a container (a rounded square, filled) with a planet's tilted ring around it
+ * (a stroke). The gap between the two is cut out of the container, so the mark needs no mask and works in one colour
+ * on any background. components/brand.tsx and the favicon below both draw these paths.
+ */
+export const STATION_MARK = {
+  container:
+    'M18.62 7.8C16.18 10.52 9.44 14.29 5.25 15.07V8.75A3.5 3.5 0 0 1 8.75 5.25H15.25A3.5 3.5 0 0 1 18.62 7.8ZM18.75 14.61C16.2 16.39 13.79 17.66 11.15 18.75H15.25A3.5 3.5 0 0 0 18.75 15.25Z',
+  ring: 'M2.29 17.16A11 3.1 -28 1 0 21.71 6.84A11 3.1 -28 1 0 2.29 17.16Z',
+  ringWidth: 2.1,
+} as const
+
+/**
+ * The favicon in a preset's colours: the mark on a tile of the accent colour, a little larger than its box so the
+ * ring stays clear of the container at 16 pixels. apps/web/public/favicon.svg is this for the default colour, byte
+ * for byte (the Vite dev server serves that file; the unit test checks it).
  */
 export function faviconSvg(color: ThemeColor): string {
   const [tile, mark] = THEME_HEX[color]
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Space station">
   <title>Space station</title>
   <rect width="32" height="32" rx="8" fill="${tile}"/>
-  <g transform="translate(4 4)" fill="none" stroke="${mark}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="2" y="5" width="5" height="14" rx="1"/>
-    <rect x="17" y="5" width="5" height="14" rx="1"/>
-    <rect x="10" y="8" width="4" height="8" rx="1"/>
-    <path d="M7 12h3M14 12h3M12 4v4M12 16v4"/>
+  <g transform="translate(1.6 1.6) scale(1.2)">
+    <path d="${STATION_MARK.container}" fill="${mark}"/>
+    <path d="${STATION_MARK.ring}" fill="none" stroke="${mark}" stroke-width="${STATION_MARK.ringWidth}"/>
   </g>
 </svg>
 `

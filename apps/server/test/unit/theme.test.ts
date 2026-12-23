@@ -8,6 +8,7 @@ import {
   faviconHref,
   faviconSvg,
   parseThemeColor,
+  STATION_MARK,
   THEME_COLORS,
   THEME_HEX,
   type ThemeColor,
@@ -333,7 +334,9 @@ describe('contrast of the presets (styles.css)', () => {
       })
     }
     expect(faviconSvg(color)).toContain(`fill="${tile}"`)
-    expect(faviconSvg(color)).toContain(`stroke="${mark}"`)
+    // the mark's container is filled and its ring is a stroke, both in the mark's colour
+    expect(faviconSvg(color)).toContain(`d="${STATION_MARK.container}" fill="${mark}"`)
+    expect(faviconSvg(color)).toContain(`d="${STATION_MARK.ring}" fill="none" stroke="${mark}"`)
   })
 
   it("serves the default colour's favicon as the static file the Vite dev server uses", () => {
