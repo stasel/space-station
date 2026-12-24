@@ -171,6 +171,12 @@ const resourcesRoute = createRoute({
     dir: z.enum(['asc', 'desc']).optional().catch(undefined),
   }),
 })
+/** What the bell in the top bar opens (pages/notifications.tsx). */
+const notificationsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/notifications',
+  component: lazyRouteComponent(() => import('@/pages/notifications'), 'NotificationsPage'),
+})
 const settingsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/settings',
@@ -194,6 +200,7 @@ const routeTree = rootRoute.addChildren([
     networksRoute,
     volumesRoute,
     resourcesRoute,
+    notificationsRoute,
     settingsRoute,
     systemRoute,
   ]),

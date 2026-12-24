@@ -58,19 +58,20 @@ before it touches anything, as it would fail the deployments the first one runs.
    (`DockerHolder.unreachable`) until it answers again and sends `system`: meanwhile an apply and the delete of a
    project with services are refused, and `/api/health` says `docker: false`.
 5. Once Docker is there: `states.start()` (the events stream), `engine.recoverInterrupted()` and then
-   `resumeNetworkRecreates()` in the background (see [Recovery](#recovery)), the first drift check once both are done,
+   `resumeNetworkRecreates()` in the background (see [Recovery](#recovery)), the first drift check and the first look
+   for services to notify of once both are done (see [Notifications](#notifications)),
    removal of stale helper containers, `removeLeftoverFolders()` in the background (the folders of deleted volumes a
    stop left half removed, `core/volume-storage.ts`) and `caddy.apply()`.
-6. Every 60 seconds: `caddy.check()` (see [Proxy](#proxy-caddy)), and `states.refresh()`, then the drift check. Daily:
-   a database copy (when the last is more than 20 hours old) and removal of expired sessions and year-old audit
-   entries. The automatic cleanup (`startCleanupSchedule`, see [Cleanup](#cleanup)): 10 minutes after the start unless
-   the last run was less than 20 hours ago, then daily; a development start schedules it only with
-   `SPACE_STATION_AUTO_CLEANUP=1`. The update schedule (`startUpdateSchedule`, see [Image updates](#image-updates))
-   looks once a minute whether a check or the automatic updates are due; test, e2e and smoke starts pass
-   `updateSchedule: false`.
+6. Every 60 seconds: `caddy.check()` (see [Proxy](#proxy-caddy)), and `states.refresh()`, then `watch.sweep()`,
+   `notify.keepWaiting()` and the drift check. Daily: a database copy (when the last is more than 20 hours old) and
+   removal of expired sessions, year-old audit entries and notifications older than 90 days. The automatic cleanup
+   (`startCleanupSchedule`, see [Cleanup](#cleanup)): 10 minutes after the start unless the last run was less than 20
+   hours ago, then daily; a development start schedules it only with `SPACE_STATION_AUTO_CLEANUP=1`. The update schedule
+   (`startUpdateSchedule`, see [Image updates](#image-updates)) looks once a minute whether a check or the automatic
+   updates are due; test, e2e and smoke starts pass `updateSchedule: false`.
 7. Starts the metrics sampler and the Caddy manager, registers the HTTP routes and listens.
 
-On SIGTERM it cancels running deployments (5 s at most), then closes. `main.ts --smoke` (`npm run smoke`) boots a
+On SIGTERM it cancels running deployments (5 s at most), then closes; notifications still queued are dropped. `main.ts --smoke` (`npm run smoke`) boots a
 throwaway instance and checks `/api/health`. While no user exists, the setup token is printed to stderr.
 
 ### The App object
@@ -78,14 +79,15 @@ throwaway instance and checks `/api/health`. While no user exists, the setup tok
 `app.ts` holds what every module needs, passed as the first argument (`app: App`): `cfg`, `log`, `db`, `box`
 (SecretBox), `bus`, `settings`, `docker` (`DockerHolder`: `.get()` returns the client or throws
 `DockerUnavailableError`, `.requireReachable()` also throws while Docker is known not to answer), `setupToken`,
-`instanceId`, `trustedProxies`, `allowedHosts`, `engine`, `metrics`, `caddy`, and what this start schedules
+`instanceId`, `trustedProxies`, `allowedHosts`, `engine`, `metrics`, `caddy`, `notify`, and what this start schedules
 (`autoCleanupScheduled`, `updateScheduled`).
 
 ### Live updates: the bus
 
 `bus.ts` carries server-side changes to browsers. A `Change` names what changed: `projects`, `project`, `service`,
-`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings`, `variables`, `cleanup`, `updates` or `system`. It
-also carries deployment log lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and `deploymentDone`.
+`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings`, `variables`, `cleanup`, `updates`, `notifications`
+or `system`. It also carries deployment log lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and
+`deploymentDone`.
 
 `trpc/routers/events.ts` turns these into tRPC subscriptions over the WebSocket. In the browser,
 `apps/web/src/lib/live.ts` maps each change kind to the queries to refetch. When code changes data that a page
@@ -101,24 +103,27 @@ an install keeps its data across upgrades only when each change gets a new file,
 repository (`apps/server/test/unit/migrations-frozen.test.ts` holds each file's hash and fails on an edit). A stored
 shape that changes (specs, drafts, snapshots, settings) gets a transform where it is read.
 
-| Table               | What it holds                                                                                          |
-| ------------------- | ------------------------------------------------------------------------------------------------------ |
-| `settings`          | key/value: `serverLanIp`, `panelRoute`, `globalVars`, routes, theme, GitHub, backup, cleanup           |
-| `users`             | the admin account (one)                                                                                |
-| `sessions`          | sign-ins, by token hash, with the session key's hash for one over plain HTTP                           |
-| `known_addresses`   | where each account signed in or used Space station from in the last 30 days, for the sign-in limits    |
-| `projects`          | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes          |
-| `services`          | slug (immutable), icon and colour, `spec` (applied), `draft`, `pending_delete`, active deployment      |
-| `deployments`       | one per deploy: status, trigger, strategy, the spec and env snapshot, image, mounts, commit, container |
-| `deployment_steps`  | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)           |
-| `networks`          | shared networks, with their address settings (`settings`)                                              |
-| `network_recreates` | a network recreate in progress: old and new networks, the containers to put back (see Recovery)        |
-| `tracked_images`    | images Space station pulled (or deployed before it tracked pulls), since when unused                   |
-| `service_updates`   | per service: what the last update check found, for which deployment, and the auto-update switch        |
-| `dns_credentials`   | DNS provider tokens (encrypted)                                                                        |
-| `domains`           | public domains: certificate mode and status, DNS check                                                 |
-| `audit_log`         | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes         |
-| `metrics_1m`        | one-minute averages per service, kept 7 days                                                           |
+| Table                   | What it holds                                                                                          |
+| ----------------------- | ------------------------------------------------------------------------------------------------------ |
+| `settings`              | key/value: `serverLanIp`, `panelRoute`, `globalVars`, routes, theme, GitHub, backup, cleanup           |
+| `users`                 | the admin account (one)                                                                                |
+| `sessions`              | sign-ins, by token hash, with the session key's hash for one over plain HTTP                           |
+| `known_addresses`       | where each account signed in or used Space station from in the last 30 days, for the sign-in limits    |
+| `projects`              | slug, name, shared variables and staged draft, network settings, a cut-short delete's volumes          |
+| `services`              | slug (immutable), icon and colour, `spec` (applied), `draft`, `pending_delete`, active deployment      |
+| `deployments`           | one per deploy: status, trigger, strategy, the spec and env snapshot, image, mounts, commit, container |
+| `deployment_steps`      | the durable steps of a deployment (source, infrastructure, create, start, health, activate…)           |
+| `networks`              | shared networks, with their address settings (`settings`)                                              |
+| `network_recreates`     | a network recreate in progress: old and new networks, the containers to put back (see Recovery)        |
+| `tracked_images`        | images Space station pulled (or deployed before it tracked pulls), since when unused                   |
+| `service_updates`       | per service: what the last update check found, for which deployment, and the auto-update switch        |
+| `notification_channels` | where notifications go: type, address, sealed token, events, when it last sent, its last error         |
+| `notified`              | what was told last, a state per key: a message is made only when it changes                            |
+| `notifications`         | the notification center: every message, with its page and when it was seen                             |
+| `dns_credentials`       | DNS provider tokens (encrypted)                                                                        |
+| `domains`               | public domains: certificate mode and status, DNS check                                                 |
+| `audit_log`             | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes         |
+| `metrics_1m`            | one-minute averages per service, kept 7 days                                                           |
 
 Specs are JSON (`ServiceSpec` in `packages/shared/src/spec.ts`). Variable values inside them are encrypted before
 they are stored (`core/specs.ts`), and so are the deployment env snapshot and the tokens. `core/records.ts` reads and
@@ -1076,6 +1081,75 @@ Source section on the General tab (a label with its arrow for each, one below th
 `features/update-settings.tsx` Settings → Updates, and `serviceMenu` (`lib/service-actions.ts`) the card menu's Update
 item, which follows the redeploy's rule.
 
+### Notifications
+
+`notify/` tells the admin of what needs them, in the notification center and through the channels of Settings →
+Notifications. `Notifier` (`notifier.ts`, `app.notify`) decides what is news, keeps it, queues it and delivers it;
+`messages.ts` makes an event a title, a text and a severity (pure); `channels.ts` makes it a request, one shape per
+type; `watch.ts` follows the services' statuses. The hooks return at once and never throw: whatever goes wrong is
+logged, and no deploy, check or timer waits for a message.
+
+**What is told once.** `notified` holds a state per key, and a message is made only when the state is another one, so
+a restart repeats nothing and still knows what was broken before it:
+
+| Key                | State                                                       | Told by                                      |
+| ------------------ | ----------------------------------------------------------- | -------------------------------------------- |
+| `service:<id>`     | the status (`crashed`, `oom`…), then `ok`                   | `ServiceWatch`                               |
+| `deploy:<id>`      | the service's last deployment that was told of              | the engine's `deploymentEnded` hook          |
+| `update:<id>`      | the digest or commit that was found                         | `checkAll` (`updatesChecked`)                |
+| `backup`           | `failed`, then `ok`                                         | the daily copy, Back up now (`backupDone`)   |
+| `cert:<domain id>` | `failed` or `renewal:<expiry of the one in use>`, then `ok` | `refreshCertificates` (`certificateChecked`) |
+
+The notification center takes every message, so a channel added later hears only of what comes after. An `ok` is told
+only after a problem was. A renewal's error is known from Caddy's log, which a restart of Space station forgets, so a
+renewal counts as made only once the certificate's date moved. The start forgets the rows of deleted services and
+domains (`prune`).
+
+- **Deployments**: the engine calls `deploymentEnded(id)` wherever one ends: the `finally` of `#run` (after a crash of
+  the run too), the recovery of an interrupted one, and an enqueue that fails at once. The notifier reads the row: a
+  failed one is told, with its stored error (redacted when it was stored, and `redactUrls` again) and what Docker says
+  runs now; one a user cancelled is not. One that a shutdown cancelled (`SHUTDOWN_ERROR`) is told at the next start
+  (`tellCutShort`, not one older than a week), as the queue would die with the process. An active one is told when
+  `auto-update` started it, which only the audit log knows (`deploy.update`).
+- **Services** (`watch.ts`): the status is the cards' own (`Engine.status`). `crashing`, `crashed`, `oom`, `unhealthy`
+  and `missing` are down once they hold for 30 s, and it is back after 60 s online. From one problem to another at most
+  one message per 10 minutes. Nothing is looked at before Docker is connected, the first refresh is in and the recovery
+  is done, nor while Docker does not answer; a busy service (deploying, recovering, an action) is left alone and its
+  clock starts again after. What was told of one the user stops is forgotten. One that was told down and then ended by
+  itself (a job that went well) for 60 s is noted as `ended`: its next failure is news, and so is that it is online for
+  good. It looks when the bus says a service changed, when a timer for the 30 or 60 s ends, and every minute.
+- **Updates**: one message per check lists the services whose update was not told. Those that update automatically are
+  left out: their update, or its failure, is a deployment.
+
+**The notification center** (`inbox.ts`, the `notifications` table): `#post` stores each message before it is queued for
+the channels, with or without one that takes it; the test message and "N more held back" are a channel's own and are not
+in it. One that cannot be stored (a full disk) waits in memory and is tried again with the next message and every minute
+(`keepWaiting`). `inbox.unread` is the bell's count (`components/notification-bell.tsx`, in every page's top bar): red
+while an `error` or a `warning` is unread, blue for `success` and `info` only (`lib/inbox.ts`). `inbox.list` gives the
+Notifications page the newest first, 50 at a time, without a link when the service is gone. Opening it marks everything
+as read (`inbox.markRead`, only while the tab is visible; its answer says from which one on they were new, so the older
+ones loaded later are marked too), and `inbox.remove` and `inbox.clear` are the clean-up. Both "up to" calls take the
+newest id the page had (for the clean-up, when its dialog opened), and an id is never used again, so what came in since
+stays. The newest 1000 are kept, for 90 days (`pruneInbox`, with the old audit entries). The bus kind `notifications`
+refreshes both.
+
+**Delivery.** Each channel has a queue in memory, sent in order, so "back online" never overtakes "crashed". A message a
+server does not take within 10 s, or refuses, is tried again after 10 s, 1 minute and 5 minutes, then dropped; those
+that waited behind it for as long get one try each. Of the messages it took, a channel gets at most 20 in 10 minutes;
+the rest are counted and told as one "N more held back" when the window allows. `last_sent_at` and `last_error` are on
+the row, for the settings they were sent with. A change of the channel wakes its queue.
+
+**Requests** (`channelRequest`): ntfy's JSON publishing at the server's root, Gotify's `POST /message`, or the
+webhook's own payload (listed in [server-setup.md](server-setup.md#webhook)). Tokens go in headers only. `send` follows
+no redirect, reads at most 4 KB of a refusal, masks the token in what it says, and names the server's host only: a
+webhook's path is often its key, so it is masked too where the server quotes it. The address in a message
+(`stationUrl`) is `panelRoute`'s hostname, else the server LAN IP and the port, else none.
+
+**API** (`notifications.*`): `list` says that there is a token (`secretSet`), never what it is; a save or a test
+without one uses the stored one, refused when the address has another origin (`channelOrigin`). The rules of the fields
+are in `packages/shared/src/notifications.ts`, so the dialog says the same as the server. Tests give the `Notifier` a
+sender of their own; the e2e spec points a webhook at a listener on this machine.
+
 ### Docker safety
 
 Labels (`docker/labels.ts`): `space-station.managed`, `space-station.instance`, `space-station.role` (service, probe, caddy, network,
@@ -1096,7 +1170,7 @@ name proved to be this instance's (or there is none).
 
 - `apps/web/src/router.tsx`: the routes. `/setup`, `/login`, then inside `AppLayout`: `/projects`,
   `/projects/$projectSlug`, `/projects/$projectSlug/settings`, `/domains`, `/networks`, `/volumes`, `/resources`
-  (its sort in `?sort=&dir=`), `/settings`, `/system`. Each page is a chunk of its own (`lazyRouteComponent`), and so
+  (its sort in `?sort=&dir=`), `/notifications`, `/settings`, `/system`. Each page is a chunk of its own (`lazyRouteComponent`), and so
   are the Metrics tab's charts and the Terminal tab (`lib/code-chunks.ts`). Once the first page is up and the browser
   is idle, the pages and the charts are loaded ahead, so they open at once, also after the server was upgraded. A page
   whose chunk is missing reloads once by itself, then offers a reload. The project page opens a service sheet through
@@ -1108,7 +1182,8 @@ name proved to be this instance's (or there is none).
   follows its own width, which an open sidebar takes from, not the window's. As it narrows, the project page's
   actions become icons (below 60rem; their names stay for screen readers), then the palette's button (below 48rem),
   then the trail starts at the crumb that truncates and the staged pill shows just its count (below 36rem); below
-  28rem the project page leaves out Shared variables, which its settings page has too.
+  28rem the project page leaves out Shared variables, which its settings page has too, and Import, which the canvas
+  menu and the palette have. The notifications' bell is always the last on the right.
 - The command palette (`components/command-palette.tsx`, Cmd+K or Ctrl+K, except Ctrl+K typed in a service's terminal,
   and the top bar's button) closes before the entry chosen runs. A sheet or dialog that entry opens (a service, New
   service, New project, shared variables, the staged-changes review) gives the focus back, when it closes, to what had
@@ -1405,6 +1480,11 @@ name proved to be this instance's (or there is none).
   in `packages/shared/src/external-routes.ts`: its scheme sets the HTTPS switch and the default port). The page's
   Routes list shows them, with a LAN host pill, between Space station's own hostname and the services', in the
   proxy's order, and each domain card counts them.
+- Notifications (`features/notification-settings.tsx`) are a section of the Settings page, id `notifications`, which the
+  command palette and a test message's link open (`hooks/use-section-link.ts`, as for the server-wide variables): a row
+  per channel with its switch and how the last message went, and one dialog to add or edit. `lib/notifications.ts` holds
+  its rules: what is wrong with a field, what is sent, and when the stored token stays (shown as Set, with Replace) or
+  must be entered again.
 - Server-wide variables (`features/global-variables.tsx`) are a section of the Settings page, id `variables`, which
   the command palette opens: the same `VariablesEditor` with the `global` target, which saves rather than stages and
   completes only server-wide names in a value, and a Used by list (`variables.globalUses`) linking to each service's
@@ -1415,7 +1495,7 @@ name proved to be this instance's (or there is none).
   set is for the proxy card and the LAN IP banner to say, not the section. Settings (a short section with the address
   now) and a pointer card on the Networks page (`AddressSummary`, `AddressPointer`), the Domains page's Routes and the
   command palette link to `/domains#space-station-address`. Arriving there scrolls to the section and focuses its
-  heading (`showAddressSection`; a `Section` with an `id` gives its heading `tabIndex` -1), as a link to an anchor does.
+  heading (`hooks/use-section-link.ts`; a `Section` with an `id` gives its heading `tabIndex` -1), as a link to an anchor does.
   The router scrolls to a hash only as the page renders, while the Domains page may still show its spinner, so the
   section does it itself once the page above it has loaded, once per navigation: the history keys it was shown for are
   module state, so Back or Forward to one keeps the scroll the router restores and the focus where it is (`scroll-mt-16`
@@ -1531,5 +1611,7 @@ name proved to be this instance's (or there is none).
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.
 - Drift detection has no way to ignore a difference. A service on a shared network Space station has no record of still
   gets `s-<slug>` on deploy, and drift reports it with a general message.
-- Not built: auto-deploy on push, notifications of image updates outside the web app, several hosts, replicas,
-  environments, private registries.
+- Notifications have no quiet hours and no muting of one project or service, and outside the web app they go to ntfy,
+  Gotify and webhooks only. Drift, low disk space, Docker not answering and sign-ins are not told. "Back online" after
+  a crash loop comes about 10 minutes after the last restart, as the card shows Crashing until then.
+- Not built: auto-deploy on push, several hosts, replicas, environments, private registries.

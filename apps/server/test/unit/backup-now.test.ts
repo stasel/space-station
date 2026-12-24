@@ -10,6 +10,7 @@ import { listAudit } from '#/db/audit.ts'
 import { manualBackup, migrate, nightlyBackup, nightlyBackupFile } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
+import { Notifier } from '#/notify/notifier.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
@@ -46,6 +47,7 @@ function panel() {
     box: new SecretBox(randomBytes(32)),
     settings: new Settings(db),
   } as unknown as App
+  app.notify = new Notifier(app)
   const backups = join(dataDir, 'backups')
   return { app, db, backups, api: caller(app) }
 }
@@ -147,6 +149,7 @@ describe('system.backupNow', () => {
 
   it('records why a copy failed, shows and audits it, and the next copy clears it', async () => {
     const { app, db, backups, api } = panel()
+    const told = vi.spyOn(app.notify, 'backupDone')
     // a file where the backup folder goes: no copy can be written
     writeFileSync(backups, '')
     const failed = api.system.backupNow()
@@ -155,6 +158,7 @@ describe('system.backupNow', () => {
       code: 'INTERNAL_SERVER_ERROR',
       message: expect.stringMatching(/^The backup failed: \S/),
     })
+    expect(told.mock.calls).toEqual([[false]])
     const reason = app.settings.get('lastBackupError')
     expect(reason).toMatch(/\S/)
     const shown = await api.system.backups()
@@ -165,6 +169,7 @@ describe('system.backupNow', () => {
     rmSync(backups)
     const made = await api.system.backupNow()
     expect(app.settings.get('lastBackupError')).toBeNull()
+    expect(told.mock.calls).toEqual([[false], [true]])
     expect((await api.system.backups()).files.map((f) => f.name)).toEqual([made.name])
   })
 

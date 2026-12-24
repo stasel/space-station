@@ -28,14 +28,15 @@ export function ProjectsPage() {
         actions={
           <>
             {/* a Compose file or docker run commands, as a new project; just its icon in a header narrower than 36rem
-                (a phone, components/page.tsx), where the label would leave "Projects" no room */}
+                (a phone, components/page.tsx), where the label would leave "Projects" no room. New project keeps its
+                label down to 24rem */}
             <Button size="sm" variant="ghost" onClick={() => setImporting(true)}>
               <FileUp />
               <span className="sr-only @xl/header:not-sr-only">Import</span>
             </Button>
             <Button size="sm" onClick={() => setCreating(true)}>
               <Plus />
-              New project
+              <span className="sr-only @sm/header:not-sr-only">New project</span>
             </Button>
           </>
         }

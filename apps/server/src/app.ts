@@ -9,6 +9,7 @@ import type { DockerConnection } from '#/docker/client.ts'
 import type { Engine } from '#/engine/engine.ts'
 import type { LiveMetrics } from '#/metrics/live.ts'
 import type { MetricsSampler } from '#/metrics/sampler.ts'
+import type { Notifier } from '#/notify/notifier.ts'
 import type { SecretBox } from '#/security/secretbox.ts'
 
 /**
@@ -79,4 +80,9 @@ export interface App {
   /** The Metrics tab's live range: a reading a second of the services someone watches. */
   liveMetrics: LiveMetrics
   caddy: CaddyManager
+  /**
+   * Tells what happened: keeps it in the notification center, and sends it to the channels of Settings → Notifications.
+   * Its hooks never throw or wait.
+   */
+  notify: Notifier
 }

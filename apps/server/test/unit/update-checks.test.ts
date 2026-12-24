@@ -30,6 +30,8 @@ import {
   startUpdate,
   stopUpdateWork,
 } from '#/engine/updates.ts'
+import { listInbox } from '#/notify/inbox.ts'
+import { Notifier } from '#/notify/notifier.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
 // The update checks (engine/updates.ts) on a throwaway database: what a check stores and what the card and sheet are
@@ -104,6 +106,7 @@ beforeEach(() => {
     bus: { change() {} },
     docker: new DockerHolder(),
   } as unknown as App
+  app.notify = new Notifier(app)
   app.docker.conn = {
     docker: {
       getImage: (id: string) => ({
@@ -848,6 +851,82 @@ describe('automatic updates', () => {
     app.db.run('DELETE FROM deployments WHERE service_id = :id', { id })
     app.db.run('DELETE FROM services WHERE id = :id', { id })
     expect(app.db.get('SELECT * FROM service_updates WHERE service_id = :id', { id })).toBeUndefined()
+  })
+})
+
+describe('the message about the updates a check found', () => {
+  const ref = 'quay.io/acme/app:1.2'
+  let sent: { title: string; message: string }[]
+  /** The notifier's hooks return first: lets what they queued be sent. */
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r))
+  }
+  beforeEach(() => {
+    sent = []
+    app.notify = new Notifier(app, async (_t, m) => {
+      sent.push({ title: m.title, message: m.message })
+      return { ok: true, message: '' }
+    })
+    app.db.run(
+      `INSERT INTO notification_channels (id, type, name, config, events)
+       VALUES ('c1', 'webhook', 'c1', '{"url":"http://x"}', '["updates-available"]')`,
+    )
+    registry.digests = new Map([['1.2', D('b')]])
+  })
+  const service = () => addService({ applied: spec(image(ref)), repoDigest: `quay.io/acme/app@${D('a')}` })
+
+  it('is one for all of them, and is not sent again by the next check', async () => {
+    service()
+    service()
+    await checkAll(app)
+    await settle()
+    expect(sent.map((s) => s.title)).toEqual(['Updates available for 2 services'])
+    await checkAll(app)
+    await settle()
+    expect(sent).toHaveLength(1)
+    // one more service, and then a newer image for all
+    const third = service()
+    await checkAll(app)
+    await settle()
+    expect(sent).toHaveLength(2)
+    const slug = getProject(app, getService(app, third)?.projectId ?? '')?.slug
+    expect(sent[1]?.title).toBe(`Update available: ${slug}/app`)
+    registry.digests = new Map([['1.2', D('c')]])
+    await checkAll(app)
+    await settle()
+    expect(sent.map((s) => s.title).at(-1)).toBe('Updates available for 3 services')
+  })
+
+  it('is in the notification center once, without a channel too', async () => {
+    app.db.run('DELETE FROM notification_channels')
+    service()
+    await checkAll(app)
+    await settle()
+    await checkAll(app)
+    await settle()
+    expect(listInbox(app, null, 10).map((i) => i.event)).toEqual(['update.available'])
+  })
+
+  it('leaves out a service that updates automatically, until its switch is off', async () => {
+    const id = service()
+    setAutoUpdate(app, id, true)
+    await checkAll(app)
+    await settle()
+    expect(sent).toEqual([])
+    setAutoUpdate(app, id, false)
+    await checkAll(app)
+    await settle()
+    expect(sent).toHaveLength(1)
+  })
+
+  it('is not sent while there is nothing new, or no answer', async () => {
+    addService({ applied: spec(image(ref)), repoDigest: `quay.io/acme/app@${D('b')}` })
+    await checkAll(app)
+    registry.status = 500
+    service()
+    await checkAll(app)
+    await settle()
+    expect(sent).toEqual([])
   })
 })
 

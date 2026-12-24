@@ -45,6 +45,12 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   stopped, image, variables, limits, ports, mounts, networks and DNS names) and shows what changed behind its back,
   e.g. a `docker update` or `docker network disconnect` by hand, with a redeploy to fix it. It never changes anything
   on its own ([details](docs/server-setup.md#drift-detection)).
+- **Notifications**: Space station tells you when a deploy fails, a service goes down or is back online, an update is
+  available or was installed automatically, the database copy fails, or a certificate fails. The bell at the top right
+  counts what you haven't seen, in red when there is a problem among it, and opens the list, which you can clean up.
+  Channels send the same to your phone (ntfy or Gotify) or to a webhook, each with its own choice of events (Settings →
+  Notifications). A problem is told once, not with every check, and links to the service
+  ([details](docs/server-setup.md#notifications)).
 - **Restarts mid-deploy**: when Space station stops during a deploy, the next start fails that deployment and puts the
   previous container back. Space station is reachable at once while this runs in the background; the service shows as
   Recovering, and its deploys and actions wait until it is done.
@@ -204,12 +210,19 @@ docs              server setup, architecture, development
   in from or used Space station from in the last 30 days, until the 15 minutes are over. One address alone is held to
   its own 20 and can't lock anyone else out. Restarting Space station clears these limits. Only a few password checks
   run at once.
-- Variables, DNS tokens and the GitHub token are encrypted with AES-256-GCM under a master key. The key is kept in its
-  own file next to the database (`/data/master.key`), and neither the database nor its daily copies contain it: back
-  it up separately, and keep it out of copies of the database. When the key file of an existing database is missing,
-  damaged or doesn't belong to it, Space station refuses to start rather than create a new key.
+- Variables, DNS tokens, the GitHub token and the notification channels' tokens are encrypted with AES-256-GCM under a
+  master key. The key is kept in its own file next to the database (`/data/master.key`), and neither the database nor
+  its daily copies contain it: back it up separately, and keep it out of copies of the database. When the key file of
+  an existing database is missing, damaged or doesn't belong to it, Space station refuses to start rather than create a
+  new key.
 - The update checks ask the registries of the images in use anonymously: no credentials are sent. They ask GitHub with
   your token when you connected one.
+- Notifications leave the server only through the channels you add. A message holds names, statuses and a failed
+  deployment's error, with secrets masked. That error can quote a line the build or the health check printed, or the
+  value of a variable that isn't secret. A channel's token, or the value of a webhook's header, goes in a request
+  header, never in the address. It never comes back to the browser, it is masked in errors, and it is sent only to the
+  server it was entered for: redirects are not followed, and the address of another server needs
+  the token again.
 - The Terminal tab is a shell in a service's container, behind the same session and Origin checks as the rest. Each
   terminal that opens is audited (with "as root" when root was chosen); what is typed is never stored or logged. On
   the direct port it travels as plain HTTP, like everything else there: use a domain with HTTPS off your own LAN.

@@ -76,6 +76,8 @@ export class ContainerStates {
   readonly #oomRun = new Set<string>()
   /** The last full inspect of each container and when it was taken (performance.now()), for details(). */
   readonly #details = new Map<string, { at: number; info: Docker.ContainerInspectInfo }>()
+  /** The containers were read at least once: until then get() knows none, and every service would read as missing. */
+  refreshed = false
   /** Called with the service id when one of its containers changes. */
   onServiceChange: (serviceId: string) => void = () => {}
   /** Called when Docker stops answering and when it answers again (DockerHolder.unreachable). */
@@ -147,6 +149,7 @@ export class ContainerStates {
         if (serviceId) changed.add(serviceId)
         this.#forget(id)
       }
+    this.refreshed = true
     for (const serviceId of changed) this.#notify(serviceId)
   }
 

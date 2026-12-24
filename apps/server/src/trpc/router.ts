@@ -7,8 +7,10 @@ import { eventsRouter } from './routers/events.ts'
 import { githubRouter } from './routers/github.ts'
 import { hostFoldersRouter } from './routers/host-folders.ts'
 import { importsRouter } from './routers/imports.ts'
+import { inboxRouter } from './routers/inbox.ts'
 import { imagesRouter, networksRouter, volumesRouter } from './routers/infra.ts'
 import { metricsRouter } from './routers/metrics.ts'
+import { notificationsRouter } from './routers/notifications.ts'
 import { portsRouter } from './routers/ports.ts'
 import { projectsRouter } from './routers/projects.ts'
 import { servicesRouter } from './routers/services.ts'
@@ -29,6 +31,8 @@ export const appRouter = router({
   imports: importsRouter,
   metrics: metricsRouter,
   networks: networksRouter,
+  notifications: notificationsRouter,
+  inbox: inboxRouter,
   ports: portsRouter,
   projects: projectsRouter,
   services: servicesRouter,

@@ -3,11 +3,11 @@
  * station.example.com. Its section is on the Domains page, under the id in `ADDRESS_SECTION_ID`; Settings and the
  * Networks page show the address in one line with a link there (`AddressSummary`, `AddressPointer`), and so do the
  * Domains page's Routes and the command palette. Following one scrolls to the section and focuses its heading
- * (`showAddressSection`). Only HTTPS domains can carry it: the server refuses the others.
+ * (hooks/use-section-link.ts). Only HTTPS domains can carry it: the server refuses the others.
  */
 import { APEX, hostnameFor, LABEL_RE, publicUrl, subdomainProblem } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { Link, useLocation } from '@tanstack/react-router'
+import { Link } from '@tanstack/react-router'
 import { ArrowRight, TriangleAlert } from 'lucide-react'
 import { Fragment, type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -21,52 +21,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
 import { useLeftField } from '@/hooks/use-left-field'
+import { atSection, showSection, useSectionLink } from '@/hooks/use-section-link'
 import { ADDRESS_SECTION_ID, addressDomains, pickAddressDomain } from '@/lib/space-station-address'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, trpc } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 
 type Route = { domainId: string; subdomain: string }
-
-/**
- * Scrolls the section into view and moves the focus to its heading, as following a link to an anchor does: the next
- * Tab goes on from there, and a screen reader says where it landed.
- */
-export function showAddressSection(): void {
-  document.getElementById(ADDRESS_SECTION_ID)?.scrollIntoView({ block: 'start' })
-  document.getElementById(sectionTitleId(ADDRESS_SECTION_ID))?.focus({ preventScroll: true })
-}
-
-/**
- * Whether this tab is at the section's URL already. The router ignores a link to the URL it is at (no new history
- * entry, so the section is not scrolled to again), so a link or the command palette shows the section itself then.
- */
-export function atAddressSection(): boolean {
-  return window.location.pathname === '/domains' && window.location.hash === `#${ADDRESS_SECTION_ID}`
-}
-
-/**
- * The navigations (the router's history keys) the section was shown for. Module state, so it outlives the Domains
- * page: Back or Forward to one of them leaves the page as the router restores it, the scroll it had and the focus
- * where it is, rather than move the focus to the section again. A reload starts afresh.
- */
-const shownFor = new Set<string>()
-
-/**
- * Shows the section when the URL's hash names it, once what is above it on the page has loaded. The router scrolls
- * to a hash only as the page renders, when the Domains page may still show its spinner (a fresh load, a first visit),
- * and the proxy card above appears only with the proxy's status. Once per navigation: a refetch, the user's own
- * scrolling since, and a return to it by Back or Forward are left alone.
- */
-function useShowOnArrival(ready: boolean) {
-  const location = useLocation()
-  const navigation = location.state.__TSR_key ?? location.href
-  useEffect(() => {
-    if (!ready || location.hash !== ADDRESS_SECTION_ID || shownFor.has(navigation)) return
-    shownFor.add(navigation)
-    showAddressSection()
-  }, [ready, location.hash, navigation])
-}
 
 /** A link to the section. At the section's URL already, it shows the section all the same. */
 export function AddressSectionLink({ className, children }: { className?: string; children: ReactNode }) {
@@ -77,9 +38,17 @@ export function AddressSectionLink({ className, children }: { className?: string
       className={className}
       onClick={(e) => {
         // a click that opens a new tab or window is the browser's
-        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !atAddressSection()) return
+        if (
+          e.button !== 0 ||
+          e.metaKey ||
+          e.ctrlKey ||
+          e.shiftKey ||
+          e.altKey ||
+          !atSection('/domains', ADDRESS_SECTION_ID)
+        )
+          return
         e.preventDefault()
-        showAddressSection()
+        showSection(ADDRESS_SECTION_ID)
       }}
     >
       {children}
@@ -113,7 +82,7 @@ export function SpaceStationAddressSection({
   const domains = useQuery(trpc.domains.list.queryOptions())
   // the proxy's ports, for its addresses when they are not 443 and 80
   const caddy = useQuery(trpc.domains.caddy.queryOptions())
-  useShowOnArrival(!domains.isPending && !caddy.isPending)
+  useSectionLink(ADDRESS_SECTION_ID, !domains.isPending && !caddy.isPending)
   const id = useId()
   const [sub, setSub] = useState(current?.subdomain ?? 'station')
   // the subdomain field says it is empty only once it was left; left with a click, only once that click is over

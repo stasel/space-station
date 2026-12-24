@@ -74,6 +74,12 @@ before changing it.
 | Docker Hub's API, image name rules        | `apps/server/src/docker/hub.ts`                                          |
 | the update arrows, Updates part, texts    | `features/update-arrows.tsx`, `service-updates.tsx`, `lib/updates.ts`    |
 | Settings → Updates                        | `apps/web/src/features/update-settings.tsx`                              |
+| notifications: what is told, the queue    | `apps/server/src/notify/notifier.ts` (`app.notify`), `notify/watch.ts`   |
+| a message's text, a channel's request     | `notify/messages.ts`, `notify/channels.ts` (one request per type)        |
+| the notification center: bell, page, API  | `notify/inbox.ts`, `routers/inbox.ts`, `pages/notifications.tsx` (web)   |
+| channel types, events, their field rules  | `packages/shared/src/notifications.ts`, `trpc/routers/notifications.ts`  |
+| Settings → Notifications, its dialog      | `features/notification-settings.tsx`, `lib/notifications.ts` (web)       |
+| links to a section of a page (`#id`)      | `apps/web/src/hooks/use-section-link.ts`                                 |
 | the sheet's header controls (stop, …)     | `features/service-controls.tsx`, `lib/service-actions.ts` (web)          |
 | the clean-up, tracking pulled images      | `engine/cleanup.ts`, `image-tracking.ts`, `features/cleanup.tsx` (web)   |
 | container state, logs, port detection     | `docker/state.ts`, `docker/logs.ts`, `docker/probe.ts`                   |

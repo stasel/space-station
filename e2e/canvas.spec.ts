@@ -121,7 +121,7 @@ test('Tab brings a card that is out of sight into it', async ({ page }) => {
   await page.mouse.wheel(4000, 0)
   await expect(card).not.toBeInViewport()
   // the header's last button comes right before the cards
-  await page.getByRole('link', { name: 'Project settings', exact: true }).focus()
+  await page.locator('header a[href="/notifications"]').focus()
   await page.keyboard.press('Tab')
   await expect(card).toBeFocused()
   await expect(card).toBeInViewport({ ratio: 1 })

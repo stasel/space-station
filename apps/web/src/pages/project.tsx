@@ -181,8 +181,9 @@ export function ProjectPage() {
         actions={
           p && (
             <>
-              {/* gone in a header narrower than 28rem (a phone): it would leave the project's name a letter, and Project
-                  settings (the gear) has the shared variables too */}
+              {/* gone in a header narrower than 28rem (a phone), as Import is: they would leave the project's name a
+                  letter. Project settings (the gear) has the shared variables too, and the canvas menu and the command
+                  palette have Import */}
               <Button
                 size="sm"
                 variant="ghost"
@@ -197,7 +198,12 @@ export function ProjectPage() {
                 {p.sharedCount > 0 && <span className="text-muted-foreground">{p.sharedCount}</span>}
               </Button>
               {/* a Compose file or docker run commands, staged into this project, as on the Projects page */}
-              <Button size="sm" variant="ghost" onClick={() => setImporting(true)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="@max-md/header:hidden"
+                onClick={() => setImporting(true)}
+              >
                 <FileUp />
                 <span className="sr-only @min-[60rem]/header:not-sr-only">Import</span>
               </Button>

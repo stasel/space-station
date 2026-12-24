@@ -200,6 +200,8 @@ export const systemRouter = router({
     } catch (err) {
       if (err instanceof BackupRunningError) throw new TRPCError({ code: 'CONFLICT', message: err.message })
       const reason = (err as Error).message || String(err)
+      // first: a full disk can refuse to store the reason as well
+      app.notify.backupDone(false)
       app.settings.set('lastBackupError', reason)
       audit(app.db, {
         actor: ctx.user.username,
@@ -216,6 +218,7 @@ export const systemRouter = router({
     }
     app.settings.set('lastBackupAt', Date.now())
     app.settings.set('lastBackupError', null)
+    app.notify.backupDone(true)
     const name = basename(file)
     const size = statSync(file).size
     audit(app.db, {

@@ -31,6 +31,7 @@ import {
   listServices,
   type Project,
   type Service,
+  SHUTDOWN_ERROR,
   serviceLabel,
   updateDeployment,
 } from '#/core/records.ts'
@@ -383,6 +384,12 @@ export class Engine {
    * (engine/updates.ts).
    */
   activeChanged: (serviceId: string) => void = () => {}
+  /**
+   * A deployment ended, however it went, and its row says how (bootstrap.ts sets it, for the notifications): called at
+   * the end of its run, of its recovery after a restart, and at once for one whose variables do not resolve. It can be
+   * called twice for one deployment. Must not throw.
+   */
+  deploymentEnded: (deploymentId: string) => void = () => {}
 
   constructor(app: App, states: ContainerStates) {
     this.#app = app
@@ -612,6 +619,7 @@ export class Engine {
       log.err(`Cannot resolve variables:\n${error}`)
       log.close()
       this.#changed(svc, id)
+      this.deploymentEnded(id)
       return id
     }
     this.#changed(svc, id)
@@ -655,6 +663,7 @@ export class Engine {
       updateDeployment(app, id, { status: 'failed', error: dockerErrorMessage(err), finished_at: Date.now() })
       app.bus.deploymentDone(id)
       this.#changed(svc, id)
+      this.deploymentEnded(id)
     } catch (e) {
       app.log.warn({ err: e, deployment: id }, 'cannot record that a deployment crashed')
     }
@@ -695,7 +704,7 @@ export class Engine {
   async cancelAll(ms: number): Promise<void> {
     this.#closing = true
     const ids = [...this.#running.keys()]
-    for (const id of ids) this.#running.get(id)?.abort(new DeployError('Space station is shutting down'))
+    for (const id of ids) this.#running.get(id)?.abort(new DeployError(SHUTDOWN_ERROR))
     if (!ids.length) return
     const timer = new AbortController()
     await Promise.race([Promise.all(ids.map((id) => this.whenDone(id))), sleep(ms, timer.signal)])
@@ -1035,6 +1044,7 @@ export class Engine {
       app.bus.deploymentDone(id)
       this.drift.forget(svc.id)
       this.#changed(svc, id)
+      this.deploymentEnded(id)
       await this.#retain(svc.id).catch((err) => app.log.warn({ err }, 'retention failed'))
     }
   }
@@ -2057,6 +2067,7 @@ export class Engine {
         log?.close()
         app.bus.deploymentDone(d.id)
         this.#changedById(d.service_id, d.id)
+        this.deploymentEnded(d.id)
       }
     }
   }

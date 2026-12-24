@@ -6,7 +6,7 @@ import type { Settings } from '#/db/settings.ts'
 
 const PREFIX = 'v1.'
 
-/** AES-256-GCM for values stored in the DB: variables, DNS tokens, the GitHub token. */
+/** AES-256-GCM for values stored in the DB: variables, DNS tokens, the GitHub token, the channels' tokens. */
 export class SecretBox {
   readonly #key: Buffer
 

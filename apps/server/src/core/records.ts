@@ -308,6 +308,8 @@ export const IN_PROGRESS_SQL = [...IN_PROGRESS_DEPLOYMENT].map((s) => `'${s}'`).
 
 /** The error of a deployment that was in progress when Space station stopped, which the next start fails. */
 export const INTERRUPTED_ERROR = 'Interrupted by a Space station restart'
+/** The error of a deployment that a shutdown cancelled while it ran (Engine.cancelAll). */
+export const SHUTDOWN_ERROR = 'Space station is shutting down'
 
 export interface DeploymentRow {
   id: string

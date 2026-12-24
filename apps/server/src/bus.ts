@@ -18,6 +18,8 @@ export type Change =
   | { kind: 'cleanup' }
   /** An update check stored what it found (engine/updates.ts): the cards' arrows and the services' update sections. */
   | { kind: 'updates' }
+  /** The notification center has a new message, or some were read or removed: the bell and the Notifications page. */
+  | { kind: 'notifications' }
   /** Docker connected, stopped answering or answers again: anything a page shows can have changed. */
   | { kind: 'system' }
 

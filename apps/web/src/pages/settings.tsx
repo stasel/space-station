@@ -30,6 +30,7 @@ import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { GlobalVariablesSection } from '@/features/global-variables'
+import { NotificationSettingsSection } from '@/features/notification-settings'
 import { AddressSummary } from '@/features/space-station-address'
 import { UpdateSettingsSection } from '@/features/update-settings'
 import { useForgetOnEdit } from '@/hooks/use-forget-on-edit'
@@ -63,6 +64,7 @@ export function SettingsPage() {
             <AddressSection />
             <GlobalVariablesSection />
             <UpdateSettingsSection />
+            <NotificationSettingsSection />
             <GithubSection />
             <PasswordSection />
             <SessionsSection />

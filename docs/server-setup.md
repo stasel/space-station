@@ -94,10 +94,11 @@ Caddy proves that you own the domain by creating a temporary `_acme-challenge` T
 1. In the DigitalOcean control panel: **API → Tokens → Generate New Token**.
 2. Choose **Custom Scopes**, and tick **domain** with create, read, update and delete. No other scopes are needed.
 3. Optionally set an expiry. When the token expires, certificate renewals fail. Caddy starts renewing about 30 days
-   before a certificate expires, so the old certificate keeps working meanwhile: the domain's badge on the Domains
-   page turns to "renewal failing" with the expiry date and Caddy's error, and stays so until you paste a new token
-   (DNS API keys → Rename or rotate). Let's Encrypt no longer emails before a certificate expires, so this badge is
-   the only warning. It also warns when fewer than 20 days remain without a renewal.
+   before a certificate expires, so the old certificate keeps working meanwhile: the domain's badge on the Domains page
+   turns to "renewal failing" with the expiry date and Caddy's error, and stays so until you paste a new token (DNS API
+   keys → Rename or rotate). Let's Encrypt no longer emails before a certificate expires, but the bell at the top right
+   tells you when a renewal fails, and so does a channel, on your phone for example ([Notifications](#notifications)).
+   The badge also warns when fewer than 20 days remain without a renewal.
 
 On Cloudflare, use **My Profile → API Tokens → Create Token** with the "Edit zone DNS" template. Give it Zone → DNS
 → Edit, plus Zone → Zone → Read, for the zones you use. An account-owned API token (created under **Manage Account**
@@ -234,6 +235,8 @@ backups wait until it passes.
    Public repositories work without one, and typing `owner/` in the Repository field suggests that owner's
    repositories. A token also lists your own repositories as soon as you click the field, and raises GitHub's rate
    limit.
+5. **Settings → Notifications** (optional). Add a channel to hear on your phone, or through a webhook, when a deploy
+   fails or a service goes down ([Notifications](#notifications)).
 
 ### The proxy image
 
@@ -604,6 +607,84 @@ Hub from its own API, on other registries from the image's small config file, ne
 credentials, so a private image says it can't be checked. An image built or tagged on the server itself, with no
 registry behind it, says the same.
 
+## Notifications
+
+Space station tells you when something needs you. The bell at the top right counts what you have not seen yet: its badge
+is red when there is a problem among it, and blue when it is only news. It opens the Notifications page, where you
+remove one or **Clear all**; the rest goes by itself after 90 days, or once there are more than 1000.
+
+To hear of it without opening Space station, add a channel to your phone or a webhook: Settings → Notifications, **Add
+channel**. Each channel has a name, a switch and its own choice of events, and **Send test** shows what its server
+answers. It is sent what happens from then on. Space station tells you of:
+
+- **a deploy that failed**, with its error and whether the previous version runs. That includes one cut short by a
+  restart of Space station; one you cancelled is left out. Secrets are masked in the error, but it can quote a line that
+  the build or the health check printed, or the value of a variable that is not secret;
+- **a service that went down** (crashed, keeps crashing, out of memory, unhealthy, or its container is missing) for 30
+  seconds, with the reason, and **that it is back online** once it has been for a minute. A service you stopped is not
+  down. A service that goes from one problem to another sends at most one message every 10 minutes;
+- **an automatic update that went live**, with its version when known;
+- **the updates a check found**, in one message. Services that update automatically are left out;
+- **a database copy that failed**, and the next one that works;
+- **a certificate that failed**, and when it is issued again.
+
+Each is sent once, also across restarts of Space station: a service that did not come back after a reboot is reported,
+and one you were told of before is not repeated. A message its server does not take is tried again after 10 seconds, 1
+minute and 5 minutes, then dropped, and the channel shows the error. A channel gets at most 20 messages in 10 minutes;
+after that, one message says how many were held back.
+
+A message links to the service in Space station: at its own hostname when it has one
+([Reaching Space station by name](#reaching-space-station-by-name)), else at `http://<server LAN IP>:<port>`. Your
+phone has to be on your LAN (or its VPN) to open it.
+
+The address of a channel is reached from Space station's container, where `localhost` is the container itself. For
+ntfy, Gotify or a webhook on the same server, use the server's LAN IP and port, or its hostname on your domain.
+
+### ntfy
+
+1. Install the ntfy app on your phone and subscribe to a topic, on `ntfy.sh` or your own server.
+2. Add a channel of the type **ntfy** with the server (`https://ntfy.sh`) and the topic.
+3. If the topic needs a sign-in, add an **access token**: create one in the Account section of ntfy's web app, or with
+   `ntfy token add <user>`. The user needs write access to the topic.
+
+On `ntfy.sh` anyone who knows a topic's name can read it, and the messages pass through that server: they name your
+projects and services, and quote the errors of failed deploys. Pick a name that is hard to guess, or run your own server.
+
+### Gotify
+
+1. In Gotify, open **Apps**, create an application and copy its token.
+2. Add a channel of the type **Gotify** with the server's address and that **app token**. A client token does not work:
+   it can only read.
+
+### Webhook
+
+Space station sends a `POST` request with JSON to the **URL**, for a script or an automation tool of yours. Any answer
+from 200 to 299 counts as taken; redirects are not followed. With a **header** and its value (for example
+`X-Webhook-Secret`) the receiver can tell that a request comes from Space station.
+
+```json
+{
+  "event": "service.down",
+  "severity": "error",
+  "title": "Crashed: shop/api",
+  "message": "Its container stopped with exit code 1.",
+  "project": "shop",
+  "service": "api",
+  "url": "http://10.0.1.5:3000/projects/shop?service=api",
+  "at": "2026-01-31T04:12:09.000Z",
+  "instance": "3f9a1c07b2de"
+}
+```
+
+- `event`: `deploy.failed`, `service.down`, `service.recovered`, `update.installed`, `update.available`,
+  `backup.failed`, `backup.recovered`, `certificate.failed`, `certificate.issued`, `held-back` (more than 20 messages in
+  10 minutes) or `test`.
+- `severity`: `error`, `warning`, `success` or `info`.
+- `project` and `service`: their slugs, or `null` when the message is about none, or about several.
+- `url`: the page in Space station, or `null` when Space station has no hostname and no server LAN IP.
+- `at`: when it happened, or when Space station first saw it, in UTC. A message that was tried again keeps its time.
+- `instance`: the id of this Space station, the same as in its Docker labels.
+
 ## Restarts during a deploy
 
 When Space station stops while a deploy runs (a crash, an upgrade), its next start fails that deployment as "Interrupted
@@ -683,7 +764,7 @@ Everything Space station knows lives in its data folder, `/srv/space-station` (`
 | Path                                      | What                                                                                                                                       |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `space-station.db`                        | SQLite database: projects, services, settings, deployment history, encrypted variables and keys.                                           |
-| `master.key`                              | The key that decrypts every stored secret: variables, DNS tokens, the GitHub token.                                                        |
+| `master.key`                              | The key that decrypts every stored secret: variables, DNS tokens, the GitHub token, the notification channels' tokens.                     |
 | `space-station.lock`                      | Empty. Held while Space station runs, so that a second one cannot use the same folder.                                                     |
 | `backups/space-station-<date>.db`         | A consistent copy of the database every day, the newest 7 kept. A day's copy is never replaced.                                            |
 | `backups/space-station-<date>T<time>Z.db` | A copy made with **Back up now** on the System page, e.g. before a risky change. The newest 7 are kept, counted apart from the daily ones. |

@@ -27,6 +27,9 @@ import { checkAfterDeploy, startUpdateSchedule, stopUpdateWork } from '#/engine/
 import { createFastify, registerHttp } from '#/http/server.ts'
 import { LiveMetrics } from '#/metrics/live.ts'
 import { MetricsSampler } from '#/metrics/sampler.ts'
+import { pruneInbox } from '#/notify/inbox.ts'
+import { Notifier } from '#/notify/notifier.ts'
+import { ServiceWatch } from '#/notify/watch.ts'
 import { openSecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
@@ -125,8 +128,17 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
   app.metrics = new MetricsSampler(app)
   app.liveMetrics = new LiveMetrics(app)
   app.caddy = new CaddyManager(app)
+  app.notify = new Notifier(app)
+  app.notify.prune()
+  /** Tells of services that go down and come back, once `recovered` says their statuses count. */
+  const watch = new ServiceWatch(app)
+  watch.start()
   app.engine.routesChanged = () => app.caddy.apply()
-  app.engine.activeChanged = (serviceId) => checkAfterDeploy(app, serviceId)
+  app.engine.activeChanged = (serviceId) => {
+    checkAfterDeploy(app, serviceId)
+    watch.changed(serviceId)
+  }
+  app.engine.deploymentEnded = (deploymentId) => app.notify.deploymentEnded(deploymentId)
   states.onServiceChange = (serviceId) => {
     const svc = getService(app, serviceId)
     if (svc) app.bus.change({ kind: 'service', projectId: svc.projectId, serviceId })
@@ -154,7 +166,11 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
       // then a network recreate a stop cut short is finished or rolled back: it takes the locks of those networks
       // before either awaits Docker, so the recovery's names sync and any deploy wait for it to create them
       const resumed = resumeNetworkRecreates(app)
-      recovery = Promise.all([recovered, resumed]).then(() => app.engine.drift.checkAll())
+      recovery = Promise.all([recovered, resumed]).then(() => {
+        app.notify.tellCutShort()
+        watch.recovered()
+        return app.engine.drift.checkAll()
+      })
       // backup helpers a restart left behind (created, never started, binding a volume's folder): nothing of this
       // process uses one yet. Awaited (it is quick), so on the first connect the panel listens only after it: a
       // download started meanwhile could lose its helper
@@ -183,7 +199,11 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
     const since = performance.now()
     // a refresh that failed (Docker unreachable, say) would fail every service's check too: one warning is enough
     void states.refresh().then(
-      () => app.engine.drift.checkAll(since),
+      () => {
+        watch.sweep()
+        app.notify.keepWaiting()
+        return app.engine.drift.checkAll(since)
+      },
       (err) => log.warn({ err }, 'reconcile failed'),
     )
   }, 60_000)
@@ -197,34 +217,39 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
       if (existing) {
         log.info({ file: existing }, 'kept the database copy made earlier today')
         if (settings.get('lastBackupError')) settings.set('lastBackupError', null)
+        app.notify.backupDone(true)
         return
       }
       const file = nightlyBackup(db.raw, backupDir, NIGHTLY_KEEP, at)
       settings.set('lastBackupAt', Date.now())
       settings.set('lastBackupError', null)
+      app.notify.backupDone(true)
       log.info({ file }, 'database backed up')
     } catch (err) {
       log.warn({ err }, 'the database backup failed')
       try {
         settings.set('lastBackupError', (err as Error).message || String(err))
       } catch {
-        // a database that cannot even store this: the warning above is all there is
+        // a database that cannot even store this: the warning above and the notification are all there is
       }
+      app.notify.backupDone(false)
     }
   }
   const lastBackup = settings.get('lastBackupAt')
   if (!lastBackup || Date.now() - lastBackup > 20 * 3_600_000) backup()
 
-  // Expired sessions and year-old audit entries. No timer prunes the build cache, the automatic cleanup included: the
+  // Expired sessions, year-old audit entries and old notifications. No timer prunes the build cache, the automatic cleanup included: the
   // panel shares the daemon's builder, so a prune also removes other projects' cache. Docker's own garbage collection
   // handles it, and the System page's "Clean up now" offers it only as an option the admin ticks (engine/cleanup.ts).
   const cleanUp = () => {
     try {
       const sessions = purgeExpiredSessions(db)
       const audits = pruneAudit(db)
-      if (sessions || audits) log.info({ sessions, audits }, 'removed expired sessions and old audit entries')
+      const notifications = pruneInbox(app)
+      if (sessions || audits || notifications)
+        log.info({ sessions, audits, notifications }, 'removed expired sessions and old entries')
     } catch (err) {
-      log.warn({ err }, 'removing expired sessions and old audit entries failed')
+      log.warn({ err }, 'removing expired sessions and old entries failed')
     }
   }
   cleanUp()
@@ -273,6 +298,9 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
       // an apply still running (e.g. the one connect() started) would otherwise go on with a closed database
       await app.caddy.stop()
       states.stop()
+      // last of what still tells something; what is queued is dropped, as nobody waits minutes for a next try
+      watch.stop()
+      await app.notify.stop()
       await fastify.close()
       db.close()
       lock.release()

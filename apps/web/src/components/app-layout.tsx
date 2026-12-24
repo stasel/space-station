@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
 import {
   Activity,
+  Bell,
   ChevronsUpDown,
   FolderKanban,
   Gauge,
@@ -56,8 +57,12 @@ const NAV = [
   { to: '/system', label: 'System', icon: Activity },
 ] as const
 
-/** Everything the sidebar links to, for the command palette. */
-const PAGES: readonly PaletteLink[] = [{ to: '/projects', label: 'Projects', icon: FolderKanban }, ...NAV]
+/** Everything the sidebar links to, and the page behind the top bar's bell, for the command palette. */
+const PAGES: readonly PaletteLink[] = [
+  { to: '/projects', label: 'Projects', icon: FolderKanban },
+  ...NAV,
+  { to: '/notifications', label: 'Notifications', icon: Bell },
+]
 
 const LIVE: Record<LiveStatus, { label: string; tone: 'success' | 'warning' | 'danger' }> = {
   live: { label: 'Live', tone: 'success' },

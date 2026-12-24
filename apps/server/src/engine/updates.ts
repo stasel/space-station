@@ -21,7 +21,7 @@
  * could not be pulled, or whose update was cut short before it had an image (a restart of Space station, say), was
  * never tried: the pass tries it again on the next days, MAX_WITHOUT_IMAGE times in all.
  */
-import { hasReferences, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
+import { hasReferences, normalizeImageRef, type ServiceSpec, shortSha } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { resolveAppliedImage, secretTexts } from '#/core/env.ts'
 import {
@@ -246,6 +246,46 @@ export function serviceUpdate(
     error: same ? ((secret.name ? d.unnamed : null) ?? row.error) : null,
     ref: spec.source.type === 'image' && !secret.name ? normalizeImageRef(spec.source.image) : null,
   }
+}
+
+/**
+ * What the notifications tell of the last checks (notify/notifier.ts): the services with an update to install, with
+ * the digest or commit it is, so each is told once; and those that update automatically, which are left out.
+ */
+export function availableUpdates(app: App): {
+  found: { serviceId: string; remote: string; version: string | null }[]
+  automatic: string[]
+} {
+  const found: { serviceId: string; remote: string; version: string | null }[] = []
+  const automatic: string[] = []
+  for (const svc of listAllServices(app)) {
+    const row = readRow(app, svc.id)
+    if (!row || svc.pendingDelete) continue
+    if (row.auto_update === 1) {
+      automatic.push(svc.id)
+      continue
+    }
+    const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
+    const update = serviceUpdate(app, svc, active)
+    if (update?.available && row.remote !== null)
+      found.push({ serviceId: svc.id, remote: row.remote, version: update.version })
+  }
+  return { found, automatic }
+}
+
+/**
+ * The version an update that is live installed, when known: the commit it built, or what the last check found for the
+ * digest it runs. The tag can have moved since, between the check and the pull or after it: that is not this one's.
+ */
+export function installedVersion(app: App, d: DeploymentRow): string | null {
+  if (d.git_sha !== null) return shortSha(d.git_sha)
+  const svc = getService(app, d.service_id)
+  const row = readRow(app, d.service_id)
+  if (!svc || !row || secretImage(app, svc).tag) return null
+  const { version, versionOf } = readDetail(row.detail)
+  if (versionOf === null) return null
+  // on the containerd image store the image's id is the tag's digest
+  return d.image_id === versionOf || d.repo_digest?.endsWith(`@${versionOf}`) ? version : null
 }
 
 /** Per app: the pass running, the checks a deploy started, and what stops them when the panel closes. */
@@ -597,6 +637,7 @@ export function checkAll(app: App): Promise<CheckSummary> {
       app.settings.set('lastUpdateCheck', summary)
       app.log.info(summary, 'checked the services for updates')
       app.bus.change({ kind: 'updates' })
+      app.notify.updatesChecked()
       return summary
     })().finally(() => {
       w.pass = null

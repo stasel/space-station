@@ -327,29 +327,25 @@ export class CaddyManager {
     const domains = listDomains(app)
     let changed = false
     const update = (
-      id: string,
-      prev: { cert_status: string; cert_expires_at: number | null; cert_error: string | null },
+      d: DomainRow,
       next: { status: string; expiresAt: number | null; error: string | null },
     ) => {
       if (
-        prev.cert_status === next.status &&
-        prev.cert_expires_at === next.expiresAt &&
-        prev.cert_error === next.error
-      )
-        return
-      app.db.run(
-        'UPDATE domains SET cert_status = :s, cert_expires_at = :e, cert_error = :err WHERE id = :id',
-        {
-          s: next.status,
-          e: next.expiresAt,
-          err: next.error,
-          id,
-        },
-      )
-      changed = true
+        d.cert_status !== next.status ||
+        d.cert_expires_at !== next.expiresAt ||
+        d.cert_error !== next.error
+      ) {
+        app.db.run(
+          'UPDATE domains SET cert_status = :s, cert_expires_at = :e, cert_error = :err WHERE id = :id',
+          { s: next.status, e: next.expiresAt, err: next.error, id: d.id },
+        )
+        changed = true
+      }
+      // also when nothing changed: the notifier knows what it told, and a failure from before it was there counts too
+      app.notify.certificateChecked(d, next)
     }
     for (const d of domains)
-      if (d.cert_mode === 'http') update(d.id, d, { status: 'none', expiresAt: null, error: null })
+      if (d.cert_mode === 'http') update(d, { status: 'none', expiresAt: null, error: null })
 
     const tls = domains.filter((d) => d.cert_mode !== 'http')
     const container = tls.length ? await this.#runningContainer() : null
@@ -387,7 +383,7 @@ export class CaddyManager {
       for (const id of this.#certsSeen.keys()) if (!subjects.has(id)) this.#certsSeen.delete(id)
       for (const d of tls) {
         if (d.cert_mode === 'dns01' && !d.credential_id) {
-          update(d.id, d, { status: 'error', expiresAt: null, error: 'No DNS API key is selected' })
+          update(d, { status: 'error', expiresAt: null, error: 'No DNS API key is selected' })
           continue
         }
         const names = subjects.get(d.id) ?? [`*.${d.name}`]
@@ -410,10 +406,9 @@ export class CaddyManager {
         const err = certErrorFrom(logs, names, since, seen.open)
         if (held.every((notAfter) => notAfter > now))
           // still valid while a renewal fails: 'issued' and its date stay, and the error shows next to them
-          update(d.id, d, { status: 'issued', expiresAt: Math.min(...held), error: err?.message ?? null })
+          update(d, { status: 'issued', expiresAt: Math.min(...held), error: err?.message ?? null })
         else
           update(
-            d.id,
             d,
             err
               ? { status: 'error', expiresAt: null, error: err.message }

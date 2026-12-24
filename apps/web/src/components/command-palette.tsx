@@ -1,6 +1,7 @@
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type LinkOptions, useNavigate, useParams } from '@tanstack/react-router'
 import {
+  BellRing,
   Braces,
   FileUp,
   FolderKanban,
@@ -42,17 +43,14 @@ import {
 } from '@/components/ui/command'
 import { Kbd, KbdGroup } from '@/components/ui/kbd'
 import { useSidebar } from '@/components/ui/sidebar'
-import {
-  atGlobalVariables,
-  GLOBAL_VARIABLES_SECTION_ID,
-  showGlobalVariables,
-} from '@/features/global-variables'
+import { GLOBAL_VARIABLES_SECTION_ID } from '@/features/global-variables'
 import { ImportDialog } from '@/features/import-dialog'
 import { NewProjectDialog } from '@/features/new-project-dialog'
 import { NewServiceDialog } from '@/features/new-service-dialog'
-import { atAddressSection, showAddressSection } from '@/features/space-station-address'
+import { NOTIFICATIONS_SECTION_ID } from '@/features/notification-settings'
 import { useProjectPageSlug } from '@/hooks/use-project-page'
 import { handOnOpener } from '@/hooks/use-return-focus'
+import { atSection, showSection } from '@/hooks/use-section-link'
 import { ServiceIcon } from '@/lib/icons'
 import { type PaletteEntry, PROJECT_SETTINGS_WORDS, rankGroups } from '@/lib/palette-score'
 import { ADDRESS_SECTION_ID } from '@/lib/space-station-address'
@@ -480,6 +478,28 @@ function PaletteBody({
     },
   )
 
+  /** An entry for a section of the Settings page: `words` are its name and what else people look for it by. */
+  const settingsSection = (id: string, Icon: LucideIcon, words: [name: string, others: string]): Entry => ({
+    value: `page:/settings#${id}`,
+    keywords: words,
+    // on its words only, like an action: its many keywords would match stray letters of any search
+    action: true,
+    onSelect: () =>
+      // there already: the router does nothing for the same URL, so it is shown once the palette is gone
+      atSection('/settings', id)
+        ? choose(
+            () => undefined,
+            () => showSection(id),
+          )
+        : choose(() => navigate({ to: '/settings', hash: id })),
+    content: (
+      <>
+        <Icon />
+        {words[0]}
+      </>
+    ),
+  })
+
   // Matched and ranked here, not by cmdk (shouldFilter={false}): cmdk keeps the groups in this order and highlights
   // the first match, so an action that merely contains the typed letters would come before the project, service or
   // page they name, and Enter would run it
@@ -548,8 +568,11 @@ function PaletteBody({
             action: true,
             onSelect: () =>
               // there already: the router does nothing for the same URL, so it is shown once the palette is gone
-              atAddressSection()
-                ? choose(() => undefined, showAddressSection)
+              atSection('/domains', ADDRESS_SECTION_ID)
+                ? choose(
+                    () => undefined,
+                    () => showSection(ADDRESS_SECTION_ID),
+                  )
                 : choose(() => navigate({ to: '/domains', hash: ADDRESS_SECTION_ID })),
             content: (
               <>
@@ -558,22 +581,16 @@ function PaletteBody({
               </>
             ),
           },
-          // a section of the Settings page: the values every project shares (TZ, PUID…), found by what is in them
-          {
-            value: `page:/settings#${GLOBAL_VARIABLES_SECTION_ID}`,
-            keywords: ['Server-wide variables', 'global env environment TZ timezone PUID PGID'],
-            action: true,
-            onSelect: () =>
-              atGlobalVariables()
-                ? choose(() => undefined, showGlobalVariables)
-                : choose(() => navigate({ to: '/settings', hash: GLOBAL_VARIABLES_SECTION_ID })),
-            content: (
-              <>
-                <Braces />
-                Server-wide variables
-              </>
-            ),
-          },
+          // sections of the Settings page: the values every project shares (TZ, PUID…), found by what is in them,
+          // and where Space station tells of what happens
+          settingsSection(GLOBAL_VARIABLES_SECTION_ID, Braces, [
+            'Server-wide variables',
+            'global env environment TZ timezone PUID PGID',
+          ]),
+          settingsSection(NOTIFICATIONS_SECTION_ID, BellRing, [
+            'Notification channels',
+            'ntfy gotify webhook alerts push messages phone channel',
+          ]),
         ],
       },
     ],

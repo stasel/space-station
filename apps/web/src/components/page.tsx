@@ -2,6 +2,7 @@ import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
 import { CommandPaletteTrigger } from '@/components/command-palette'
 import { InfoTip } from '@/components/common'
+import { NotificationBell } from '@/components/notification-bell'
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -27,7 +28,7 @@ export interface Crumb {
 
 /**
  * The top bar of every page: sidebar toggle, breadcrumbs, a status next to them (the project's staged-changes pill),
- * the command palette's button and page-level actions on the right. It is a container, `header`, and gives way by its
+ * the command palette's button, page-level actions and, always last, the notifications' bell on the right. It is a container, `header`, and gives way by its
  * own width, which the sidebar takes from too: the actions' labels go first (each page says from which width, 60rem
  * for the project page's many), then the palette's (below `@3xl/header`), then the crumbs before the one that
  * truncates and the pill's word (below `@xl/header`). Labels that go stay for screen readers (`sr-only`). Below
@@ -74,6 +75,7 @@ export function PageHeader({
       </div>
       <CommandPaletteTrigger />
       {actions && <div className="flex items-center gap-2">{actions}</div>}
+      <NotificationBell />
     </header>
   )
 }

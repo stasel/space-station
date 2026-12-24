@@ -5,36 +5,17 @@
  * references a changed one shows as a pending redeploy in its project.
  */
 import { useQuery } from '@tanstack/react-query'
-import { Link, useLocation } from '@tanstack/react-router'
-import { useEffect } from 'react'
-import { Section, sectionTitleId } from '@/components/page'
+import { Link } from '@tanstack/react-router'
+import { Section } from '@/components/page'
 import { Card } from '@/components/ui/card'
 import { VariablesEditor } from '@/features/variables'
+import { useSectionLink } from '@/hooks/use-section-link'
 import { trpc } from '@/lib/trpc'
 
 export const GLOBAL_VARIABLES_SECTION_ID = 'variables'
 
-/** Scrolls the section into view and moves the focus to its heading, as following a link to an anchor does. */
-export function showGlobalVariables(): void {
-  document.getElementById(GLOBAL_VARIABLES_SECTION_ID)?.scrollIntoView({ block: 'start' })
-  document.getElementById(sectionTitleId(GLOBAL_VARIABLES_SECTION_ID))?.focus({ preventScroll: true })
-}
-
-/** Whether this tab is at the section's URL already, where the router would ignore a link to it. */
-export function atGlobalVariables(): boolean {
-  return (
-    window.location.pathname === '/settings' && window.location.hash === `#${GLOBAL_VARIABLES_SECTION_ID}`
-  )
-}
-
 export function GlobalVariablesSection() {
-  const location = useLocation()
-  const navigation = location.state.__TSR_key ?? location.href
-  // the section renders once the settings load, after the router's own scroll to the anchor: show it then
-  // biome-ignore lint/correctness/useExhaustiveDependencies: once per navigation, which the history key names
-  useEffect(() => {
-    if (location.hash === GLOBAL_VARIABLES_SECTION_ID) showGlobalVariables()
-  }, [navigation])
+  useSectionLink(GLOBAL_VARIABLES_SECTION_ID)
   return (
     <Section
       id={GLOBAL_VARIABLES_SECTION_ID}

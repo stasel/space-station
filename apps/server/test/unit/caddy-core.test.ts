@@ -15,6 +15,7 @@ import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
 import { baseLabels } from '#/docker/labels.ts'
+import { Notifier } from '#/notify/notifier.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
 // CaddyManager against an in-memory Docker: what happens to the running proxy, the panel's own route through it, and
@@ -443,6 +444,7 @@ beforeEach(() => {
     trustedProxies: new Set<string>(),
     allowedHosts: new Set<string>(),
   } as unknown as App
+  app.notify = new Notifier(app)
   app.docker.conn = { docker: fake } as never
   addDomain('example.com')
   caddy = manager()
@@ -1142,11 +1144,18 @@ describe('certificate status', () => {
       msg: 'will retry',
       error: '[*.example.com] Renew: 401 Unable to authenticate you',
     })
+    const told = vi.spyOn(app.notify, 'certificateChecked')
     await caddy.refreshCertificates()
     expect(statusOf()).toEqual({
       cert_status: 'issued',
       cert_expires_at: notAfter,
       cert_error: 'will retry: [*.example.com] Renew: 401 Unable to authenticate you',
+    })
+    // the notifications hear of it (notify/notifier.ts)
+    expect(told).toHaveBeenCalledWith(expect.objectContaining({ id: domainId, name: 'example.com' }), {
+      status: 'issued',
+      expiresAt: notAfter,
+      error: 'will retry: [*.example.com] Renew: 401 Unable to authenticate you',
     })
 
     const renewed = Date.now() + 90 * DAY

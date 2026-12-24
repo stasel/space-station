@@ -139,17 +139,21 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // a delete; not volumes.storage (see usage)
   volumes: () => [trpc.volumes.list.queryKey(), trpc.volumes.sizes.queryKey()],
   // the staged changes' host port warnings depend on the LAN IP; auth.state carries the accent colour, so other tabs
-  // follow a change
+  // follow a change; a notification channel was saved, or took a message or refused one
   settings: () => [
     trpc.settings.pathKey(),
     trpc.updates.settings.queryKey(),
     trpc.github.pathKey(),
+    trpc.notifications.pathKey(),
     trpc.changes.pathKey(),
     trpc.auth.state.queryKey(),
   ],
   // an update check stored what it found: the cards' arrows (and the projects' counts), the sheets' Updates sections and
   // Settings → Updates
   updates: () => [trpc.projects.pathKey(), trpc.services.pathKey(), trpc.updates.pathKey()],
+  // a message came in, or some were read or removed: the bell and the Notifications page. Not the channels, which are
+  // Settings' (`settings`)
+  notifications: () => [trpc.inbox.pathKey()],
   // a cleanup ran (the button, or the automatic pass): what is left to clean, the disk usage, and the audit log that
   // records it. Not the rest of the System page
   cleanup: () => [trpc.system.cleanupPreview.queryKey(), trpc.system.diskUsage.queryKey(), ['audit-log']],

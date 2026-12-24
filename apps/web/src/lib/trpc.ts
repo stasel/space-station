@@ -99,13 +99,17 @@ export const wsClient = createWSClient({
  */
 export const UNBATCHED = { trpc: { context: { skipBatch: true } } }
 
-/** Procedures that call GitHub, Docker Hub or a DNS provider, which can take seconds to answer, or time out. */
+/**
+ * Procedures that call GitHub, Docker Hub, a DNS provider or a notification channel's server, which can take seconds
+ * to answer, or time out.
+ */
 function callsOutside(path: string): boolean {
   return (
     (path.startsWith('github.') && path !== 'github.status') ||
     path === 'images.search' ||
     path === 'images.tags' ||
-    path === 'domains.providerZones'
+    path === 'domains.providerZones' ||
+    path === 'notifications.test'
   )
 }
 

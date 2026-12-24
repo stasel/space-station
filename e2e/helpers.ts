@@ -103,10 +103,13 @@ export async function closeSheet(sheet: Locator): Promise<void> {
   await expect(sheet).toBeHidden()
 }
 
-/** A toast, by its text. */
+/**
+ * A toast, by its text. Their region is called "Notifications" and the key that opens it ("Notifications alt+T"), which
+ * tells it from the Settings section named Notifications.
+ */
 export function toast(page: Page, text: string | RegExp): Locator {
   return page
-    .getByRole('region', { name: /^Notifications/ })
+    .getByRole('region', { name: /^Notifications \S/ })
     .getByRole('listitem')
     .filter({ hasText: text })
 }

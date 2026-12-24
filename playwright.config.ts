@@ -12,7 +12,9 @@ import { AUTH_FILE, BASE_URL } from './e2e/fixtures.ts'
  * auth → lan-ip, auth → ui-coverage, auth → appearance, auth → updates (a project of its own and the fake registry's
  * answers, removed again), auth → home-parity (a domain and a project of its own, removed again), auth → terminal (a
  * project of its own with a running busybox, removed again), auth → import (a project of its own, only staged,
- * removed again) and auth → dependencies (a project of its own with two running busyboxes, removed again). lan-ip
+ * removed again), auth → dependencies (a project of its own with two running busyboxes, removed again) and auth →
+ * notifications (a channel to a listener in the spec, and a project of its own whose deploy fails, removed again; it
+ * sets the server LAN IP for its links and puts it back). lan-ip
  * clears the server LAN IP while it runs and puts it back, and appearance does the same with the accent colour; with
  * one worker no other spec runs meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses to
  * load while one has none, as Playwright would skip it without a word.
@@ -154,6 +156,12 @@ const config = defineConfig({
     {
       name: 'dependencies',
       testMatch: 'dependencies.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
+    {
+      name: 'notifications',
+      testMatch: 'notifications.spec.ts',
       dependencies: ['auth'],
       use: { storageState: AUTH_FILE },
     },

@@ -16,6 +16,7 @@ import { Db } from '#/db/sqlite.ts'
 import { ContainerStates } from '#/docker/state.ts'
 import { DeployError, Engine } from '#/engine/engine.ts'
 import { deploymentLogDir, readDeploymentLog } from '#/engine/logger.ts'
+import { Notifier } from '#/notify/notifier.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
 // The deploy queue and what puts a service back as it was, against an in-memory Docker: deployments of one service
@@ -432,6 +433,98 @@ describe('a deployment that throws before it runs', () => {
       expect(row(s, next).status).toBe('active')
     },
   )
+})
+
+describe('the hook at the end of a deployment (deploymentEnded), which the notifications follow', () => {
+  /** The engine with a notifier whose one channel only collects; `ended` has each call with the row as it was then. */
+  function listening() {
+    const s = setup()
+    const ended: { id: string; status: string }[] = []
+    const messages: string[] = []
+    Object.assign(s.app, { engine: s.engine, cfg: { ...s.app.cfg, port: 3000 } })
+    s.app.db.run(
+      `INSERT INTO notification_channels (id, type, name, config, events)
+       VALUES ('c1', 'webhook', 'c1', '{"url":"http://x"}', '["deploy-failed"]')`,
+    )
+    s.app.notify = new Notifier(s.app, async (_t, m) => {
+      messages.push(m.message)
+      return { ok: true, message: '' }
+    })
+    cleanup.push(() => void s.app.notify.stop())
+    s.engine.deploymentEnded = (id) => {
+      ended.push({ id, status: row(s, id).status })
+      s.app.notify.deploymentEnded(id)
+    }
+    return { ...s, ended, messages }
+  }
+
+  it('is called once the row says how it went, and a failed one is told with what runs now', async () => {
+    const s = listening()
+    deployed(s, spec(hostPort), spec(hostPort, command('v2')))
+    s.docker.hooks.start = (name) => {
+      if (name === 'shop-web-2') throw dockerError(500, 'port is already allocated')
+    }
+    const failed = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+    await s.engine.whenDone(failed)
+    const good = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(good)
+    await settle()
+    expect(s.ended).toEqual([
+      { id: failed, status: 'failed' },
+      { id: good, status: 'active' },
+    ])
+    expect(s.messages).toEqual([
+      expect.stringMatching(
+        /^Deployment #2 failed\.\n.*port is already allocated.*\nThe previous version was started again\.$/,
+      ),
+    ])
+  })
+
+  it('is called at once for one whose variables do not resolve', async () => {
+    const s = listening()
+    const broken = spec({
+      ...hostPort,
+      variables: { A: { value: '${{shared.NOPE}}', secret: false } },
+    } as never)
+    deployed(s, spec(hostPort), spec(hostPort))
+    apply(s, broken)
+    const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+    expect(s.ended).toEqual([{ id, status: 'failed' }])
+    await settle()
+    expect(s.messages).toEqual([expect.stringContaining('NOPE')])
+  })
+
+  it('is called for one a restart cut short, once its service is recovered', async () => {
+    const s = listening()
+    deployed(s, spec(), spec(), { running: false })
+    interrupted(s, [{ step: 'stop-previous', status: 'done' }])
+    await s.engine.recoverInterrupted()
+    await settle()
+    expect(s.ended).toEqual([{ id: 'dep_0000000002', status: 'failed' }])
+    expect(s.messages).toEqual([
+      'Deployment #2 was cut short by a restart of Space station.\nThe previous version was started again.',
+    ])
+  })
+
+  it('never makes a deployment fail', async () => {
+    const s = listening()
+    deployed(s, spec(hostPort), spec(hostPort))
+    s.app.db.exec('DROP TABLE notified')
+    const warned: string[] = []
+    Object.assign(s.app, { log: { ...quiet, warn: (_o: object, text: string) => void warned.push(text) } })
+    // an automatic update, which is told of when it works too: the notifier reads its table for it, and breaks. The
+    // image is here already, under the digest the update is for
+    const id = s.engine.enqueue(SERVICE, {
+      trigger: 'update',
+      actor: 'auto-update',
+      digest: 'sha256:img',
+    })
+    await s.engine.whenDone(id)
+    await settle()
+    expect(row(s, id)).toMatchObject({ status: 'active', error: null })
+    expect(s.ended).toEqual([{ id, status: 'active' }])
+    expect(warned).toContain('telling of a deployment failed')
+  })
 })
 
 describe('a container Docker has just created', () => {
