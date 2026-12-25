@@ -644,7 +644,7 @@ function translateService(key: string, def: Obj, ctx: Context): DraftService {
       const visible = variables.NVIDIA_VISIBLE_DEVICES?.value
       const old = nvidiaRuntimeGpus(visible === undefined ? visible : interp.written(visible))
       spec.advanced.gpus = old.gpus
-      notes.push(old.note)
+      notes.push(...old.notes)
     }
   } else if (def.runtime !== undefined) note('skip', 'runtime is left out')
   for (const g of list(def.group_add)) {

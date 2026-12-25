@@ -132,8 +132,14 @@ export function gpuHint(message: string, cards: readonly GpuCard[] | null = null
     return "CDI is off in this server's Docker, which gives its GPUs through it: turn CDI on (see GPUs in docs/server-setup.md)"
   if (/could not select device driver "cdi"/i.test(message))
     return "CDI is off in this server's Docker: name the GPU by its number or UUID on the service's Advanced tab, or turn CDI on (see GPUs in docs/server-setup.md)"
-  // no driver for the request: the toolkit is missing, or was installed after Docker started. From Engine 29.3 on, one
-  // without NVIDIA's toolkit asks AMD's driver, which looks for a vendor among the CDI devices
+  // from Engine 29.3 on, one that found no NVIDIA toolkit as it started asks AMD's driver, which looks for a vendor in
+  // the CDI files. This one is about a file of NVIDIA's: the toolkit wrote it, most likely after Docker started, and its
+  // names work without a restart. On a server whose cards are all others, the file is left from a card that is gone
+  const othersOnly = !!cards?.length && cards.every((c) => c.vendor !== 'nvidia')
+  if (/AMD CDI spec not found/i.test(message) && !othersOnly)
+    return "Docker did not find the NVIDIA Container Toolkit when it started: restart Docker, or choose the GPU by its CDI name (nvidia.com/gpu=all) on the service's Advanced tab. If neither helps, install the toolkit again (see GPUs in docs/server-setup.md)"
+  // no driver for the request, or no CDI file of a vendor AMD's driver knows: the toolkit is missing, or was installed
+  // after Docker started
   if (/could not select device driver|failed to discover GPU vendor|AMD CDI spec not found/i.test(message)) {
     const { why, fix } = noGpuReason(cards)
     return `${why}. ${fix} (see GPUs in docs/server-setup.md), or set GPUs to None on the service's Advanced tab`

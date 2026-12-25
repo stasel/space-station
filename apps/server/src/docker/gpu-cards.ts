@@ -102,13 +102,17 @@ export function parseCards(out: string): GpuCard[] {
   const kfd = rows.find((r) => r.kind === 'kfd')
   const only = rows.find((r) => r.kind === 'nodes')?.count === '1'
   const slot = (r: Record<string, string>) => `${r.vendor} ${r.at?.replace(/\.\d+$/, '')}`
-  const driven = new Set(rows.filter((r) => r.kind === 'card' && r.driver).map(slot))
+  /** The function of each slot that stands for its card: one with a driver, else the first. */
+  const main = new Map<string, Record<string, string>>()
+  for (const r of rows)
+    if (r.kind === 'card' && (!main.has(slot(r)) || (r.driver && !main.get(slot(r))?.driver)))
+      main.set(slot(r), r)
   return rows.flatMap((r) => {
     const vendor = VENDORS[r.vendor ?? '']
     if (r.kind !== 'card' || !vendor || (vendor === 'amd' && DISPLAY_CHIPS.has(r.device ?? ''))) return []
-    // an older Intel or AMD card is there twice, for a second screen: no driver takes the second one
-    if (!r.driver && driven.has(slot(r))) return []
     const node = /^renderD\d+$/.test(r.node ?? '') ? `/dev/dri/${r.node}` : null
+    // an older Intel or AMD card is there twice, for a second screen: no driver takes the second one
+    if (!r.driver && !node && main.get(slot(r)) !== r) return []
     // class 0x12, processing accelerators: AMD's Instinct cards, but without a render node Intel's NPUs, no GPUs
     if (!node && r.class?.startsWith('0x12') && vendor !== 'amd') return []
     // the file is amdgpu's: a card on the older radeon driver has no part in it

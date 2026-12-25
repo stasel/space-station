@@ -2,7 +2,7 @@
 
 How Space station works inside, and where each part lives in the code. This page is for people and agents who change
 Space station. To run it on a server, read [server-setup.md](server-setup.md); to work on the code, read
-[development.md](development.md).
+[development.md](development.md). GPUs have a page of their own, [gpus.md](gpus.md). Notifications have a page of their own, [notifications.md](notifications.md). So does the Terminal tab, [terminal.md](terminal.md). And image updates, [image-updates.md](image-updates.md). And the Files page, [files.md](files.md).
 
 ## Overview
 
@@ -71,8 +71,9 @@ before it touches anything, as it would fail the deployments the first one runs.
    updates are due; test, e2e and smoke starts pass `updateSchedule: false`.
 7. Starts the metrics sampler and the Caddy manager, registers the HTTP routes and listens.
 
-On SIGTERM it cancels running deployments (5 s at most), then closes; notifications still queued are dropped. `main.ts --smoke` (`npm run smoke`) boots a
-throwaway instance and checks `/api/health`. While no user exists, the setup token is printed to stderr.
+On SIGTERM it cancels running deployments (5 s at most), then closes; notifications still queued are dropped.
+`main.ts --smoke` (`npm run smoke`) boots a throwaway instance and checks `/api/health`. While no user exists, the setup
+token is printed to stderr.
 
 ### The App object
 
@@ -197,7 +198,8 @@ a draft and no spec. Nothing touches Docker until an apply.
   resolve). The copy is an ordinary new service, so every name built from the slugs (container, network,
   `<service>.<project>.internal`, built image) is its own, and nothing in the engine changes. There is no move: a
   service's slugs, and the names built from them, never change; deleting the original after the copy is up is the
-  user's own step.
+  user's own step. [duplicate.md](duplicate.md) is the full reference: what a copy gets, moving a service by hand, and
+  why there is no move.
 - The web shows this in `apps/web/src/features/staged-changes.tsx` (the review sheet) and
   `components/staged-pill.tsx`; `trpc/routers/changes.ts` serves it.
 
@@ -236,6 +238,9 @@ refuses it), the volumes (those a delete cut short recorded included) and per vo
 nothing to remove and are left out).
 
 ### Import
+
+[import.md](import.md) is the full reference: what each part of a file becomes, the decisions behind it, how it was
+built and how to change it. In short:
 
 `imports.preview` and `imports.stage` (`trpc/routers/imports.ts`) turn a pasted Compose file or `docker run` commands
 into staged services of a project, a new one or one that exists. Nothing runs: they are staged changes like any
@@ -334,6 +339,9 @@ action asked for afterwards waits, and the services read as busy meanwhile. Not 
 
 ### Dependencies
 
+[depends-on.md](depends-on.md) is the full reference: every rule, the decisions behind them and how to change them. In
+short:
+
 A service's `dependsOn` (its Depends on, Compose's `depends_on`) lists the services of the same project it needs, by
 slug. Only the services picked count: a variable reference (`${{db.URL}}`) orders deploys and draws an arrow, but
 never starts or stops anything. The graph helpers are pure, in `packages/shared/src/dependencies.ts`
@@ -349,8 +357,9 @@ and the web app's picker (`apps/web/src/lib/dependencies.ts`) say the same.
   others, that run or are meant to, the top-most first; each stays stopped (`desired_state`), across reboots too.
 - **Restart** acts on the one service. Restarting the services that depend on it too (as Compose's `restart` does) was
   left out on purpose: most apps reconnect, and the restart policy brings back one that crashes.
-- **Deploys** (apply, redeploy, rollback) only wait for what a service depends on; nothing else restarts, as a deploy
-  can switch over without a pause, which restarting the services that depend on it would undo.
+- **Deploys**: in an apply, a service waits for the deploys of the services it depends on (`applyStaged`). A redeploy,
+  rollback or update of one service waits for nothing. None of them restarts another service, as a deploy can switch
+  over without a pause, which restarting the services that depend on it would undo.
 - Each step is the engine's own `start` or `stop`, under that service's lock, audited with `<project>/<service>` as
   target and `via <slug>` as detail. The graph is the applied settings', and a service with no deployment is left out.
   `services.cascade` says which other services a Start or Stop would act on, for the dialog that asks first.
@@ -668,65 +677,30 @@ has a container on it that is not an earlier deployment's (`containersUsing` in 
 
 ### Files
 
-The Files page of a volume (`/volumes/<volume>/files`) lists the volume's folder and edits its text files. It has three
-parts on the server, behind the `files.*` procedures (`trpc/routers/files.ts`): the files themselves
-(`docker/volume-files.ts`), their history (`core/file-history.ts`) and what a save does (`engine/file-saves.ts`). The
-path rules, the limits and the types both sides share are `packages/shared/src/files.ts`; the line diff that the
-history shows is `packages/shared/src/text-diff.ts`.
+The Files page of a volume (`/volumes/<volume>/files`) lists the volume's folder and edits its text files.
+[files.md](files.md) has all of it: the helper container and its scripts, a save step by step, the history, the API,
+the page, the rules to keep, how to change it, and how it was built. In short:
 
-- **Reaching the files** (`VolumeFileStore`, `app.files`): every call runs a script in a busybox helper container that
-  bind-mounts only that volume's folder, by the path Docker sees (the checks of `prepareVolumeBackup`: the volume's
-  name, its folder, the storage check, and not while the volume is being deleted). Never Space station's own process:
-  a container can plant a symbolic link in its volume, which the server's process would follow to its master key or
-  its database, and which in the helper leads only to busybox's own read-only files. Where a link leads is checked
-  all the same (`realpath` under the volume's root), so that one out of the volume, or to nothing, is refused in
-  words (`link`) rather than shown as busybox's files. The helper runs as root with `DAC_OVERRIDE`, `FOWNER` and
-  `CHOWN` only, `no-new-privileges`, no network, a read-only root and a small tmpfs, so files of any owner read and
-  save, also when Space station runs as a user or in a container. Starting a container takes far longer than an
-  exec, so one helper per volume is kept `HELPER_IDLE_MS` (5 minutes) after its last use, as the health gate keeps
-  its probe helper; it sleeps `HELPER_LIFE_SECONDS` (8 minutes) at most and removes itself. It takes new calls only
-  for `HELPER_FRESH_MS`: later, the end of its sleep could cut a call short, and a write cut short leaves a file half
-  written, so the next call gets a new helper and the old one goes once its own calls are over. It carries a backup
-  helper's labels (role `probe`, the volume), so a start of Space station, a delete of the volume and the clean-up
-  clear it too. Its life is shorter than the age at which a download removes helpers left behind
-  (`STALE_HELPER_SECONDS`), which would end a write halfway too; a unit test holds these times together. A path is checked
-  before it gets here and reaches a script as arguments, never as part of its text. A script ends with an exit code
-  that `failure` puts into words: a `VolumeFileError` with a code (`not-found`, `changed`, `exists`, `link`,
-  `wrong-kind`, `refused`, `damaged`, `unavailable`, `failed`), which the router answers as NOT_FOUND, CONFLICT,
-  PRECONDITION_FAILED or BAD_REQUEST. Every call has a deadline (a script 30 s, a write 60 s, a delete
-  120 s, the helper's start 60 s): one that gets no answer ends as "did not answer in time" rather than hold the
-  page, and a helper that starts late is kept for the next call.
-- **Listing and reading**: a folder's entries come from one `find … -exec stat` whose records end in `//`, which no
-  name holds (`parseFolderListing`): their kinds and sizes, folders first, at most `FOLDER_ENTRIES_MAX` (2000) with
-  `truncated`. A name no call could name (bytes that are not UTF-8, a control character) is counted as `hidden`, not
-  listed. A read gives the file's stat, its SHA-256 and its text, when it has at most `FILE_EDIT_MAX` bytes (512 KB)
-  and is text (`decodeFileText`: UTF-8 without NUL bytes; a byte order mark is taken off and remembered); else why
-  it is not opened (`folder`, `other`, `too-large`, `binary`).
-- **Writing**: the new content travels over the exec's stdin (`execCollect`'s `stdin`) to the helper's tmpfs and is
-  checked there against its SHA-256, so a connection that drops halfway never reaches the file. The file must still
-  have the SHA-256 the editor opened (`expect`, else `changed`). It is then written in place, so it keeps its owner,
-  its mode and its inode (a hard link, a bind mount of the one file), and read back. When that write fails (a full
-  disk), the content it replaced, kept in memory too, is written again, and `damaged` says when even that failed. A
-  new file or folder takes its folder's owner and permissions (a file's without the execute bits).
-- **History** (`file_versions`, migration 011): per file (volume and path), what the file held before a save
-  (`found`, kept only when it is not the last version known, so something outside Space station wrote it, and not
-  when it is empty: a file just made) and what a save wrote (`saved`, with who). The content is sealed with the
-  master key (`app.box`), as config files hold passwords. At most `FILE_VERSIONS_KEEP` (20) a file and
-  `FILE_HISTORY_MAX_BYTES` (64 MiB) in all, the oldest going first. A history moves with a rename on the page
-  (`moveVersions`, the files of a renamed folder too; matched without LIKE, whose wildcards a path may hold) and
-  goes with a delete on the page and with the volume (`dropVersions`, `Engine.removeVolume`).
-- **A save** (`FileSaves`, `app.fileSaves`) refuses what the editor does not save (the same text, too large, no
-  text), keeps what the file holds, writes, keeps what it wrote, and audits (`file.save`: the sizes, never content).
-  It writes the file and nothing else: no service is restarted, since a change often spans several files and the
-  restart is the user's, from the service's own controls. One change of a volume's files runs at a time (a
-  `KeyedMutex` per volume). `files.services` names the services whose settings, staged changes or current
-  deployment mount the volume (`volumeUsers`, a host folder mount of its folder included), with their status and
-  where each container has it, for the page's header and the path it gives of the open file.
-- **Live updates**: `files` when a file changed (a save, a new file, a rename, a delete): the page's tree, open
-  files and history read again, each through the helper.
-- **The syntax check** (`core/file-syntax.ts`, `files.check`): a YAML or JSON file that does not parse gives a
-  problem, with its line where the parser names one. The page asks once the typing pauses and says it under the
-  editor, as a warning that never blocks the save: some apps read a dialect of their own.
+- **Reaching the files** (`docker/volume-files.ts`, `app.files`): every call runs a script in a busybox helper
+  container that bind-mounts only that volume's folder, by the path Docker sees, and never in Space station's own
+  process. A symbolic link that a container planted then leads only to busybox's own read-only files, and files of
+  any owner read and save. One helper per volume is kept for 5 minutes after its last use and lives 8 minutes at
+  most. A path reaches a script as arguments, never as part of its text, and a script's exit code becomes a
+  `VolumeFileError` that the router (`trpc/routers/files.ts`) answers as NOT_FOUND, CONFLICT, PRECONDITION_FAILED or
+  BAD_REQUEST.
+- **A save** (`engine/file-saves.ts`, `app.fileSaves`) writes the file and nothing else: no service is restarted. It
+  names the content it replaces by its SHA-256 (`expect`), so a file that changed since the editor opened it is never
+  written over unseen. The file is written in place and keeps its owner, its mode and its inode. One change of a
+  volume's files runs at a time, and each is audited with the path and the sizes, never the content. A new file, a
+  new folder, a rename and a delete go the same way.
+- **The history** (`core/file-history.ts`, the `file_versions` table): what a save found in the file that was no
+  version yet (`found`: something outside Space station wrote it) and what it wrote (`saved`), sealed with the master
+  key. At most 20 versions a file and 64 MiB in all. It moves with a rename on the page, and goes with a delete there
+  and with the volume (`Engine.removeVolume`).
+- **The rest**: `files.services` names the services that mount the volume and where their containers have it.
+  `files.check` (`core/file-syntax.ts`) warns of YAML and JSON that do not parse, and never blocks a save. The bus
+  kind `files` makes the page read again. The path rules and the limits both sides share are
+  `packages/shared/src/files.ts`; the line diff that the history shows is `packages/shared/src/text-diff.ts`.
 
 ### Proxy (Caddy)
 
@@ -805,24 +779,14 @@ The compose export lists the options next to each hostname, for the proxy that r
   `SPACE_STATION_GIT_SHA`. `core/env.ts` resolves them at deploy time. One resolver (`createResolver`) serves
   `resolveServiceEnv` (a service's variables) and `resolveText` (any text, as a value of a service, the shared
   variables or the server-wide ones), which also lists every variable it read, through other values too.
-- References in the image name and in mounts (the volume name, the host folder, the path in the container): the
-  spec keeps the text as written (a template); `spec.ts` checks what is written around the references
-  (`imageTemplateSchema`, `absPathTemplate`, `volumeTemplateProblem`), so every spec stored before still loads.
-  `packages/shared/src/templates.ts` (`resolveSpecTemplates`) resolves them as values of the service and checks what
-  they resolve to with the strict rules (an image Docker can pull, a volume name, an absolute path, no container path
-  twice). `resolveEnv` (`core/env.ts`) runs it with the variables, so its errors block the apply and its
-  dependencies order the deploys like the variables'. A pass over all services of a project prepares what it resolves
-  with once (`projectInputs`). A deployment stores what it resolved to: the image in `image_ref`, the mounts as JSON
-  in `mounts` (migration 006; NULL for a spec without references, and for every deployment before it).
-  `deploymentSpec` (`core/records.ts`) gives that run spec, which the engine, drift, the compose export, the update
-  check, the port scan and volume usage read, so a rollback or a drift check never resolves again with today's values;
-  `deploymentSettings` gives the spec as written, for diffs and the rollback preview. Once a variable an image name or
-  mount reaches changes, `derivedRedeploys` (`engine/apply.ts`, `templateChanges`) lists the service with an Image or
-  mount change from the deployed value to the new one. One that reaches a secret (`secretTexts`, `core/env.ts`) says
-  only that the resolved value changes. `mountResolver` resolves the mounts of many services for volume usage, the
-  delete paths and the shared-volume warning, skipping one that does not resolve; the review's mount warnings name a
-  volume or host folder as it resolves, or as written when it reaches a secret; `globalUses` and the canvas's arrows
-  count these references too.
+- References work in the image name and in mounts too (the volume name, the host folder, the path in the container).
+  [variables.md](variables.md) is the full reference: every rule, what is shown where, how secrets stay hidden, the
+  decisions and how it was built. In short: the spec keeps the text as written, `resolveSpecTemplates`
+  (`packages/shared/src/templates.ts`) resolves and checks it when a deploy is queued, and the deployment stores the
+  result (`image_ref`, and `mounts` of migration 006). `deploymentSpec` (`core/records.ts`) gives what a deployment
+  runs, `deploymentSettings` its settings as written. A rollback, the drift check and the compose export read the
+  stored result, never today's values. Once a variable changes, `derivedRedeploys` (`engine/apply.ts`) lists the
+  services whose image name or mounts resolve to something else.
 - Values are encrypted with AES-256-GCM (`security/secretbox.ts`) under `master.key`. The API returns secret values
   masked (`viewSpec` in `core/specs.ts`, `variables.list` in `trpc/routers/variables.ts`); revealing one is an audited
   call (`variables.reveal`, by `<project>/<service>:<name>` for a service's, its purpose in the detail: `reveal`,
@@ -831,24 +795,10 @@ The compose export lists the options next to each hostname, for the proxy that r
   for 30 s for a second click). Editing a secret loads its value into the dialog masked (`-webkit-text-security`, a
   row of dots where the browser has none), with an eye to show it; a value left untouched is not sent, so a newer one
   saved elsewhere is kept.
-- What a reference resolves to (`variables.resolve`, `resolveTexts` in `core/env.ts`): each text resolved with
-  everything staged, as the next deploy gets it, for a service, the shared or the server-wide variables, or the New
-  service dialog's draft (`draftResolveTarget`: its plain values that the texts reach, and its secrets by name only,
-  as a value that reaches one is never sent back). The query is sent as a POST (`lib/trpc.ts`), as many references or
-  a long value do not fit in a URL. A text that reaches a secret, directly or through other values, comes back without
-  a value. The rule of the UI: a setting shown and not edited shows what it resolves to, and the text as written is
-  the field's that edits it. A row of a variables table shows its value resolved, each reference's value underlined
-  with the reference on hover and focus, a secret as a lock (`ReferenceText`, `features/reference-text.tsx`), one
-  query per table for every reference in it; its Copy copies the value as written. The card and the sheet's header
-  name the image resolved (`serviceCard` in `trpc/views.ts`, `ShownSource`; as written when it reaches a secret or
-  does not resolve). A deployment (`deploymentSummary`) and the image above the exposed ports are named as written too
-  when the name reaches a secret, and the drift report says only that the mounts differ when one of them reaches a
-  secret. A field with references (`ReferenceInput`, `features/variable-suggest.tsx`: an `AutocompleteInput` that
-  completes `${{` like the value textarea) has a line under it with what it resolves to (`ResolvedLine`, each
-  reference put in place by `resolvedTextView`, `lib/resolved-references.ts`) or why the query failed, and the mounts'
-  captions (a new volume, its size, a missing folder) go by the resolved names. The review of staged changes keeps the
-  text as written, since the text is the edit, with each reference a chip that shows its value on hover
-  (`WrittenText`).
+- A setting shown and not edited shows what its references resolve to with everything staged; the text as written is
+  the field's that edits it, and the review's. The browser asks `variables.resolve` (`resolveTexts` in `core/env.ts`),
+  and a text that reaches a secret, directly or through other values, comes back without a value. Anything else that
+  shows a resolved name or path asks `secretTexts` first. See [variables.md](variables.md).
 - `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log.
 - `packages/shared/src/dotenv.ts` parses the raw .env editor without interpolation, so `$`, `#`, quotes and newlines
   stay as written. For the Compose import, which does interpolate, it also gives every assignment in order with a
@@ -925,17 +875,12 @@ suggestion is highlighted and Enter takes it.
   of streams, which ends a minute after the last one leaves; the container list is read again every 5 s, so a deploy's
   new container joins. The tab draws `metrics.service`'s 10-second samples up to the first live point
   (`withLive`, `features/metrics-ticks.ts`).
-- `metrics.overview` (the Resources page, `pages/resources.tsx`) lists every service of every project. For each it
-  gives the CPU and memory now (the sampler's `current`), the limits of its active deployment (`deploymentSpec`, not
-  newer settings), the highest stored minute of the last 7 days and the hours of minutes stored. It also gives the
-  server's CPUs and memory (`hostResources`). The highest minute comes from one grouped query over `metrics_1m`. That
-  query leaves out the minutes when a deployment of the service ran, listed once by a recursive CTE and joined by
-  service and minute: a memory limit applies to each container, and a start-first deploy's minutes would read
-  double. It is kept for the current minute, since the table changes only once a minute. The hints, the sort and the
-  totals are `apps/web/src/lib/resources.ts`, with the thresholds as named constants (90% of the limit, a limit 4×
-  the use, 24 hours of samples, and a suggested limit of the first memory slider stop at 1.5× the highest minute). A
-  hint links to `#resources`, the Resources section of the service's Advanced tab, which scrolls into view on
-  arrival.
+- `metrics.overview` (the Resources page, `pages/resources.tsx`) lists every service of every project with its CPU
+  and memory now, the limits of its active deployment and its highest stored minute of the last 7 days, plus the
+  server's CPUs and memory. One grouped query over `metrics_1m` gives the highest minute, leaving out the minutes a
+  deployment of the service ran (a start-first deploy reads double), and is kept for the current minute. The hints,
+  sort and totals are `apps/web/src/lib/resources.ts`. [resources.md](resources.md) has all of it, and how it was
+  built.
 - `engine/drift.ts` `DriftChecker` compares every active container with its deployment every 60 s. It only reads;
   a redeploy is the fix it offers, except for a limit the server's kernel does not support, which a new container
   would miss too. Busy services are skipped.
@@ -962,6 +907,9 @@ suggestion is highlighted and Enter takes it.
   fallback warning, or the error "Cannot pull <ref>: <reason>". Unsubscribing stops the pull.
 
 ### Terminal
+
+[terminal.md](terminal.md) is the full reference: every step, the limits, the security, the decisions and how it was
+built. In short:
 
 The service sheet's Terminal tab is a shell in the service's running container, over a WebSocket of its own:
 `GET /api/services/:id/terminal?cols=&rows=[&root=1]` (`http/terminal.ts`; a plain GET gets 404). Not a tRPC
@@ -1088,6 +1036,9 @@ audit log.
 
 ### Image updates
 
+[image-updates.md](image-updates.md) is the full reference: what the user sees, every rule, how it was built and
+how to change it. In short:
+
 `engine/updates.ts` checks whether what a service's applied settings name has moved on since its active deployment.
 The registry client (`docker/registry.ts`) speaks the OCI distribution API anonymously: a `401` with a Bearer
 challenge gets a token from the challenge's realm (HTTPS only, the scope `repository:<repo>:pull`), kept per
@@ -1149,72 +1100,19 @@ item, which follows the redeploy's rule.
 
 ### Notifications
 
-`notify/` tells the admin of what needs them, in the notification center and through the channels of Settings →
-Notifications. `Notifier` (`notifier.ts`, `app.notify`) decides what is news, keeps it, queues it and delivers it;
-`messages.ts` makes an event a title, a text and a severity (pure); `channels.ts` makes it a request, one shape per
-type; `watch.ts` follows the services' statuses. The hooks return at once and never throw: whatever goes wrong is
-logged, and no deploy, check or timer waits for a message.
+`notify/` tells the admin of what needs them, in the notification center (the bell and the Notifications page) and
+through the channels of Settings → Notifications: ntfy, Gotify and webhooks. [notifications.md](notifications.md) has
+all of it: what is told and when, the way of a message, the limits, the rules to keep, how to add an event or a channel
+type, and how it was built. In short:
 
-**What is told once.** `notified` holds a state per key, and a message is made only when the state is another one, so
-a restart repeats nothing and still knows what was broken before it:
-
-| Key                | State                                                       | Told by                                      |
-| ------------------ | ----------------------------------------------------------- | -------------------------------------------- |
-| `service:<id>`     | the status (`crashed`, `oom`…), then `ok`                   | `ServiceWatch`                               |
-| `deploy:<id>`      | the service's last deployment that was told of              | the engine's `deploymentEnded` hook          |
-| `update:<id>`      | the digest or commit that was found                         | `checkAll` (`updatesChecked`)                |
-| `backup`           | `failed`, then `ok`                                         | the daily copy, Back up now (`backupDone`)   |
-| `cert:<domain id>` | `failed` or `renewal:<expiry of the one in use>`, then `ok` | `refreshCertificates` (`certificateChecked`) |
-
-The notification center takes every message, so a channel added later hears only of what comes after. An `ok` is told
-only after a problem was. A renewal's error is known from Caddy's log, which a restart of Space station forgets, so a
-renewal counts as made only once the certificate's date moved. The start forgets the rows of deleted services and
-domains (`prune`).
-
-- **Deployments**: the engine calls `deploymentEnded(id)` wherever one ends: the `finally` of `#run` (after a crash of
-  the run too), the recovery of an interrupted one, and an enqueue that fails at once. The notifier reads the row: a
-  failed one is told, with its stored error (redacted when it was stored, and `redactUrls` again) and what Docker says
-  runs now; one a user cancelled is not. One that a shutdown cancelled (`SHUTDOWN_ERROR`) is told at the next start
-  (`tellCutShort`, not one older than a week), as the queue would die with the process. An active one is told when
-  `auto-update` started it, which only the audit log knows (`deploy.update`).
-- **Services** (`watch.ts`): the status is the cards' own (`Engine.status`). `crashing`, `crashed`, `oom`, `unhealthy`
-  and `missing` are down once they hold for 30 s, and it is back after 60 s online. From one problem to another at most
-  one message per 10 minutes. Nothing is looked at before Docker is connected, the first refresh is in and the recovery
-  is done, nor while Docker does not answer; a busy service (deploying, recovering, an action) is left alone and its
-  clock starts again after. What was told of one the user stops is forgotten. One that was told down and then ended by
-  itself (a job that went well) for 60 s is noted as `ended`: its next failure is news, and so is that it is online for
-  good. It looks when the bus says a service changed, when a timer for the 30 or 60 s ends, and every minute.
-- **Updates**: one message per check lists the services whose update was not told. Those that update automatically are
-  left out: their update, or its failure, is a deployment.
-
-**The notification center** (`inbox.ts`, the `notifications` table): `#post` stores each message before it is queued for
-the channels, with or without one that takes it; the test message and "N more held back" are a channel's own and are not
-in it. One that cannot be stored (a full disk) waits in memory and is tried again with the next message and every minute
-(`keepWaiting`). `inbox.unread` is the bell's count (`components/notification-bell.tsx`, in every page's top bar): red
-while an `error` or a `warning` is unread, blue for `success` and `info` only (`lib/inbox.ts`). `inbox.list` gives the
-Notifications page the newest first, 50 at a time, without a link when the service is gone. Opening it marks everything
-as read (`inbox.markRead`, only while the tab is visible; its answer says from which one on they were new, so the older
-ones loaded later are marked too), and `inbox.remove` and `inbox.clear` are the clean-up. Both "up to" calls take the
-newest id the page had (for the clean-up, when its dialog opened), and an id is never used again, so what came in since
-stays. The newest 1000 are kept, for 90 days (`pruneInbox`, with the old audit entries). The bus kind `notifications`
-refreshes both.
-
-**Delivery.** Each channel has a queue in memory, sent in order, so "back online" never overtakes "crashed". A message a
-server does not take within 10 s, or refuses, is tried again after 10 s, 1 minute and 5 minutes, then dropped; those
-that waited behind it for as long get one try each. Of the messages it took, a channel gets at most 20 in 10 minutes;
-the rest are counted and told as one "N more held back" when the window allows. `last_sent_at` and `last_error` are on
-the row, for the settings they were sent with. A change of the channel wakes its queue.
-
-**Requests** (`channelRequest`): ntfy's JSON publishing at the server's root, Gotify's `POST /message`, or the
-webhook's own payload (listed in [server-setup.md](server-setup.md#webhook)). Tokens go in headers only. `send` follows
-no redirect, reads at most 4 KB of a refusal, masks the token in what it says, and names the server's host only: a
-webhook's path is often its key, so it is masked too where the server quotes it. The address in a message
-(`stationUrl`) is `panelRoute`'s hostname, else the server LAN IP and the port, else none.
-
-**API** (`notifications.*`): `list` says that there is a token (`secretSet`), never what it is; a save or a test
-without one uses the stored one, refused when the address has another origin (`channelOrigin`). The rules of the fields
-are in `packages/shared/src/notifications.ts`, so the dialog says the same as the server. Tests give the `Notifier` a
-sender of their own; the e2e spec points a webhook at a listener on this machine.
+- `Notifier` (`notifier.ts`, `app.notify`) decides what is news, keeps it, queues it and delivers it; `watch.ts` follows
+  the services' statuses, `messages.ts` makes the texts, `channels.ts` the requests, and `inbox.ts` keeps the center.
+- The rest of the server calls its hooks, which return at once and never throw: the engine at the end of a deployment
+  (`deploymentEnded`), `checkAll` after an update check, the database copy, and the proxy manager for each domain's
+  certificate. No deploy, check or timer waits for a message.
+- `notified` holds the state told last per key, so nothing is told twice, also across restarts.
+- A message is stored in `notifications` first, with or without a channel, then queued in memory for each channel told
+  of its event.
 
 ### Docker safety
 
@@ -1364,39 +1262,11 @@ name proved to be this instance's (or there is none).
   and tmpfs mounts of the Advanced tab): what is stored and not touched keeps its exact value, also where a line
   cannot say it (a label with line breaks, an entrypoint of `[]`). A command field emptied by hand means the image's
   own.
-- GPUs (Advanced tab, `features/gpu-field.tsx`): a drop-down with None, the server's Intel and AMD cards, and the GPUs
-  Docker gives (`advanced.gpus`): All GPUs, a number of them, or Choose GPUs…, which adds a list to pick from. The
-  choices and what each sets are in `lib/gpus.ts` (web); the rules, words and warnings in
-  `packages/shared/src/gpus.ts`; the chosen ids are compared as a set (`advancedOf`).
-  - The cards come from `gpuCards()` (`docker/gpu-cards.ts`): a folder helper with `/dev` mounted read-only reads the
-    PCI devices of `/sys`, which every container sees: vendor, driver, render node (only when `/dev` has it, and whether
-    it is the only one there) and that node's group, and an NVIDIA card's model and UUID from its driver's files in
-    `/proc`. The helper runs without SELinux's confinement, whose older policies hide files under `/dev`. Kept for 5 minutes per
-    connection, a failure (`null`, not "no card") for 30 seconds. Callers wait for at most 6 seconds from the start of a
-    lookup, the page asks again for a minute while the cards are not known, and a lookup that hangs for 2 minutes is
-    started again. A GPU that is no PCI card is not found, so finding none never hides a choice.
-  - An Intel or AMD card is no setting of its own: choosing it writes `advanced.devices` and `advanced.groupAdd`
-    (`chooseGpus`), and the drop-down reads the card back from them (`gpuChoiceOf`), so an import or a hand-set
-    `/dev/dri` with its group shows as the card, and anything else with a card's device as Set under Devices. Choosing the
-    card then adds what is missing. Going back to an earlier choice brings back the text it had (`GpuMemory`), until the
-    user edits the fields.
-  - The container gets them as `HostConfig.DeviceRequests` (`gpuDeviceRequests` in `spec-to-container.ts`), what
-    `docker run --gpus` sends: a count (-1 for all) or ids for the driver Docker picks, and CDI names
-    (`nvidia.com/gpu=0`) in a request of their own for the `cdi` driver, which takes only names.
-  - `hostGpus()` (`docker/host.ts`, `system.gpus`) adds the runtimes and CDI devices of `docker info`. Docker lists
-    GPUs only as CDI devices (API 1.50), so the list has the NVIDIA cards found, by model and stored by UUID (a number
-    can become another card's when the server restarts), and an id can be typed. A
-    sign that Docker can give a GPU is the runtime or a CDI device of NVIDIA or AMD, not any CDI device: Docker Desktop
-    lists `docker.com/gpu=webgpu`, and `--gpus all` fails there. Without a sign, `gpuWarnings` says what the server
-    lacks for the card it has (`noGpuReason`), and for an NVIDIA card that only lacks the toolkit the field shows the
-    commands (`toolkitCommands`).
-  - Docker resolves the request when the container starts. When it can't, the deploy fails at that step with Docker's
-    message and what to fix (`gpuHint`, through `withDockerHint` in `engine.ts`), and the old container is started
-    again, as after any failed recreate.
-  - The compose export writes `deploy.resources.reservations.devices`. The imports read that, `gpus:`, `--gpus`, CDI
-    names under `devices:` or `--device`, and the older `runtime: nvidia` with `NVIDIA_VISIBLE_DEVICES`.
-  - Drift does not check them: Docker cannot change them on a container that exists, so they differ only in a container
-    that was replaced, which the other checks see.
+- GPUs (Advanced tab, `features/gpu-field.tsx`): a drop-down with the server's Intel and AMD cards, which choosing one
+  gives as Devices and Supplementary groups, and the GPUs Docker gives (`advanced.gpus`), which become
+  `HostConfig.DeviceRequests`, as `docker run --gpus` sends. The cards are looked up by a folder helper
+  (`docker/gpu-cards.ts`), and the review warns, but never refuses, when Docker shows no sign of a GPU. How it works,
+  why it was built so, its tests and its limits: [gpus.md](gpus.md).
 - Capabilities (Advanced tab, `AdvancedSection`): Add capabilities and Drop capabilities are pickers
   (`features/capability-picker.tsx`): the chosen ones as chips (what each allows in a tooltip, on hover, focus or a
   tap; a cross to remove it, which hands the focus to the next chip's cross or the button) and a button that opens the
@@ -1474,24 +1344,12 @@ name proved to be this instance's (or there is none).
   `hooks/use-project-page.ts`; the settings page has the same `projectSlug` parameter); from elsewhere it opens at the
   top.
 - The Files page of a volume (`pages/volume-files.tsx`, its rules in `lib/files.ts`; see [Files](#files)): the tree
-  (`features/file-tree.tsx`: a folder is listed when it is opened; `role="tree"` with the arrow keys, Home, End, F2,
-  Delete and the context-menu key; its buttons, the row menu, and the dialogs that name and delete), the editor
-  (`features/file-editor.tsx`: CodeMirror 6, in the page's chunk, coloured as the syntax `fileLanguage` tells from
-  the name and, for a `.conf`, from the text), the history (`features/file-history.tsx`) and its line diff
-  (`features/text-diff.tsx`). The file shown is in the address (`?file=<path>`), which follows a rename. Save writes
-  at once, with no dialog. A file with unsaved edits keeps its pane, hidden, while another is shown (its editor,
-  with the text and the undo history): the page holds their paths (`edited`), the tree marks them with a dot
-  (`rowEdited`: a closed folder that holds one too), and a rename carries their text to the new path. A pane holds
-  three texts: what the editor counts as saved (`base`), a copy the server sent while the editor had edits
-  (`theirs`), and the editor's own. `onServerCopy` says what a new copy from the server means: the editor's own
-  save answered late, a reload when there are no edits to lose, or a conflict the user settles (Show the change,
-  Load it, or a save over it, as the notice says). Discard puts the saved text back as one step of the undo
-  history. Leaving the page with unsaved edits asks once for all files (`useBlocker`, `leaveQuestion`); another file
-  of the volume never asks. Ctrl/Cmd+S is the shown pane's listener on the document, which lets an open dialog be.
-  The syntax warning (`files.check`, asked once the typing pauses) is in the status line under the editor.
-  `files.list`, `files.read` and `files.count` travel in a batch of their own (`lib/trpc.ts`), so a helper
-  that is slow to start does not hold back the page's other queries. On a phone the tree shows while no file is
-  open, and the editor while one is.
+  (`features/file-tree.tsx`), the editor (`features/file-editor.tsx`: CodeMirror 6, in the page's chunk), the history
+  (`features/file-history.tsx`) and its line diff (`features/text-diff.tsx`). The file shown is in the address
+  (`?file=<path>`). Save writes at once, with no dialog. A file with unsaved edits keeps its pane, hidden, while
+  another is shown, and the tree marks it with a dot. `onServerCopy` says what a new copy from the server means for
+  an editor: a reload when there are no edits to lose, or a notice the user settles. The page's state, its three
+  texts, the keys and the batch its queries travel in are in [files.md](files.md#the-page).
 - The Networks page (`pages/networks.tsx`) has two tables: Shared networks (`networks.list`) and Project networks
   (`networks.projects`), each row with its addresses (`listedAddresses` in `lib/network-settings.ts`: Docker's subnet
   and gateway while Space station's network exists, else the settings' block, else "Automatic"; marked custom and
@@ -1697,7 +1555,6 @@ name proved to be this instance's (or there is none).
 - On Docker Desktop, the detected LAN IP is the VM's (192.168.65.x), not the Mac's.
 - Drift detection has no way to ignore a difference. A service on a shared network Space station has no record of still
   gets `s-<slug>` on deploy, and drift reports it with a general message.
-- Notifications have no quiet hours and no muting of one project or service, and outside the web app they go to ntfy,
-  Gotify and webhooks only. Drift, low disk space, Docker not answering and sign-ins are not told. "Back online" after
-  a crash loop comes about 10 minutes after the last restart, as the card shows Crashing until then.
+- What notifications leave out (quiet hours, muting, other channels and events) is in
+  [notifications.md](notifications.md#limits).
 - Not built: auto-deploy on push, several hosts, replicas, environments, private registries.

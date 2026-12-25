@@ -2,11 +2,17 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec, type ServiceSpec, type Variables } from '@space-station/shared'
+import { defaultSpec, type Mount, type ServiceSpec, type Variables } from '@space-station/shared'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { Bus } from '#/bus.ts'
-import { type DeploymentRow, deploymentEnv, getProject } from '#/core/records.ts'
+import {
+  type DeploymentRow,
+  deploymentEnv,
+  deploymentSettings,
+  deploymentSpec,
+  getProject,
+} from '#/core/records.ts'
 import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
@@ -15,12 +21,13 @@ import { ContainerStates } from '#/docker/state.ts'
 import { stagedSummary } from '#/engine/apply.ts'
 import { Engine } from '#/engine/engine.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
+import { containerFingerprint } from '#/engine/spec-to-container.ts'
 import { REDACTED } from '#/security/redact.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
 // Secrets in what a deployment records (its log, its error, each step's reason), the commit a GitHub build gets as
-// SPACE_STATION_GIT_SHA, which commit an apply builds, the build's work dir, and what a shutdown cancels. GitHub
+// SPACE_STATION_GIT_SHA (in its mounts too), which commit an apply builds, the build's work dir, and what a shutdown cancels. GitHub
 // builds run against a fake `git` and `docker` on PATH: git checks out an empty Dockerfile, and docker prints the
 // build values it was given, as a careless RUN step would (a secret's from the variable its `--secret id=…,env=…`
 // names). The GitHub API is unreachable, as when it is rate limited.
@@ -98,6 +105,8 @@ interface Box {
   name: string
   labels: Labels
   env: string[]
+  /** Its host folder mounts, as `folder:path`. */
+  mounts: string[]
   running: boolean
 }
 
@@ -157,9 +166,21 @@ class FakeDocker {
     }
   }
 
-  async createContainer(o: { name: string; Labels: Labels; Env: string[] }) {
+  async createContainer(o: {
+    name: string
+    Labels: Labels
+    Env: string[]
+    HostConfig?: { Mounts?: { Source: string; Target: string }[] }
+  }) {
     if (this.createError) throw this.createError
-    const c: Box = { id: `cid${++this.#seq}`, name: o.name, labels: o.Labels, env: o.Env, running: false }
+    const c: Box = {
+      id: `cid${++this.#seq}`,
+      name: o.name,
+      labels: o.Labels,
+      env: o.Env,
+      mounts: (o.HostConfig?.Mounts ?? []).map((m) => `${m.Source}:${m.Target}`),
+      running: false,
+    }
     this.containers.set(c.id, c)
     return this.getContainer(c.id)
   }
@@ -422,6 +443,88 @@ describe('a GitHub build', () => {
     expect(deploymentEnv(s.app, d)).toMatchObject({ SPACE_STATION_GIT_SHA: HEAD, RELEASE: HEAD })
     // the API was out of reach: the message comes from the checkout
     expect(d).toMatchObject({ git_message: 'Fix the thing', git_author: 'Ada' })
+  })
+
+  describe('with the commit in a mount', () => {
+    const folder = (source: string, target: string): Mount => ({
+      type: 'bind',
+      source,
+      target,
+      readOnly: false,
+    })
+    const mounted = (source: ServiceSpec['source'], ...mounts: Mount[]) => ({
+      ...spec(source, buildVariables),
+      mounts,
+    })
+    const cache = folder('/srv/${{SPACE_STATION_GIT_SHA}}/in', '/cache/${{RELEASE}}')
+    const project = (app: App) => {
+      const p = getProject(app, 'prj_shop')
+      if (!p) throw new Error('no project')
+      return p
+    }
+
+    it('mounts the path of the commit it builds, also through a variable, and leaves nothing to redeploy', async () => {
+      const s = setup(sharedSecrets)
+      const plain = folder('/srv/plain', '/plain')
+      const d = await s.deploy(mounted(github(), cache, plain))
+      expect(d.status, d.error ?? '').toBe('active')
+      const resolved = [folder(`/srv/${HEAD}/in`, `/cache/${HEAD}`), plain]
+      expect(JSON.parse(d.mounts ?? '')).toEqual(resolved)
+      expect(s.docker.containers.get(d.container_id ?? '')?.mounts).toEqual([
+        `/srv/${HEAD}/in:/cache/${HEAD}`,
+        '/srv/plain:/plain',
+      ])
+      expect(deploymentSpec(s.app, d).mounts).toEqual(resolved)
+      // the settings keep what was written
+      expect(deploymentSettings(s.app, d).mounts).toEqual([cache, plain])
+      expect((await stagedSummary(s.app, project(s.app))).items).toEqual([])
+    })
+
+    it('needs no new container for an apply of the same commit that changes only what applies live', async () => {
+      const s = setup(sharedSecrets)
+      const first = await s.deploy(mounted(github(), cache))
+      const next = mounted(github(), cache)
+      const kept = await s.deploy({ ...next, resources: { ...next.resources, memoryMb: 512 } })
+      expect(kept.status, kept.error ?? '').toBe('active')
+      expect(kept.mounts).toBe(first.mounts)
+      // what the engine compares to apply it live; the fake docker gives every build an image of its own
+      const fingerprint = (d: DeploymentRow) =>
+        containerFingerprint(deploymentSpec(s.app, d), deploymentEnv(s.app, d), 'sha256:same')
+      expect(fingerprint(kept)).toBe(fingerprint(first))
+    })
+
+    it('mounts the path of a pinned commit', async () => {
+      const s = setup(sharedSecrets)
+      const d = await s.deploy(mounted(github(PINNED), cache))
+      expect(d.status, d.error ?? '').toBe('active')
+      expect(s.docker.containers.get(d.container_id ?? '')?.mounts).toEqual([
+        `/srv/${PINNED}/in:/cache/${PINNED}`,
+      ])
+    })
+
+    it('stores the mounts without a commit when it ends before one is picked, as its env', async () => {
+      const s = setup(sharedSecrets)
+      const d = await s.deploy(mounted({ ...github(), branch: 'gone' } as ServiceSpec['source'], cache))
+      expect(d.status).toBe('failed')
+      expect(d.error).toContain('no branch or tag gone')
+      expect(JSON.parse(d.mounts ?? '')).toEqual([folder('/srv//in', '/cache/')])
+      expect(deploymentEnv(s.app, d)).not.toHaveProperty('SPACE_STATION_GIT_SHA')
+    })
+
+    it('says that a volume name does not fit, without the stand-in for the commit', async () => {
+      const s = setup(sharedSecrets)
+      const d = await s.deploy(
+        mounted(github(), {
+          type: 'volume',
+          volume: 'c-${{SPACE_STATION_GIT_SHA}}',
+          target: '/c',
+          readOnly: false,
+        }),
+      )
+      expect(d.status).toBe('failed')
+      expect(d.error).toContain('resolves to "c-<commit>", which is not a volume name')
+      expect(`${d.error}${d.mounts}${s.log(d.id)}`).not.toContain('space-station-git-sha')
+    })
   })
 
   it('gets a pinned commit as SPACE_STATION_GIT_SHA', async () => {

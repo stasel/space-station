@@ -123,8 +123,11 @@ describe('the look at the graphics cards', () => {
   it('answers for this server, and leaves no helper behind', async () => {
     const gpus = await h.api.system.gpus.query()
     expect(gpus?.runtimes).toContain('runc')
-    // Docker let the helper see /dev and /sys: a list, not null
-    expect(gpus?.cards).toBeInstanceOf(Array)
+    // Docker let the helper see /dev and /sys: a list, not null. Null is also "not yet" on a busy machine, where the look
+    // takes longer than a caller waits (GPU_CARDS_WAIT_MS), so it is asked again, as the page does
+    await expect
+      .poll(async () => (await h.api.system.gpus.query())?.cards, { interval: 1_000, timeout: 60_000 })
+      .toBeInstanceOf(Array)
     const { docker } = h.panel.app.docker.get()
     const filters = instanceFilter(h.panel.app.instanceId)
     await expect

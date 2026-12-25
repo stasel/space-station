@@ -189,7 +189,7 @@ export interface FileWritten {
 
 /**
  * Reads and changes the files of volumes. The Docker one below is the real thing; the unit tests of what builds on
- * it (the history, the save with its restart, the API) pass one that keeps files in a folder of their own.
+ * it (a save, the API) pass one that keeps files in memory (test/unit/file-fakes.ts).
  */
 export interface VolumeFileStore {
   /** The entries of a folder (`''`: the volume's folder). */

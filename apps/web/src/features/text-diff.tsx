@@ -81,8 +81,8 @@ function Line({ line }: { line: DiffLine }) {
 }
 
 /**
- * The diff's lines in a box that scrolls both ways. `label` names it for a screen reader ("Your change to
- * default.conf").
+ * The diff's lines in a box that scrolls both ways. `label` names it for a screen reader ("What changed in
+ * default.conf on the server").
  */
 export function TextDiffView({
   diff,

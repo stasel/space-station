@@ -200,6 +200,7 @@ The owner prefers a simple, quiet interface: show information when it is needed,
 - **A schema change**: a new `apps/server/src/db/migrations/NNN_name.sql` with the next number per change, and its
   hash in `apps/server/test/unit/migrations-frozen.test.ts`. Never edit a migration that is in the repository,
   `001_init.sql` included: a database applies each file once, so an install would keep its old schema.
+- **A new notification event or channel type**: the steps are in [notifications.md](notifications.md#extending-it).
 - **A new e2e spec**: `e2e/<name>.spec.ts` plus a project for it in `playwright.config.ts` with its dependencies
   (usually `auth`) and `storageState: AUTH_FILE`. The config refuses to load while a spec has no project.
 

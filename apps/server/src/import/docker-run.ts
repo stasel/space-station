@@ -620,7 +620,7 @@ function translateCommand(
     const visible = variables.NVIDIA_VISIBLE_DEVICES?.value
     const old = nvidiaRuntimeGpus(visible === undefined ? visible : interp.written(visible))
     spec.advanced.gpus = old.gpus
-    notes.push(old.note)
+    notes.push(...old.notes)
   } else {
     const gpus = gpusFromRequests(gpuRequests)
     spec.advanced.gpus = gpus.gpus

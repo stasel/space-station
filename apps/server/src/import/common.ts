@@ -600,6 +600,18 @@ export const cdiRequest = (id: string): GpuRequest => ({
 /** What NVIDIA's runtime gives a container anyway; the others have to be asked for (NVIDIA_DRIVER_CAPABILITIES). */
 const USUAL_GPU_CAPS = new Set(['gpu', 'nvidia', 'compute', 'utility'])
 
+/** The ids as the setting takes them, with a note when there are more than it holds. */
+function namedGpus(named: Iterable<string>): { gpus: Gpus; notes: ImportNote[] } {
+  const ids = [...new Set(named)]
+  return {
+    gpus: { type: 'ids', ids: ids.slice(0, MAX_GPU_IDS) },
+    notes:
+      ids.length > MAX_GPU_IDS
+        ? [{ level: 'skip', text: `Only the first ${MAX_GPU_IDS} GPUs are kept` }]
+        : [],
+  }
+}
+
 /**
  * The GPU setting for a service's requests, with a note for each part it has no room for. All of them wins over ids,
  * and ids over a number: Docker would make every request, and a service has one setting. Several numbers are the
@@ -645,8 +657,8 @@ export function gpusFromRequests(requests: readonly GpuRequest[]): { gpus: Gpus;
   }
   if (ids.size) {
     if (count) skip(`A count of ${count} GPUs is left out: it gets the ones named`)
-    if (ids.size > MAX_GPU_IDS) skip(`Only the first ${MAX_GPU_IDS} GPUs are kept`)
-    return { gpus: { type: 'ids', ids: [...ids].slice(0, MAX_GPU_IDS) }, notes }
+    const named = namedGpus(ids)
+    return { gpus: named.gpus, notes: [...notes, ...named.notes] }
   }
   return { gpus: count ? { type: 'count', count } : { type: 'off' }, notes }
 }
@@ -657,7 +669,7 @@ export function gpusFromRequests(requests: readonly GpuRequest[]): { gpus: Gpus;
  * not set here, the image has it, nearly always as `all`. Space station leaves the runtime out and asks Docker for the
  * same GPUs. The variable stays: Docker writes its own over it.
  */
-export function nvidiaRuntimeGpus(visible: string | undefined): { gpus: Gpus; note: ImportNote } {
+export function nvidiaRuntimeGpus(visible: string | undefined): { gpus: Gpus; notes: ImportNote[] } {
   const words = (visible ?? 'all')
     .split(',')
     .map((s) => s.trim())
@@ -665,16 +677,20 @@ export function nvidiaRuntimeGpus(visible: string | undefined): { gpus: Gpus; no
   if (!words.length || (words.length === 1 && /^(?:none|void)$/.test(words[0] ?? '')))
     return {
       gpus: { type: 'off' },
-      note: { level: 'skip', text: 'The nvidia runtime is left out: NVIDIA_VISIBLE_DEVICES names no GPU' },
+      notes: [{ level: 'skip', text: 'The nvidia runtime is left out: NVIDIA_VISIBLE_DEVICES names no GPU' }],
     }
   const note: ImportNote = { level: 'info', text: 'The nvidia runtime is imported as the GPUs setting' }
-  if (words.every(isGpuId))
-    return { gpus: { type: 'ids', ids: [...new Set(words)].slice(0, MAX_GPU_IDS) }, note }
+  if (words.every(isGpuId)) {
+    const named = namedGpus(words)
+    return { gpus: named.gpus, notes: [note, ...named.notes] }
+  }
   return {
     gpus: { type: 'all' },
-    note: words.includes('all')
-      ? note
-      : { level: 'warn', text: 'NVIDIA_VISIBLE_DEVICES could not be read: it gets all GPUs' },
+    notes: [
+      words.includes('all')
+        ? note
+        : { level: 'warn', text: 'NVIDIA_VISIBLE_DEVICES could not be read: it gets all GPUs' },
+    ],
   }
 }
 

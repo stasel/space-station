@@ -31,8 +31,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   the new one starts, a brief downtime.
 - **Depends on**: a service lists the services of its project it needs (a database, a cache), as Compose's
   `depends_on`, on its General tab. Starting it starts them first, each once the one before passes its health check;
-  stopping one of them stops the services that need it first, after a dialog that names them. Deploys wait for them
-  too. Restart acts on the one service. The canvas draws each dependency as a solid arrow.
+  stopping one of them stops the services that need it first, after a dialog that names them. Staged changes deploy in
+  that order too. Restart acts on the one service. The canvas draws each dependency as a solid arrow
+  ([details](docs/depends-on.md)).
 - **Image updates**: Space station checks every 6 hours (Settings → Updates) whether a service's tag names a newer
   image than the one it runs, e.g. `postgres:17` once 17.7 is out, and whether its branch has a newer commit. A small
   arrow in the accent colour on the service card and its sheet shows it, and **Update** under its Source (or in its
@@ -138,7 +139,7 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   what is left out before it stages anything, as a new project or into one you have. Placeholder passwords such as
   `changeme` become random secrets, a password a service shares with a service it depends on becomes a reference to
   it, volumes get the project's name in front, and a host port already in use is flagged. Nothing deploys until you
-  review it.
+  review it ([details](docs/import.md)).
 - **A way out**: export any project as a `docker-compose.yml` that runs the same containers without Space station
   (Project settings → Export).
 
@@ -195,11 +196,18 @@ apps/server       Fastify + tRPC API, deploy engine, Docker adapter, Caddy manag
 apps/web          React 19 + Vite, Tailwind v4 + shadcn/ui, TanStack Router and Query
 e2e               Playwright tests against a throwaway instance
 deploy            Space station's Dockerfile and bootstrap compose file
-docs              server setup, architecture, development
+docs              server setup, architecture, development, notifications, GPUs
 ```
 
 - [docs/architecture.md](docs/architecture.md): how Space station works inside, with a code map per feature.
+- [docs/depends-on.md](docs/depends-on.md): Depends on, its rules, how it is built and why.
 - [docs/development.md](docs/development.md): environment variables, conventions, recipes, tests and dev problems.
+- [docs/files.md](docs/files.md): how the Files page of a volume works, its rules, and how and why it was built so.
+- [docs/gpus.md](docs/gpus.md): how GPUs for services work, and how and why they were built that way.
+- [docs/image-updates.md](docs/image-updates.md): how image updates work, and how they were built.
+- [docs/import.md](docs/import.md): how Compose and `docker run` import reads, plans and stages, and how it was built.
+- [docs/notifications.md](docs/notifications.md): how notifications work, how to extend them, and how they were built.
+- [docs/variables.md](docs/variables.md): variable references and secrets, what is shown where, and how it was built.
 - [AGENTS.md](AGENTS.md): instructions for coding agents (`CLAUDE.md` points Claude Code to it).
 
 ## Security model

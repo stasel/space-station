@@ -1,7 +1,7 @@
 /**
- * A syntax check of a file about to be saved (the Files page's review): YAML and JSON, told by the file's name. What
- * it finds is a warning, never a refusal: some apps read a dialect of their own (comments in JSON, templates in
- * YAML), and the file is the user's.
+ * A syntax check of a file's text as it is edited (the Files page says what it finds in the status line under the
+ * editor): YAML and JSON, told by the file's name. What it finds is a warning, never a refusal: some apps read a
+ * dialect of their own (comments in JSON, templates in YAML), and the file is the user's.
  */
 import { fileBaseName } from '@space-station/shared'
 import { parseAllDocuments } from 'yaml'

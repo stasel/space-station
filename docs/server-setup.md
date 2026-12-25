@@ -476,7 +476,8 @@ refuses more than `fs.nr_open` (1048576 unless raised on the host). Names withou
 small helper container for a moment that reads the server's PCI devices and `/dev`, and changes nothing. A change of the
 setting needs a new container, and the old one stops first, so that the two never share a GPU's memory.
 
-Space station sets up the service, not the server: installing a driver or a toolkit takes root there.
+Space station sets up the service, not the server: installing a driver or a toolkit takes root there. How the feature
+works inside is in [gpus.md](gpus.md).
 
 | Card   | On the server, once                              | On the Advanced tab                         |
 | ------ | ------------------------------------------------ | ------------------------------------------- |
@@ -537,10 +538,13 @@ sudo docker run --rm --gpus all ubuntu nvidia-smi
 ### When it doesn't work
 
 The review and the Advanced tab warn when Docker shows no GPU it could give, and say what the server lacks for the card
-it has. It is only a warning: Docker doesn't say which GPUs it can give, and Space station only finds PCI cards, so not an
-NVIDIA Jetson, a Raspberry Pi's graphics or a GPU under WSL. A deploy that fails for it says so in its error, with
-Docker's own message ("could not select device driver", "failed to discover GPU vendor" or "CDI device injection
-failed"), and the service goes back to its previous container.
+it has. It is only a warning: Docker doesn't say which GPUs it can give, and Space station only finds PCI cards, so not
+most NVIDIA Jetson boards, a Raspberry Pi's graphics or a GPU under WSL. A deploy that fails for it says so in its
+error, with Docker's own message ("could not select device driver", "failed to discover GPU vendor" or "CDI device
+injection failed"), and the service goes back to its previous container.
+
+"AMD CDI spec not found" is about an NVIDIA GPU, whatever it says: Docker was started before the NVIDIA Container
+Toolkit was installed. Restart Docker.
 
 ## Drift detection
 
@@ -605,7 +609,7 @@ The checks never pull: they read the tag's digest with a request Docker Hub does
 limit, and the tag list. When a higher version is listed, they also read when it and your tag were pushed: on Docker
 Hub from its own API, on other registries from the image's small config file, never its layers. They send registries no
 credentials, so a private image says it can't be checked. An image built or tagged on the server itself, with no
-registry behind it, says the same.
+registry behind it, says the same. How the feature works inside is in [image-updates.md](image-updates.md).
 
 ## Notifications
 
@@ -725,7 +729,7 @@ folder button), or with the folder button of a volume mount on a service's Volum
 
 Each save, new file, rename and delete is in the audit log with the path and the sizes, never the content. Opening a
 file is not recorded. Host folder mounts and a container's own files are not on the Files page: the Terminal tab
-reaches those.
+reaches those. How the page works inside, and how it was built, is in [files.md](files.md).
 
 ## Restarts during a deploy
 

@@ -18,12 +18,22 @@ confirms in the manual clean-up.
 
 ## Read next
 
-| For                                                        | Read                                         |
-| ---------------------------------------------------------- | -------------------------------------------- |
-| what the product does, the commands, the security model    | [README.md](README.md)                       |
-| how it works inside, with a code map per feature           | [docs/architecture.md](docs/architecture.md) |
-| setup, env vars, conventions, recipes, tests, dev problems | [docs/development.md](docs/development.md)   |
-| running it on a server, ports, DNS names, backups          | [docs/server-setup.md](docs/server-setup.md) |
+| For                                                         | Read                                           |
+| ----------------------------------------------------------- | ---------------------------------------------- |
+| what the product does, the commands, the security model     | [README.md](README.md)                         |
+| how it works inside, with a code map per feature            | [docs/architecture.md](docs/architecture.md)   |
+| setup, env vars, conventions, recipes, tests, dev problems  | [docs/development.md](docs/development.md)     |
+| running it on a server, ports, DNS names, backups           | [docs/server-setup.md](docs/server-setup.md)   |
+| GPUs: how they work, why they were built so, limits         | [docs/gpus.md](docs/gpus.md)                   |
+| notifications: how they work, extending them, their history | [docs/notifications.md](docs/notifications.md) |
+| Depends on: its rules, how it is built, the decisions       | [docs/depends-on.md](docs/depends-on.md)       |
+| the Resources page: how it works, how it was built          | [docs/resources.md](docs/resources.md)         |
+| the Files page: how it works, how it was built, its rules   | [docs/files.md](docs/files.md)                 |
+| image updates: how they work, how they were built           | [docs/image-updates.md](docs/image-updates.md) |
+| the Terminal tab: how it works, how it was built, limits    | [docs/terminal.md](docs/terminal.md)           |
+| Compose and docker run import: what maps, how it was built  | [docs/import.md](docs/import.md)               |
+| Duplicate: what a copy gets, other projects, why no move    | [docs/duplicate.md](docs/duplicate.md)         |
+| variables: references, secrets, what is shown where         | [docs/variables.md](docs/variables.md)         |
 
 Source files have doc comments on what they do and why; read the comment at the top of a file and above a function
 before changing it.

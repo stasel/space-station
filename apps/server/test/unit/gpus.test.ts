@@ -67,7 +67,6 @@ describe('the hint on a failed deploy', () => {
       'could not select device driver "" with capabilities: [[gpu]]',
       // Engine 29.3 and newer, without NVIDIA's toolkit
       'failed to discover GPU vendor from CDI: no known GPU vendor found',
-      'AMD CDI spec not found',
     ])
       expect(gpuHint(m), m).toContain('needs the NVIDIA Container Toolkit')
     // CDI itself is off: the toolkit may be there, and a number works without CDI
@@ -82,9 +81,17 @@ describe('the hint on a failed deploy', () => {
     ).toMatch(/^CDI is off in this server's Docker, .*: turn CDI on/)
     // with the words for the card the server has
     const intel = parseCards('card class=0x030000 vendor=0x8086 driver=i915 node=renderD128')
-    expect(gpuHint('AMD CDI spec not found', intel)).toBe(
+    expect(gpuHint('failed to discover GPU vendor from CDI: no known GPU vendor found', intel)).toBe(
       "This server has an Intel GPU, which a container gets as a device. Choose Intel GPU under GPUs on the Advanced tab instead (see GPUs in docs/server-setup.md), or set GPUs to None on the service's Advanced tab",
     )
+    // the toolkit wrote its CDI file, but Docker has not been started since; a GPU that is not found may be NVIDIA's too
+    const nvidia = parseCards('card class=0x030000 vendor=0x10de driver=nvidia')
+    for (const cards of [null, [], nvidia, [...intel, ...nvidia]])
+      expect(gpuHint('AMD CDI spec not found', cards)).toBe(
+        "Docker did not find the NVIDIA Container Toolkit when it started: restart Docker, or choose the GPU by its CDI name (nvidia.com/gpu=all) on the service's Advanced tab. If neither helps, install the toolkit again (see GPUs in docs/server-setup.md)",
+      )
+    // a file left behind by an NVIDIA card that is gone
+    expect(gpuHint('AMD CDI spec not found', intel)).toContain('Choose Intel GPU under GPUs')
     expect(gpuHint('CDI device injection failed: unresolvable CDI devices nvidia.com/gpu=3')).toContain(
       'no CDI device of that name',
     )
@@ -199,6 +206,25 @@ describe('importing a Compose file', () => {
     })
     expect(compose('runtime: runsc')).toEqual({ gpus: { type: 'off' }, notes: ['skip: runtime is left out'] })
   })
+
+  it('says so when it cannot keep every GPU named, however the file names them', () => {
+    const named = (count: number) => Array.from({ length: count }, (_, i) => String(i))
+    const kept = 'skip: Only the first 32 GPUs are kept'
+    const runtime = 'info: The nvidia runtime is imported as the GPUs setting'
+    const old = (count: number) =>
+      compose(`runtime: nvidia\nenvironment: { NVIDIA_VISIBLE_DEVICES: "${named(count).join(',')}" }`)
+    expect(old(32)).toEqual({ gpus: ids(...named(32)), notes: [runtime] })
+    expect(old(33)).toEqual({ gpus: ids(...named(32)), notes: [runtime, kept] })
+    // one named twice is one GPU
+    expect(
+      compose(`runtime: nvidia\nenvironment: { NVIDIA_VISIBLE_DEVICES: "0,${named(32).join(',')}" }`).notes,
+    ).toEqual([runtime])
+    const list = named(33).map((id) => `"${id}"`)
+    expect(reservation(`{ device_ids: [${list.join(', ')}], capabilities: [gpu] }`)).toEqual({
+      gpus: ids(...named(32)),
+      notes: [kept],
+    })
+  })
 })
 
 describe('importing docker run', () => {
@@ -231,6 +257,10 @@ describe('importing docker run', () => {
       notes: [],
     })
     expect(run('--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=1').gpus).toEqual(ids('1'))
+    const many = Array.from({ length: 33 }, (_, i) => i).join(',')
+    expect(run(`--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=${many}`).notes).toContain(
+      'skip: Only the first 32 GPUs are kept',
+    )
     expect(run('--runtime runsc').notes).toEqual(['skip: --runtime is left out'])
   })
 })

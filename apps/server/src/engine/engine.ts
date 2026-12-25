@@ -124,6 +124,13 @@ function withCommit(env: Record<string, string>, sha: string): Record<string, st
   return out
 }
 
+/** What a branch-head build resolved as it was queued, with PENDING_SHA wherever its commit goes. */
+interface PendingCommit {
+  env: Record<string, string>
+  /** The mounts (JSON, as the deployment stores them) when one names the commit, else null. */
+  mounts: string | null
+}
+
 /**
  * The folders the image declares as VOLUME that no mount or tmpfs of the spec covers: Docker gives each new container
  * an empty anonymous volume there, so what the app keeps in them does not survive a deploy.
@@ -543,8 +550,8 @@ export class Engine {
     if (!project) throw new Error('Project not found')
     let spec: ServiceSpec
     let env: Record<string, string>
-    /** The env with SPACE_STATION_GIT_SHA still pending: a branch-head build fills in the commit it picks. */
-    let pending: Record<string, string> | undefined
+    /** The env and mounts with SPACE_STATION_GIT_SHA still pending: a branch-head build fills in the commit it picks. */
+    let pending: PendingCommit | undefined
     let error: string | null = null
     /** The image name and mounts as resolved (their `${{…}}` references): what image_ref and mounts record. */
     let resolved: { image: string | null; mounts: string | null } | null = null
@@ -565,17 +572,21 @@ export class Engine {
         spec.source.type === 'github' ? (opts.commit ?? spec.source.commit ?? PENDING_SHA) : undefined
       const r = resolveEnv(app, project, listServices(app, project.id), svc.slug, { staged: false, gitSha })
       env = r.env
+      // only when a mount has references, so a deployment without keeps reading its spec's own
+      let mounts = spec.mounts.some(mountHasTemplates) ? JSON.stringify(r.templates.mounts) : null
       if (gitSha === PENDING_SHA) {
-        pending = env
+        pending = { env, mounts: mounts?.includes(PENDING_SHA) ? mounts : null }
         // stored without it until the commit is known: a deployment that ends before has none
         env = withCommit(env, '')
+        mounts = mounts?.replaceAll(PENDING_SHA, '') ?? null
       }
-      if (r.errors.length) error = r.errors.map((e) => `${e.key}: ${e.message}`).join('\n')
-      resolved = {
-        image: r.templates.image,
-        // only when a mount has references, so a deployment without keeps reading its spec's own
-        mounts: spec.mounts.some(mountHasTemplates) ? JSON.stringify(r.templates.mounts) : null,
-      }
+      // an error can name what a text resolved to: a volume name that has the commit in it, say
+      if (r.errors.length)
+        error = r.errors
+          .map((e) => `${e.key}: ${e.message}`)
+          .join('\n')
+          .replaceAll(PENDING_SHA, '<commit>')
+      resolved = { image: r.templates.image, mounts }
     }
     const id = newId()
     const t = Date.now()
@@ -716,7 +727,7 @@ export class Engine {
   async #run(
     id: string,
     opts: EnqueueOptions,
-    pendingEnv: Record<string, string> | undefined,
+    pending: PendingCommit | undefined,
     secretName: string | null,
   ): Promise<void> {
     const app = this.#app
@@ -739,8 +750,8 @@ export class Engine {
       checkpoint()
       this.#running.delete(id)
     }
-    const spec = deploymentSpec(app, dep)
-    let env = pendingEnv ?? deploymentEnv(app, dep)
+    let spec = deploymentSpec(app, dep)
+    let env = pending?.env ?? deploymentEnv(app, dep)
     const redact = createRedactor(deploymentSecrets(app, project, listServices(app, project.id), spec, env))
     const log = new DeploymentLogger(app, id, redact)
     const steps = new Steps(app, id, redact, () =>
@@ -780,7 +791,7 @@ export class Engine {
               prevSpec,
               opts,
               env,
-              pendingSha: !!pendingEnv,
+              pending,
               log,
               signal: ac.signal,
             })
@@ -795,6 +806,8 @@ export class Engine {
       // with the commit of a GitHub build in SPACE_STATION_GIT_SHA: what the container gets, and what tells a
       // live update
       env = source.env
+      // and in the mounts that name it, which the build stored with the deployment
+      if (pending?.mounts) spec = deploymentSpec(app, getDeployment(app, id) ?? dep)
       updateDeployment(app, id, { image_id: image.id, repo_digest: image.repoDigest })
       // the deployment names its image now, which keeps it from the cleanup; a tracked image's week starts again
       // (a rollback or a kept image is used without a pull). A name that reaches a secret is kept as written with it,
@@ -1053,8 +1066,8 @@ export class Engine {
   /**
    * Which commit to build: a rollback's own (its image is reused while it exists), a requested commit, the pinned
    * commit, the running commit when the source did not change, or else the branch head. Redeploy builds the head.
-   * Returns the image and the env to deploy it with: with `pendingSha`, the env gets the commit picked here as
-   * SPACE_STATION_GIT_SHA (stored with the deployment) before the build uses it.
+   * Returns the image and the env to deploy it with: with `pending`, the env and the mounts get the commit picked here
+   * as SPACE_STATION_GIT_SHA (both stored with the deployment) before the build uses it.
    */
   async #githubImage(c: {
     project: Project
@@ -1065,7 +1078,7 @@ export class Engine {
     prevSpec: ServiceSpec | null
     opts: EnqueueOptions
     env: Record<string, string>
-    pendingSha: boolean
+    pending: PendingCommit | undefined
     log: DeploymentLogger
     signal: AbortSignal
   }): Promise<{ image: ImageInfo; env: Record<string, string> }> {
@@ -1135,13 +1148,15 @@ export class Engine {
     log.sys(
       `Commit ${commit.sha.slice(0, 7)}${commit.message ? ` "${commit.message}"` : ''}${commit.author ? ` by ${commit.author}` : ''}`,
     )
-    const env = c.pendingSha ? withCommit(c.env, commit.sha) : c.env
+    const env = c.pending ? withCommit(c.pending.env, commit.sha) : c.env
+    const mounts = c.pending?.mounts?.replaceAll(PENDING_SHA, commit.sha)
     updateDeployment(app, c.dep.id, {
       status: 'building',
       git_sha: commit.sha,
       git_message: commit.message,
       git_author: commit.author,
-      ...(c.pendingSha ? { env: app.box.seal(JSON.stringify(env)) } : {}),
+      ...(c.pending ? { env: app.box.seal(JSON.stringify(env)) } : {}),
+      ...(mounts ? { mounts } : {}),
     })
     this.#changed(c.svc, c.dep.id)
     let built: Awaited<ReturnType<typeof buildFromGitHub>>

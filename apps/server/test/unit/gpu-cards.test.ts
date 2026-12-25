@@ -144,6 +144,25 @@ describe('parseCards', () => {
     ).toHaveLength(2)
   })
 
+  it('counts an older card once when Linux has no driver for it at all', () => {
+    const card = (slot: string) => [
+      line({ at: `${slot}.0`, vendor: '0x1002', device: '0x5b60' }),
+      line({ at: `${slot}.1`, class: '0x038000', vendor: '0x1002', device: '0x5b70' }),
+    ]
+    expect(parseCards(card('0000:03:00').join('\n'))).toEqual([
+      { vendor: 'amd', driver: null, node: null, only: false, kfd: false, groups: [], ...UNNAMED },
+    ])
+    // two of them are two cards
+    expect(parseCards([...card('0000:03:00'), ...card('0000:04:00')].join('\n'))).toHaveLength(2)
+    // the function with the driver stands for the card, wherever it is in the slot
+    const [first = '', second = ''] = card('0000:03:00')
+    expect(
+      parseCards(`${first}\n${second.replace('driver=', 'driver=radeon')}`).map((c) => c.driver),
+    ).toEqual(['radeon'])
+    // one with a device file of its own is never left out
+    expect(parseCards(`${first}\n${second.replace('node=', 'node=renderD128')}`)).toHaveLength(2)
+  })
+
   it('names no group a container cannot join, or need not', () => {
     for (const gid of ['', '0', '65534', 'render'])
       expect(
