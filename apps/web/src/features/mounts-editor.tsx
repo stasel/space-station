@@ -2,20 +2,24 @@
  * The mounts of a service, in the service sheet's Volumes tab and the New service dialog: volumes (a folder of the
  * server, `volumes/<name>` in Space station's data folder, picked from the server's volumes or new) and host folders
  * (a path on the server itself, with its folders suggested). The short captions under a row say what it mounts and
- * what to know about it (new or existing, shared, missing); "How volumes work" explains both, and where the folders
- * are. Each field may hold `${{…}}` references, resolved when deploying: completed as typed, with what they resolve
- * to under the row, and the captions say what the resolved name or folder is. A path in the container that an earlier
- * row mounts already is said under the later one (lib/mount-drafts.ts).
+ * what to know about it (new, shared, missing, its size), and in the service sheet a volume whose folder is there
+ * has a folder button to its files (pages/volume-files.tsx), as its row on the Volumes page has; "How volumes work"
+ * explains both, and where the folders are. Each field may hold `${{…}}` references, resolved when deploying:
+ * completed as typed, with what they resolve to under the row, and the captions say what the resolved name or
+ * folder is. A path in the container that an earlier row mounts already is said under the later one
+ * (lib/mount-drafts.ts).
  */
 import { hasReferences, type Mount, pathTemplateProblem, volumeTemplateProblem } from '@space-station/shared'
 import { useQuery } from '@tanstack/react-query'
-import { FolderOpen, HardDrive, Info, Plus, Trash2 } from 'lucide-react'
+import { Link } from '@tanstack/react-router'
+import { Folder, FolderOpen, HardDrive, Info, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import { EmptyHint } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Switch } from '@/components/ui/switch'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { HostFolderInput, useHostFolderCheck } from '@/features/host-folder-input'
 import { ResolvedLine, useResolvedTexts } from '@/features/reference-text'
 import { type FieldReferences, ReferenceInput } from '@/features/variable-suggest'
@@ -34,9 +38,22 @@ import type { VolumeSize } from '@/lib/volumes'
  * One grid for the heading and every row, so volumes and host folders line up whatever their captions. Narrow:
  * icon, source, read-only, remove, with the container path on its own line. From @xl (36rem): icon, source, arrow,
  * container path, read-only, remove on one line. Captions take the next free line from the second column.
+ *
+ * `files` is the service sheet's: a column as wide as the folder button that opens a volume's files, before
+ * read-only. Every row has the column, so the switches line up whether a row has the button or not.
  */
-const ROW_GRID =
-  'grid-cols-[1.25rem_minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 @xl:grid-cols-[1.25rem_minmax(0,14rem)_1rem_minmax(0,1fr)_auto_auto]'
+const GRID = {
+  plain: {
+    row: 'grid-cols-[1.25rem_minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 @xl:grid-cols-[1.25rem_minmax(0,14rem)_1rem_minmax(0,1fr)_auto_auto]',
+    readOnly: 'col-start-3 @xl:col-start-5',
+    remove: 'col-start-4 @xl:col-start-6',
+  },
+  files: {
+    row: 'grid-cols-[1.25rem_minmax(0,1fr)_1.75rem_auto_auto] items-center gap-x-2 gap-y-1.5 @xl:grid-cols-[1.25rem_minmax(0,14rem)_1rem_minmax(0,1fr)_1.75rem_auto_auto]',
+    readOnly: 'col-start-4 @xl:col-start-6',
+    remove: 'col-start-5 @xl:col-start-7',
+  },
+}
 
 const TONE: Record<CaptionLine['tone'], string> = {
   muted: 'text-muted-foreground',
@@ -102,6 +119,9 @@ export function MountsEditor({
   const [sizesWanted, setSizesWanted] = useState(false)
   const sizes = useQuery({ ...trpc.volumes.sizes.queryOptions(undefined, UNBATCHED), enabled: sizesWanted })
   const ctx: PickerContext = { serviceId, projectSlug }
+  // The way to a volume's files is the service sheet's only: in the New service dialog it would leave the dialog and
+  // what was typed in it
+  const grid = serviceId ? GRID.files : GRID.plain
   // every row's references in one query: each row's source, then its container path
   const views = useResolvedTexts(
     references?.target ?? null,
@@ -116,10 +136,10 @@ export function MountsEditor({
       )}
       {mounts.length > 0 && (
         // the column headings repeat the rows' accessible names, so screen readers skip them
-        <div aria-hidden="true" className={`${ROW_GRID} hidden px-3 text-muted-foreground text-xs @xl:grid`}>
+        <div aria-hidden="true" className={`${grid.row} hidden px-3 text-muted-foreground text-xs @xl:grid`}>
           <span className="col-start-2">Volume or host folder</span>
           <span className="col-start-4">Path in the container</span>
-          <span className="col-start-5">Read-only</span>
+          <span className={grid.readOnly}>Read-only</span>
         </div>
       )}
       {mounts.map((m, i) => (
@@ -136,6 +156,7 @@ export function MountsEditor({
           sizes={sizes.data}
           onVolumeList={() => setSizesWanted(true)}
           ctx={ctx}
+          grid={grid}
           references={references?.sources ?? null}
           sourceView={views[2 * i]}
           targetView={views[2 * i + 1]}
@@ -179,6 +200,7 @@ function MountRow({
   sizes,
   onVolumeList,
   ctx,
+  grid,
   references,
   sourceView,
   targetView,
@@ -195,6 +217,7 @@ function MountRow({
   sizes: Readonly<Record<string, VolumeSize>> | undefined
   onVolumeList: () => void
   ctx: PickerContext
+  grid: (typeof GRID)[keyof typeof GRID]
   references: FieldReferences['sources']
   sourceView: ResolvedTextView | undefined
   targetView: ResolvedTextView | undefined
@@ -209,6 +232,13 @@ function MountRow({
     m.type === 'volume'
       ? volumeCaption({ volume: resolvedSource, volumes, sizes, ctx })
       : folderCaption(folder)
+  // a volume whose folder is there has files to open (the Files page)
+  const filesOf =
+    m.type === 'volume' && grid === GRID.files
+      ? volumes?.find(
+          (v) => v.volume === resolvedSource && (v.state === 'ready' || v.state === 'folder-only'),
+        )?.volume
+      : undefined
   const source = 'col-start-2 row-start-1 w-full'
   // the lines under the row describe its source field to a screen reader too
   const captionId = (n: number) => `${id}-caption-${n}`
@@ -219,7 +249,7 @@ function MountRow({
     [...(hasReferences(text) ? [sourceLine] : []), ...captions.map((_, n) => captionId(n))].join(' ') ||
     undefined
   return (
-    <div className={`${ROW_GRID} grid rounded-lg border bg-card/40 px-3 py-2.5`}>
+    <div className={`${grid.row} grid rounded-lg border bg-card/40 px-3 py-2.5`}>
       {m.type === 'volume' ? (
         <HardDrive className="col-start-1 row-start-1 size-4 text-muted-foreground" />
       ) : (
@@ -272,7 +302,8 @@ function MountRow({
             undefined,
         }}
       />
-      <div className="col-start-3 row-start-1 flex items-center gap-1.5 @xl:col-start-5">
+      {filesOf && <FilesLink volume={filesOf} className="col-start-3 row-start-1 @xl:col-start-5" />}
+      <div className={cn(grid.readOnly, 'row-start-1 flex items-center gap-1.5')}>
         <Switch
           id={`${id}-ro`}
           checked={m.readOnly}
@@ -287,7 +318,7 @@ function MountRow({
         data-remove-mount
         size="icon-sm"
         variant="ghost"
-        className="col-start-4 row-start-1 text-muted-foreground @xl:col-start-6"
+        className={cn(grid.remove, 'row-start-1 text-muted-foreground')}
         onClick={onRemove}
         title="Remove mount"
       >
@@ -314,6 +345,23 @@ function MountRow({
         </span>
       ))}
     </div>
+  )
+}
+
+/** A volume row's way to its files: the folder its row on the Volumes page has too, larger than a row's other icons. */
+function FilesLink({ volume, className }: { volume: string; className?: string }) {
+  const label = `Files of ${volume}`
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button asChild size="icon-sm" variant="ghost" className={className}>
+          <Link to="/volumes/$volume/files" params={{ volume }} aria-label={label}>
+            <Folder className="size-5" />
+          </Link>
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   )
 }
 

@@ -123,7 +123,9 @@ test("the sheet's volume field: a service's own volume is no one else's, and ano
   await busybox.getByRole('tab', { name: 'Volumes' }).click()
   const own = busybox.getByRole('combobox', { name: 'Volume name' })
   await expect(own).toHaveValue(DATA_VOLUME.name)
-  await expect(busybox.getByText(/^Existing volume\b/)).toBeVisible()
+  // known as a volume that is there: its row has the way to its files, and no line calls it new or shared
+  await expect(busybox.getByRole('link', { name: `Files of ${DATA_VOLUME.name}`, exact: true })).toBeVisible()
+  await expect(busybox.getByText(/^New volume/)).toHaveCount(0)
   await expect(busybox.getByText(/^Already used by/)).toHaveCount(0)
   await page.keyboard.press('Escape')
   await expect(busybox).toBeHidden()

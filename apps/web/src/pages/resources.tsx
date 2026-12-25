@@ -42,7 +42,7 @@ import {
   sortRows,
 } from '@/lib/resources'
 import { type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
-import { cn } from '@/lib/utils'
+import { cn, isRowClick } from '@/lib/utils'
 
 type Row = RouterOutputs['metrics']['overview']['services'][number]
 
@@ -123,12 +123,10 @@ function ResourcesTable({
       rowSpan={rowSpan}
     />
   )
-  // a click anywhere on a row opens its Metrics tab, as its name's link does for the keyboard; not a click on a link
-  // or a button of its own, a modified click (the browser's: a new tab) or the end of a text selection
+  // a click anywhere on a row opens its Metrics tab, as its name's link does for the keyboard (isRowClick: not a
+  // click on a link or a button of its own, a modified click or the end of a text selection)
   const openRow = (r: Row) => (e: MouseEvent<HTMLTableRowElement>) => {
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
-    if (e.target instanceof Element && e.target.closest('a, button')) return
-    if (window.getSelection()?.toString()) return
+    if (!isRowClick(e)) return
     void navigate({
       to: '/projects/$projectSlug',
       params: { projectSlug: r.projectSlug },

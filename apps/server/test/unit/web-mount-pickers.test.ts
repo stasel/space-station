@@ -240,7 +240,7 @@ describe('volume field', () => {
     })
   })
 
-  it('says under the row whether the volume is new or existing, its state, and who else mounts it', () => {
+  it('says under the row that a volume is new, an existing one’s size and state, and who else mounts it', () => {
     const caption = (volume: string, sizes = {}) =>
       volumeCaption({ volume, volumes, sizes, ctx }).map((l) => `${l.tone}: ${l.text}`)
     // an empty field: its list says what to do
@@ -250,22 +250,22 @@ describe('volume field', () => {
     ])
     expect(caption('fresh')).toEqual(['muted: New volume, created on deploy'])
     expect(caption('mine')).toEqual(['muted: New volume, created on deploy'])
+    // a volume that exists is not called so: its size, once it is measured
     expect(caption('media', { media: exact(1536) })).toEqual([
-      'muted: Existing volume · 1.5 KB',
+      'muted: 1.5 KB',
+      'warning: Already used by jellyfin, sync: both read and write the same files',
+    ])
+    expect(caption('media')).toEqual([
       'warning: Already used by jellyfin, sync: both read and write the same files',
     ])
     expect(caption('loose')).toEqual([
-      'muted: Existing volume',
       'muted: folder only: A folder without a Docker volume. The next deploy that mounts it uses the folder with the files in it.',
     ])
     expect(
       volumeCaption({ volume: 'gone', volumes: [vol('gone', { state: 'missing-folder' })], ctx }).map(
         (l) => `${l.tone}: ${l.text}`,
       ),
-    ).toEqual([
-      'muted: Existing volume',
-      'danger: folder missing: Its Docker volume is there, its folder is not.',
-    ])
+    ).toEqual(['danger: folder missing: Its Docker volume is there, its folder is not.'])
     // another service's settings mount it, and no deploy has created it yet: shared, not existing
     expect(caption('theirs')).toEqual([
       'muted: Shared volume, created by the first deploy that mounts it',

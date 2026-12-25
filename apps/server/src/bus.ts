@@ -20,6 +20,11 @@ export type Change =
   | { kind: 'updates' }
   /** The notification center has a new message, or some were read or removed: the bell and the Notifications page. */
   | { kind: 'notifications' }
+  /**
+   * The files of a volume changed through its Files page: one was saved, made, renamed or deleted
+   * (engine/file-saves.ts), or the volume was deleted.
+   */
+  | { kind: 'files'; volume: string }
   /** Docker connected, stopped answering or answers again: anything a page shows can have changed. */
   | { kind: 'system' }
 

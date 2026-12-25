@@ -55,6 +55,12 @@ const resources = () => [trpc.metrics.overview.queryKey()]
  */
 const staleHostPorts = () => [trpc.settings.staleHostPorts.queryKey()]
 
+/**
+ * The services a volume's Files page names (files.services): which mount it, where, and their status, which staging,
+ * a deploy and a container's state all change. Refetched only while a Files page shows them.
+ */
+const fileServices = () => [trpc.files.services.queryKey()]
+
 /** Which query groups to refetch for each kind of server-side change. */
 const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   // a project deleted or renamed takes its routes, or their links, with it; a deleted one its network's addresses,
@@ -92,6 +98,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     ...imagePorts(),
     ...resources(),
     ...staleHostPorts(),
+    ...fileServices(),
   ],
   service: () => [
     trpc.services.pathKey(),
@@ -103,6 +110,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     ...imagePorts(),
     ...resources(),
     ...staleHostPorts(),
+    ...fileServices(),
   ],
   deployment: () => [
     trpc.deployments.pathKey(),
@@ -113,6 +121,7 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
     ...usage(),
     ...imagePorts(),
     ...staleHostPorts(),
+    ...fileServices(),
   ],
   // the service cards' links take their scheme from the domain. Not domains.caddyLog (read on open and Refresh) or
   // domains.providerZones (the DNS provider's API, cached for a minute)
@@ -138,6 +147,9 @@ const affected: Record<string, () => readonly (readonly unknown[])[]> = {
   ],
   // a delete; not volumes.storage (see usage)
   volumes: () => [trpc.volumes.list.queryKey(), trpc.volumes.sizes.queryKey()],
+  // a file of a volume was saved, made, renamed or deleted: the Files page's tree, open files and history. Not the
+  // volume's size, measured once a minute at most
+  files: () => [trpc.files.pathKey()],
   // the staged changes' host port warnings depend on the LAN IP; auth.state carries the accent colour, so other tabs
   // follow a change; a notification channel was saved, or took a message or refused one
   settings: () => [

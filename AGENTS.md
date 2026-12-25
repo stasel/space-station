@@ -60,6 +60,11 @@ before changing it.
 | volume states and sizes (`volumes.*`)     | `core/volume-list.ts`, `core/volume-sizes.ts`, `trpc/routers/infra.ts`   |
 | volume backup downloads                   | `apps/server/src/docker/volume-backup.ts`, `http/backup-download.ts`     |
 | the Volumes page                          | `apps/web/src/pages/volumes.tsx`, `lib/volumes.ts`                       |
+| a volume's files: list, read, write       | `apps/server/src/docker/volume-files.ts` (`app.files`, a helper each)    |
+| a save, a new file, a rename, a delete    | `apps/server/src/engine/file-saves.ts`, `trpc/routers/files.ts`          |
+| a file's history, the YAML and JSON check | `apps/server/src/core/file-history.ts`, `core/file-syntax.ts`            |
+| file path rules, limits, the line diff    | `packages/shared/src/files.ts`, `text-diff.ts`                           |
+| the Files page: tree, editor, history     | `pages/volume-files.tsx`, `features/file-*.tsx`, `lib/files.ts` (web)    |
 | the Resources page, its hints and totals  | `pages/resources.tsx`, `lib/resources.ts`, `trpc/routers/metrics.ts`     |
 | the Metrics tab, its live 10m range       | `features/metrics.tsx`, `metrics-ticks.ts` (web), `metrics/live.ts`      |
 | the mounts editor, "How volumes work"     | `features/mounts-editor.tsx`, `lib/mount-drafts.ts` (web)                |

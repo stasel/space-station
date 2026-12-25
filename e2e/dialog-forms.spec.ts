@@ -1623,11 +1623,12 @@ test("the volume field offers the server's volumes, takes one from the keyboard 
   await expect(field).toHaveValue('shop-db')
   await expect(field).toBeFocused()
   await expect(list).toBeHidden()
-  await expect(dialog.getByText('Existing volume · 3.0 MB', { exact: true })).toBeVisible()
+  // a volume that is there says its size, and nothing about being there
+  await expect(dialog.getByText('3.0 MB', { exact: true })).toBeVisible()
   await expect(dialog.getByText('Already used by shop/db: both read and write the same files')).toBeVisible()
   // the lines under the row describe the field
   await expect(field).toHaveAccessibleDescription(
-    /^Existing volume · .* Already used by shop\/db: both read and write the same files$/,
+    /^3\.0 MB Already used by shop\/db: both read and write the same files$/,
   )
   await expect(stage).toBeEnabled()
 

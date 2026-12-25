@@ -114,6 +114,14 @@ function callsOutside(path: string): boolean {
 }
 
 /**
+ * Queries that read a volume's files, in the volume's helper container (the server's docker/volume-files.ts): a second
+ * or more when the helper has to start first. They are batched with each other only (the folders of a tree are listed
+ * together), so the rest of a page does not wait for them.
+ */
+const readsFiles = (path: string): boolean =>
+  path === 'files.list' || path === 'files.read' || path === 'files.count'
+
+/**
  * A query whose input can be long: every reference of a table, with the values of a draft's variables they reach.
  * A query's input is in its URL, and one over the batch's `maxURLLength` is never sent, so this one is a POST with the
  * input in its body (`allowMethodOverride` in the server's http/server.ts).
@@ -131,7 +139,12 @@ export const trpcClient = createTRPCClient<AppRouter>({
         false: splitLink({
           condition: (op) => op.context.skipBatch === true || callsOutside(op.path),
           true: httpLink({ url: '/api/trpc', headers: sessionKeyHeaders }),
-          false: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000, headers: sessionKeyHeaders }),
+          false: splitLink({
+            condition: (op) => readsFiles(op.path),
+            // a link of its own is a batch of its own
+            true: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000, headers: sessionKeyHeaders }),
+            false: httpBatchLink({ url: '/api/trpc', maxURLLength: 4000, headers: sessionKeyHeaders }),
+          }),
         }),
       }),
     }),

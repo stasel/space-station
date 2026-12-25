@@ -85,9 +85,9 @@ throwaway instance and checks `/api/health`. While no user exists, the setup tok
 ### Live updates: the bus
 
 `bus.ts` carries server-side changes to browsers. A `Change` names what changed: `projects`, `project`, `service`,
-`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings`, `variables`, `cleanup`, `updates`, `notifications`
-or `system`. It also carries deployment log lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build) and
-`deploymentDone`.
+`deployment`, `domains`, `caddy`, `networks`, `volumes`, `settings`, `variables`, `cleanup`, `updates`, `notifications`,
+`files` or `system`. It also carries deployment log lines (`n`, `t`, `s`: out, err or sys, `m`, `k`: deploy or build)
+and `deploymentDone`.
 
 `trpc/routers/events.ts` turns these into tRPC subscriptions over the WebSocket. In the browser,
 `apps/web/src/lib/live.ts` maps each change kind to the queries to refetch. When code changes data that a page
@@ -120,9 +120,10 @@ shape that changes (specs, drafts, snapshots, settings) gets a transform where i
 | `notification_channels` | where notifications go: type, address, sealed token, events, when it last sent, its last error         |
 | `notified`              | what was told last, a state per key: a message is made only when it changes                            |
 | `notifications`         | the notification center: every message, with its page and when it was seen                             |
+| `file_versions`         | the Files page's history: a file's earlier texts (encrypted), who saved them and when                  |
 | `dns_credentials`       | DNS provider tokens (encrypted)                                                                        |
 | `domains`               | public domains: certificate mode and status, DNS check                                                 |
-| `audit_log`             | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, settings changes         |
+| `audit_log`             | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, file changes, settings   |
 | `metrics_1m`            | one-minute averages per service, kept 7 days                                                           |
 
 Specs are JSON (`ServiceSpec` in `packages/shared/src/spec.ts`). Variable values inside them are encrypted before
@@ -587,7 +588,9 @@ total only when every size is exact. `system.diskUsage` adds the folders to Dock
 leaves out volumes with mount options. `volumes.storage` gives the volumes folder as Docker sees it, how the data folder's path was found and the
 storage check's answer (`checkedStorage`: a pass is kept for the process, so the page starts no helper once it
 passed). It and `volumes.list` say that Docker is unavailable when it does not answer, rather than blame the data
-folder. `volumes.delete` and `volumes.prepareBackup` take the volume's name. A backup (`docker/volume-backup.ts`)
+folder. `volumes.delete` and `volumes.prepareBackup` take the volume's name. A click on a row, or the row's folder
+button, opens the volume's files (`isRowClick` in `lib/utils.ts`, as on the Resources page; `filesBlocked` says when
+there are none to open). A backup (`docker/volume-backup.ts`)
 reads the folder, not the Docker volume, so a folder-only volume is backed up too: a helper container, created and
 never started, labelled with the volume's name, bind-mounts the folder read-only by the path Docker sees (the storage
 check must pass) and Docker's archive API streams it, every file whatever its owner; the file is named
@@ -606,11 +609,12 @@ dialog). The volume field (`features/volume-picker.tsx`) is a text field with th
 focus, narrowed as you type, and "Create volume <name>" first for a valid name no volume has (none while the list
 loads or failed to load: the field says so instead). A name is only text until a deploy creates the volume. It is an `AutocompleteInput`, not the button of `components/combobox.tsx`: a
 name is typed as often as picked, the image's default names (`uniqueVolumeName`) are edited in place, and the focus
-stays in the field. The caption under the row (`lib/volume-picker.ts`) says new or existing (a name only this
+stays in the field. The caption under the row (`lib/volume-picker.ts`) says when a volume is new (a name only this
 service's own staged settings mount is still new; one only another service's settings name is shared but not
-created yet), the size, the state when it is not ready in the Volumes page's words (`lib/volumes.ts`), and the other
-services that mount it ("Already used by"; the service itself is left out, other projects' are named
-`project/service`). It does not name the folder (`volumes/<name>` is in "How volumes work"), an empty field has none
+created yet), an existing one's size (it is not called existing: no "New volume" line says as much), the state when
+it is not ready in the Volumes page's words (`lib/volumes.ts`), and the other services that mount it ("Already used
+by"; the service itself is left out, other projects' are named `project/service`). In the service sheet, a volume
+whose folder is there has a folder button before Read-only that opens its files (see [Files](#files)). It does not name the folder (`volumes/<name>` is in "How volumes work"), an empty field has none
 (its list offers the volumes and says how to make one), and none shows while `volumes.list` loads or failed, as new or
 existing is not known then. "How volumes work" is a popover behind a real button: a volume is a folder of the data dir
 any project can mount, kept across deploys until it is deleted on the Volumes page or with its service or its project
@@ -661,6 +665,68 @@ cleaned path (`hostFolders`), which `volumeUsers` adds to a volume's users when 
 it. Deleting a network or a volume is
 refused while a service is listed, while a service's settings or current deployment cannot be read, or while Docker
 has a container on it that is not an earlier deployment's (`containersUsing` in `engine/infra.ts`).
+
+### Files
+
+The Files page of a volume (`/volumes/<volume>/files`) lists the volume's folder and edits its text files. It has three
+parts on the server, behind the `files.*` procedures (`trpc/routers/files.ts`): the files themselves
+(`docker/volume-files.ts`), their history (`core/file-history.ts`) and what a save does (`engine/file-saves.ts`). The
+path rules, the limits and the types both sides share are `packages/shared/src/files.ts`; the line diff that the
+history shows is `packages/shared/src/text-diff.ts`.
+
+- **Reaching the files** (`VolumeFileStore`, `app.files`): every call runs a script in a busybox helper container that
+  bind-mounts only that volume's folder, by the path Docker sees (the checks of `prepareVolumeBackup`: the volume's
+  name, its folder, the storage check, and not while the volume is being deleted). Never Space station's own process:
+  a container can plant a symbolic link in its volume, which the server's process would follow to its master key or
+  its database, and which in the helper leads only to busybox's own read-only files. Where a link leads is checked
+  all the same (`realpath` under the volume's root), so that one out of the volume, or to nothing, is refused in
+  words (`link`) rather than shown as busybox's files. The helper runs as root with `DAC_OVERRIDE`, `FOWNER` and
+  `CHOWN` only, `no-new-privileges`, no network, a read-only root and a small tmpfs, so files of any owner read and
+  save, also when Space station runs as a user or in a container. Starting a container takes far longer than an
+  exec, so one helper per volume is kept `HELPER_IDLE_MS` (5 minutes) after its last use, as the health gate keeps
+  its probe helper; it sleeps `HELPER_LIFE_SECONDS` (8 minutes) at most and removes itself. It takes new calls only
+  for `HELPER_FRESH_MS`: later, the end of its sleep could cut a call short, and a write cut short leaves a file half
+  written, so the next call gets a new helper and the old one goes once its own calls are over. It carries a backup
+  helper's labels (role `probe`, the volume), so a start of Space station, a delete of the volume and the clean-up
+  clear it too. Its life is shorter than the age at which a download removes helpers left behind
+  (`STALE_HELPER_SECONDS`), which would end a write halfway too; a unit test holds these times together. A path is checked
+  before it gets here and reaches a script as arguments, never as part of its text. A script ends with an exit code
+  that `failure` puts into words: a `VolumeFileError` with a code (`not-found`, `changed`, `exists`, `link`,
+  `wrong-kind`, `refused`, `damaged`, `unavailable`, `failed`), which the router answers as NOT_FOUND, CONFLICT,
+  PRECONDITION_FAILED or BAD_REQUEST. Every call has a deadline (a script 30 s, a write 60 s, a delete
+  120 s, the helper's start 60 s): one that gets no answer ends as "did not answer in time" rather than hold the
+  page, and a helper that starts late is kept for the next call.
+- **Listing and reading**: a folder's entries come from one `find … -exec stat` whose records end in `//`, which no
+  name holds (`parseFolderListing`): their kinds and sizes, folders first, at most `FOLDER_ENTRIES_MAX` (2000) with
+  `truncated`. A name no call could name (bytes that are not UTF-8, a control character) is counted as `hidden`, not
+  listed. A read gives the file's stat, its SHA-256 and its text, when it has at most `FILE_EDIT_MAX` bytes (512 KB)
+  and is text (`decodeFileText`: UTF-8 without NUL bytes; a byte order mark is taken off and remembered); else why
+  it is not opened (`folder`, `other`, `too-large`, `binary`).
+- **Writing**: the new content travels over the exec's stdin (`execCollect`'s `stdin`) to the helper's tmpfs and is
+  checked there against its SHA-256, so a connection that drops halfway never reaches the file. The file must still
+  have the SHA-256 the editor opened (`expect`, else `changed`). It is then written in place, so it keeps its owner,
+  its mode and its inode (a hard link, a bind mount of the one file), and read back. When that write fails (a full
+  disk), the content it replaced, kept in memory too, is written again, and `damaged` says when even that failed. A
+  new file or folder takes its folder's owner and permissions (a file's without the execute bits).
+- **History** (`file_versions`, migration 011): per file (volume and path), what the file held before a save
+  (`found`, kept only when it is not the last version known, so something outside Space station wrote it, and not
+  when it is empty: a file just made) and what a save wrote (`saved`, with who). The content is sealed with the
+  master key (`app.box`), as config files hold passwords. At most `FILE_VERSIONS_KEEP` (20) a file and
+  `FILE_HISTORY_MAX_BYTES` (64 MiB) in all, the oldest going first. A history moves with a rename on the page
+  (`moveVersions`, the files of a renamed folder too; matched without LIKE, whose wildcards a path may hold) and
+  goes with a delete on the page and with the volume (`dropVersions`, `Engine.removeVolume`).
+- **A save** (`FileSaves`, `app.fileSaves`) refuses what the editor does not save (the same text, too large, no
+  text), keeps what the file holds, writes, keeps what it wrote, and audits (`file.save`: the sizes, never content).
+  It writes the file and nothing else: no service is restarted, since a change often spans several files and the
+  restart is the user's, from the service's own controls. One change of a volume's files runs at a time (a
+  `KeyedMutex` per volume). `files.services` names the services whose settings, staged changes or current
+  deployment mount the volume (`volumeUsers`, a host folder mount of its folder included), with their status and
+  where each container has it, for the page's header and the path it gives of the open file.
+- **Live updates**: `files` when a file changed (a save, a new file, a rename, a delete): the page's tree, open
+  files and history read again, each through the helper.
+- **The syntax check** (`core/file-syntax.ts`, `files.check`): a YAML or JSON file that does not parse gives a
+  problem, with its line where the parser names one. The page asks once the typing pauses and says it under the
+  editor, as a warning that never blocks the save: some apps read a dialect of their own.
 
 ### Proxy (Caddy)
 
@@ -780,7 +846,7 @@ The compose export lists the options next to each hostname, for the proxy that r
   secret. A field with references (`ReferenceInput`, `features/variable-suggest.tsx`: an `AutocompleteInput` that
   completes `${{` like the value textarea) has a line under it with what it resolves to (`ResolvedLine`, each
   reference put in place by `resolvedTextView`, `lib/resolved-references.ts`) or why the query failed, and the mounts'
-  captions (new or existing volume, missing folder) go by the resolved names. The review of staged changes keeps the
+  captions (a new volume, its size, a missing folder) go by the resolved names. The review of staged changes keeps the
   text as written, since the text is the edit, with each reference a chip that shows its value on hover
   (`WrittenText`).
 - `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log.
@@ -1169,7 +1235,8 @@ name proved to be this instance's (or there is none).
 ## Web app
 
 - `apps/web/src/router.tsx`: the routes. `/setup`, `/login`, then inside `AppLayout`: `/projects`,
-  `/projects/$projectSlug`, `/projects/$projectSlug/settings`, `/domains`, `/networks`, `/volumes`, `/resources`
+  `/projects/$projectSlug`, `/projects/$projectSlug/settings`, `/domains`, `/networks`, `/volumes`,
+  `/volumes/$volume/files` (the open file in `?file=`), `/resources`
   (its sort in `?sort=&dir=`), `/notifications`, `/settings`, `/system`. Each page is a chunk of its own (`lazyRouteComponent`), and so
   are the Metrics tab's charts and the Terminal tab (`lib/code-chunks.ts`). Once the first page is up and the browser
   is idle, the pages and the charts are loaded ahead, so they open at once, also after the server was upgraded. A page
@@ -1406,6 +1473,25 @@ name proved to be this instance's (or there is none).
   the palette's service and project actions) keep its scroll only when it is open already (`useProjectPageSlug`,
   `hooks/use-project-page.ts`; the settings page has the same `projectSlug` parameter); from elsewhere it opens at the
   top.
+- The Files page of a volume (`pages/volume-files.tsx`, its rules in `lib/files.ts`; see [Files](#files)): the tree
+  (`features/file-tree.tsx`: a folder is listed when it is opened; `role="tree"` with the arrow keys, Home, End, F2,
+  Delete and the context-menu key; its buttons, the row menu, and the dialogs that name and delete), the editor
+  (`features/file-editor.tsx`: CodeMirror 6, in the page's chunk, coloured as the syntax `fileLanguage` tells from
+  the name and, for a `.conf`, from the text), the history (`features/file-history.tsx`) and its line diff
+  (`features/text-diff.tsx`). The file shown is in the address (`?file=<path>`), which follows a rename. Save writes
+  at once, with no dialog. A file with unsaved edits keeps its pane, hidden, while another is shown (its editor,
+  with the text and the undo history): the page holds their paths (`edited`), the tree marks them with a dot
+  (`rowEdited`: a closed folder that holds one too), and a rename carries their text to the new path. A pane holds
+  three texts: what the editor counts as saved (`base`), a copy the server sent while the editor had edits
+  (`theirs`), and the editor's own. `onServerCopy` says what a new copy from the server means: the editor's own
+  save answered late, a reload when there are no edits to lose, or a conflict the user settles (Show the change,
+  Load it, or a save over it, as the notice says). Discard puts the saved text back as one step of the undo
+  history. Leaving the page with unsaved edits asks once for all files (`useBlocker`, `leaveQuestion`); another file
+  of the volume never asks. Ctrl/Cmd+S is the shown pane's listener on the document, which lets an open dialog be.
+  The syntax warning (`files.check`, asked once the typing pauses) is in the status line under the editor.
+  `files.list`, `files.read` and `files.count` travel in a batch of their own (`lib/trpc.ts`), so a helper
+  that is slow to start does not hold back the page's other queries. On a phone the tree shows while no file is
+  open, and the editor while one is.
 - The Networks page (`pages/networks.tsx`) has two tables: Shared networks (`networks.list`) and Project networks
   (`networks.projects`), each row with its addresses (`listedAddresses` in `lib/network-settings.ts`: Docker's subnet
   and gateway while Space station's network exists, else the settings' block, else "Automatic"; marked custom and

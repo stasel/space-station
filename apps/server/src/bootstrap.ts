@@ -19,8 +19,10 @@ import { Db } from '#/db/sqlite.ts'
 import { connectDocker, dockerErrorMessage } from '#/docker/client.ts'
 import { ContainerStates } from '#/docker/state.ts'
 import { removeStaleHelpers } from '#/docker/volume-backup.ts'
+import { DockerVolumeFiles } from '#/docker/volume-files.ts'
 import { startCleanupSchedule } from '#/engine/cleanup.ts'
 import { Engine } from '#/engine/engine.ts'
+import { FileSaves } from '#/engine/file-saves.ts'
 import { sleep } from '#/engine/locks.ts'
 import { resumeNetworkRecreates } from '#/engine/network-recreate.ts'
 import { checkAfterDeploy, startUpdateSchedule, stopUpdateWork } from '#/engine/updates.ts'
@@ -130,6 +132,8 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
   app.caddy = new CaddyManager(app)
   app.notify = new Notifier(app)
   app.notify.prune()
+  app.files = new DockerVolumeFiles(app)
+  app.fileSaves = new FileSaves(app)
   /** Tells of services that go down and come back, once `recovered` says their statuses count. */
   const watch = new ServiceWatch(app)
   watch.start()
@@ -295,6 +299,8 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
       const wait = new AbortController()
       await Promise.race([recovery, sleep(RECOVERY_WAIT_MS, wait.signal)])
       wait.abort()
+      // the file helpers go
+      await app.files.close()
       // an apply still running (e.g. the one connect() started) would otherwise go on with a closed database
       await app.caddy.stop()
       states.stop()

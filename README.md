@@ -106,6 +106,12 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   dongle or the render group's number for `/dev/dri`, when its image runs as a user that is not root.
 - **Volume backups**: download any volume's folder as a `.tar.gz` from the Volumes page. Each download is
   recorded in the audit log, and [docs/server-setup.md](docs/server-setup.md#backups) shows how to restore one.
+- **Files**: open a volume's files in the browser, from the Volumes page or a service's Volumes tab: the folder tree
+  beside a text editor with line numbers, syntax colours (YAML, JSON, TOML, INI, nginx, shell, XML) and find and
+  replace. Edit several files and save each as you go: the tree marks the ones with unsaved edits, and Discard takes
+  a file's edits out again. A save only writes the file; you restart the services that read it yourself. A YAML or
+  JSON file that no longer reads as one gets a warning, each file keeps its last 20 versions to go back to, and the
+  page says when a file changed on the server while you were editing it ([details](docs/server-setup.md#files)).
 - **Terminal**: a shell in a service's running container, on its Terminal tab (bash when the image has it, else sh), as
   the container's user or, when you ask, as root. It stays open while you look at other tabs, and ends when you close
   the service or sign out. Each terminal that opens is recorded in the audit log.
@@ -226,5 +232,10 @@ docs              server setup, architecture, development
 - The Terminal tab is a shell in a service's container, behind the same session and Origin checks as the rest. Each
   terminal that opens is audited (with "as root" when root was chosen); what is typed is never stored or logged. On
   the direct port it travels as plain HTTP, like everything else there: use a domain with HTTPS off your own LAN.
+- The Files page reads and writes a volume's files through a helper container that mounts that volume's folder and
+  nothing else, without a network: a symbolic link a service planted in its volume cannot lead to the server's files
+  or to Space station's own. Every save, new file, rename and delete is audited with the path and the sizes, never
+  the content. The versions a file's history keeps are encrypted under the master key, as config files hold
+  passwords.
 - Space station runs `docker` and `git` without a shell, with an explicit environment. Tokens reach `git` through
   environment config, never through the command line.

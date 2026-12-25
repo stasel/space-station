@@ -6,7 +6,9 @@ import type { Config } from '#/config.ts'
 import type { Settings } from '#/db/settings.ts'
 import type { Db } from '#/db/sqlite.ts'
 import type { DockerConnection } from '#/docker/client.ts'
+import type { VolumeFileStore } from '#/docker/volume-files.ts'
 import type { Engine } from '#/engine/engine.ts'
+import type { FileSaves } from '#/engine/file-saves.ts'
 import type { LiveMetrics } from '#/metrics/live.ts'
 import type { MetricsSampler } from '#/metrics/sampler.ts'
 import type { Notifier } from '#/notify/notifier.ts'
@@ -85,4 +87,8 @@ export interface App {
    * Its hooks never throw or wait.
    */
   notify: Notifier
+  /** The files of volumes, read and written through a helper container per volume (the Files page). */
+  files: VolumeFileStore
+  /** Changes to those files (a save, a new file or folder, a rename, a delete), one at a time per volume. */
+  fileSaves: FileSaves
 }

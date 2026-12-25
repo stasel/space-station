@@ -16,6 +16,7 @@ import {
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
 import { deploymentSecrets, domainNames, resolvedImageRef, resolveEnv, secretImageName } from '#/core/env.ts'
+import { dropVersions } from '#/core/file-history.ts'
 import { builtImageRepo, EDGE_NETWORK, isNamesNetwork, volumeName } from '#/core/naming.ts'
 import {
   type DeploymentRow,
@@ -1485,6 +1486,11 @@ export class Engine {
         `A backup of volume ${volume} is downloading: try again once the download is done`,
         'a backup of it is downloading',
       )
+    /** A volume that went takes the history of its files with it (core/file-history.ts): the files are gone. */
+    const forgotten = <T extends { removed: boolean }>(result: T): T => {
+      if (result.removed && dropVersions(app, volume)) app.bus.change({ kind: 'files', volume })
+      return result
+    }
     try {
       const name = volumeName(volume)
       const { docker } = app.docker.get()
@@ -1563,9 +1569,9 @@ export class Engine {
           folder: detached.inPlace ? await removeDetachedFolder(app, detached) : null,
         }
       })
-      if (!('detached' in done)) return done
+      if (!('detached' in done)) return forgotten(done)
       const folder = done.folder ?? (await removeDetachedFolder(app, done.detached))
-      return { released, removed: done.there || folder.removed, folderError: folder.error }
+      return forgotten({ released, removed: done.there || folder.removed, folderError: folder.error })
     } finally {
       release()
     }

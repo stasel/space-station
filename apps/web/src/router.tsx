@@ -161,6 +161,13 @@ const volumesRoute = createRoute({
   path: '/volumes',
   component: lazyRouteComponent(() => import('@/pages/volumes'), 'VolumesPage'),
 })
+/** A volume's files in a tree and an editor (pages/volume-files.tsx); the open file is in the URL, so a link opens it. */
+const volumeFilesRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/volumes/$volume/files',
+  component: lazyRouteComponent(() => import('@/pages/volume-files'), 'VolumeFilesPage'),
+  validateSearch: z.object({ file: z.string().optional().catch(undefined) }),
+})
 /** Every service's CPU and memory (pages/resources.tsx); the table's sort is in the URL, so Back keeps it. */
 const resourcesRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -199,6 +206,7 @@ const routeTree = rootRoute.addChildren([
     domainsRoute,
     networksRoute,
     volumesRoute,
+    volumeFilesRoute,
     resourcesRoute,
     notificationsRoute,
     settingsRoute,

@@ -1,8 +1,8 @@
 import { formatBytes } from '@space-station/shared'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
-import { CircleAlert, Download, Trash2 } from 'lucide-react'
-import { type ReactNode, useRef, useState } from 'react'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { CircleAlert, Download, Folder, Trash2 } from 'lucide-react'
+import { type MouseEvent, type ReactNode, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   Code,
@@ -24,10 +24,12 @@ import { timeAgo } from '@/lib/format'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 import { usageMark } from '@/lib/usage'
+import { isRowClick } from '@/lib/utils'
 import {
   backupBlocked,
   deleteBlocked,
   dockerVolumeText,
+  filesBlocked,
   sizeText,
   VOLUME_STATE,
   volumesTotal,
@@ -165,7 +167,7 @@ export function VolumesPage() {
                   <TableHead>Used by</TableHead>
                   <TableHead className="text-right">Size</TableHead>
                   <TableHead>Created</TableHead>
-                  <TableHead className="w-20" />
+                  <TableHead className="w-28" />
                 </TableRow>
               </TableHeader>
               <TableBody ref={rows}>
@@ -241,9 +243,16 @@ function VolumeRow({
 }) {
   const state = VOLUME_STATE[v.state]
   const where = v.folder ?? v.ownFolder
+  const navigate = useNavigate()
+  const noFiles = filesBlocked(v, storageError)
+  const openFiles = () => void navigate({ to: '/volumes/$volume/files', params: { volume: v.volume } })
+  // a click anywhere on the row opens the volume's files, as its Files button does for the keyboard
+  const openRow = (e: MouseEvent<HTMLTableRowElement>) => {
+    if (!noFiles && isRowClick(e)) openFiles()
+  }
   // top-aligned cells (TableCell centres them): a long problem text or several users must not float the other cells
   return (
-    <TableRow>
+    <TableRow className={noFiles ? undefined : 'cursor-pointer'} onClick={openRow}>
       <TableCell className="align-top">
         {/* named as mounts name it; the Docker volume is for those who look in Docker, so it is behind the info
             button with what the state means */}
@@ -303,6 +312,10 @@ function VolumeRow({
       </TableCell>
       <TableCell className="align-top">
         <div className="flex justify-end gap-1">
+          <RowAction label={`Files of ${v.volume}`} blocked={noFiles} onClick={openFiles}>
+            {/* what the row is for: larger than the icons of the other actions */}
+            <Folder className="size-5" />
+          </RowAction>
           <RowAction
             label={`Download a backup of ${v.volume}`}
             blocked={backupBlocked(v, storageError)}

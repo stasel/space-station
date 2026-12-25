@@ -685,6 +685,48 @@ from 200 to 299 counts as taken; redirects are not followed. With a **header** a
 - `at`: when it happened, or when Space station first saw it, in UTC. A message that was tried again keeps its time.
 - `instance`: the id of this Space station, the same as in its Docker labels.
 
+## Files
+
+The **Files** page of a volume shows the volume's folder and opens its text files in an editor, so a config file can be
+changed without a shell on the server. Open it with a click on the volume's row on the Volumes page (or the row's
+folder button), or with the folder button of a volume mount on a service's Volumes tab.
+
+- **What opens.** Text files (UTF-8) of up to 512 KB. Larger files, binary files, devices and sockets are listed with
+  their size and not opened, and a folder lists its first 2000 entries. A symbolic link opens what it leads to inside
+  the volume; one that leads out of the volume, or nowhere, says so and is not followed. A file is written in place,
+  so it keeps its owner, its permissions and its hard links; a byte order mark is kept, and so are Windows line
+  endings when every line of the file has them. A new file or folder gets the owner of the folder it is made in.
+- **Saving.** Save (Ctrl+S, Cmd+S on a Mac) writes the file, and nothing else: no service is restarted. Most apps
+  read their config when they start, so restart the services that read the files once all of them are saved, from
+  the service's own controls. Discard takes the edits out of the editor again (undo brings them back).
+- **Several files.** A file with unsaved edits keeps them while you open another: the tree marks it with a dot, and
+  a closed folder that holds one is marked too. Each file is saved on its own. Leaving the page, or closing the tab,
+  asks first while any file has edits that are not saved.
+- **Warnings.** A YAML or JSON file that does not read as one says where, under the editor; the save is still yours
+  to make, as some apps use a dialect of their own. When the file changed on the server since you opened it (the app
+  wrote it, or someone else saved it), the page says so, shows that change and offers to load it; a save then
+  replaces that change, as the notice says.
+- **History.** Every save keeps what the file held before it and what it wrote, with who saved it and when. What a
+  save found in the file that Space station had not written (the app itself, an edit over SSH) is marked "Written
+  outside Space station". The History button lists a file's versions, compares any of them with the file as it is
+  now, and opens one in the editor to save again: the way back from a change that did not work. A file keeps its
+  last 20 versions, and all files together at most 64 MB of them, the oldest going first. The history follows a
+  rename made on the Files page, and goes with a file deleted there and with its volume. It is kept in the database,
+  encrypted with the master key.
+- **New file, new folder, rename, delete.** The buttons above the tree, a right-click on a row, or F2 and Delete. A
+  delete asks first and says how much a folder holds; it cannot be undone, and the history of what went goes too.
+- **How it reaches the files.** Through a helper container (busybox, the image the storage check uses) that mounts
+  that volume's folder and nothing else, with no network, so files of any owner can be read and saved, also when
+  Space station runs in a container. It is kept for five minutes after its last use, so the first click on a volume
+  takes a moment longer than the next ones; `docker ps` shows it meanwhile, with the label
+  `space-station.role=probe`. It removes itself after eight minutes at most, and a new one takes over before that.
+  On a server where Docker is slow to start containers, a call that gets no answer in time says "did not answer in
+  time": try again.
+
+Each save, new file, rename and delete is in the audit log with the path and the sizes, never the content. Opening a
+file is not recorded. Host folder mounts and a container's own files are not on the Files page: the Terminal tab
+reaches those.
+
 ## Restarts during a deploy
 
 When Space station stops while a deploy runs (a crash, an upgrade), its next start fails that deployment as "Interrupted

@@ -1,7 +1,7 @@
 /**
  * What the Volumes page says about each volume: its state's pill and, behind its info button, the state's explanation
  * and its Docker volume, its size ("at least" when it was
- * measured only in part), the total, and why a backup or a delete is not offered. The server's answers are
+ * measured only in part), the total, and why its files, a backup or a delete are not offered. The server's answers are
  * volumes.list (core/volume-list.ts) and volumes.sizes (core/volume-sizes.ts). Pure, so the unit tests import it (no
  * imports from the web app).
  */
@@ -136,6 +136,18 @@ export function backupBlocked(v: VolumeRowLike, storageError: string | null = nu
   if (v.state === 'missing-folder') return 'Its folder is missing: there is nothing to back up'
   if (!v.hasFolder) return 'It has no folder: there is nothing to back up'
   if (storageError) return 'Backups need the storage check to pass: see the message above'
+  return null
+}
+
+/**
+ * Why the volume's files cannot be opened now; null when they can. The Files page reads the folder through a helper
+ * container, by the path Docker sees, as a backup does: it needs the folder and the storage check too.
+ */
+export function filesBlocked(v: VolumeRowLike, storageError: string | null = null): string | null {
+  if (v.state === 'pending') return 'No files yet: its folder is created on deploy'
+  if (v.state === 'missing-folder') return 'Its folder is missing: there are no files to open'
+  if (!v.hasFolder) return 'It has no folder: there are no files to open'
+  if (storageError) return 'Files need the storage check to pass: see the message above'
   return null
 }
 

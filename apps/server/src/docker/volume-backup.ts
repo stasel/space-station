@@ -12,8 +12,11 @@ import { sleep } from '#/engine/locks.ts'
 import { dockerErrorMessage, isNotFound } from './client.ts'
 import { baseLabels, instanceFilter, isOurs, LABEL } from './labels.ts'
 
-/** A helper that old and unknown to this process was left behind by a panel that stopped mid-download. */
-const STALE_HELPER_SECONDS = 600
+/**
+ * A helper that old and unknown to this process was left behind by a panel that stopped mid-download. The helpers of
+ * the Files page carry the same labels and are unknown here too: they live shorter than this (docker/volume-files.ts).
+ */
+export const STALE_HELPER_SECONDS = 600
 
 /** A volume that cannot be downloaded: no such volume or no folder (404), or its folder cannot be read now (400). */
 export class BackupRefusedError extends Error {
@@ -70,6 +73,11 @@ export function claimVolumeDelete(volume: string): (() => void) | null {
   if (backupRunning(volume)) return null
   count(deletes, volume, 1)
   return releaser(deletes, volume)
+}
+
+/** Whether a delete of the volume runs now (claimVolumeDelete): nothing new of it is read or written meanwhile. */
+export function volumeBeingDeleted(volume: string): boolean {
+  return deletes.has(volume)
 }
 
 const beingDeleted = (volume: string) =>
