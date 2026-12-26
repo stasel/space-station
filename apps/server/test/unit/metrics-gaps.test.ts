@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   bytesTick,
+  degreesTick,
   LIVE_MS,
   liveWindow,
   percentTick,
@@ -21,7 +22,7 @@ describe('withGaps', () => {
     const after = [point(T0 + 24 * MIN), point(T0 + 24 * MIN + 10_000)]
     const out = withGaps([...before, ...after], 10)
     expect(out).toHaveLength(5)
-    expect(out[2]).toEqual({ t: T0 + 12.5 * MIN, cpu: null, mem: null, rx: null, tx: null })
+    expect(out[2]).toEqual({ t: T0 + 12.5 * MIN, cpu: null, mem: null, rx: null, tx: null, temp: null })
     expect(out.filter((p) => p.cpu !== null)).toEqual([...before, ...after])
   })
 
@@ -95,6 +96,10 @@ describe('axis labels', () => {
     expect(ticks(650_000).map(bytesTick)).toEqual(['0 B', '635 KB', '1.2 MB', '1.9 MB', '2.5 MB'])
     expect(ticks(0.5 * 1024 ** 2).map(bytesTick)).toEqual(['0 B', '512 KB', '1 MB', '1.5 MB', '2 MB'])
     expect(ticks(30e6).map(bytesTick)).toEqual(['0 B', '29 MB', '57 MB', '86 MB', '114 MB'])
+  })
+
+  it('writes a temperature axis in degrees', () => {
+    expect([0, 25, 50, 75, 100].map(degreesTick)).toEqual(['0 °C', '25 °C', '50 °C', '75 °C', '100 °C'])
   })
 
   it('never gives two ticks of an axis the same label', () => {

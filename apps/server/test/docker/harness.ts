@@ -8,6 +8,7 @@ import { type Panel, startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
 import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { instanceFilter } from '#/docker/labels.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import type { AppRouter } from '#/trpc/router.ts'
 
 const SETUP_TOKEN = 'integration-test-setup-token'
@@ -46,6 +47,7 @@ export async function bootPanel(env: Record<string, string> = {}): Promise<Harne
     daemonCleanup: false,
     autoCleanup: false,
     updateSchedule: false,
+    hostReader: fixedHostReader(),
   })
   let cookie = ''
   let key = ''

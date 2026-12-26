@@ -9,6 +9,7 @@ import type { DockerConnection } from '#/docker/client.ts'
 import type { VolumeFileStore } from '#/docker/volume-files.ts'
 import type { Engine } from '#/engine/engine.ts'
 import type { FileSaves } from '#/engine/file-saves.ts'
+import type { HostSampler } from '#/metrics/host.ts'
 import type { LiveMetrics } from '#/metrics/live.ts'
 import type { MetricsSampler } from '#/metrics/sampler.ts'
 import type { Notifier } from '#/notify/notifier.ts'
@@ -79,6 +80,8 @@ export interface App {
   /** Set right after the App object is built (the engine needs the App). */
   engine: Engine
   metrics: MetricsSampler
+  /** The server's own load and disks (the System page). */
+  hostMetrics: HostSampler
   /** The Metrics tab's live range: a reading a second of the services someone watches. */
   liveMetrics: LiveMetrics
   caddy: CaddyManager

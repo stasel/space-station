@@ -10,6 +10,7 @@ import type { Change } from '#/bus.ts'
 import { loadConfig } from '#/config.ts'
 import { CALL_TIMEOUT_MS, noAnswerReason } from '#/docker/client.ts'
 import { ContainerStates } from '#/docker/state.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { appRouter } from '#/trpc/router.ts'
 
 // Docker going away after Space station connected to it, and coming back: what notices it, and what says so. Against
@@ -178,7 +179,7 @@ describe('Space station when Docker goes away after the start', () => {
         SPACE_STATION_LOG_LEVEL: 'silent',
         SPACE_STATION_DOCKER_HOST: `unix://${socket}`,
       }),
-      { retryDocker: false, autoCleanup: false, updateSchedule: false },
+      { retryDocker: false, autoCleanup: false, updateSchedule: false, hostReader: fixedHostReader() },
     )
     cleanup.push(() => panel.close())
     const { app } = panel

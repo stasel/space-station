@@ -8,6 +8,7 @@ import { execCollect } from '#/docker/exec.ts'
 import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { instanceFilter } from '#/docker/labels.ts'
 import { NAMES_PRIORITY } from '#/engine/spec-to-container.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { freeBlock } from './free-block.ts'
 import { bootPanel, findFreePort, type Harness, waitForDeployment } from './harness.ts'
 
@@ -532,6 +533,7 @@ describe('a recreate that did not finish', () => {
         daemonCleanup: false,
         autoCleanup: false,
         updateSchedule: false,
+        hostReader: fixedHostReader(),
       })
       const panel = second
       const until = Date.now() + 60_000

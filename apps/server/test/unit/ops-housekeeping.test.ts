@@ -24,6 +24,7 @@ import { DataFolderInUseError } from '#/db/data-lock.ts'
 import { migrate, nightlyBackup, nightlyBackupFile } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { MasterKeyError, openSecretBox } from '#/security/secretbox.ts'
 
 // the real calls, watched: in what order a database copy is synced and renamed, and that a new key is synced
@@ -246,8 +247,18 @@ describe('panel start', () => {
         }),
         port: 0,
       },
-      { retryDocker: false },
+      { retryDocker: false, hostReader: fixedHostReader() },
     )
+
+  it("reads the server's load with the reader it is given, and stores the minute at the stop", async () => {
+    const dir = tempDir()
+    const panel = await start(dir)
+    await vi.waitFor(() => expect(panel.app.hostMetrics.current()).toMatchObject({ cpu: 12.5, temp: 48.5 }))
+    await panel.close()
+    const db = new DatabaseSync(join(dir, 'space-station.db'), { readOnly: true })
+    expect(db.prepare('SELECT cpu_pct FROM host_metrics_1m').get()).toEqual({ cpu_pct: 12.5 })
+    db.close()
+  })
 
   it('refuses to start without the master key of an existing database', async () => {
     const dir = tempDir()

@@ -2,7 +2,7 @@
 
 How Space station works inside, and where each part lives in the code. This page is for people and agents who change
 Space station. To run it on a server, read [server-setup.md](server-setup.md); to work on the code, read
-[development.md](development.md). GPUs have a page of their own, [gpus.md](gpus.md). Notifications have a page of their own, [notifications.md](notifications.md). So does the Terminal tab, [terminal.md](terminal.md). And image updates, [image-updates.md](image-updates.md). And the Files page, [files.md](files.md).
+[development.md](development.md). GPUs have a page of their own, [gpus.md](gpus.md). Notifications have a page of their own, [notifications.md](notifications.md). So does the Terminal tab, [terminal.md](terminal.md). And image updates, [image-updates.md](image-updates.md). And the Files page, [files.md](files.md). And the server's own load, [server-metrics.md](server-metrics.md).
 
 ## Overview
 
@@ -52,7 +52,7 @@ before it touches anything, as it would fail the deployments the first one runs.
 2. Opens the SecretBox with the master key (`security/secretbox.ts`). A missing key for an existing database, a key
    that does not belong to it, or a damaged key file stops the start: a new key would leave the stored secrets
    unreadable.
-3. Builds the `App` (`app.ts`), then `ContainerStates`, `Engine`, `MetricsSampler` and `CaddyManager`.
+3. Builds the `App` (`app.ts`), then `ContainerStates`, `Engine`, `MetricsSampler`, `HostSampler` and `CaddyManager`.
 4. Connects to Docker, and tries again every 10 seconds while it can't. Space station serves without Docker; Docker
    calls then fail with `DockerUnavailableError`. When a connected Docker stops answering, `ContainerStates` notes it
    (`DockerHolder.unreachable`) until it answers again and sends `system`: meanwhile an apply and the delete of a
@@ -69,7 +69,7 @@ before it touches anything, as it would fail the deployments the first one runs.
    hours ago, then daily; a development start schedules it only with `SPACE_STATION_AUTO_CLEANUP=1`. The update schedule
    (`startUpdateSchedule`, see [Image updates](#image-updates)) looks once a minute whether a check or the automatic
    updates are due; test, e2e and smoke starts pass `updateSchedule: false`.
-7. Starts the metrics sampler and the Caddy manager, registers the HTTP routes and listens.
+7. Starts the samplers of the services and of the server, and the Caddy manager, registers the HTTP routes and listens.
 
 On SIGTERM it cancels running deployments (5 s at most), then closes; notifications still queued are dropped.
 `main.ts --smoke` (`npm run smoke`) boots a throwaway instance and checks `/api/health`. While no user exists, the setup
@@ -80,8 +80,8 @@ token is printed to stderr.
 `app.ts` holds what every module needs, passed as the first argument (`app: App`): `cfg`, `log`, `db`, `box`
 (SecretBox), `bus`, `settings`, `docker` (`DockerHolder`: `.get()` returns the client or throws
 `DockerUnavailableError`, `.requireReachable()` also throws while Docker is known not to answer), `setupToken`,
-`instanceId`, `trustedProxies`, `allowedHosts`, `engine`, `metrics`, `caddy`, `notify`, and what this start schedules
-(`autoCleanupScheduled`, `updateScheduled`).
+`instanceId`, `trustedProxies`, `allowedHosts`, `engine`, `metrics`, `hostMetrics`, `caddy`, `notify`, and what this
+start schedules (`autoCleanupScheduled`, `updateScheduled`).
 
 ### Live updates: the bus
 
@@ -126,6 +126,7 @@ shape that changes (specs, drafts, snapshots, settings) gets a transform where i
 | `domains`               | public domains: certificate mode and status, DNS check                                                 |
 | `audit_log`             | who did what: sign-ins, applies, starts and stops, deletes, reveals, backups, file changes, settings   |
 | `metrics_1m`            | one-minute averages per service, kept 7 days                                                           |
+| `host_metrics_1m`       | one-minute averages of the server itself, and its disks' free space, kept 7 days                       |
 
 Specs are JSON (`ServiceSpec` in `packages/shared/src/spec.ts`). Variable values inside them are encrypted before
 they are stored (`core/specs.ts`), and so are the deployment env snapshot and the tokens. `core/records.ts` reads and
@@ -881,6 +882,10 @@ suggestion is highlighted and Enter takes it.
   deployment of the service ran (a start-first deploy reads double), and is kept for the current minute. The hints,
   sort and totals are `apps/web/src/lib/resources.ts`. [resources.md](resources.md) has all of it, and how it was
   built.
+- `metrics/host.ts` `HostSampler` reads the server's own CPU, memory, load and temperature from `/proc` and `/sys`, which
+  a container sees, and the free space of the data folder's and Docker's disks, on the same rhythm (`system.load`, the
+  System page's Server section). It says which disk is nearly full and tells the notifier (`disksChecked`). Test, e2e
+  and smoke starts pass a reader with fixed numbers (`hostReader`). [server-metrics.md](server-metrics.md) has all of it.
 - `engine/drift.ts` `DriftChecker` compares every active container with its deployment every 60 s. It only reads;
   a redeploy is the fix it offers, except for a limit the server's kernel does not support, which a new container
   would miss too. Busy services are skipped.
@@ -1108,8 +1113,8 @@ type, and how it was built. In short:
 - `Notifier` (`notifier.ts`, `app.notify`) decides what is news, keeps it, queues it and delivers it; `watch.ts` follows
   the services' statuses, `messages.ts` makes the texts, `channels.ts` the requests, and `inbox.ts` keeps the center.
 - The rest of the server calls its hooks, which return at once and never throw: the engine at the end of a deployment
-  (`deploymentEnded`), `checkAll` after an update check, the database copy, and the proxy manager for each domain's
-  certificate. No deploy, check or timer waits for a message.
+  (`deploymentEnded`), `checkAll` after an update check, the database copy, the proxy manager for each domain's
+  certificate, and the server's sampler for its disks. No deploy, check or timer waits for a message.
 - `notified` holds the state told last per key, so nothing is told twice, also across restarts.
 - A message is stored in `notifications` first, with or without a channel, then queued in memory for each channel told
   of its event.

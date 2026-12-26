@@ -12,7 +12,12 @@
  * LIMIT messages in LIMIT_WINDOW_MS; what comes after is counted, and told as one "N more held back".
  */
 import { isIPv6 } from 'node:net'
-import { IN_PROGRESS_DEPLOYMENT, type NotificationEvent, publicUrl } from '@space-station/shared'
+import {
+  type DiskHolds,
+  IN_PROGRESS_DEPLOYMENT,
+  type NotificationEvent,
+  publicUrl,
+} from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { type DomainRow, panelHostname } from '#/core/domains.ts'
 import {
@@ -24,6 +29,7 @@ import {
   serviceLabel,
 } from '#/core/records.ts'
 import { availableUpdates, installedVersion } from '#/engine/updates.ts'
+import type { ServerDisk } from '#/metrics/host.ts'
 import { redactUrls } from '#/security/redact.ts'
 import {
   type ChannelRow,
@@ -43,6 +49,8 @@ import {
   certificateFailed,
   certificateIssued,
   deployFailed,
+  diskLow,
+  diskRecovered,
   heldBack,
   type Message,
   type PreviousVersion,
@@ -72,6 +80,11 @@ export interface Told {
 
 /** The state of something that works again. */
 export const OK = 'ok'
+/** The state of a disk that is nearly full. */
+export const DISK_LOW = 'low'
+
+/** The key of a disk. The one that holds everything is told as the data disk: its message says which it is. */
+export const diskKey = (holds: DiskHolds): string => (holds === 'docker' ? 'disk-docker' : 'disk-data')
 
 interface Queued {
   message: Message
@@ -277,6 +290,20 @@ export class Notifier {
           )
         else if (this.told(key)?.state !== `renewal:${now.expiresAt}`)
           this.recovered(key, OK, 'certificate', () => certificateIssued(domain.name, at))
+      }
+    })
+  }
+
+  /** The server's disks were read (metrics/host.ts), every 10 s: the reader has judged which are nearly full. */
+  disksChecked(disks: readonly ServerDisk[]): void {
+    this.#guard('telling of a disk', () => {
+      const at = Date.now()
+      for (const d of disks) {
+        const key = diskKey(d.holds)
+        if (d.nearlyFull) this.problem(key, DISK_LOW, 'disk', () => diskLow(d, at))
+        else this.recovered(key, OK, 'disk', () => diskRecovered(d, at))
+        // Docker's disk is the data disk now, which tells of it: what was told of the other one is about nothing
+        if (d.holds === 'both') this.forget(diskKey('docker'))
       }
     })
   }

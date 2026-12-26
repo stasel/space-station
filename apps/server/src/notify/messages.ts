@@ -6,7 +6,7 @@
  * what a variable that is not secret resolved to. Why a database copy or a certificate failed is not said, as nothing
  * redacts those errors for the outside; the message names the page that shows it.
  */
-import type { ContainerSnapshot } from '@space-station/shared'
+import { type ContainerSnapshot, DISK_NAMES, type DiskHolds, formatBytes } from '@space-station/shared'
 import type { DeployTrigger } from '#/core/records.ts'
 
 export type Severity = 'error' | 'warning' | 'success' | 'info'
@@ -22,6 +22,8 @@ export type MessageEvent =
   | 'backup.recovered'
   | 'certificate.failed'
   | 'certificate.issued'
+  | 'disk.low'
+  | 'disk.recovered'
   | 'held-back'
   | 'test'
 
@@ -277,6 +279,40 @@ export const certificateIssued = (domain: string, at: number): Message => ({
   message: `The certificate for ${domain} works again.`,
   ...station,
   path: '/domains',
+  at,
+})
+
+export interface DiskSpace {
+  holds: DiskHolds
+  size: number
+  free: number
+}
+
+const DISK_ADVICE: Record<DiskHolds, string> = {
+  data: 'The volumes and the database are on it: the Volumes page shows what takes the most.',
+  docker:
+    'The images and containers are on it: Clean up on the System page removes the images Space station no longer uses.',
+  both: 'Clean up on the System page removes the images Space station no longer uses, and the Volumes page shows what takes the most.',
+}
+const freeOf = (d: DiskSpace) => `${formatBytes(d.free)} of ${formatBytes(d.size)} is free.`
+
+export const diskLow = (d: DiskSpace, at: number): Message => ({
+  event: 'disk.low',
+  severity: 'warning',
+  title: `${DISK_NAMES[d.holds]} nearly full`,
+  message: `${freeOf(d)} ${DISK_ADVICE[d.holds]}`,
+  ...station,
+  path: '/system',
+  at,
+})
+
+export const diskRecovered = (d: DiskSpace, at: number): Message => ({
+  event: 'disk.recovered',
+  severity: 'success',
+  title: `${DISK_NAMES[d.holds]} has room again`,
+  message: freeOf(d),
+  ...station,
+  path: '/system',
   at,
 })
 

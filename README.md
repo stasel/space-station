@@ -47,8 +47,9 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   e.g. a `docker update` or `docker network disconnect` by hand, with a redeploy to fix it. It never changes anything
   on its own ([details](docs/server-setup.md#drift-detection)).
 - **Notifications**: Space station tells you when a deploy fails, a service goes down or is back online, an update is
-  available or was installed automatically, the database copy fails, or a certificate fails. The bell at the top right
-  counts what you haven't seen, in red when there is a problem among it, and opens the list, which you can clean up.
+  available or was installed automatically, the database copy fails, a certificate fails, or a disk is nearly full. The
+  bell at the top right counts what you haven't seen, in red when there is a problem among it, and opens the list, which
+  you can clean up.
   Channels send the same to your phone (ntfy or Gotify) or to a webhook, each with its own choice of events (Settings →
   Notifications). A problem is told once, not with every check, and links to the service
   ([details](docs/server-setup.md#notifications)).
@@ -98,6 +99,10 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   missing, with a limit that would leave room, and links to the service's limits. Each service's Metrics tab charts
   its CPU, memory and network over the last 10 minutes to 7 days; the last 10 minutes are live, with a point every
   2 seconds.
+- **Server metrics**: the System page shows how loaded the server itself is, with its CPU, memory and temperature now
+  and over the last hour to 7 days, and how much is free on the disks your volumes and Docker's images are on. When one
+  is nearly full, an alert there says what helps, and you get a notification
+  ([details](docs/server-setup.md#when-a-disk-is-nearly-full)).
 - **GPUs**: Space station finds the server's NVIDIA, Intel and AMD graphics cards, and a drop-down on a service's
   Advanced tab gives the container one. An Intel or AMD card needs no setup: choosing it fills in the device and the
   group. An NVIDIA card needs NVIDIA's driver and the NVIDIA Container Toolkit on the server, and the page says which

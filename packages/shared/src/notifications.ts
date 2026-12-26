@@ -21,6 +21,7 @@ export const notificationEvents = [
   'updates-available',
   'backup',
   'certificate',
+  'disk',
 ] as const
 export type NotificationEvent = (typeof notificationEvents)[number]
 
@@ -31,6 +32,7 @@ export const NOTIFICATION_EVENT_LABELS: Record<NotificationEvent, string> = {
   'updates-available': 'Updates are available',
   backup: 'The database copy failed, or works again',
   certificate: 'A certificate failed, or was issued again',
+  disk: 'A disk is nearly full, or has room again',
 }
 
 // ── addresses ─────────────────────────────────────────────────────────────────

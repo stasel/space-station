@@ -13,6 +13,7 @@ import {
 import type { Db } from '#/db/sqlite.ts'
 import { hostResources } from '#/docker/host.ts'
 import { LIVE_MS } from '#/metrics/live.ts'
+import { rangeWindow, withRecent } from '#/metrics/range.ts'
 import { INTERVAL_MS, type Sample } from '#/metrics/sampler.ts'
 import { protectedProcedure, router } from '../init.ts'
 import { requireService } from '../views.ts'
@@ -104,9 +105,7 @@ export const metricsRouter = router({
       const svc = requireService(ctx.app, input.serviceId)
       const minutes = RANGES[input.range]
       const now = Date.now()
-      const nowMinute = Math.floor(now / 60_000)
-      const from = nowMinute - minutes
-      const group = Math.max(1, Math.round(minutes / 360))
+      const { nowMinute, from, group } = rangeWindow(minutes, now)
       const rows = ctx.app.db.all<{
         m: number
         cpu: number
@@ -137,11 +136,6 @@ export const metricsRouter = router({
       const fromSamples = input.range === '10m' || input.range === '1h'
       // the sampler keeps the last hour
       const recent = ctx.app.metrics.recent(svc.id).filter((s) => s.t >= now - minutes * 60_000)
-      let points = stored
-      if (fromSamples) {
-        const firstRecent = recent[0]?.t ?? Number.POSITIVE_INFINITY
-        points = [...stored.filter((p) => p.t < firstRecent - 60_000), ...recent]
-      }
       // a queued deployment has not started yet: it marks the time it was created
       const deployments = ctx.app.db.all<
         Pick<DeploymentRow, 'id' | 'seq' | 'status' | 'trigger'> & { at: number }
@@ -152,7 +146,7 @@ export const metricsRouter = router({
       )
       const active = svc.activeDeploymentId ? getDeployment(ctx.app, svc.activeDeploymentId) : null
       return {
-        points,
+        points: fromSamples ? withRecent(stored, recent) : stored,
         current: ctx.app.metrics.current(svc.id),
         limits: runningLimits(ctx.app, svc, active) ?? { cpus: null, memoryMb: null },
         intervalSeconds: fromSamples ? INTERVAL_MS / 1000 : group * 60,

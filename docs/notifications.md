@@ -35,7 +35,8 @@ engine: deploymentEnded ───────────────┐
 engine/updates.ts: checkAll ───────────┤
 bootstrap, system.backupNow ───────────┼──▶ Notifier (app.notify)
 caddy/manager.ts: refreshCertificates ─┤      news? the state told last, per key (table `notified`)
-bus ──▶ ServiceWatch + Engine.status ──┘      messages.ts: title, text, severity, page
+metrics/host.ts: HostSampler ──────────┤      messages.ts: title, text, severity, page
+bus ──▶ ServiceWatch + Engine.status ──┘
                                                 │
                                               #post
                                                 ├──▶ inbox.ts, table `notifications` ──▶ the bell, the page
@@ -59,6 +60,7 @@ whether or not a channel took it.
 | `updates-available`            | `update.available`                         | info                                       | a check of every service found updates not told yet: one message for all                                    |
 | `backup`                       | `backup.failed`, `backup.recovered`        | error, success                             | the daily database copy or Back up now failed; the next one that works                                      |
 | `certificate`                  | `certificate.failed`, `certificate.issued` | error (a failed renewal: warning), success | a domain cannot get its certificate, or not renew it, and Space station knows the error; it is issued again |
+| `disk`                         | `disk.low`, `disk.recovered`               | warning, success                           | a disk of Space station's data or of Docker is nearly full; it has room again                               |
 | (none)                         | `held-back`                                | warning                                    | a channel reached its limit. The channel's own message, not in the center                                   |
 | (none)                         | `test`                                     | info                                       | Send test. Not in the center either                                                                         |
 
@@ -99,6 +101,7 @@ The hooks into the rest of the server:
 | `notify.updatesChecked()`              | `checkAll` in `engine/updates.ts`                                                                                                            |
 | `notify.backupDone(ok)`                | the daily `backup()` in `bootstrap.ts`, and `system.backupNow`                                                                               |
 | `notify.certificateChecked(domain, …)` | `refreshCertificates` in `caddy/manager.ts`, each time, also when nothing changed. Domains that need a certificate only while the proxy runs |
+| `notify.disksChecked(disks)`           | the server's sampler (`metrics/host.ts`) every 10 s, also when nothing changed                                                               |
 | `notify.keepWaiting()`                 | every new message, and `bootstrap.ts` every minute once the containers were read, so not while Docker is away                                |
 | `notify.channelChanged(id)`            | the `notifications` router, after a save, a switch or a delete                                                                               |
 | `watch.changed(id)`, `watch.sweep()`   | the bus (`service` and `system` changes), the engine's `activeChanged`, and `bootstrap.ts` every minute, as above                            |
@@ -117,6 +120,8 @@ stored one, so nothing is told twice, and a restart neither repeats a message no
 | `update:<service id>`  | the digest or commit that was found                      | `updatesChecked`                  |
 | `backup`               | `failed`, `ok`                                           | `backupDone`                      |
 | `cert:<domain id>`     | `failed`, `renewal:<expiry of the one in use>`, `ok`     | `certificateChecked`              |
+| `disk-data`            | `low`, `ok`                                              | `disksChecked`                    |
+| `disk-docker`          | the same, for Docker's disk when it is another one       | `disksChecked`                    |
 
 The notifier's methods for it:
 
@@ -181,6 +186,11 @@ Caddy's log, or no DNS key selected. While Caddy is still getting one (`pending`
 domain that needs none has its row forgotten. A failing renewal has the expiry of the certificate in use in its state:
 Space station knows the error only from Caddy's log, and forgets it when it restarts, so a certificate without an error
 counts as renewed only once its date moved.
+
+**Disks.** The server's sampler reads the free space every 10 s and judges it by two limits, with the state told last to
+decide in between ([server-metrics.md](server-metrics.md#nearly-full)). A server with one disk for the data folder and
+Docker is told of it once, as `disk-data`, and `disk-docker` is forgotten. A disk that cannot be read is not in the call,
+and its row stays.
 
 ### The notification center
 
@@ -342,20 +352,20 @@ called after that does nothing, and notes no state.
 
 ## Extending it
 
-**A new event**, for example low disk space:
+**A new event**. The one for a disk that is nearly full (`disk`) is a short example of every step:
 
 1. `packages/shared/src/notifications.ts`: a new checkbox needs an entry in `notificationEvents` and its label. One that
    fits a checkbox that exists needs nothing here.
 2. `messages.ts`: its `MessageEvent` and a function that makes the message, with a severity and the page it is about.
 3. `notifier.ts`: a hook that calls `problem` and `recovered` with a key of its own, within `#guard`.
 4. Call the hook where the event is known, each time it is checked: the state decides what is news. `problem` and
-   `recovered` do not wait, so a value that moves around a limit is told at every turn. Use two limits (low under 10 %,
-   fine again over 15 %), or let the state hold for a while first, as `watch.ts` does.
+   `recovered` do not wait, so a value that moves around a limit is told at every turn. Use two limits (`isNearlyFull`
+   in `metrics/host.ts`), or let the state hold for a while first, as `watch.ts` does.
 5. **A key `<kind>:<id>` must have a service's or a domain's id**, or `prune()` removes its row at the next start. Then
    a problem that is still there is told again, and one that ended is never told to be over. Extend the query there for
    another kind of id. A key without a colon (`backup`) is left alone.
 6. **Existing channels are not told of a new checkbox**: each stores the list of its events. To switch it on for them,
-   add a migration, or say in the release that it has to be ticked.
+   add a migration (012 did), or say in the release that it has to be ticked.
 7. The info text of the Notifications page (`PageTitle` in `pages/notifications.tsx`) lists the kinds of events. The
    bell, the page's rows and the dialog need no change: they go by the severity and by `notificationEvents`.
 8. Tests in `notify-messages`, `notify-notifier` and the test of the module that calls the hook.
@@ -397,7 +407,7 @@ their name: run `npm test`, and look at the e2e spec and the Docker test too.
 | File                                                                 | What it covers                                                                                      |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `apps/server/test/unit/notify-messages.test.ts`                      | every message event; the titles and texts of deploys and updates in full, most of those of services |
-| `notify-notifier.test.ts`                                            | told once, tries, order, limit, deployments, copies, certificates; a fake clock and sender          |
+| `notify-notifier.test.ts`                                            | told once, tries, order, limit, deployments, copies, certificates, disks; a fake clock and sender   |
 | `notify-watch.test.ts`                                               | when a service is told down and back; a fake clock and engine                                       |
 | `notify-channels.test.ts`                                            | the requests, refusals and masking, against a local listener; the rules of the fields               |
 | `notify-inbox.test.ts`                                               | the center: pages, read, clean-up, the bell's badge                                                 |
@@ -405,11 +415,12 @@ their name: run `npm test`, and look at the e2e spec and the Docker test too.
 | `engine-queue-recovery`, `update-checks`, `caddy-core`, `backup-now` | that the engine, `checkAll`, the proxy manager and Back up now call their hook                      |
 | `apps/server/test/docker/notifications.test.ts`                      | a container that is killed and started again, with the real 30 and 60 s                             |
 | `e2e/notifications.spec.ts`                                          | a channel from the dialog to the listener, a failed deploy, the bell, the page, the clean-up        |
+| `host-metrics.test.ts`                                               | that the server's sampler calls its hook, and what is told of a disk around the two limits          |
 
 No test covers these calls in `bootstrap.ts`: `tellCutShort`, `keepWaiting`, and `backupDone` after the daily copy. Look
 at them by hand when you change that file.
 
-The first command runs the files with `notif` in their name, so not the four that test the hooks: `npm test` has all.
+The first command runs the files with `notif` in their name, so not the five that test the hooks: `npm test` has all.
 
 ```bash
 npx vitest run --project unit notif
@@ -532,7 +543,7 @@ run those projects again without a change, before you look for the cause in your
 
 - Requests were tested against a local listener, not against a real ntfy or Gotify server, as of `8422991`.
 - Not built, by choice of the brief: email (it needs a dependency), the formats of chat services, quiet hours, muting a
-  project or a service, and messages about drift, low disk space, Docker that does not answer, and sign-ins.
+  project or a service, and messages about drift, Docker that does not answer, and sign-ins.
 - "Back online" after a crash loop comes about 10 minutes late, see [above](#why-was-i-told-or-not).
 - That the proxy (Caddy) is down is not told, though no domain answers then.
 - A channel's queue does not survive a restart.

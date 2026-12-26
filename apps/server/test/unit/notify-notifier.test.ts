@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type NotificationEvent, notificationEvents } from '@space-station/shared'
+import { type DiskHolds, type NotificationEvent, notificationEvents } from '@space-station/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { App } from '#/app.ts'
 import { Bus } from '#/bus.ts'
@@ -11,6 +11,7 @@ import { audit } from '#/db/audit.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
+import type { ServerDisk } from '#/metrics/host.ts'
 import type { Outgoing, SendResult, Target } from '#/notify/channels.ts'
 import { listInbox } from '#/notify/inbox.ts'
 import { type Message, testMessage } from '#/notify/messages.ts'
@@ -26,8 +27,8 @@ import {
 import { SecretBox } from '#/security/secretbox.ts'
 
 // The notifier (apps/server/src/notify/notifier.ts) with a clock and a sender of the test's own: what is told once,
-// what survives a restart, the tries and the limit of a channel, and which deployments, updates, copies and
-// certificates are news.
+// what survives a restart, the tries and the limit of a channel, and which deployments, updates, copies, certificates
+// and disks are news.
 
 const quiet: Record<string, unknown> = { info() {}, warn() {}, debug() {}, error() {} }
 
@@ -607,6 +608,57 @@ describe('copies and certificates', () => {
     checked('issued', 5000)
     await settle()
     expect(sent.map((s) => s.m.event)).toEqual(['certificate.failed'])
+  })
+})
+
+describe('disks', () => {
+  const disk = (holds: DiskHolds, nearlyFull: boolean): ServerDisk => ({
+    holds,
+    size: 100,
+    free: nearlyFull ? 1 : 50,
+    nearlyFull,
+  })
+  const events = () => sent.map((s) => `${s.m.event} ${s.m.title}`)
+
+  it('tells of each once, and of its end, to the channels told of disks', async () => {
+    addChannel('chan0001', ['disk'])
+    addChannel('chan0002', ['backup'])
+    app.notify.disksChecked([disk('data', false), disk('docker', false)])
+    app.notify.disksChecked([disk('data', false), disk('docker', true)])
+    app.notify.disksChecked([disk('data', true), disk('docker', true)])
+    app.notify.disksChecked([disk('data', true), disk('docker', false)])
+    app.notify.disksChecked([disk('data', true), disk('docker', false)])
+    await settle()
+    expect(events()).toEqual([
+      'disk.low Docker disk nearly full',
+      'disk.low Data disk nearly full',
+      'disk.recovered Docker disk has room again',
+    ])
+    expect(new Set(sent.map((s) => s.url))).toEqual(new Set(['http://chan0001']))
+  })
+
+  it('keeps what it told of them at a start: their keys name no service that could be gone', async () => {
+    addChannel()
+    app.notify.disksChecked([disk('data', true), disk('docker', true)])
+    app.notify.prune()
+    expect(['disk-data', 'disk-docker'].map((k) => app.notify.told(k)?.state)).toEqual(['low', 'low'])
+    app.notify.disksChecked([disk('data', true), disk('docker', true)])
+    await settle()
+    expect(events()).toHaveLength(2)
+  })
+
+  it('tells of one disk that holds both as one, and forgets the other', async () => {
+    addChannel()
+    app.notify.disksChecked([disk('docker', true)])
+    app.notify.disksChecked([disk('both', true)])
+    app.notify.disksChecked([disk('both', false)])
+    await settle()
+    expect(events()).toEqual([
+      'disk.low Docker disk nearly full',
+      'disk.low Server disk nearly full',
+      'disk.recovered Server disk has room again',
+    ])
+    expect(app.notify.told('disk-docker')).toBeNull()
   })
 })
 

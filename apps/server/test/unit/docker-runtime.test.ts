@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
 import { CALL_TIMEOUT_MS } from '#/docker/client.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 
 // The panel's start against a fake Docker socket (no real Docker) that answers some calls and never others.
 const cleanup: (() => Promise<void> | void)[] = []
@@ -85,7 +86,7 @@ async function start(hang: RegExp) {
     SPACE_STATION_LOG_LEVEL: 'silent',
     SPACE_STATION_DOCKER_HOST: `unix://${socket}`,
   })
-  const panel = await startPanel(cfg, { retryDocker: false })
+  const panel = await startPanel(cfg, { retryDocker: false, hostReader: fixedHostReader() })
   cleanup.push(() => panel.close())
   const health = await fetch(`${panel.url}/api/health`)
   return { panel, seen, deadlines, health: { status: health.status, body: await health.json() } }

@@ -8,6 +8,7 @@ import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { instanceFilter } from '#/docker/labels.ts'
 import { readDeploymentLog } from '#/engine/logger.ts'
 import { newId } from '#/ids.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { bootPanel, waitForDeployment } from './harness.ts'
 
 /** Removes what a test panel of `instanceId` created (as Harness.close does). */
@@ -116,6 +117,7 @@ describe('a Space station restart while a recreate stops the previous container'
         daemonCleanup: false,
         autoCleanup: false,
         updateSchedule: false,
+        hostReader: fixedHostReader(),
       })
       const panel = second
       const until = Date.now() + (stopTimeout + 30) * 1000

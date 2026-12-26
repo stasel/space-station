@@ -13,6 +13,14 @@ import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { CleanupRow } from '@/features/cleanup'
 import { ProxyStatusCard } from '@/features/proxy-status'
+import {
+  CLEAN_UP_SECTION_ID,
+  DiskAlerts,
+  DiskBars,
+  ServerSection,
+  useServerLoad,
+} from '@/features/server-load'
+import { useSectionLink } from '@/hooks/use-section-link'
 import { dateTime, duration } from '@/lib/format'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, trpc, trpcClient, UNBATCHED } from '@/lib/trpc'
@@ -21,12 +29,26 @@ import { cn } from '@/lib/utils'
 export function SystemPage() {
   const info = useQuery(trpc.system.info.queryOptions())
   const disk = useQuery({ ...trpc.system.diskUsage.queryOptions(undefined, UNBATCHED), staleTime: 60_000 })
+  const load = useServerLoad()
+  // the proxy's card is above Clean up, and is not there until this answers
+  const caddy = useQuery(trpc.domains.caddy.queryOptions())
+  useSectionLink(CLEAN_UP_SECTION_ID, !info.isPending && !load.query.isPending && !caddy.isPending)
   const d = info.data?.docker
   return (
     <>
       <PageHeader crumbs={[{ label: 'System' }]} />
       <PageBody>
         <PageTitle title="System" />
+        {info.data?.dockerError && (
+          <Alert variant="destructive" className="mb-8">
+            <CircleAlert />
+            <AlertTitle>Docker is not reachable</AlertTitle>
+            <AlertDescription>{info.data.dockerError}</AlertDescription>
+          </Alert>
+        )}
+        <DiskAlerts disks={load.disks} />
+        {/* apart from what asks Docker: the server's load is there when Docker is not */}
+        <ServerSection load={load} />
         {info.isPending ? (
           <Loading />
         ) : !info.data ? (
@@ -34,13 +56,6 @@ export function SystemPage() {
           <LoadError error={info.error} retrying={info.isFetching} onRetry={() => void info.refetch()} />
         ) : (
           <>
-            {info.data.dockerError && (
-              <Alert variant="destructive" className="mb-8">
-                <CircleAlert />
-                <AlertTitle>Docker is not reachable</AlertTitle>
-                <AlertDescription>{info.data.dockerError}</AlertDescription>
-              </Alert>
-            )}
             <div className="mb-10 grid gap-4 md:grid-cols-2">
               <InfoCard title="Docker">
                 {d ? (
@@ -103,8 +118,9 @@ export function SystemPage() {
             </Section>
             <Section
               title="Disk usage"
-              info="Space used on the Docker host by everything, not only by Space station's objects."
+              info="Space used on the Docker host by everything, not only by Space station's objects. The data disk holds the volumes and Space station's own data, the Docker disk the images and containers; a server with one disk has both on it."
             >
+              <DiskBars disks={load.disks} />
               {/* Docker is away, or `docker system df` failed: the tiles would look as if they were still loading */}
               {disk.error && !disk.data ? (
                 <LoadError
@@ -143,6 +159,7 @@ export function SystemPage() {
               )}
             </Section>
             <Section
+              id={CLEAN_UP_SECTION_ID}
               title="Clean up"
               info="Removes the images Space station pulled or built that no deployment uses, helper containers left behind and networks whose project is gone. Never volumes, and never an image a container or a rollback needs. Automatic runs once a day and leaves a pulled image for 7 days after its last use; Clean up now removes it at once, and also offers the build cache and the untagged images of the whole Docker host."
             >

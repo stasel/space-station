@@ -75,7 +75,7 @@ export function NotificationsPage() {
       <PageBody>
         <PageTitle
           title="Notifications"
-          info="What needed you, and what went well again: deploys, services, updates, certificates and database copies. Each is kept for 90 days, the newest 1000 at most. A channel sends them to your phone or a webhook too."
+          info="What needed you, and what went well again: deploys, services, updates, certificates, database copies and disks that are nearly full. Each is kept for 90 days, the newest 1000 at most. A channel sends them to your phone or a webhook too."
           actions={
             <>
               <Button size="sm" variant="outline" asChild>

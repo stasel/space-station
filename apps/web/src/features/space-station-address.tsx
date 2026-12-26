@@ -21,7 +21,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner'
 import { AddDomainDialog } from '@/features/add-domain-dialog'
 import { useLeftField } from '@/hooks/use-left-field'
-import { atSection, showSection, useSectionLink } from '@/hooks/use-section-link'
+import { onSectionLinkClick, useSectionLink } from '@/hooks/use-section-link'
 import { ADDRESS_SECTION_ID, addressDomains, pickAddressDomain } from '@/lib/space-station-address'
 import { toastError } from '@/lib/toast-error'
 import { errorMessage, trpc } from '@/lib/trpc'
@@ -36,20 +36,7 @@ export function AddressSectionLink({ className, children }: { className?: string
       to="/domains"
       hash={ADDRESS_SECTION_ID}
       className={className}
-      onClick={(e) => {
-        // a click that opens a new tab or window is the browser's
-        if (
-          e.button !== 0 ||
-          e.metaKey ||
-          e.ctrlKey ||
-          e.shiftKey ||
-          e.altKey ||
-          !atSection('/domains', ADDRESS_SECTION_ID)
-        )
-          return
-        e.preventDefault()
-        showSection(ADDRESS_SECTION_ID)
-      }}
+      onClick={onSectionLinkClick('/domains', ADDRESS_SECTION_ID)}
     >
       {children}
     </Link>

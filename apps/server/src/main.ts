@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
 import { DataFolderInUseError } from '#/db/data-lock.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { MasterKeyError } from '#/security/secretbox.ts'
 
 // `node src/main.ts --smoke` boots a throwaway instance and checks /api/health. It catches TypeScript that
@@ -24,6 +25,7 @@ if (process.argv.includes('--smoke')) {
       daemonCleanup: false,
       autoCleanup: false,
       updateSchedule: false,
+      hostReader: fixedHostReader(),
     },
   )
   let ok = false

@@ -15,7 +15,8 @@ import { AUTH_FILE, BASE_URL } from './e2e/fixtures.ts'
  * removed again), auth → dependencies (a project of its own with two running busyboxes, removed again), auth →
  * notifications (a channel to a listener in the spec, and a project of its own whose deploy fails, removed again; it
  * sets the server LAN IP for its links and puts it back) and auth → files (a project of its own with a running busybox
- * and its volume, both removed again). lan-ip
+ * and its volume, both removed again) and auth → server-metrics (it decides what the panel reads of the server's load
+ * and disks, puts the fixed numbers back and removes the notifications it caused). lan-ip
  * clears the server LAN IP while it runs and puts it back, and appearance does the same with the accent colour; with
  * one worker no other spec runs meanwhile. Every e2e/*.spec.ts needs a project of its own: the config refuses to
  * load while one has none, as Playwright would skip it without a word.
@@ -167,6 +168,12 @@ const config = defineConfig({
       use: { storageState: AUTH_FILE },
     },
     { name: 'files', testMatch: 'files.spec.ts', dependencies: ['auth'], use: { storageState: AUTH_FILE } },
+    {
+      name: 'server-metrics',
+      testMatch: 'server-metrics.spec.ts',
+      dependencies: ['auth'],
+      use: { storageState: AUTH_FILE },
+    },
   ],
   webServer: {
     command: 'node e2e/server.ts',

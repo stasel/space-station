@@ -3,8 +3,6 @@ import { useQuery } from '@tanstack/react-query'
 import { useSubscription } from '@trpc/tanstack-react-query'
 import { useRef, useState } from 'react'
 import {
-  Area,
-  AreaChart,
   CartesianGrid,
   Line,
   LineChart,
@@ -17,10 +15,10 @@ import {
 import { LoadError, Loading } from '@/components/common'
 import { Dot } from '@/components/status'
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { triggerLabel } from '@/lib/deployments'
 import { dateTime } from '@/lib/format'
 import { type RouterOutputs, trpc } from '@/lib/trpc'
+import { ChartCard, RangeToggle, Stat } from './metric-charts'
 import {
   bytesTick,
   LIVE_SECONDS,
@@ -31,6 +29,7 @@ import {
   withGaps,
   withLive,
 } from './metrics-ticks'
+import { timeAxis, tooltipTime, ValueChart } from './value-chart'
 
 type Deployment = RouterOutputs['metrics']['service']['deployments'][number]
 type Point = RouterOutputs['metrics']['service']['points'][number]
@@ -88,24 +87,15 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
     placeholderData: (prev) => prev,
   })
   const rangeToggle = (
-    <ToggleGroup
-      type="single"
-      variant="outline"
-      size="sm"
+    <RangeToggle
+      ranges={RANGES}
       value={range}
-      onValueChange={(v) => {
-        if (!v) return
+      onChange={(r) => {
         // a later return to the live range starts from the points the server still has
-        if (v !== '10m') setLive([])
-        setRange(v as MetricsRange)
+        if (r !== '10m') setLive([])
+        setRange(r)
       }}
-    >
-      {RANGES.map((r) => (
-        <ToggleGroupItem key={r} value={r} className="px-3 text-xs">
-          {r}
-        </ToggleGroupItem>
-      ))}
-    </ToggleGroup>
+    />
   )
   const data = q.data
   // the first load, or a range that failed to load: the others stay a click away
@@ -125,10 +115,6 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
   const points = liveRange ? withLive(data.points, live) : data.points
   const tick = timeTickFormatter(range, points)
   const series = withGaps(points, data.intervalSeconds)
-  const label = (_: unknown, payload: readonly { payload?: { t?: number } }[]) => {
-    const t = payload[0]?.payload?.t
-    return t ? dateTime(t) : ''
-  }
   const sampleSeconds =
     liveRange && sub.status !== 'error'
       ? LIVE_SECONDS
@@ -171,96 +157,38 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
       ) : (
         <div className="grid gap-4 lg:grid-cols-2">
           <ChartCard title="CPU" subtitle="% of one core">
-            <ChartContainer config={cpuConfig} className="aspect-auto h-48 w-full">
-              <AreaChart data={series} margin={{ left: 0, right: 8, top: 8 }}>
-                <CartesianGrid vertical={false} />
-                <XAxis
-                  dataKey="t"
-                  type="number"
-                  domain={['dataMin', 'dataMax']}
-                  scale="time"
-                  tickFormatter={tick}
-                  tickLine={false}
-                  axisLine={false}
-                  minTickGap={40}
-                />
-                <YAxis width={56} tickLine={false} axisLine={false} tickFormatter={percentTick} />
-                <ChartTooltip
-                  content={
-                    <ChartTooltipContent
-                      labelFormatter={label}
-                      formatter={(v) => `${Number(v).toFixed(1)}%`}
-                    />
-                  }
-                />
-                <Area
-                  dataKey="cpu"
-                  type="monotone"
-                  stroke="var(--color-cpu)"
-                  fill="var(--color-cpu)"
-                  fillOpacity={0.15}
-                  strokeWidth={1.5}
-                  isAnimationActive={false}
-                />
-                {data.limits.cpus && (
-                  <ReferenceLine
-                    y={data.limits.cpus * 100}
-                    stroke="var(--destructive)"
-                    strokeDasharray="4 4"
-                  />
-                )}
-                {markers}
-              </AreaChart>
-            </ChartContainer>
+            <ValueChart
+              config={cpuConfig}
+              dataKey="cpu"
+              data={series}
+              timeTick={tick}
+              valueTick={percentTick}
+              format={(v) => `${v.toFixed(1)}%`}
+            >
+              {data.limits.cpus && (
+                <ReferenceLine y={data.limits.cpus * 100} stroke="var(--destructive)" strokeDasharray="4 4" />
+              )}
+              {markers}
+            </ValueChart>
           </ChartCard>
           <ChartCard title="Memory" subtitle={memLimit ? `limit ${formatBytes(memLimit)}` : undefined}>
-            <ChartContainer config={memConfig} className="aspect-auto h-48 w-full">
-              <AreaChart data={series} margin={{ left: 0, right: 8, top: 8 }}>
-                <CartesianGrid vertical={false} />
-                <XAxis
-                  dataKey="t"
-                  type="number"
-                  domain={['dataMin', 'dataMax']}
-                  scale="time"
-                  tickFormatter={tick}
-                  tickLine={false}
-                  axisLine={false}
-                  minTickGap={40}
-                />
-                <YAxis width={56} tickLine={false} axisLine={false} tickFormatter={bytesTick} />
-                <ChartTooltip
-                  content={
-                    <ChartTooltipContent labelFormatter={label} formatter={(v) => formatBytes(Number(v))} />
-                  }
-                />
-                <Area
-                  dataKey="mem"
-                  type="monotone"
-                  stroke="var(--color-mem)"
-                  fill="var(--color-mem)"
-                  fillOpacity={0.15}
-                  strokeWidth={1.5}
-                  isAnimationActive={false}
-                />
-                {memLimit && <ReferenceLine y={memLimit} stroke="var(--destructive)" strokeDasharray="4 4" />}
-                {markers}
-              </AreaChart>
-            </ChartContainer>
+            <ValueChart
+              config={memConfig}
+              dataKey="mem"
+              data={series}
+              timeTick={tick}
+              valueTick={bytesTick}
+              format={formatBytes}
+            >
+              {memLimit && <ReferenceLine y={memLimit} stroke="var(--destructive)" strokeDasharray="4 4" />}
+              {markers}
+            </ValueChart>
           </ChartCard>
           <ChartCard title="Network" subtitle="bytes per second" className="lg:col-span-2">
             <ChartContainer config={netConfig} className="aspect-auto h-48 w-full">
               <LineChart data={series} margin={{ left: 0, right: 8, top: 8 }}>
                 <CartesianGrid vertical={false} />
-                <XAxis
-                  dataKey="t"
-                  type="number"
-                  domain={['dataMin', 'dataMax']}
-                  scale="time"
-                  tickFormatter={tick}
-                  tickLine={false}
-                  axisLine={false}
-                  minTickGap={40}
-                />
+                <XAxis {...timeAxis(tick)} />
                 <YAxis
                   width={64}
                   tickLine={false}
@@ -270,7 +198,7 @@ export function MetricsTab({ serviceId }: { serviceId: string }) {
                 <ChartTooltip
                   content={
                     <ChartTooltipContent
-                      labelFormatter={label}
+                      labelFormatter={tooltipTime}
                       formatter={(v, name) => `${name === 'rx' ? 'In' : 'Out'} ${rate(Number(v))}`}
                     />
                   }
@@ -396,37 +324,5 @@ function MarkerLabel({
         </text>
       )}
     </g>
-  )
-}
-
-function Stat({ label, value, hint }: { label: string; value: string; hint?: string }) {
-  return (
-    <div>
-      <div className="text-muted-foreground text-xs">{label}</div>
-      <div className="font-semibold text-xl tabular-nums tracking-tight">{value}</div>
-      {hint && <div className="text-muted-foreground text-xs">{hint}</div>}
-    </div>
-  )
-}
-
-function ChartCard({
-  title,
-  subtitle,
-  className,
-  children,
-}: {
-  title: string
-  subtitle?: string
-  className?: string
-  children: React.ReactNode
-}) {
-  return (
-    <div className={`rounded-xl border bg-card/40 p-4 ${className ?? ''}`}>
-      <div className="mb-2 flex items-baseline gap-2">
-        <span className="font-medium text-sm">{title}</span>
-        {subtitle && <span className="text-muted-foreground text-xs">{subtitle}</span>}
-      </div>
-      {children}
-    </div>
   )
 }

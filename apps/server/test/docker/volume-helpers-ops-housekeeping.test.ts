@@ -7,6 +7,7 @@ import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { baseLabels, LABEL } from '#/docker/labels.ts'
 import { ensureImage } from '#/engine/images.ts'
 import { ensureVolume } from '#/engine/infra.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { bootPanel, type Harness } from './harness.ts'
 
 let h: Harness
@@ -90,6 +91,7 @@ describe('download helpers left behind by a restart', () => {
         daemonCleanup: false,
         autoCleanup: false,
         updateSchedule: false,
+        hostReader: fixedHostReader(),
       })
       await expect(helper.inspect()).rejects.toMatchObject({ statusCode: 404 })
       expect((await probe.inspect()).Id).toBe(probe.id)

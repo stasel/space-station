@@ -27,6 +27,7 @@ import { sleep } from '#/engine/locks.ts'
 import { resumeNetworkRecreates } from '#/engine/network-recreate.ts'
 import { checkAfterDeploy, startUpdateSchedule, stopUpdateWork } from '#/engine/updates.ts'
 import { createFastify, registerHttp } from '#/http/server.ts'
+import { type HostReader, HostSampler, hostReader } from '#/metrics/host.ts'
 import { LiveMetrics } from '#/metrics/live.ts'
 import { MetricsSampler } from '#/metrics/sampler.ts'
 import { pruneInbox } from '#/notify/inbox.ts'
@@ -65,6 +66,11 @@ export interface StartOptions {
    * smoke starts pass false: they never ask a registry on their own, and never update a service unasked.
    */
   updateSchedule?: boolean
+  /**
+   * What reads the server's load and disks (default: the machine itself; metrics/host.ts). Test, e2e and smoke starts
+   * pass one with fixed numbers (fixedHostReader), so a developer's full disk fails no test.
+   */
+  hostReader?: HostReader
 }
 
 /**
@@ -128,6 +134,7 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
   const states = new ContainerStates(app)
   app.engine = new Engine(app, states)
   app.metrics = new MetricsSampler(app)
+  app.hostMetrics = new HostSampler(app, opts.hostReader ?? hostReader(cfg.dataDir))
   app.liveMetrics = new LiveMetrics(app)
   app.caddy = new CaddyManager(app)
   app.notify = new Notifier(app)
@@ -272,6 +279,7 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
   const updateSchedule = app.updateScheduled ? startUpdateSchedule(app) : null
 
   app.metrics.start()
+  app.hostMetrics.start()
   app.caddy.start()
 
   await registerHttp(fastify, app, appRouter)
@@ -294,6 +302,7 @@ async function startLocked(cfg: Config, opts: StartOptions, lock: DataFolderLock
       // button or a deploy started run without the schedule too
       await (updateSchedule?.stop() ?? stopUpdateWork(app))
       app.metrics.stop()
+      app.hostMetrics.stop()
       app.liveMetrics.stop()
       // a recovery still running would go on with a closed database; what it has not done yet, the next start does
       const wait = new AbortController()

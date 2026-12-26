@@ -1,4 +1,4 @@
-/** The axes of the metrics charts (metrics.tsx). No imports: the unit tests load it outside the web app. */
+/** The axes of the metrics charts (metric-charts.tsx). No imports: the unit tests load it outside the web app. */
 
 export type MetricsRange = '10m' | '1h' | '6h' | '24h' | '7d'
 
@@ -67,6 +67,9 @@ export function bytesTick(v: number): string {
   return `${n < 10 ? Number(n.toPrecision(2)) : Math.round(n)} ${units[u]}`
 }
 
+/** A label of a temperature axis, whose five ticks are whole numbers from 0 to 100. */
+export const degreesTick = (v: number): string => `${v} °C`
+
 /** A break in a chart's lines: Recharts does not join the points on either side of a point without values. */
 export interface ChartGap {
   t: number
@@ -74,6 +77,8 @@ export interface ChartGap {
   mem: null
   rx: null
   tx: null
+  /** The server's charts have a temperature, a service's ignore it. */
+  temp: null
 }
 
 /**
@@ -91,7 +96,7 @@ export function withGaps<P extends { t: number }>(
   points.forEach((p, i) => {
     const prev = points[i - 1]
     if (prev && p.t - prev.t > gapMs)
-      out.push({ t: Math.round((prev.t + p.t) / 2), cpu: null, mem: null, rx: null, tx: null })
+      out.push({ t: Math.round((prev.t + p.t) / 2), cpu: null, mem: null, rx: null, tx: null, temp: null })
     out.push(p)
   })
   return out

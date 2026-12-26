@@ -32,6 +32,7 @@ import {
   useState,
 } from 'react'
 import { toast } from 'sonner'
+import { ChunkError } from '@/components/chunk-error'
 import { BlockedButton, ConfirmDialog, CopyButton, InfoTip, Loading } from '@/components/common'
 import { ServiceStatusBadge } from '@/components/status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -53,7 +54,7 @@ import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } fr
 import { UnstagedEditsContext } from '@/features/unstaged-edits'
 import { UpdateArrows } from '@/features/update-arrows'
 import { useReturnFocus } from '@/hooks/use-return-focus'
-import { isMissingChunk, lazyPart, whenIdle } from '@/lib/code-chunks'
+import { lazyPart, whenIdle } from '@/lib/code-chunks'
 import { ServiceIcon } from '@/lib/icons'
 import { CONTROL_RUNNING, redeployBlocked } from '@/lib/service-actions'
 import {
@@ -475,22 +476,7 @@ function ChunkTab({ children }: { children: ReactNode }) {
   )
 }
 
-/** Only a reload helps (lib/code-chunks.ts), and it is the user's to press: it throws unstaged edits away. */
-function ChunkTabError({ error }: ErrorComponentProps) {
-  return (
-    <div className="flex flex-col items-start gap-2 text-sm">
-      <p className="font-medium">This tab could not be loaded</p>
-      <p className="whitespace-pre-line text-muted-foreground">
-        {isMissingChunk(error)
-          ? 'Space station may have been updated since this page was opened'
-          : errorMessage(error)}
-      </p>
-      <Button size="sm" variant="outline" onClick={() => window.location.reload()}>
-        Reload the page
-      </Button>
-    </div>
-  )
-}
+const ChunkTabError = ({ error }: ErrorComponentProps) => <ChunkError what="This tab" error={error} />
 
 type Detail = RouterOutputs['services']['get']
 

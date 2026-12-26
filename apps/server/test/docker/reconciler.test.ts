@@ -13,6 +13,7 @@ import { storeSpec } from '#/core/specs.ts'
 import { removeLocalFolder } from '#/docker/folder-helper.ts'
 import { baseLabels, instanceFilter, LABEL } from '#/docker/labels.ts'
 import { newId } from '#/ids.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import type { AppRouter } from '#/trpc/router.ts'
 import { bootPanel, findFreePorts, type Harness, waitForDeployment } from './harness.ts'
 
@@ -312,6 +313,7 @@ describe('a Space station restart in the middle of a deploy', () => {
         daemonCleanup: false,
         autoCleanup: false,
         updateSchedule: false,
+        hostReader: fixedHostReader(),
       })
       const panel = second
       // well before the interrupted container's stop timeout is over

@@ -11,8 +11,15 @@ import { dockerErrorMessage, noAnswerReason } from '#/docker/client.ts'
 import { hostGpus, hostResources } from '#/docker/host.ts'
 import { instanceFilter, isOurs, LABEL } from '#/docker/labels.ts'
 import { CleanupRunningError, cleanUpNow, cleanupPreview, DaemonCleanupOffError } from '#/engine/cleanup.ts'
+import type { HostSample } from '#/metrics/host.ts'
+import { rangeWindow, withRecent } from '#/metrics/range.ts'
+import { INTERVAL_MS } from '#/metrics/sampler.ts'
 import { run } from '#/security/spawn.ts'
 import { protectedProcedure, router } from '../init.ts'
+
+/** The ranges of the server's charts, in minutes. */
+const LOAD_RANGES = { '1h': 60, '6h': 360, '24h': 1440, '7d': 10_080 } as const
+const LOAD_RANGE_NAMES = ['1h', '6h', '24h', '7d'] as const satisfies readonly (keyof typeof LOAD_RANGES)[]
 
 type Tool = 'dockerCli' | 'compose' | 'buildx' | 'git'
 
@@ -113,6 +120,34 @@ export const systemRouter = router({
    * refreshes it.
    */
   host: protectedProcedure.query(({ ctx }) => hostResources(ctx.app)),
+
+  /**
+   * The server's own load (metrics/host.ts), shaped like `metrics.service`: the last hour from 10-second samples,
+   * longer ranges from the stored minutes, and the newest sample, null while there is none lately. With the disks the
+   * data folder and Docker are on, as last read, and whether each is nearly full; none while they cannot be read.
+   */
+  load: protectedProcedure
+    .input(z.object({ range: z.enum(LOAD_RANGE_NAMES).default('1h') }))
+    .query(({ ctx, input }) => {
+      const { db, hostMetrics } = ctx.app
+      const { nowMinute, from, group } = rangeWindow(LOAD_RANGES[input.range], Date.now())
+      const stored = db.all<HostSample>(
+        `SELECT (minute / :g) * :g * 60000 AS t, ROUND(AVG(cpu_pct), 2) AS cpu, ROUND(AVG(load_avg), 2) AS load,
+                ROUND(AVG(mem_bytes)) AS mem, MAX(mem_total) AS memTotal, ROUND(AVG(swap_bytes)) AS swap,
+                MAX(swap_total) AS swapTotal, ROUND(AVG(temp_c), 1) AS temp
+         FROM host_metrics_1m WHERE minute BETWEEN :from AND :nowMinute GROUP BY minute / :g ORDER BY t`,
+        // node:sqlite binds a JS number as REAL, and REAL division would group nothing
+        { g: BigInt(group), from, nowMinute },
+      )
+      const fromSamples = input.range === '1h'
+      return {
+        points: fromSamples ? withRecent(stored, hostMetrics.recent()) : stored,
+        current: hostMetrics.current(),
+        intervalSeconds: fromSamples ? INTERVAL_MS / 1000 : group * 60,
+        disks: hostMetrics.disks(),
+        linux: hostMetrics.linux,
+      }
+    }),
 
   /**
    * The server's graphics cards and what Docker says about its GPUs, or null while Docker cannot be asked: the GPUs

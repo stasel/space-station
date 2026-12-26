@@ -6,6 +6,8 @@ import {
   certificateFailed,
   certificateIssued,
   deployFailed,
+  diskLow,
+  diskRecovered,
   downReason,
   type FailedDeploy,
   heldBack,
@@ -225,6 +227,36 @@ describe('Space station itself', () => {
     const m = certificateFailed('example.com', { at, validUntil: Date.UTC(2027, 0, 9, 12) })
     expect(m).toMatchObject({ severity: 'warning', title: 'Certificate renewal failed: example.com' })
     expect(m.message).toContain('valid until 2027-01-09')
+  })
+
+  it('says how much of a disk is free, and what helps on the one it is', () => {
+    const GB = 1024 ** 3
+    const space = { size: 58.4 * GB, free: 5.2 * GB }
+    expect(diskLow({ holds: 'docker', ...space }, at)).toEqual({
+      event: 'disk.low',
+      severity: 'warning',
+      title: 'Docker disk nearly full',
+      message:
+        '5.2 GB of 58.4 GB is free. The images and containers are on it: Clean up on the System page removes the images Space station no longer uses.',
+      project: null,
+      service: null,
+      path: '/system',
+      at,
+    })
+    const data = diskLow({ holds: 'data', ...space }, at)
+    expect(data.title).toBe('Data disk nearly full')
+    expect(data.message).toContain('the Volumes page shows what takes the most')
+    expect(data.message).not.toContain('Clean up')
+    const both = diskLow({ holds: 'both', ...space }, at)
+    expect(both.title).toBe('Server disk nearly full')
+    expect(both.message).toMatch(/Clean up .* Volumes page/)
+    expect(diskRecovered({ holds: 'both', size: 58.4 * GB, free: 21 * GB }, at)).toMatchObject({
+      event: 'disk.recovered',
+      severity: 'success',
+      title: 'Server disk has room again',
+      message: '21.0 GB of 58.4 GB is free.',
+      path: '/system',
+    })
   })
 
   it('counts what was held back', () => {

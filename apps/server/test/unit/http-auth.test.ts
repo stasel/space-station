@@ -22,6 +22,7 @@ import { storeSpec } from '#/core/specs.ts'
 import { createBackupToken } from '#/http/backup-download.ts'
 import { HSTS } from '#/http/server.ts'
 import { newId } from '#/ids.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { createContextFactory } from '#/trpc/context.ts'
 
 const SETUP_TOKEN = 'http-auth-test-setup-token'
@@ -57,7 +58,11 @@ async function boot(username: string): Promise<TestPanel> {
     SPACE_STATION_LOG_LEVEL: 'silent',
     SPACE_STATION_DOCKER_HOST: `unix://${join(dir, 'no-docker.sock')}`,
   })
-  const panel = await startPanel(cfg, { setupToken: SETUP_TOKEN, retryDocker: false })
+  const panel = await startPanel(cfg, {
+    setupToken: SETUP_TOKEN,
+    retryDocker: false,
+    hostReader: fixedHostReader(),
+  })
   const origin = panel.url
   const host = new URL(origin).host
   const res = await panel.fastify.inject({

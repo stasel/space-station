@@ -34,6 +34,7 @@ confirms in the manual clean-up.
 | Compose and docker run import: what maps, how it was built  | [docs/import.md](docs/import.md)               |
 | Duplicate: what a copy gets, other projects, why no move    | [docs/duplicate.md](docs/duplicate.md)         |
 | variables: references, secrets, what is shown where         | [docs/variables.md](docs/variables.md)         |
+| server metrics: how it is read, disks nearly full, limits   | [server-metrics.md](docs/server-metrics.md)    |
 
 Source files have doc comments on what they do and why; read the comment at the top of a file and above a function
 before changing it.
@@ -77,6 +78,8 @@ before changing it.
 | the Files page: tree, editor, history     | `pages/volume-files.tsx`, `features/file-*.tsx`, `lib/files.ts` (web)    |
 | the Resources page, its hints and totals  | `pages/resources.tsx`, `lib/resources.ts`, `trpc/routers/metrics.ts`     |
 | the Metrics tab, its live 10m range       | `features/metrics.tsx`, `metrics-ticks.ts` (web), `metrics/live.ts`      |
+| the server's load, its disks, nearly full | `apps/server/src/metrics/host.ts` (`app.hostMetrics`), `system.load`     |
+| the System page's Server section, alerts  | `features/server-load.tsx`, `metric-charts.tsx`, `value-chart.tsx` (web) |
 | the mounts editor, "How volumes work"     | `features/mounts-editor.tsx`, `lib/mount-drafts.ts` (web)                |
 | a mount's volume field (pick or create)   | `apps/web/src/features/volume-picker.tsx`, `lib/volume-picker.ts`        |
 | host folder lookups (`hostFolders.*`)     | `docker/host-folders.ts`, `trpc/routers/host-folders.ts`                 |

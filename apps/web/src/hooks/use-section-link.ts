@@ -1,5 +1,5 @@
 import { useLocation } from '@tanstack/react-router'
-import { useEffect } from 'react'
+import { type MouseEvent, useEffect } from 'react'
 import { sectionTitleId } from '@/components/page'
 
 /**
@@ -20,8 +20,18 @@ export function showSection(id: string): void {
  * Whether this tab is at the section's URL already. The router ignores a link to the URL it is at (no new history
  * entry, so the section is not scrolled to again), so a link or the command palette shows the section itself then.
  */
-export const atSection = (page: '/settings' | '/domains', id: string): boolean =>
+export const atSection = (page: '/settings' | '/domains' | '/system', id: string): boolean =>
   window.location.pathname === page && window.location.hash === `#${id}`
+
+/** The onClick of such a link: shows the section itself when the tab is at its URL, and leaves the rest to the link. */
+export const onSectionLinkClick =
+  (page: Parameters<typeof atSection>[0], id: string) =>
+  (e: MouseEvent): void => {
+    // a click that opens a new tab or window is the browser's
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !atSection(page, id)) return
+    e.preventDefault()
+    showSection(id)
+  }
 
 /**
  * The navigations (the router's history keys) a section was shown for. Module state, so it outlives the page: Back or

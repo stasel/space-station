@@ -21,6 +21,7 @@ const FROZEN: Record<string, string> = {
   '009_notifications.sql': '6eee5ed4eab9b7f75dbd3458e97d1fd63803e726924874a8c5451e3fef06ca5f',
   '010_notification_center.sql': 'bc0800ead2d46a1972e265efd815eb505ddaf5bb8a92e74b08f84ae3819837e3',
   '011_file_versions.sql': '21716265b2400e129cd10b8ad158677d74d115f7eda9a0f09ef0252789acbc0b',
+  '012_host_metrics.sql': '518fa85ededec09f6291a99e7664bafd6d04e18ad34fdaf05423f86ca93c0a43',
 }
 
 const dir = fileURLToPath(new URL('../../src/db/migrations/', import.meta.url))

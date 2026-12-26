@@ -630,7 +630,8 @@ answers. It is sent what happens from then on. Space station tells you of:
 - **an automatic update that went live**, with its version when known;
 - **the updates a check found**, in one message. Services that update automatically are left out;
 - **a database copy that failed**, and the next one that works;
-- **a certificate that failed**, and when it is issued again.
+- **a certificate that failed**, and when it is issued again;
+- **a disk that is nearly full**, and when it has room again ([When a disk is nearly full](#when-a-disk-is-nearly-full)).
 
 Each is sent once, also across restarts of Space station: a service that did not come back after a reboot is reported,
 and one you were told of before is not repeated. A message its server does not take is tried again after 10 seconds, 1
@@ -681,8 +682,8 @@ from 200 to 299 counts as taken; redirects are not followed. With a **header** a
 ```
 
 - `event`: `deploy.failed`, `service.down`, `service.recovered`, `update.installed`, `update.available`,
-  `backup.failed`, `backup.recovered`, `certificate.failed`, `certificate.issued`, `held-back` (more than 20 messages in
-  10 minutes) or `test`.
+  `backup.failed`, `backup.recovered`, `certificate.failed`, `certificate.issued`, `disk.low`, `disk.recovered`,
+  `held-back` (more than 20 messages in 10 minutes) or `test`.
 - `severity`: `error`, `warning`, `success` or `info`.
 - `project` and `service`: their slugs, or `null` when the message is about none, or about several.
 - `url`: the page in Space station, or `null` when Space station has no hostname and no server LAN IP.
@@ -762,6 +763,23 @@ pulled those). Two options there reach the whole Docker host, and are off until 
 no container uses. The sizes are upper bounds: images share layers. Switch the daily run off with the **Automatic**
 switch beside it; the page shows when the last automatic run was. Each run of the button, and each automatic run that
 removed something, is in the audit log.
+
+### When a disk is nearly full
+
+A full disk stops databases, deploys and Space station itself, so it warns before: the System page shows an alert, and
+you get a notification, once less than 10 GB or 10% of a disk is free, whichever is less. It is over once one and a half
+times that is free. Space station watches two disks, or one when they are the same:
+
+- **Data disk**: the one its data folder is on, with your volumes, the database and its backups. The Volumes page shows
+  what each volume takes. To move the data to another disk, see
+  [The data folder and volumes](#the-data-folder-and-volumes).
+- **Docker disk**: the one Docker keeps its images and containers on. **Clean up now** on the System page removes the
+  images Space station no longer uses, and offers the build cache and other untagged images. Tagged images of other
+  Docker work are yours to remove.
+
+Other disks, such as one that a service mounts a folder of, are not watched, and on ZFS the warning can come much later
+([why](server-metrics.md#limits)). The same page has the server's CPU, memory
+and temperature over the last 7 days; a server without a sensor, as most virtual machines are, shows no temperature.
 
 ## Upgrades
 

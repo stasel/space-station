@@ -3,7 +3,8 @@
  * the Docker test harness: its own temp data dir, Docker prefix and instance id, a fixed setup token, and the built
  * web app (run `npm run build` first; `npm run test:e2e` does). Its managed Caddy gets two free ports, which the state
  * file records for the specs; the DNS providers' APIs are answered in-process, refusing every token, and so is Docker
- * Hub's registry API, which the update checks ask (REGISTRY_FILE says what it answers).
+ * Hub's registry API, which the update checks ask (REGISTRY_FILE says what it answers). The server's load and disks are
+ * fixed numbers, unless HOST_FILE gives others.
  *
  * On SIGTERM or SIGINT it removes every Docker object labelled with its instance id and its data dir. It also writes
  * a state file, so the global teardown can clean up if it was killed outright, and so can the next start.
@@ -21,6 +22,7 @@ import {
   DOCKER_PREFIX,
   type FakeRegistry,
   freePort,
+  HOST_FILE,
   PORT,
   REGISTRY_FILE,
   SETUP_TOKEN,
@@ -82,6 +84,7 @@ if (stale) {
 const { startPanel } = await import('../apps/server/src/bootstrap.ts')
 const { loadConfig } = await import('../apps/server/src/config.ts')
 const { IN_PROGRESS_SQL } = await import('../apps/server/src/core/records.ts')
+const { fixedHostReader } = await import('../apps/server/src/metrics/host.ts')
 
 // The specs add a DNS key with a made-up token. The providers' APIs are answered here, refusing every token the way
 // they refuse a wrong one, so the token never leaves this machine and the run needs no internet.
@@ -138,6 +141,22 @@ globalThis.fetch = (input, init) => {
   return refusal ? Promise.resolve(Response.json(refusal, { status: 401 })) : realFetch(input, init)
 }
 
+// The System page's numbers must not depend on this machine, or its full disk would be told in every run. A spec writes
+// HOST_FILE to change some.
+rmSync(HOST_FILE, { force: true })
+const fixed = fixedHostReader()
+const hostReader: typeof fixed = {
+  linux: true,
+  async read() {
+    const reading = await fixed.read()
+    try {
+      return { ...reading, ...(JSON.parse(readFileSync(HOST_FILE, 'utf8')) as Partial<typeof reading>) }
+    } catch {
+      return reading
+    }
+  },
+}
+
 // Caddy's: free now, and only taken once a domain exists
 const caddyPorts = { http: await freePort(), https: await freePort() }
 while (caddyPorts.https === caddyPorts.http) caddyPorts.https = await freePort()
@@ -162,6 +181,7 @@ const panel = await startPanel(cfg, {
   daemonCleanup: false,
   autoCleanup: false,
   updateSchedule: false,
+  hostReader,
 }).catch((err: unknown) => {
   rmSync(dataDir, { recursive: true, force: true })
   console.error('The e2e panel did not start:', err)
@@ -210,6 +230,7 @@ async function shutdown(signal: string): Promise<void> {
     const removed = await removeInstance(state)
     removeState()
     rmSync(REGISTRY_FILE, { force: true })
+    rmSync(HOST_FILE, { force: true })
     console.log(`e2e panel stopped (${signal}); removed ${removed.join(', ') || 'nothing'}`)
     process.exit(0)
   } catch (err) {

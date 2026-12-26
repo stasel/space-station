@@ -53,6 +53,11 @@ export interface FakeRegistry {
   digests: Record<string, string>
   tags: Record<string, string[]>
 }
+/**
+ * What the e2e panel reads of the server's load and disks (server.ts), written by the spec that needs other numbers than
+ * the fixed ones: the fields of a HostReading (apps/server/src/metrics/host.ts) it gives take their place.
+ */
+export const HOST_FILE = join(tmpdir(), `space-station-e2e-host-${PORT}.json`)
 /** Data dirs are made with this prefix in the temp dir; cleanup deletes nothing else. */
 export const DATA_DIR_PREFIX = 'space-station-e2e-data-'
 /** The admin session, saved by auth.spec.ts for the specs that start signed in. */

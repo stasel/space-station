@@ -47,7 +47,7 @@ interface MinuteBucket {
  * service and minute.
  */
 export const INTERVAL_MS = 10_000
-const RECENT_MS = 60 * 60_000
+export const RECENT_MS = 60 * 60_000
 /**
  * A service whose newest sample was recorded longer ago than this has no running container. One missed tick is
  * tolerated, even when the next one runs long: a tick records its samples only once all its stats calls are back.
@@ -59,9 +59,9 @@ export const STALE_MS = 3 * INTERVAL_MS
  * draw a spike: only this long a share of them is stored.
  */
 const MAX_GAP_MS = 3 * INTERVAL_MS
-const KEEP_DAYS = 7
+export const KEEP_DAYS = 7
 /** Samples a minute holds when every tick lands. */
-const PER_MINUTE = 60_000 / INTERVAL_MS
+export const PER_MINUTE = 60_000 / INTERVAL_MS
 
 /** Bytes a service received and sent between two samples. */
 export interface Traffic {

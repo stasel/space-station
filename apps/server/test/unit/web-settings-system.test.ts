@@ -25,6 +25,7 @@ import {
 } from '#/engine/cleanup.ts'
 import { ServicesBusyError } from '#/engine/engine.ts'
 import { beginImageWork } from '#/engine/image-tracking.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 import { appRouter } from '#/trpc/router.ts'
 
@@ -497,7 +498,7 @@ describe('database backups', () => {
           }),
           port: 0,
         },
-        { retryDocker: false },
+        { retryDocker: false, hostReader: fixedHostReader() },
       )
     // a file where the backup folder goes: the copy cannot be written
     writeFileSync(join(data, 'backups'), '')

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type StartOptions, startPanel } from '#/bootstrap.ts'
 import { loadConfig } from '#/config.ts'
 import { startCleanupSchedule } from '#/engine/cleanup.ts'
+import { fixedHostReader } from '#/metrics/host.ts'
 
 // Which starts schedule the automatic cleanup (bootstrap.ts, Config.autoCleanup, StartOptions.autoCleanup): a server
 // does, a development start only with SPACE_STATION_AUTO_CLEANUP=1, and a start that says autoCleanup: false never.
@@ -49,7 +50,10 @@ describe('the start', () => {
       SPACE_STATION_DOCKER_HOST: `unix://${join(dir, 'no-docker.sock')}`,
       ...env,
     })
-    const panel = await startPanel({ ...cfg, port: 0, webDist: null }, { retryDocker: false, ...opts })
+    const panel = await startPanel(
+      { ...cfg, port: 0, webDist: null },
+      { retryDocker: false, hostReader: fixedHostReader(), ...opts },
+    )
     await panel.close()
     return panel
   }
