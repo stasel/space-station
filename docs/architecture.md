@@ -746,7 +746,9 @@ so adding them needed no schema change.
 
 `proxyRoutes` groups the routes by upstream (and scheme, and proxy options), and every `reverse_proxy` sets
 `X-Real-IP` to the client's address next to Caddy's own `X-Forwarded-For`: some apps (Vaultwarden) read only that one
-for logins and IP logging.
+for logins and IP logging. An HTTPS upstream (`upstreamTls`) also gets `Host` set to the one the browser sent: Caddy
+2.11 puts the upstream's own address there when it dials over TLS, and a device that compares a WebSocket's Origin with
+Host then refuses it (a UniFi console signs in, then stays on its loading screen).
 
 An HTTP address has two proxy options (`bufferRequests`, `http3` in `httpRouteSchema`), set with the switches of its Proxy options popover
 and applied live like the rest of the address:

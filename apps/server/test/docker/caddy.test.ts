@@ -267,11 +267,18 @@ describe('managed Caddy', () => {
     expect(ok).toBeGreaterThan(10)
   })
 
-  it('forwards LAN hosts to a device outside its services, plain and HTTPS-only, with the client in X-Real-IP', async () => {
+  it('forwards LAN hosts to a device outside its services, plain and HTTPS-only, with the client in X-Real-IP and the Host asked for', async () => {
     // a device that is no service: a plain Caddy answering on :8080, and over HTTPS only with a certificate of its own
-    // CA on :8443, each saying the X-Real-IP it got
+    // CA on :8443, each saying the X-Real-IP and the Host it got
     const answer = (word: string) => [
-      { handle: [{ handler: 'static_response', body: `${word} {http.request.header.X-Real-IP}` }] },
+      {
+        handle: [
+          {
+            handler: 'static_response',
+            body: `${word} {http.request.header.X-Real-IP} {http.request.host}`,
+          },
+        ],
+      },
     ]
     const config = {
       admin: { disabled: true },
@@ -324,8 +331,11 @@ describe('managed Caddy', () => {
         const r = await viaCaddy(host)
         return r.status === 200 ? r : null
       })
-    expect((await reply(`lan.${domain}`)).body).toMatch(/^plain [0-9a-f.:]+$/)
-    expect((await reply(`unifi.${domain}`)).body).toMatch(/^secure [0-9a-f.:]+$/)
+    // the Host is the name asked for, not the device's address: a UniFi console checks a WebSocket's Origin against it
+    const said = async (host: string) => (await reply(host)).body.split(' ')
+    const client = expect.stringMatching(/^[0-9a-f.:]+$/)
+    expect(await said(`lan.${domain}`)).toEqual(['plain', client, `lan.${domain}`])
+    expect(await said(`unifi.${domain}`)).toEqual(['secure', client, `unifi.${domain}`])
 
     await h.api.domains.deleteExternalRoute.mutate({ id: plain.id })
     await h.api.domains.deleteExternalRoute.mutate({ id: secure.id })

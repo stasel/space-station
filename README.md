@@ -74,7 +74,8 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   itself can have a name there too, such as `station.example.com`, over HTTPS only
   ([details](docs/server-setup.md#reaching-space-station-by-name)). LAN hosts give a device outside Docker a name
   with the same certificate, such as `dns2.example.com` → `10.0.1.11:80`, also when the device serves only HTTPS with
-  a self-signed certificate. Every upstream gets the client's address in `X-Forwarded-For` and `X-Real-IP`.
+  a self-signed certificate. Every upstream gets the `Host` the browser asked for, and the client's address in
+  `X-Forwarded-For` and `X-Real-IP`.
 - **Networking and storage**: a private network and DNS names per project (`db.myproject.internal`) that lead only
   to each service's active container while it runs, shared networks, volumes and bind mounts. A project or shared
   network can have its own address block, checked against your LAN IP and every Docker network (or suggested free),

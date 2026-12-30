@@ -154,8 +154,11 @@ describe('Caddy config', () => {
     expect(byHost('unifi.example.com')).toMatchObject({
       upstreams: [{ dial: '10.0.1.20:8443' }],
       transport: { protocol: 'http', tls: { insecure_skip_verify: true } },
+      // Caddy would send the upstream's address as Host, which fails the Origin check of a device's WebSockets
+      headers: { request: { set: { Host: ['{http.request.hostport}'] } } },
     })
     expect(byHost('plain.example.com').transport).toBeUndefined()
+    expect(byHost('plain.example.com').headers.request.set).not.toHaveProperty('Host')
     expect(routes).toHaveLength(3)
   })
 

@@ -99,6 +99,10 @@ const notFoundRoute = () => ({
  * sets X-Real-IP, as nginx setups commonly do: apps such as Vaultwarden read the client's address from it by default,
  * and Caddy itself sends only X-Forwarded-For.
  *
+ * An HTTPS upstream gets the Host the browser sent, as every other upstream does. Caddy (since 2.11) otherwise puts the
+ * upstream's own address there when it dials over TLS, and a device that compares a WebSocket's Origin with Host then
+ * refuses it: a UniFi console signs in and stays on its loading screen.
+ *
  * The proxy options of an HTTP address:
  * - `bufferRequests`: `request_buffers` reads the body before the request goes on. Caddy otherwise streams it, and
  *   when the upstream answers first (a speed test's upload endpoint does), Caddy ends the request with the answer, so
@@ -131,7 +135,12 @@ function proxyRoutes(routes: RenderRoute[], https: boolean): Record<string, unkn
           handler: 'reverse_proxy',
           upstreams: [{ dial: upstream }],
           headers: {
-            request: { set: { 'X-Real-IP': ['{http.request.remote.host}'] } },
+            request: {
+              set: {
+                'X-Real-IP': ['{http.request.remote.host}'],
+                ...(tls ? { Host: ['{http.request.hostport}'] } : {}),
+              },
+            },
             ...(noH3 ? { response: { delete: ['Alt-Svc'] } } : {}),
           },
           ...(tls ? { transport: { protocol: 'http', tls: { insecure_skip_verify: true } } } : {}),
