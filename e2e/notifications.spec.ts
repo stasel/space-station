@@ -275,6 +275,67 @@ test('the bell counts what was not seen, in red for a problem, and its page list
   await expect(page.getByRole('heading', { level: 1, name: 'Notifications' })).toBeFocused()
 })
 
+test('a password in a failed deploy stays off the phone, and is hidden on its page once its variable is secret', async ({
+  page,
+}) => {
+  // not encoded, so its address cannot be read: what a program then prints has it in full
+  const PASSWORD = 'hun/ter#2'
+  const target = { kind: 'service', serviceId: made.service }
+  await page.goto('/projects')
+  await call(page, 'variables.upsert', {
+    target,
+    key: 'DATABASE_URL',
+    value: `postgres://app:${PASSWORD}@db/shop`,
+  })
+  await call(page, 'services.update', {
+    id: made.service,
+    change: {
+      section: 'deploy',
+      value: {
+        command: ['sleep', '300'],
+        stopTimeoutSeconds: 1,
+        healthTimeoutSeconds: 10,
+        healthcheck: {
+          type: 'command',
+          command: ['sh', '-c', 'echo "no answer from $DATABASE_URL"; exit 1'],
+          intervalSeconds: 1,
+        },
+      },
+    },
+  })
+  received.length = 0
+  await call(page, 'changes.deploy', { projectId: made.project })
+  await expect
+    .poll(() => received.map((r) => r.body.event), { timeout: DEPLOY_TIMEOUT })
+    .toContain('deploy.failed')
+  const { body } = received.find((r) => r.body.event === 'deploy.failed') as Received
+  expect(body.message).toContain('no answer from postgres://app:••••••@db/shop')
+  expect(JSON.stringify(received.map((r) => r.body))).not.toContain(PASSWORD)
+
+  // no secret yet: its owner can read it on its page, in the error and in the log below it
+  const { pathname, search } = new URL(String(body.url))
+  await page.goto(`${pathname}${search}`)
+  const sheet = page.getByRole('dialog', { name: /^broken\b/ })
+  const error = sheet.getByRole('alert').filter({ hasText: 'Deployment failed' })
+  const log = sheet.getByRole('tabpanel', { name: 'Deploy log' })
+  await expect(error).toContainText(PASSWORD)
+  await expect(log).toContainText(`Deployment failed: Not healthy after 10s`)
+  await expect(log).toContainText(PASSWORD)
+
+  // marked secret, and changed, in an edit that is only staged
+  await call(page, 'variables.upsert', { target, key: 'DATABASE_URL', value: 'postgres://db', secret: true })
+  await page.reload()
+  await expect(error).toContainText('no answer from ••••••')
+  await expect(error).not.toContainText(PASSWORD)
+  await expect(log).toContainText('no answer from ••••••')
+  await expect(log).not.toContainText(PASSWORD)
+  // the bell keeps what was sent, so it never had it
+  await page.goto('/notifications')
+  const told = page.getByRole('main').getByRole('listitem').filter({ hasText: FAILED })
+  await expect(told.first()).toContainText('no answer from postgres://app:••••••@db/shop')
+  await call(page, 'services.discard', { id: made.service })
+})
+
 test('a server that refuses shows on the channel, which can be switched off and deleted', async ({
   page,
 }) => {

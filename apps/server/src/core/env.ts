@@ -25,10 +25,20 @@ import {
   type Variables,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
+import { createRedactor } from '#/security/redact.ts'
 import { globalSecrets, loadGlobalVars } from './global-vars.ts'
 import { privateDomain } from './naming.ts'
-import { getProject, listServices, type Project, type Service } from './records.ts'
-import { ownVariable, plainValues, secretValues } from './specs.ts'
+import {
+  type DeploymentRow,
+  deploymentEnv,
+  deploymentSettings,
+  getProject,
+  getService,
+  listServices,
+  type Project,
+  type Service,
+} from './records.ts'
+import { ownVariable, plainValues } from './specs.ts'
 
 export function domainNames(app: App): Map<string, string> {
   return new Map(
@@ -556,50 +566,81 @@ function formerSecrets(
 }
 
 /**
- * What a deployment's output (log lines, errors) must never show: every secret of the project as stored and as
- * resolved, and those the deployment got (a rollback deploys older values), its own and through references. `slug`: its
- * service.
+ * The secrets of a project and the server-wide ones. What is secret is what the settings say now, applied or only
+ * staged: a staged one as it is written, and with the value that is applied, as no app has got the new one.
  */
-export function deploymentSecrets(
-  app: App,
-  project: Project,
-  slug: string,
-  services: readonly Service[],
-  spec: ServiceSpec,
-  env: Record<string, string>,
-): string[] {
-  const inputs = projectInputs(app, project, services)
-  const secret = secretTexts(app, project, slug, services, inputs)
-  const own = Object.entries(spec.variables).flatMap(([k, v]) => {
-    const resolved = v.secret ? env[k] : undefined
-    return resolved ? [resolved] : []
-  })
+function projectSecrets(app: App, project: Project, services: readonly Service[]): string[] {
   return [
-    ...secretsFor(project, services),
     ...resolvedSecrets(app, project, services),
+    ...resolvedSecrets(app, project, services, undefined, { staged: true }, { staged: false }),
+    ...secretsFor(project, services, { staged: true }),
     ...globalSecrets(app),
-    ...secretValues(spec.variables),
-    ...own,
-    ...formerSecrets(slug, spec.variables, env, secret, inputs(false)),
   ]
 }
 
+/** What stands in place of a deployment's texts when the secrets of its project cannot be read. */
+const NOT_SHOWN = 'Not shown, as the secrets to hide in it cannot be read'
+
 /**
- * What a page must never show of a deployment (its steps, its settings, why its service is down): also what was made
- * secret since, in an edit that is only staged too.
+ * Masks what the deployments of a service write: as it is stored, as a message quotes it, and again as a page shows it,
+ * since a variable can have been made secret meanwhile. It hides the secrets of the project and the server, and those
+ * that the deployments it is given got: the ones a text is about, as a recovery writes in the log of one about the
+ * container of another.
+ *
+ * The project is read once, for the first of them, so a list costs one read. It never throws, as no deploy, recovery or
+ * page may end for it: when the secrets cannot be read, nothing is shown. Only a service of the project whose settings
+ * cannot be read is left out, as everywhere.
  */
-export function pageSecrets(
+export function deploymentMask(
   app: App,
-  project: Project,
-  slug: string,
-  services: readonly Service[],
-  spec: ServiceSpec,
-  env: Record<string, string>,
-): string[] {
-  return [
-    ...deploymentSecrets(app, project, slug, services, spec, env),
-    ...secretsFor(project, services, { staged: true }),
-    // with their applied values, which an app can have printed: the staged ones none has got, and they may not resolve
-    ...resolvedSecrets(app, project, services, undefined, { staged: true }, { staged: false }),
-  ]
+  serviceId: string,
+): (...deployments: (DeploymentRow | null | undefined)[]) => (text: string) => string {
+  const read = () => {
+    const service = getService(app, serviceId)
+    const project = service && getProject(app, service.projectId)
+    if (!project) throw new Error('The service is gone')
+    const services = listServices(app, project.id)
+    const inputs = projectInputs(app, project, services)
+    const reachesSecret = secretTexts(app, project, service.slug, services, inputs)
+    /** The secrets the deployment got, its own and through references, also when they have another value since. */
+    const got = (d: DeploymentRow): string[] => {
+      const { variables } = deploymentSettings(app, d)
+      const env = deploymentEnv(app, d)
+      // its own by today's settings too: one that was made secret since, or refers to a secret only now, and got another
+      // value has the old one nowhere else
+      const own = Object.entries(variables).filter(([key, then]) =>
+        [variables, service.spec?.variables, service.draft?.variables].some((vars) => {
+          const v = ownVariable(vars, key)
+          return v?.secret || (!!v && reachesSecret(v.value) && !reachesSecret(then.value))
+        }),
+      )
+      return [
+        ...own.flatMap(([key, v]) => [v.value, env[key] ?? '']),
+        ...formerSecrets(service.slug, variables, env, reachesSecret, inputs(false)),
+      ]
+    }
+    return { secrets: projectSecrets(app, project, services), got }
+  }
+  let known: ReturnType<typeof read> | undefined
+  return (...deployments) => {
+    try {
+      known ??= read()
+      const secrets = [...known.secrets]
+      for (const d of deployments) {
+        try {
+          if (d) secrets.push(...known.got(d))
+        } catch (err) {
+          // its settings do not load any more: what it wrote was masked with its own secrets when it was stored
+          app.log.debug({ err, deployment: d?.id }, 'cannot read the secrets of a deployment')
+        }
+      }
+      return createRedactor(secrets)
+    } catch (err) {
+      app.log.warn(
+        { err, service: serviceId },
+        'cannot read the secrets to hide in what its deployments wrote',
+      )
+      return () => NOT_SHOWN
+    }
+  }
 }

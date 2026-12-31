@@ -11,7 +11,7 @@ import {
 import { z } from 'zod'
 import type { App } from '#/app.ts'
 import { channel, type LogLine } from '#/bus.ts'
-import { domainNames, pageSecrets, resolveEnv, secretsFor, secretTexts } from '#/core/env.ts'
+import { deploymentMask, domainNames, resolveEnv, secretsFor, secretTexts } from '#/core/env.ts'
 import { globalSecrets } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
@@ -116,7 +116,11 @@ export const deploymentsRouter = router({
         },
       )
       const secret = secretTexts(ctx.app, requireProject(ctx.app, svc.projectId), svc.slug)
-      return rows.map((r) => ({ ...deploymentSummary(r, secret), active: r.id === svc.activeDeploymentId }))
+      const mask = deploymentMask(ctx.app, svc.id)
+      return rows.map((r) => ({
+        ...deploymentSummary(r, secret, mask),
+        active: r.id === svc.activeDeploymentId,
+      }))
     }),
 
   get: protectedProcedure.input(z.object({ id: idSchema })).query(({ ctx, input }) => {
@@ -143,13 +147,12 @@ export const deploymentsRouter = router({
     const services = listServices(app, project.id)
     // the settings as written, references and all, as the diff compares them
     const spec = deploymentSettings(app, d)
-    // stored redacted with the secrets of their time; redacted again with today's (staged ones too), for a value made
-    // secret since. The settings diff too: it holds the values of the snapshots, which may have been plain then
-    const redact = createRedactor(pageSecrets(app, project, svc.slug, services, spec, deploymentEnv(app, d)))
+    const mask = deploymentMask(app, svc.id)
+    const redact = mask(d)
     for (const s of steps) if (s.detail) s.detail = redact(s.detail)
     const prevSpec = prev ? deploymentSettings(app, prev) : null
     return {
-      ...deploymentSummary(d, secretTexts(app, project, svc.slug, services)),
+      ...deploymentSummary(d, secretTexts(app, project, svc.slug, services), mask),
       /** Names downloaded logs. */
       serviceSlug: svc.slug,
       active: d.id === svc.activeDeploymentId,
@@ -160,7 +163,8 @@ export const deploymentsRouter = router({
             prevSpec.variables,
             spec.variables,
             secretKeysNow(svc),
-            redact,
+            // it holds the values of both snapshots, which may have been plain then
+            mask(d, prev),
           )
         : [],
       previousSeq: prev?.seq ?? null,
@@ -174,11 +178,14 @@ export const deploymentsRouter = router({
 
   /**
    * One log of a deployment: its deploy steps (`kind` 'deploy', the default) or the output of its image build (a
-   * GitHub source's, 'build'). The stored history, then live lines until the deployment finishes.
+   * GitHub source's, 'build'). The stored history, then live lines until the deployment finishes. Masked as the page
+   * masks the error (deploymentMask), which its last line repeats.
    */
   log: protectedProcedure.input(logInput).subscription(async function* ({ ctx, input, signal }) {
     const { app } = ctx
     const d = getDeployment(app, input.id) ?? notFound('Deployment')
+    const redact = deploymentMask(app, d.service_id)(d)
+    const masked = (lines: LogLine[]) => lines.map((l) => ({ ...l, m: redact(l.m) }))
     const ch = channel<LogLine[] | 'done'>(signal)
     /** The batch still waiting to be sent: a burst of lines (a chatty build step) is one message, not one each. */
     let open: LogLine[] | null = null
@@ -194,7 +201,7 @@ export const deploymentsRouter = router({
     try {
       const history = readDeploymentLog(app, d.id, input.kind)
       let last = history.at(-1)?.n ?? 0
-      yield { lines: history, done: false }
+      yield { lines: masked(history), done: false }
       const current = getDeployment(app, d.id)
       if (!current || (!IN_PROGRESS_DEPLOYMENT.has(current.status) && current.started_at === null)) {
         // gone, or it never ran (cancelled while queued, or its variables did not resolve): nothing more comes
@@ -215,7 +222,7 @@ export const deploymentsRouter = router({
         const fresh = item.filter((l) => l.n > last)
         if (fresh.length) {
           last = fresh.at(-1)?.n ?? last
-          yield { lines: fresh, done: false }
+          yield { lines: masked(fresh), done: false }
         }
       }
     } finally {

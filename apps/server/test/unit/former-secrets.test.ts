@@ -6,17 +6,16 @@ import { defaultSpec, type Variables } from '@space-station/shared'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import { Bus } from '#/bus.ts'
-import { deploymentSecrets, resolveEnv } from '#/core/env.ts'
+import { deploymentMask, resolveEnv } from '#/core/env.ts'
 import { saveGlobalVars } from '#/core/global-vars.ts'
-import { getProject, listServices } from '#/core/records.ts'
+import { type DeploymentRow, getProject, listServices } from '#/core/records.ts'
 import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
 import { Db } from '#/db/sqlite.ts'
-import { createRedactor } from '#/security/redact.ts'
 import { SecretBox } from '#/security/secretbox.ts'
 
-// What a deployment's variables got from secrets that have another value since, or are gone (deploymentSecrets in
+// What a deployment's variables got from secrets that have another value since, or are gone (deploymentMask in
 // core/env.ts): read back from the resolved values, and hidden in its log, on its page and in why its service is down,
 // while the rest of a plain variable stays readable.
 
@@ -38,12 +37,17 @@ interface Around {
 
 /**
  * Deploys service web with these variables, then saves `later` over what was `before` (and `web`, its own settings;
- * `gone` deletes service db): its env, and what hides that deployment's secrets by then.
+ * `gone` deletes service db; `staged`: edits not deployed yet): its env, and what hides that deployment's secrets by
+ * then.
  */
 function deployed(
   variables: Variables,
   before: Around,
-  { gone, ...later }: Around & { web?: Variables; gone?: 'db' } = {},
+  {
+    gone,
+    staged = {},
+    ...later
+  }: Around & { web?: Variables; gone?: 'db'; staged?: { web?: Variables; db?: Variables } } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'panel-former-'))
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
@@ -86,12 +90,19 @@ function deployed(
   const { env, errors } = resolveEnv(app, project(), listServices(app, 'p'), 'web', { staged: false })
   expect(errors).toEqual([])
   save(later)
+  for (const [slug, variables] of Object.entries(staged))
+    db.run('UPDATE services SET draft = :v WHERE slug = :slug', {
+      slug,
+      v: storeSpec(box, { ...base, variables }),
+    })
   if (gone) db.run('DELETE FROM services WHERE slug = :gone', { gone })
-  const spec = { ...base, variables }
-  return {
-    env,
-    redact: createRedactor(deploymentSecrets(app, project(), 'web', listServices(app, 'p'), spec, env)),
-  }
+  const deployment = {
+    spec: storeSpec(box, { ...base, variables }),
+    env: box.seal(JSON.stringify(env)),
+    image_ref: 'docker.io/library/app:1',
+    mounts: null,
+  } as DeploymentRow
+  return { env, redact: deploymentMask(app, 'web')(deployment) }
 }
 
 const URL_OF = (ref: string) => ({ URL: plain(`postgres://app:\${{${ref}}}@db:5432/shop`) })
@@ -188,6 +199,11 @@ describe('a secret that is gone since the deployment', () => {
       const { env, redact } = deployed(URL_OF(ref), before, later)
       expect(redact(`no ${env.URL}`), ref).toBe(MASKED)
     }
+  })
+
+  it('is hidden when it was a variable of its own', () => {
+    const { redact } = deployed({ PW: secret('old-hunter2') }, {}, { web: {} })
+    expect(redact('old-hunter2 was refused')).toBe('•••••• was refused')
   })
 
   it('is not a plain variable of the deployment itself, which the service no longer has', () => {
@@ -309,6 +325,35 @@ describe('where one value ends and the next begins is unclear', () => {
     )
     expect(redact(`t=${env.T}.`)).toBe('t=••••••.')
   }, 5000)
+})
+
+describe('a staged edit', () => {
+  const typed = 'exec: "server --password=old-hunter2": no such file'
+  const hidden = 'exec: "server --password=••••••": no such file'
+
+  it('that makes a value secret hides it, of another service too, and when it changes it as well', () => {
+    const db = { PW: plain('old-hunter2') }
+    expect(deployed({}, { db }).redact(typed)).toBe(typed)
+    for (const value of ['old-hunter2', 'new-1'])
+      expect(deployed({}, { db }, { staged: { db: { PW: secret(value) } } }).redact(typed)).toBe(hidden)
+  })
+
+  it('that puts a typed password in a new secret hides it', () => {
+    expect(deployed({}, {}, { staged: { web: { PW: secret('old-hunter2') } } }).redact(typed)).toBe(hidden)
+  })
+
+  it('that moves a password typed beside a reference to a secret hides the old one', () => {
+    const at = (login: string) => plain(`postgres://${login}@\${{db.SPACE_STATION_PRIVATE_DOMAIN}}/x`)
+    const web = { URL: at('app:old-hunter2') }
+    expect(deployed(web, {}).redact(typed)).toBe(typed)
+    const next = { shared: { PW: secret('new-1') }, staged: { web: { URL: at('app:${{shared.PW}}') } } }
+    expect(deployed(web, {}, next).redact(typed)).toBe(hidden)
+  })
+
+  it('that makes a secret plain still hides it', () => {
+    const db = { PW: secret('old-hunter2') }
+    expect(deployed({}, { db }, { staged: { db: { PW: plain('old-hunter2') } } }).redact(typed)).toBe(hidden)
+  })
 })
 
 describe('while nothing changed', () => {

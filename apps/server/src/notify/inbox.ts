@@ -4,6 +4,8 @@
  * by itself after KEEP_DAYS, or once there are more than KEEP_NEWEST.
  */
 import type { App } from '#/app.ts'
+import { deploymentMask } from '#/core/env.ts'
+import { getDeployment } from '#/core/records.ts'
 import type { Message, MessageEvent, Severity } from './messages.ts'
 
 export const KEEP_DAYS = 90
@@ -59,6 +61,22 @@ export function addToInbox(app: App, m: Message): void {
   app.bus.change({ kind: 'notifications' })
 }
 
+/**
+ * What a message says now. One about a failed deploy quotes its error, and stays for months: that is masked again, as it
+ * is on the deployment's page (deploymentMask), which the message links to.
+ */
+function shownMessage(app: App): (r: InboxRow) => string {
+  const masks = new Map<string, ReturnType<typeof deploymentMask>>()
+  return (r) => {
+    const id = r.event === 'deploy.failed' && /[?&]deployment=([\w-]+)/.exec(r.path ?? '')?.[1]
+    const d = id ? getDeployment(app, id) : null
+    if (!d) return r.message
+    const mask = masks.get(d.service_id) ?? deploymentMask(app, d.service_id)
+    masks.set(d.service_id, mask)
+    return mask(d)(r.message)
+  }
+}
+
 /** The newest first; `before`: the id of the last one the page has. */
 export function listInbox(app: App, before: number | null, limit: number): InboxItem[] {
   const rows = app.db.all<InboxRow>(
@@ -72,13 +90,14 @@ export function listInbox(app: App, before: number | null, limit: number): Inbox
       )
       .map((s) => s.label),
   )
+  const message = shownMessage(app)
   return rows.map((r) => ({
     id: r.id,
     at: r.at,
     event: r.event,
     severity: r.severity,
     title: r.title,
-    message: r.message,
+    message: message(r),
     // a link to a service deleted since would open a page that cannot be shown
     path: r.service !== null && !services.has(`${r.project}/${r.service}`) ? null : r.path,
     read: r.read_at !== null,

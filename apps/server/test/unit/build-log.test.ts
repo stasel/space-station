@@ -149,6 +149,15 @@ describe('DeploymentLogger', () => {
     expect(messages(id, 'build')).toEqual([`#7 RUN echo ${REDACTED}`, `auth with ${REDACTED} failed`])
   })
 
+  it('takes no time to trim a line with many spaces in it', () => {
+    const id = newId()
+    const log = new DeploymentLogger(app, id)
+    const line = `a${' '.repeat(100_000)}b`
+    log.build.out(`${line}\t \r\n`)
+    log.close()
+    expect(messages(id, 'build')).toEqual([line])
+  }, 2_000)
+
   it('caps each log on its own: a flood of build output leaves room for the deploy steps', () => {
     const id = newId()
     const log = new DeploymentLogger(app, id)
@@ -397,6 +406,38 @@ describe('deployments.log', () => {
     expect(buildItems[0]?.lines.map((l) => l.m)).toEqual(['Fetching acme/web@1234567'])
     for (const items of [deployItems, buildItems]) expect(items.at(-1)?.done).toBe(true)
     ac.abort()
+  })
+
+  it('hides what was made secret since, in what is stored and in what comes', async () => {
+    const API_KEY = { value: 'k3y-0f4pi-77', secret: false, buildArg: true }
+    const spec = { ...defaultSpec(source), variables: { API_KEY } }
+    const id = deployment(3, {
+      status: 'building',
+      started_at: Date.now(),
+      spec: storeSpec(box, spec),
+      env: box.seal(JSON.stringify({ API_KEY: API_KEY.value })),
+    })
+    const log = new DeploymentLogger(app, id)
+    log.build.out('#7 curl -H k3y-0f4pi-77')
+    // in an edit that is only staged, with another value
+    db.run("UPDATE services SET draft = :d WHERE id = 'svc_bl_web'", {
+      d: storeSpec(box, {
+        ...spec,
+        variables: { API_KEY: { value: 'n3w-0ne', secret: true, buildArg: true } },
+      }),
+    })
+    const ac = new AbortController()
+    const sub = reader(await ws(ac.signal).deployments.log({ id, kind: 'build' }))
+    await sub.until(1)
+    log.build.err('ERROR: 401 for k3y-0f4pi-77')
+    await sub.until(2)
+    ac.abort()
+    log.close()
+    db.run("UPDATE services SET draft = NULL WHERE id = 'svc_bl_web'")
+    expect(sub.items.flatMap((i) => i.lines.map((l) => l.m))).toEqual([
+      '#7 curl -H ••••••',
+      'ERROR: 401 for ••••••',
+    ])
   })
 
   it("streams a finished deployment's stored deploy log, and an empty build log when it has no build lines", async () => {

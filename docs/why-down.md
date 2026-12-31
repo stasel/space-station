@@ -46,7 +46,7 @@ out of memory (`shownDrift`), and a failed deployment says that the previous one
 | the sentence, which statuses are down, what exit codes mean  | `packages/shared/src/down.ts`; the status: `status.ts`       |
 | restarts, the last run, refused starts                       | `apps/server/src/docker/state.ts` (`ContainerStates`)        |
 | what Docker is asked: its error, the lines, the health check | `apps/server/src/engine/why-down.ts`, for `services.whyDown` |
-| which secrets are masked, and the masking                    | `core/env.ts` (`pageSecrets`), `security/redact.ts`          |
+| which secrets are masked, and the masking                    | `core/env.ts` (`deploymentMask`), `security/redact.ts`       |
 | the banner's words, what other banners leave out             | `apps/web/src/lib/down.ts`                                   |
 | the banner                                                   | `apps/web/src/features/service-sheet.tsx` (`DownBanner`)     |
 
@@ -115,18 +115,31 @@ last 20 of them stay; and a line is cut at 200 characters last. Docker's error i
 
 ### What is masked
 
-`pageSecrets` lists what the box, and the steps and settings on a deployment's page, must not show:
+One mask, `deploymentMask`, is for the box and for everything a deployment writes: its logs, steps and error, and the
+message about one that failed. Those are masked as they are stored, and again each time a page shows them, as a variable
+can have been made secret since. It hides:
 
-- every secret of the project and the server, as stored and as resolved, and those the deployment got;
+- **every secret of the project and the server**, with its references resolved. What is secret is what the settings say
+  now, those of an edit that is only staged too: an automatic update can fail before that is deployed. Such a secret is
+  hidden with the value that is applied, as no app has got the new one, and with the new one as it is written;
+- **what the deployment got** from its own variables that were secret then or are now, or that refer to a secret now.
+  Who sees a password in an error marks it secret or moves it to a shared variable, and changes it: the old one is
+  nowhere else;
 - **the former value of a secret** (`formerSecrets`). When a secret that a plain variable refers to
   (`postgres://app:${{shared.PASSWORD}}@db`) has another value since, or is gone, nothing keeps the old one. It is read
   back from the resolved variable, by the text around the reference. Where that leaves several readings all of them are
-  hidden, unless one is the value of today and a plain value beside it changed, which explains the difference;
-- **what was made secret since**, also in an edit that is only staged: the staged settings say which variables are
-  secret, the applied ones give the values. No app has got the staged ones, and they may not resolve yet.
+  hidden, unless one is the value of today and a plain value beside it changed, which explains the difference.
 
-The build and deploy logs and a deployment's error are masked once, as they are stored, with the first two
-(`deploymentSecrets`). The Logs tab masks nothing: it shows what the app prints.
+`createRedactor` finds each as programs write it (`forms`): without the line end it was pasted with, percent-encoded, or
+escaped as in JSON, which is how Go quotes in Docker's errors. And it finds what they print of one (`parts`): the
+password in an address that is secret itself, with another scheme or port around it; the key in the path of a webhook;
+and the pieces of a password that was not encoded for an address, as in `invalid port ":Qm7vT2" after host`.
+
+A variable that is not secret may show on a page, where its owner can read it anyway. But a message leaves the server,
+so `redactUrls` hides the password or the token, and the query, of the addresses in one (`scheme://user:password@host`),
+secret or not.
+
+The Logs tab masks nothing: it shows what the app prints.
 
 ### The banner
 
@@ -144,16 +157,24 @@ come back in another place. Its answer goes with it (`gcTime: 0`), or the next c
 1. **The sentence holds nothing that Docker or the app wrote.** It leaves the server with a notification.
 2. **Only the lines of the run that went down.** The last words of an earlier one, after a Stop and Start say, read as
    the reason of this one. No box is better.
-3. **Mask before you cut, and all lines together.** A cut can leave a part of a secret that nothing recognises.
+3. **Mask before you cut, and all lines together.** A cut can leave a part of a secret that nothing recognises, or half
+   an address, in which a message no longer finds the password (`firstLine` in `health.ts`).
 4. **Every place that starts an active container calls `startRefused` when it fails**, with Docker's own error and
    without the hint: `whyDown` adds that.
 5. **An inspect of a container that waits for its next try marks no new run.** Docker still has the memory mark of the
    run that ended then. General and a live update look a second time in that wait, and the next crash would read as out
    of memory whatever its reason (`#trackRestarts`).
 6. **`resolvedSecrets` keeps values that do not resolve.** Without them the Compose export writes a login that is being
-   made secret in plain text. Its last parameter is for `pageSecrets` only.
-7. **Do not mask more than needed.** The address of a deleted service, or `postgres:`, can be the reason itself.
+   made secret in plain text. Its last parameter is for `deploymentMask` only.
+7. **Do not mask more than needed.** The address of a deleted service, or `postgres:`, can be the reason itself. So no
+   word counts as a part of a secret, nor what reads as the name of a host, a folder or a user (`parts`): a secret can
+   be a mail address, or the path of a key file with the owner's own domain in it.
 8. **The banner is a `group`, not an `alert`**: a screen reader would read a loop aloud at every restart.
+9. **Show nothing that a deployment wrote without its mask**, and give the mask every deployment the text is about. A
+   recovery writes in the log of the one that was cut short about the container of the active one, which has other
+   values.
+10. **The mask never throws.** A recovery that ends for it leaves the service down. When the secrets of the project
+    cannot be read, a sentence stands in place of the text.
 
 ## Tests
 
@@ -163,14 +184,18 @@ come back in another place. Its answer goes with it (`gcTime: 0`), or the next c
 | `notify-messages.test.ts`, `test/docker/notifications.test.ts`   | the message: both quote the sentence, so other words break them                        |
 | `apps/server/test/unit/docker-state-health.test.ts`              | restarts, the last run, refused starts, with a fake Docker and clock                   |
 | `why-down.test.ts`                                               | which lines, their order of cleaning, what is masked, what cannot be read              |
+| `redact.test.ts`                                                 | how programs write a secret, addresses, what stays readable, long texts                |
 | `former-secrets.test.ts`                                         | former secrets, and what stays readable beside them                                    |
-| `engine-queue-recovery.test.ts`, `network-recreate.test.ts`      | that each place that starts a container reports a refusal                              |
+| `build-health-external.test.ts`, `build-log.test.ts`             | what the health gate quotes of a check, the logs                                       |
+| `engine-queue-recovery.test.ts`, `network-recreate.test.ts`      | that each place that starts a container reports a refusal; what a failed deploy says   |
 | `web-down.test.ts`                                               | the banner's words, when it shows, `shownDrift`                                        |
 | `apps/server/test/docker/crash-loop-docker-state-health.test.ts` | a real Docker: loops, a silent crash after a Stop, a taken port, a folder that is gone |
 | `e2e/ui-coverage.spec.ts`, "a service that crashed says why"     | the banner, its masking, its place after a look at another tab, no drift               |
+| `e2e/notifications.spec.ts`, "a password in a failed deploy"     | the message, and once the variable is secret its page and its log                      |
 
 ```bash
 npx vitest run --project unit down former-secrets docker-state-health engine-queue network-recreate notify-messages
+npx vitest run --project unit unit/redact build-health build-log
 npx vitest run --project docker crash-loop-docker-state-health test/docker/notifications
 ```
 
@@ -189,6 +214,12 @@ found is in the rules above. The rest that matters, each with a test by now:
 - **Secrets that overlap.** Replaced one after the other, one left the rest of the next readable. `createRedactor` looks
   for each in the text as it came.
 
+The mask was made on 31 December too, for what those reviews had found in failed deploys. There were two lists until
+then: what was stored was masked with fewer secrets than a page, and of what was stored only the steps were masked
+again. Nine agents looked for what still showed, before and after the change, each from an angle of its own, and four
+tried to refute what they found. The error texts in the tests are what `psql`, Go, Python and the others really print.
+What was found and left is under Limits.
+
 ## Limits
 
 - A restart of Space station starts the count of the restarts anew, and a start that Docker refused for a host folder
@@ -200,18 +231,30 @@ found is in the rules above. The rest that matters, each with a test by now:
 - The box of a container that waits for its next try can have the first line of that try, when it starts just then.
 - Docker keeps only the start of what a health check prints. A secret that is cut there is not recognised.
 
-What can still show in the box or on a deployment's page:
+What can still show, in the box, on a deployment's page or in a message:
 
-- An old password that came through another variable's **URL** (shared, server-wide or another service's) is masked only
-  as that whole URL. Printed alone, or with another database name, it shows. With a direct reference to the password
-  both are masked. One that came through a shared value that holds no secret any more is not masked at all.
-- After a failed deploy, the old container keeps running. What it got shows when that deploy was to make the variable
-  secret and change its value. So does a former text with a reference in it, when that is staged back as a secret.
-- When one staged edit renames a variable and makes it secret, and its text has a reference, until it is deployed.
-- The error and the logs of a deployment stay as they were masked then: a value that is made secret later shows there.
-- The health gate cuts the line of a failed check at 200 characters before it is masked (`health.ts`). A secret at the
-  cut shows in part in the deployment's error, which the phone gets too.
-- What the recovery after a restart writes in a deploy log is not masked: Docker's error for a refused start, say.
+- An old password whose variable was **renamed** or removed when it got another value, as it is looked up by that name.
+  And one that came through a shared value that holds no secret any more.
+- An older value of a shared secret in an **image name or a host folder**, after a rollback or when Docker refuses to
+  start the previous container again: only variables are read back.
+- **A part of a secret** by itself: the password in one that is no address (`Server=db;Password=…`), or one that is a
+  single word there or percent-encoded; a short line of one with several lines, in a log; and what the health gate had
+  cut at 200 characters before the value was made secret.
+- A secret that a program prints in yet another form: encoded only in part, as base64 (`curl -v`), cut short (a PHP
+  stack trace), or with colour codes in the middle of it, in a log.
+- A deployment that is open while a variable is made secret, until its page and its log are opened again.
+- What a message in the bell quotes, once its service is deleted: nothing knows by then what was made secret since.
+- In a message, the password of a variable that is not secret, in another form of address (`app:…@tcp(db:3306)/shop`,
+  `Server=db;Password=…`, `redis://…@redis`), or with a space or a quote in it, or on the web with an `@` and then a
+  `/`: a program quotes it, and nothing says where it ends.
 
-Hidden without need: the value of a reference that is gone since, as nothing says any more whether it was a secret; and
-the former value of a shared variable that holds one, whole, once a plain part of it is corrected.
+A Start or Restart that Docker refuses says why as Docker does, on the screen and in Space station's own log
+(`docker logs`), and so does a recovery in that log. None of it is masked. The Compose export without secrets has a list
+of its own: after a failed deploy that renamed a variable and changed the secret it refers to, the file has the old
+password, which still runs.
+
+Hidden without need: the value of a reference that is gone since, as nothing says any more whether it was a secret; the
+former value of a shared variable that holds one, whole, once a plain part of it is corrected; an ordinary word that is
+a secret, such as `postgres`, wherever it stands in what the project's deployments write; the earlier value of a
+variable that refers to a secret now, also when it held none; and in a message the host of an address that is not of the
+web, when another `@` follows it.

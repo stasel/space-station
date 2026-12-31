@@ -10,18 +10,10 @@
 import { stripVTControlCharacters } from 'node:util'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { pageSecrets } from '#/core/env.ts'
-import {
-  deploymentEnv,
-  deploymentSpec,
-  getDeployment,
-  getProject,
-  listServices,
-  type Service,
-} from '#/core/records.ts'
+import { deploymentMask } from '#/core/env.ts'
+import { getDeployment, type Service } from '#/core/records.ts'
 import { dockerErrorMessage } from '#/docker/client.ts'
 import { readContainerLogs } from '#/docker/logs.ts'
-import { createRedactor } from '#/security/redact.ts'
 import { withDockerHint } from './engine.ts'
 
 /**
@@ -53,15 +45,10 @@ export interface WhyDown {
 /** Null when there is no container to ask about, or no Docker to ask: the page then has the sentence alone. */
 export async function whyDown(app: App, svc: Service): Promise<WhyDown | null> {
   const active = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
-  const project = getProject(app, svc.projectId)
-  if (!active?.container_id || !project) return null
+  if (!active?.container_id) return null
   const info = await app.engine.states.details(active.container_id, performance.now()).catch(() => null)
   if (!info) return null
-  const services = listServices(app, project.id)
-  const spec = deploymentSpec(app, active)
-  const redact = createRedactor(
-    pageSecrets(app, project, svc.slug, services, spec, deploymentEnv(app, active)),
-  )
+  const redact = deploymentMask(app, svc.id)(active)
   const st = info.State
   // what only Space station heard comes first: it is about a later start than an error Docker still has
   const refused = app.engine.states.refusedWith(info.Id) || st.Error

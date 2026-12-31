@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type ContainerSnapshot, defaultSpec, type ServiceSpec } from '@space-station/shared'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { resolveEnv } from '#/core/env.ts'
 import { getProject, getService, listServices, saveDraft, saveSpec } from '#/core/records.ts'
@@ -357,6 +357,50 @@ describe('Start and Stop with dependencies', () => {
       'db did not pass its health check (Not healthy after 120s), so web was not started',
     )
     expect(done).toEqual(['start db via web', 'wait db'])
+  })
+
+  it('hides the secrets of that service in what its check printed, which the browser gets', async () => {
+    const p = addProject('shop')
+    const base = spec()
+    const db = addDeployed(p, 'db', {
+      ...base,
+      variables: { PW: { value: 'old-hunter2', secret: true, buildArg: false } },
+      deploy: {
+        ...base.deploy,
+        healthTimeoutSeconds: 10,
+        healthcheck: { type: 'command', command: ['check'], intervalSeconds: 5 },
+      },
+    })
+    app.docker.conn = {
+      docker: {
+        getContainer: (id: string) => ({
+          id,
+          inspect: async () => ({
+            Config: {},
+            RestartCount: 0,
+            State: {
+              Running: true,
+              StartedAt: new Date().toISOString(),
+              Health: {
+                Status: 'starting',
+                Log: [{ ExitCode: 1, Output: 'login failed for app:old-hunter2' }],
+              },
+            },
+          }),
+        }),
+      },
+    } as never
+    // changed since, but not deployed yet
+    const now = must(getService(app, db)?.spec)
+    saveSpec(app, db, {
+      ...now,
+      variables: { PW: { value: 'new-swordfish', secret: true, buildArg: false } },
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const waited = app.engine.waitHealthy(db)
+    await vi.advanceTimersByTimeAsync(15_000)
+    vi.useRealTimers()
+    expect((await waited).reason).toContain('exited with code 1: login failed for app:••••••')
   })
 
   it('waits for uptime when the image says HEALTHCHECK NONE, as its deploy did', async () => {

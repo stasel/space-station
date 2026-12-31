@@ -9,7 +9,7 @@ import {
   specWarnings,
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
-import { domainNames, resolveTexts, secretTexts } from '#/core/env.ts'
+import { deploymentMask, domainNames, resolveTexts, secretTexts } from '#/core/env.ts'
 import { privateDomain } from '#/core/naming.ts'
 import {
   type DeploymentRow,
@@ -44,16 +44,22 @@ export function domainSchemes(app: App): Map<string, { name: string; scheme: 'ht
 /**
  * A deployment as the browser gets it. `secret`: which texts of its service reach a secret variable (secretTexts); an
  * image name that does comes without what it resolved to (`imageRef` null, `repoDigest` its digest alone), so the pages
- * show `source`, as written.
+ * show `source`, as written. `mask`: its service's (deploymentMask), for its error.
  */
-export function deploymentSummary(d: DeploymentRow, secret: (text: string) => boolean): DeploymentSummary
+export function deploymentSummary(
+  d: DeploymentRow,
+  secret: (text: string) => boolean,
+  mask: ReturnType<typeof deploymentMask>,
+): DeploymentSummary
 export function deploymentSummary(
   d: DeploymentRow | null,
   secret: (text: string) => boolean,
+  mask: ReturnType<typeof deploymentMask>,
 ): DeploymentSummary | null
 export function deploymentSummary(
   d: DeploymentRow | null,
   secret: (text: string) => boolean,
+  mask: ReturnType<typeof deploymentMask>,
 ): DeploymentSummary | null {
   if (!d) return null
   let source = ''
@@ -87,7 +93,7 @@ export function deploymentSummary(
     containerName: d.container_name,
     hasContainer: d.container_id !== null,
     rollbackOf: d.rollback_of,
-    error: d.error,
+    error: d.error && mask(d)(d.error),
     createdAt: d.created_at,
     startedAt: d.started_at,
     finishedAt: d.finished_at,
@@ -258,7 +264,11 @@ export function serviceDetail(app: App, svc: Service, project: Project) {
   return {
     ...card,
     createdAt: svc.createdAt,
-    activeDeployment: deploymentSummary(active, secretTexts(app, project, svc.slug)),
+    activeDeployment: deploymentSummary(
+      active,
+      secretTexts(app, project, svc.slug),
+      deploymentMask(app, svc.id),
+    ),
     loggedDeployment: logged && { id: logged.id, seq: logged.seq },
     spec: svc.spec ? viewSpec(svc.spec) : null,
     draft: svc.draft ? viewSpec(svc.draft) : null,

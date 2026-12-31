@@ -153,7 +153,7 @@ export class DeploymentLogger implements LogSink {
 
   #write(k: LogKind, s: LogLine['s'], message: string, t = Date.now()): void {
     this.#count[k]++
-    const entry: LogLine = { n: ++this.#n, t, s, m: this.#redact(message.replace(/\s+$/, '')), k }
+    const entry: LogLine = { n: ++this.#n, t, s, m: this.#redact(message.trimEnd()), k }
     try {
       writeSync(this.#fd, `${JSON.stringify(entry)}\n`)
     } catch (err) {

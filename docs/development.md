@@ -119,7 +119,8 @@ The server runs its TypeScript source directly (Node's type stripping); `tsc` on
   refetches the right queries for that kind.
 - Record user actions that change things in the audit log (`audit(app.db, …)` in `db/audit.ts`).
 - Pass anything that may contain a secret through a redactor (`createRedactor` in `security/redact.ts`) before it
-  reaches a log or an error message.
+  reaches a log or an error message. For what a deployment writes, that is `deploymentMask` (`core/env.ts`), as it is
+  stored and again where it is shown.
 - In tRPC routers, throw with `fail(message, code)` or `notFound(what)` (`trpc/init.ts`). `DockerUnavailableError`
   becomes `PRECONDITION_FAILED`.
 - Logic that the browser and the server both need (validation, diffs, status) goes in `packages/shared`.

@@ -15,7 +15,7 @@ import {
 } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { deploymentSecrets, domainNames, resolvedImageRef, resolveEnv, secretImageName } from '#/core/env.ts'
+import { deploymentMask, domainNames, resolvedImageRef, resolveEnv, secretImageName } from '#/core/env.ts'
 import { dropVersions } from '#/core/file-history.ts'
 import { builtImageRepo, EDGE_NETWORK, isNamesNetwork, volumeName } from '#/core/naming.ts'
 import {
@@ -70,7 +70,6 @@ import { buildFromGitHub } from '#/github/build.ts'
 import { lsRemoteHeads } from '#/github/git.ts'
 import { githubToken } from '#/github/token.ts'
 import { newId } from '#/ids.ts'
-import { createRedactor } from '#/security/redact.ts'
 import { DriftChecker, type DriftReport } from './drift.ts'
 import { type GateResult, healthGate } from './health.ts'
 import { beginImageWork, markImageUsed, recordSecretNames, trackPulledImage } from './image-tracking.ts'
@@ -744,9 +743,9 @@ export class Engine {
     }
     let spec = deploymentSpec(app, dep)
     let env = pending?.env ?? deploymentEnv(app, dep)
-    const redact = createRedactor(
-      deploymentSecrets(app, project, svc.slug, listServices(app, project.id), spec, env),
-    )
+    const prev = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
+    // of both: Docker can refuse to start the previous container again, and says why with its values
+    const redact = deploymentMask(app, svc.id)(dep, prev)
     const log = new DeploymentLogger(app, id, redact)
     const steps = new Steps(app, id, redact, () =>
       app.bus.change({ kind: 'deployment', projectId: svc.projectId, serviceId: svc.id, deploymentId: id }),
@@ -766,7 +765,6 @@ export class Engine {
     try {
       // inside the try: without Docker the deployment fails with that reason instead of staying queued
       const { docker } = app.docker.get()
-      const prev = svc.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
       const prevSpec = prev ? deploymentSpec(app, prev) : null
       log.sys(
         `Deployment #${dep.seq} of ${project.slug}/${svc.slug} (${opts.trigger === 'rollback' && opts.from ? `rollback to #${opts.from.seq}` : opts.trigger})`,
@@ -919,6 +917,7 @@ export class Engine {
               probeHost: probeHostOf(app, spec),
               imageHasHealthcheck: image.hasHealthcheck,
               lastRestartOom: () => !!this.states.get(created.id)?.lastRestartOom,
+              redact,
               log,
               signal: ac.signal,
             })
@@ -1688,10 +1687,15 @@ export class Engine {
 
   // ── actions ─────────────────────────────────────────────────────────────────
 
-  #activeContainer(svc: Service): { container: Docker.Container; spec: ServiceSpec } {
+  #activeContainer(svc: Service): {
+    active: DeploymentRow
+    container: Docker.Container
+    spec: ServiceSpec
+  } {
     const active = svc.activeDeploymentId ? getDeployment(this.#app, svc.activeDeploymentId) : null
     if (!active?.container_id) throw new DeployError('The service has no active container. Deploy it first.')
     return {
+      active,
       container: this.#app.docker.get().docker.getContainer(active.container_id),
       spec: deploymentSpec(this.#app, active),
     }
@@ -1784,7 +1788,7 @@ export class Engine {
     const app = this.#app
     const svc = getService(app, serviceId)
     if (!svc) return { ok: false, reason: 'Service not found' }
-    const { container, spec } = this.#activeContainer(svc)
+    const { active, container, spec } = this.#activeContainer(svc)
     const info = await container.inspect()
     const say = (m: string) => app.log.debug({ service: svc.slug }, m)
     return healthGate({
@@ -1795,6 +1799,7 @@ export class Engine {
       probeHost: probeHostOf(app, spec),
       // the image's HEALTHCHECK is in the container's config when it has one
       imageHasHealthcheck: hasHealthcheck(info.Config),
+      redact: deploymentMask(app, svc.id)(active),
       log: { sys: say, out: say, err: say },
       signal: new AbortController().signal,
     })
@@ -2082,11 +2087,15 @@ export class Engine {
       if (!IN_PROGRESS_DEPLOYMENT.has(getDeployment(app, d.id)?.status ?? 'failed')) continue
       let log: DeploymentLogger | null = null
       try {
-        log = new DeploymentLogger(app, d.id)
+        const mask = deploymentMask(app, d.service_id)
+        let redact = mask(d)
+        log = new DeploymentLogger(app, d.id, (text) => redact(text))
         log.err('Interrupted: Space station stopped while this deployment was running')
         const { docker } = app.docker.get()
         const svc = getService(app, d.service_id)
         const active = svc?.activeDeploymentId ? getDeployment(app, svc.activeDeploymentId) : null
+        // what Docker refuses from here on is mostly to start the active one's container
+        redact = mask(d, active)
         if (d.container_id && d.container_id !== active?.container_id)
           await this.#stopInactive(docker, d.container_id, d)
         if (svc && active?.container_id) await this.#restoreActive(docker, svc, active, d, log)

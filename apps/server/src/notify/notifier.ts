@@ -20,6 +20,7 @@ import {
 } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { type DomainRow, panelHostname } from '#/core/domains.ts'
+import { deploymentMask } from '#/core/env.ts'
 import {
   type DeploymentRow,
   getDeployment,
@@ -195,7 +196,8 @@ export class Notifier {
           seq: d.seq,
           trigger: d.trigger,
           automatic,
-          error: d.error === null ? null : redactUrls(d.error),
+          // with what is secret by now: a variable can be made secret while a long build runs
+          error: d.error === null ? null : redactUrls(deploymentMask(app, d.service_id)(d)(d.error)),
           interrupted: cutShort(d) || d.error === INTERRUPTED_ERROR,
           previous: await this.#previousVersion(d),
         }),

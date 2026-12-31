@@ -24,7 +24,8 @@ import { appRouter } from '#/trpc/router.ts'
 // run in the order they were made (also while one waits for its dependencies), one that throws before it runs is failed,
 // an error after the switch-over does not undo it, Stop/Start/Restart set the restart policy and tell open pages also
 // when they fail, a start of a container that is gone fails, recovery waits for a stop the panel began before it died,
-// and a service the startup names sync left out because it was busy is synced once it is idle.
+// and a service the startup names sync left out because it was busy is synced once it is idle. And what a deploy that
+// failed says never shows a secret: in its log, on its page, in the bell and in a message.
 
 type Labels = Record<string, string>
 interface Endpoint {
@@ -43,6 +44,8 @@ interface Box {
   startedAt: string
   /** Why Docker refused its last start. */
   error: string
+  /** What its health check says, as Docker has it. */
+  health?: { Status: string; Log: { ExitCode: number; Output: string }[] }
   networks: Map<string, Endpoint>
 }
 
@@ -127,6 +130,7 @@ class FakeDocker {
             Error: c.error,
             StartedAt: c.startedAt,
             FinishedAt: '0001-01-01T00:00:00Z',
+            Health: c.health,
           },
           NetworkSettings: { Networks: Object.fromEntries(c.networks) },
         }
@@ -293,6 +297,8 @@ const command = (v: string): Partial<ServiceSpec['deploy']> => ({ command: ['sh'
 const hostPort: Partial<ServiceSpec> = {
   ports: [{ containerPort: 80, protocol: 'tcp', hostPort: 18080, hostIp: '' }],
 }
+const plain = (value: string) => ({ value, secret: false, buildArg: false })
+const secret = (value: string) => ({ value, secret: true, buildArg: false })
 
 /** Service web, running deployment #1 of `running` in container shop-web-1, with `next` applied. */
 function deployed(
@@ -348,6 +354,17 @@ const containerCalls = (s: Setup, name: string) =>
 const settle = async () => {
   for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r))
 }
+/** The API as a signed-in browser calls it. */
+const apiOf = (s: Setup) =>
+  appRouter.createCaller({
+    app: s.app,
+    user: { userId: 'u1', username: 'admin', tokenHash: 'x' },
+    token: 't',
+    ip: '127.0.0.1',
+    userAgent: 'test',
+    secure: false,
+    reply: {} as never,
+  })
 /** Resolves once the work queued on the service's lock so far (a names sync, say) has run. */
 const lockDrained = (s: Setup) => s.engine.whenIdle(SERVICE, async () => {})
 
@@ -453,29 +470,29 @@ describe('a deployment that throws before it runs', () => {
   )
 })
 
-describe('the hook at the end of a deployment (deploymentEnded), which the notifications follow', () => {
-  /** The engine with a notifier whose one channel only collects; `ended` has each call with the row as it was then. */
-  function listening() {
-    const s = setup()
-    const ended: { id: string; status: string }[] = []
-    const messages: string[] = []
-    Object.assign(s.app, { engine: s.engine, cfg: { ...s.app.cfg, port: 3000 } })
-    s.app.db.run(
-      `INSERT INTO notification_channels (id, type, name, config, events)
-       VALUES ('c1', 'webhook', 'c1', '{"url":"http://x"}', '["deploy-failed"]')`,
-    )
-    s.app.notify = new Notifier(s.app, async (_t, m) => {
-      messages.push(m.message)
-      return { ok: true, message: '' }
-    })
-    cleanup.push(() => void s.app.notify.stop())
-    s.engine.deploymentEnded = (id) => {
-      ended.push({ id, status: row(s, id).status })
-      s.app.notify.deploymentEnded(id)
-    }
-    return { ...s, ended, messages }
+/** The engine with a notifier whose one channel only collects; `ended` has each call with the row as it was then. */
+function listening() {
+  const s = setup()
+  const ended: { id: string; status: string }[] = []
+  const messages: string[] = []
+  Object.assign(s.app, { engine: s.engine, cfg: { ...s.app.cfg, port: 3000 } })
+  s.app.db.run(
+    `INSERT INTO notification_channels (id, type, name, config, events)
+     VALUES ('c1', 'webhook', 'c1', '{"url":"http://x"}', '["deploy-failed"]')`,
+  )
+  s.app.notify = new Notifier(s.app, async (_t, m) => {
+    messages.push(m.message)
+    return { ok: true, message: '' }
+  })
+  cleanup.push(() => void s.app.notify.stop())
+  s.engine.deploymentEnded = (id) => {
+    ended.push({ id, status: row(s, id).status })
+    s.app.notify.deploymentEnded(id)
   }
+  return { ...s, ended, messages }
+}
 
+describe('the hook at the end of a deployment (deploymentEnded), which the notifications follow', () => {
   it('is called once the row says how it went, and a failed one is told with what runs now', async () => {
     const s = listening()
     deployed(s, spec(hostPort), spec(hostPort, command('v2')))
@@ -498,18 +515,16 @@ describe('the hook at the end of a deployment (deploymentEnded), which the notif
     ])
   })
 
-  it('is called at once for one whose variables do not resolve', async () => {
+  it('is called at once for one whose variables do not resolve, and names the reference, also of a secret', async () => {
     const s = listening()
-    const broken = spec({
-      ...hostPort,
-      variables: { A: { value: '${{shared.NOPE}}', secret: false } },
-    } as never)
+    const broken = spec({ ...hostPort, variables: { A: secret('${{shared.NOPE}}') } })
     deployed(s, spec(hostPort), spec(hostPort))
     apply(s, broken)
     const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
     expect(s.ended).toEqual([{ id, status: 'failed' }])
     await settle()
-    expect(s.messages).toEqual([expect.stringContaining('NOPE')])
+    expect(s.messages).toEqual([expect.stringContaining('A: ${{shared.NOPE}} is not defined')])
+    expect((await apiOf(s).deployments.get({ id })).error).toContain('${{shared.NOPE}}')
   })
 
   it('is called for one a restart cut short, once its service is recovered', async () => {
@@ -542,6 +557,134 @@ describe('the hook at the end of a deployment (deploymentEnded), which the notif
     expect(row(s, id)).toMatchObject({ status: 'active', error: null })
     expect(s.ended).toEqual([{ id, status: 'active' }])
     expect(warned).toContain('telling of a deployment failed')
+  })
+})
+
+describe('what a failed deploy says', () => {
+  const OLD = 'old-hunter2'
+  /** A whole command in one word: Docker looks for a program of that name, and quotes it. */
+  const REASON = `exec: "server --password=${OLD}": executable file not found in $PATH`
+  const with_ = (PW: ServiceSpec['variables'][string]) => spec({ ...hostPort, variables: { PW } })
+
+  /** A redeploy of web that fails with `reason`; `meanwhile` runs while it does. */
+  async function failed(
+    running: ServiceSpec,
+    opts: { reason?: string; draft?: ServiceSpec; meanwhile?: (s: Setup) => void } = {},
+  ) {
+    const s = listening()
+    deployed(s, running, running)
+    if (opts.draft)
+      s.app.db.run('UPDATE services SET draft = :d WHERE id = :id', {
+        d: storeSpec(s.app.box, opts.draft),
+        id: SERVICE,
+      })
+    s.docker.hooks.start = (name) => {
+      // the one before starts again
+      if (name === 'shop-web-1') return
+      opts.meanwhile?.(s)
+      throw dockerError(500, opts.reason ?? REASON)
+    }
+    const id = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await s.engine.whenDone(id)
+    await settle()
+    expect(row(s, id).status).toBe('failed')
+    return { s, id }
+  }
+  /** What the app shows of it: on its page, in the list of deployments and in the bell's list. */
+  async function shown(s: Setup, id: string) {
+    const api = apiOf(s)
+    const page = await api.deployments.get({ id })
+    const [listed] = await api.deployments.list({ serviceId: SERVICE })
+    const { items } = await api.inbox.list({})
+    return [page.error, page.steps.find((x) => x.step === 'start')?.detail, listed?.error, items[0]?.message]
+  }
+
+  it('is hidden wherever it shows once the variable is secret, also when that gets another value', async () => {
+    const { s, id } = await failed(with_(plain(OLD)))
+    s.app.db.run('UPDATE projects SET shared_vars = :v', {
+      v: storeVars(s.app.box, { PW: secret('new-swordfish') }),
+    })
+    // not a secret yet, so its owner can read it
+    for (const text of await shown(s, id)) expect(text).toContain(OLD)
+    const save = (column: 'spec' | 'draft', next: ServiceSpec) => {
+      s.app.db.run('UPDATE services SET draft = NULL')
+      s.app.db.run(`UPDATE services SET ${column} = :v WHERE id = :id`, {
+        v: storeSpec(s.app.box, next),
+        id: SERVICE,
+      })
+    }
+    for (const [column, next] of [
+      ['draft', with_(secret(OLD))],
+      // who sees a password in an error changes it too
+      ['draft', with_(secret('new-swordfish'))],
+      ['spec', with_(secret('new-swordfish'))],
+      // or moves it to a secret of the project
+      ['spec', with_(plain('${{shared.PW}}'))],
+    ] as const) {
+      save(column, next)
+      for (const text of await shown(s, id)) {
+        expect(text).toContain('server --password=••••••')
+        expect(text).not.toContain(OLD)
+      }
+    }
+  })
+
+  it('is hidden from the start when the variable is secret only in a staged edit', async () => {
+    // an automatic update deploys the settings that are applied, whatever is staged
+    const { s, id } = await failed(with_(plain(OLD)), { draft: with_(secret(OLD)) })
+    expect(row(s, id).error).toContain('server --password=••••••')
+    expect([row(s, id).error, ...logOf(s, id), ...s.messages].join('\n')).not.toContain(OLD)
+  })
+
+  it('has no part of a secret where the line of a failed check is cut', async () => {
+    const s = setup()
+    const long = 'tk_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'
+    const checked = spec(
+      { ...hostPort, variables: { PW: secret(long) } },
+      { healthcheck: { type: 'command', command: ['check'], intervalSeconds: 5 }, healthTimeoutSeconds: 10 },
+    )
+    deployed(s, checked, checked)
+    s.docker.onStart = (c) => {
+      c.health = { Status: 'starting', Log: [{ ExitCode: 1, Output: `${'x'.repeat(180)} ${long}` }] }
+    }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const id = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+    await vi.advanceTimersByTimeAsync(20_000)
+    vi.useRealTimers()
+    await s.engine.whenDone(id)
+    expect(row(s, id).error).toMatch(/exited with code 1: x+ ••••••\)$/)
+  })
+
+  it('is hidden in the message when the variable was made secret while it ran', async () => {
+    const { s } = await failed(with_(plain(OLD)), { meanwhile: (t) => apply(t, with_(secret(OLD))) })
+    expect(s.messages[0]).toContain('server --password=••••••')
+  })
+
+  it('hides the secrets of the one before too, in why Docker does not start that again', async () => {
+    const s = setup()
+    deployed(s, with_(secret(OLD)), with_(secret('new-swordfish')))
+    s.docker.hooks.start = () => {
+      throw dockerError(500, 'exec: "old-hunter2 new-swordfish": executable file not found in $PATH')
+    }
+    const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+    await s.engine.whenDone(id)
+    expect(logOf(s, id)).toContain(
+      'Could not restart the previous deployment: exec: "•••••• ••••••": executable file not found in $PATH',
+    )
+  })
+
+  it('loses the password of an address in the message, also of one that is no secret', async () => {
+    const address = 'postgres://app:hun/ter#2@db:5432/shop'
+    const { s, id } = await failed(with_(plain(address)), { reason: `parse "${address}": invalid port` })
+    expect(row(s, id).error).toContain(address)
+    expect(s.messages[0]).toContain('parse "postgres://app:••••••@db:5432/shop": invalid port')
+  })
+
+  it('still shows when the settings of a deployment cannot be read any more', async () => {
+    const { s, id } = await failed(with_(secret('new-swordfish')), { reason: 'port is already allocated' })
+    s.app.db.run("UPDATE deployments SET spec = '{}' WHERE id = :id", { id })
+    const [listed] = await apiOf(s).deployments.list({ serviceId: SERVICE })
+    expect(listed?.error).toBe('port is already allocated')
   })
 })
 
@@ -587,16 +730,7 @@ describe('a rollback after a secret was changed that a plain variable refers to'
       d: REASON,
       id,
     })
-    const api = appRouter.createCaller({
-      app: s.app,
-      user: { userId: 'u1', username: 'admin', tokenHash: 'x' },
-      token: 't',
-      ip: '127.0.0.1',
-      userAgent: 'test',
-      secure: false,
-      reply: {} as never,
-    })
-    const steps = JSON.stringify((await api.deployments.get({ id })).steps)
+    const steps = JSON.stringify((await apiOf(s).deployments.get({ id })).steps)
     expect(steps).toContain('postgres://app:••••••@db')
     expect(steps).not.toContain(OLD)
   })
@@ -876,13 +1010,13 @@ describe('Stop, Start and Restart', () => {
 // ── recovery ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Deployment #2 of web, cut short by a panel restart, with the steps it had begun. */
-function interrupted(s: Setup, steps: { step: string; status: string }[] = []) {
+function interrupted(s: Setup, steps: { step: string; status: string }[] = [], deploying = spec()) {
   s.app.db.run(
     `INSERT INTO deployments (id, service_id, seq, status, trigger, strategy, spec, env, image_ref, created_at, started_at)
      VALUES ('dep_0000000002', :s, 2, 'deploying', 'apply', 'recreate', :spec, :env, :ref, 1, 1)`,
     {
       s: SERVICE,
-      spec: storeSpec(s.app.box, spec()),
+      spec: storeSpec(s.app.box, deploying),
       env: s.app.box.seal('{}'),
       ref: normalizeImageRef('nginx:alpine'),
     },
@@ -936,6 +1070,38 @@ describe('recovering a deployment cut short while it stopped the previous contai
     expect(log).toContain('Could not start the previous deployment #1: network p-shop not found')
     expect(log).not.toContain('Restarted the previous deployment #1')
     expect(s.engine.states.get(box.id)?.startFailed).toBe(true)
+  })
+
+  it('hides the secrets of both deployments in what Docker refuses', async () => {
+    const s = setup()
+    const own = (value: string) => spec({ variables: { PW: secret(value) } })
+    // the one cut short was to change the password; the container that is started again has the old one; and it was
+    // changed once more since
+    deployed(s, own('old-hunter2'), own('today-1'), { running: false })
+    interrupted(s, [{ step: 'stop-previous', status: 'done' }], own('new-swordfish'))
+    s.docker.hooks.start = () => {
+      throw dockerError(400, 'exec: "old-hunter2 new-swordfish": executable file not found in $PATH')
+    }
+    await s.engine.recoverInterrupted()
+    expect(logOf(s, 'dep_0000000002')).toEqual([
+      'Interrupted: Space station stopped while this deployment was running',
+      'Could not start the previous deployment #1: exec: "•••••• ••••••": executable file not found in $PATH',
+    ])
+  })
+
+  it('starts it again also when the secrets to hide cannot be read, and then says nothing', async () => {
+    const s = setup()
+    const box = deployed(s, spec(), spec(), { running: false })
+    interrupted(s, [{ step: 'stop-previous', status: 'done' }])
+    // sealed with another key
+    const value = new SecretBox(randomBytes(32)).seal('x')
+    s.app.settings.set('globalVars', { PW: { value, secret: true, buildArg: false } })
+    await s.engine.recoverInterrupted()
+    expect(box.running).toBe(true)
+    expect(row(s, 'dep_0000000002').status).toBe('failed')
+    expect(new Set(logOf(s, 'dep_0000000002'))).toEqual(
+      new Set(['Not shown, as the secrets to hide in it cannot be read']),
+    )
   })
 
   it('leaves a running container whose policy is its own as it is', async () => {

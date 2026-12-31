@@ -802,10 +802,10 @@ The compose export lists the options next to each hostname, for the proxy that r
   the field's that edits it, and the review's. The browser asks `variables.resolve` (`resolveTexts` in `core/env.ts`),
   and a text that reaches a secret, directly or through other values, comes back without a value. Anything else that
   shows a resolved name or path asks `secretTexts` first. See [variables.md](variables.md).
-- `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log. For a
-  deployment, `deploymentSecrets` (`core/env.ts`) gives them: the secrets as they are now, and those the deployment got,
-  also when they have another value since. `pageSecrets` adds what was made secret since, for the steps and settings on
-  the deployment's page and for why a service is down: [why-down.md](why-down.md#what-is-masked) says how.
+- `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log. For what a deployment
+  writes, `deploymentMask` (`core/env.ts`) knows them: the secrets as they are now, and those the deployment got, also
+  when they have another value since. It masks a text as it is stored, and again where a page or a message shows it, as
+  a variable can have been made secret since: [why-down.md](why-down.md#what-is-masked) says how.
 - `packages/shared/src/dotenv.ts` parses the raw .env editor without interpolation, so `$`, `#`, quotes and newlines
   stay as written. For the Compose import, which does interpolate, it also gives every assignment in order with a
   `template`, where a `$` that is only a `$` is written `$$`. Env values go into the container's `Env` array as they

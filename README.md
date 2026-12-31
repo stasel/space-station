@@ -243,11 +243,11 @@ docs              server setup, architecture, development, notifications, GPUs
 - The update checks ask the registries of the images in use anonymously: no credentials are sent. They ask GitHub with
   your token when you connected one.
 - Notifications leave the server only through the channels you add. A message holds names, statuses and a failed
-  deployment's error, with secrets masked. That error can quote a line the build or the health check printed, or the
-  value of a variable that isn't secret. A channel's token, or the value of a webhook's header, goes in a request
-  header, never in the address. It never comes back to the browser, it is masked in errors, and it is sent only to the
-  server it was entered for: redirects are not followed, and the address of another server needs
-  the token again.
+  deployment's error, with secrets and the passwords in addresses masked. That error can quote a line the build or the
+  health check printed, or the value of a variable that isn't secret. A channel's token, or the value of a webhook's
+  header, goes in a request header, never in the address. It never comes back to the browser, it is masked in errors,
+  and it is sent only to the server it was entered for: redirects are not followed, and the address of another server
+  needs the token again.
 - The Terminal tab is a shell in a service's container, behind the same session and Origin checks as the rest. Each
   terminal that opens is audited (with "as root" when root was chosen); what is typed is never stored or logged. On
   the direct port it travels as plain HTTP, like everything else there: use a domain with HTTPS off your own LAN.

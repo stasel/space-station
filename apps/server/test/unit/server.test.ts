@@ -129,12 +129,12 @@ describe('security helpers', () => {
   })
   it('redacts secrets, their URL-encoded form and long lines of multi-line secrets', () => {
     const r = createRedactor([
-      'hunter2!@',
+      'hunter2!&',
       'ab',
       '-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END KEY-----',
     ])
-    expect(r('login hunter2!@ ok')).not.toContain('hunter2')
-    expect(r(`url ${encodeURIComponent('hunter2!@')}`)).not.toContain('hunter2')
+    expect(r('login hunter2!& ok')).not.toContain('hunter2')
+    expect(r(`url ${encodeURIComponent('hunter2!&')}`)).not.toContain('hunter2')
     expect(r('ab stays')).toBe('ab stays')
     expect(r('line MIIEvQIBADANBgkqhkiG9w0BAQEFAASC')).not.toContain('MIIEv')
   })

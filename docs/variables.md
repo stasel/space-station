@@ -231,6 +231,7 @@ value has to ask whether the text reaches a secret, and leave the value out if i
 | Updates                                    | No image name in errors, and no versions when the tag itself is secret |
 | Clean up                                   | The name as written, kept in `tracked_images.written` (migration 008)  |
 | Compose export without secrets             | Asks for the value in the `.env` it describes                          |
+| A deployment's error, steps and logs       | [Masked](why-down.md#what-is-masked), also a value made secret since   |
 
 `secretTexts` looks at the applied **and** the staged settings. A secret that a staged edit makes plain still hides the
 value it had.

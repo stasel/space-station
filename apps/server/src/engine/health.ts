@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util'
 import { describeHealthcheck, type ServiceSpec } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
@@ -5,6 +6,7 @@ import { PROBE_IMAGE } from '#/core/naming.ts'
 import { dockerErrorMessage, isConflict, isNotFound } from '#/docker/client.ts'
 import { execCollect } from '#/docker/exec.ts'
 import { baseLabels, LABEL } from '#/docker/labels.ts'
+import { redactUrls } from '#/security/redact.ts'
 import { ensureImage } from './images.ts'
 import { sleep } from './locks.ts'
 import type { LogSink } from './logger.ts'
@@ -75,6 +77,22 @@ export class HttpProber {
   }
 }
 
+/** How much of what a check printed the reason quotes. */
+const QUOTED_CHARS = 200
+
+/**
+ * The first line of what a failed check printed. A cut can leave a part of a secret that nothing recognises, so it is
+ * masked before. A message hides the password of any address too (redactUrls), but only later, and it would not find it
+ * in half an address: so a line that is cut has those hidden here.
+ */
+function firstLine(output: string, redact: (text: string) => string): string {
+  const line =
+    redact(stripVTControlCharacters(output))
+      .trim()
+      .split(/\r?\n|\r/)[0] ?? ''
+  return line.length > QUOTED_CHARS ? redactUrls(line).slice(0, QUOTED_CHARS) : line
+}
+
 /** State.Health of a container inspect: Docker keeps the last few check results in Log. */
 interface DockerHealth {
   Status?: string
@@ -94,6 +112,8 @@ export interface GateInput {
    * the exit code, when it starts the next run.
    */
   lastRestartOom?: () => boolean
+  /** Masks what the check printed (deploymentMask). */
+  redact: (text: string) => string
   log: LogSink
   signal: AbortSignal
 }
@@ -191,7 +211,7 @@ export async function healthGate(g: GateInput): Promise<GateResult> {
               note(
                 `Docker health status: ${status}${failing ? `; the last check exited with code ${last.ExitCode}` : ''}`,
               )
-              if (failing) checkOutput = last.Output?.trim().split('\n')[0]?.slice(0, 200) ?? ''
+              if (failing) checkOutput = firstLine(last.Output ?? '', g.redact)
             }
             break
           }
@@ -210,7 +230,8 @@ export async function healthGate(g: GateInput): Promise<GateResult> {
                 failed
                   ? `The health probe failed: ${failed}`
                   : code
-                    ? `GET :${hc.port}${hc.path} answered ${code}`
+                    ? // without its query, which can hold a key: this goes to a phone
+                      `GET :${hc.port}${hc.path.split('?')[0]} answered ${code}`
                     : `Waiting for :${hc.port} to answer`,
               )
             break

@@ -952,6 +952,7 @@ function gateSetup(deploy: Partial<ServiceSpec['deploy']>) {
       spec,
       probeHost: 'localhost',
       imageHasHealthcheck: false,
+      redact: (text) => text,
       log: log as unknown as DeploymentLogger,
       signal: new AbortController().signal,
       ...extra,

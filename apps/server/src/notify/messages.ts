@@ -1,9 +1,9 @@
 /**
  * What a notification says: each event as a title, a text and a severity. Pure, so every text is tested as it is sent.
  *
- * A message leaves the server, so it holds only names, statuses and a deployment's stored error. That error was
- * redacted when it was stored, so it holds no secret, but it can quote what the build or the health check printed, or
- * what a variable that is not secret resolved to. Why a database copy or a certificate failed is not said, as nothing
+ * A message leaves the server, so it holds only names, statuses and a deployment's stored error. The notifier masks
+ * that once more before it comes here, but it can quote what the build or the health check printed, or what a variable
+ * that is not secret resolved to. Why a database copy or a certificate failed is not said, as nothing
  * redacts those errors for the outside; the message names the page that shows it.
  */
 import {

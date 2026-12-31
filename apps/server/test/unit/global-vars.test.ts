@@ -6,7 +6,7 @@ import { defaultSpec, type Mount } from '@space-station/shared'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import type { App } from '#/app.ts'
 import type { Change } from '#/bus.ts'
-import { deploymentSecrets } from '#/core/env.ts'
+import { deploymentMask } from '#/core/env.ts'
 import { globalSecrets, loadGlobalVars } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
@@ -628,14 +628,10 @@ describe('server-wide variables in use', () => {
       'db://u:hunter2-long@db',
       'hunter2-long',
     ])
-    const { projectId } = fixture({ X: '1' })
-    const project = getProject(app, projectId)
-    if (!project) throw new Error('no project')
-    const services = listServices(app, projectId)
-    const spec = services[0]?.spec
-    if (!spec) throw new Error('no spec')
-    expect(deploymentSecrets(app, project, services[0]?.slug ?? '', services, spec, {})).toEqual(
-      expect.arrayContaining(['hunter2-long', 'db://u:hunter2-long@db']),
-    )
+    const { serviceId } = fixture({ X: '1' }, { deployedEnv: { X: '1' } })
+    const d = db.get<DeploymentRow>('SELECT * FROM deployments WHERE service_id = :s', { s: serviceId })
+    if (!d) throw new Error('no deployment')
+    const redact = deploymentMask(app, serviceId)(d)
+    expect(redact('hunter2-long, or db://u:hunter2-long@db')).toBe('••••••, or ••••••')
   })
 })

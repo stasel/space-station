@@ -113,6 +113,7 @@ before changing it.
 | the DNS key form and the key select       | `apps/web/src/features/dns-keys.tsx`, `lib/dns-keys.ts`                  |
 | Space station's own address               | `apps/web/src/features/space-station-address.tsx`                        |
 | variables, secrets, encryption            | `core/env.ts`, `security/secretbox.ts`, `security/redact.ts`             |
+| what hides secrets in what a deploy says  | `core/env.ts` (`deploymentMask`), `security/redact.ts`                   |
 | environment autocomplete (names, `${{`)   | `apps/server/src/core/variable-names.ts`, `trpc/routers/variables.ts`    |
 | which texts reach a secret (never shown)  | `apps/server/src/core/env.ts` (`secretTexts`)                            |
 | references in the image name and mounts   | `packages/shared/src/templates.ts`, `core/env.ts`, `core/records.ts`     |

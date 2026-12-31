@@ -176,6 +176,22 @@ describe('deployments.get: the changes of an earlier deployment', () => {
     expect(got.changes).toHaveLength(1)
     expect(JSON.stringify(got)).not.toContain('shared-secret-now')
   })
+
+  it('hides a password that is typed into the command too, the one before and the one after', async () => {
+    const typed = (value: string) =>
+      withVars(
+        { PW: { value, secret: true } },
+        { deploy: { ...base.deploy, command: ['redis-server', '--requirepass', value] } },
+      )
+    const svc = service(typed('new-swordfish'))
+    deployment(svc, 1, { status: 'active', spec: typed('old-hunter2') })
+    const two = deployment(svc, 2, { status: 'failed', spec: typed('new-swordfish') })
+    const { changes } = await api.deployments.get({ id: two })
+    expect(changes.find((c) => c.section === 'deploy')).toMatchObject({
+      before: 'redis-server --requirepass ••••••',
+      after: 'redis-server --requirepass ••••••',
+    })
+  })
 })
 
 describe('deployments.rollbackPreview: how the rollback replaces the container', () => {

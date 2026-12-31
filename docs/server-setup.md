@@ -628,8 +628,9 @@ channel**. Each channel has a name, a switch and its own choice of events, and *
 answers. It is sent what happens from then on. Space station tells you of:
 
 - **a deploy that failed**, with its error and whether the previous version runs. That includes one cut short by a
-  restart of Space station; one you cancelled is left out. Secrets are masked in the error, but it can quote a line that
-  the build or the health check printed, or the value of a variable that is not secret;
+  restart of Space station; one you cancelled is left out. Secrets are masked in the error, and so is the password in
+  an address such as `postgres://app:password@db`. It can quote a line that the build or the health check printed, or
+  the value of a variable that is not secret;
 - **a service that went down** (crashed, keeps crashing, out of memory, unhealthy, or its container is missing) for 30
   seconds, with the reason, and **that it is back online** once it has been for a minute. A service you stopped is not
   down. A service that goes from one problem to another sends at most one message every 10 minutes;

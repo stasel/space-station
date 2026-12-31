@@ -312,12 +312,14 @@ called after that does nothing, and notes no state.
 - What a server answers ends up in the channel's last error, the audit log and the server's log. So at most 4 KB of a
   refusal is read, the token and a webhook's path and query (often its key) are masked, and only then is it cut to 200
   characters. Texts name a server by its host only, never by its whole address.
-- A message holds names, statuses and a failed deployment's stored error. Its secrets were masked when it was stored,
-  and the notifier runs `redactUrls` over it once more: do the same with any error a new message quotes. It can still
-  quote a line of a build or a health check, or the value of a variable that is not secret: README and server-setup.md
-  say so. The error of a database copy or a certificate is not quoted, as nothing redacts those for the outside: the
-  message names the page that shows it. Nor is anything that Docker or the app wrote when a service is down: that is
-  on its General tab only ([why-down.md](why-down.md)), and the message has the sentence.
+- A message holds names, statuses and a failed deployment's stored error. The notifier masks that once more, with what
+  is secret by then (`deploymentMask` in `core/env.ts`), and hides the password and the query of the addresses in it
+  (`redactUrls`): do the same with any error a new message quotes. The center masks it again whenever it is shown
+  (`inbox.ts`), as it stays for months: [why-down.md](why-down.md#what-is-masked). It can still quote a line of a build
+  or a health check, or the value of a variable that is not secret: README and server-setup.md say so. The error of a
+  database copy or a certificate is not quoted, as nothing redacts those for the outside: the message names the page
+  that shows it. Nor is anything that Docker or the app wrote when a service is down: that is on its General tab only
+  ([why-down.md](why-down.md)), and the message has the sentence.
 
 ## When something goes wrong
 
@@ -515,7 +517,7 @@ The order of the work, which suits a next feature of this kind too:
 | migrations 009 and 010, where the brief said 007                | 007 and 008 were taken, and a migration in the repository is never edited                                                                                                                      |
 | everything is recorded, with or without a channel               | the center needs it. At first nothing was recorded without a channel, so that a new one heard of what was broken: the center tells that now                                                    |
 | `ended` as a state of its own                                   | forgetting the row instead lost the "back online" of a service that stopped cleanly and came back                                                                                              |
-| a failed deployment's error is sent as stored                   | the brief took it to hold no output and no variable's value, but it can. The quoted line is what makes the message useful on a phone, secrets are masked, and the texts were corrected instead |
+| a failed deployment's error is quoted in the message            | the brief took it to hold no output and no variable's value, but it can. The quoted line is what makes the message useful on a phone, secrets are masked, and the texts were corrected instead |
 | on a phone, the project page's top bar leaves out Import        | the bell left the project's name a few letters; the canvas menu and the command palette have Import                                                                                            |
 
 ### What the reviews found

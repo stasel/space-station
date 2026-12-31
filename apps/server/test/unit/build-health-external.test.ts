@@ -12,6 +12,7 @@ import { containerCreateOptions, containerFingerprint } from '#/engine/spec-to-c
 import { getRepo } from '#/github/api.ts'
 import { type BuildInput, buildFromGitHub } from '#/github/build.ts'
 import { fetchCommit, lsRemoteHeads } from '#/github/git.ts'
+import { createRedactor } from '#/security/redact.ts'
 import type { RunOptions, RunResult } from '#/security/spawn.ts'
 
 // git runs through this fake: each call answers from `git.answer`, and is recorded with whether it sent the token
@@ -118,6 +119,8 @@ class GateDocker {
   pulls = 0
   /** What creating a probe helper answers. */
   createError: Error | null = null
+  /** What the app answers a probe. */
+  answer = '200 OK'
   creates = 0
   modem = {
     demuxStream: (stream: PassThrough, out: PassThrough) => stream.on('data', (d: Buffer) => out.write(d)),
@@ -171,7 +174,7 @@ class GateDocker {
       exec: async () => ({
         start: async () => {
           const s = new PassThrough()
-          s.end('HTTP/1.1 200 OK\r\n')
+          s.end(`HTTP/1.1 ${this.answer}\r\n`)
           return s
         },
         inspect: async () => ({ ExitCode: 0 }),
@@ -180,7 +183,7 @@ class GateDocker {
   }
 }
 
-function gateSetup(deploy: Partial<ServiceSpec['deploy']>) {
+function gateSetup(deploy: Partial<ServiceSpec['deploy']>, secrets: string[] = []) {
   const docker = new GateDocker()
   const base = defaultSpec({ type: 'image', image: 'app:1' })
   const spec: ServiceSpec = { ...base, deploy: { ...base.deploy, watchSeconds: 0, ...deploy } }
@@ -195,6 +198,7 @@ function gateSetup(deploy: Partial<ServiceSpec['deploy']>) {
       spec,
       probeHost: 'localhost',
       imageHasHealthcheck: false,
+      redact: createRedactor(secrets),
       log: log as unknown as DeploymentLogger,
       signal: new AbortController().signal,
     })
@@ -237,6 +241,72 @@ describe('the HTTP health check', () => {
     // noted once, though tried every 2 s
     expect(lines.filter((l) => l === failure)).toHaveLength(1)
     expect(docker.creates).toBeGreaterThan(1)
+  })
+})
+
+describe('a health check that fails, in a reason that goes to a phone', () => {
+  /** The reason after a command check that prints this. */
+  async function reason(output: string, secrets: string[] = []) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const { docker, run } = gateSetup(
+      { healthcheck: { type: 'command', command: ['check'], intervalSeconds: 5 }, healthTimeoutSeconds: 10 },
+      secrets,
+    )
+    docker.target = () => ({
+      Running: true,
+      Restarting: false,
+      StartedAt: new Date().toISOString(),
+      Health: { Status: 'starting', Log: [{ ExitCode: 1, Output: output }] },
+    })
+    const result = run()
+    await vi.advanceTimersByTimeAsync(15_000)
+    const why = (await result).reason ?? ''
+    return why.replace(/^.*exited with code 1: /, '').replace(/\)$/, '')
+  }
+
+  it('has no part of a secret where the line is cut', async () => {
+    const secret = 'tk_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'
+    for (const before of [160, 175, 198]) {
+      const said = await reason(`${'x'.repeat(before)} ${secret} no`, [secret])
+      expect(said).toMatch(/^x+ •/)
+      expect(said.length).toBeLessThanOrEqual(200)
+    }
+    // colour codes in it would hide it, and one of several lines is found only whole
+    expect(await reason('key \u001b[31mtk_AbCd\u001b[1mEfGhIjK\u001b[0m\nmore', ['tk_AbCdEfGhIjK'])).toBe(
+      'key ••••••',
+    )
+    expect(await reason('key ab12\ncd34\nef56 is not valid', ['ab12\ncd34\nef56'])).toBe(
+      'key •••••• is not valid',
+    )
+    // progress output ends its lines so
+    expect(await reason('50%\r100%')).toBe('50%')
+  })
+
+  it('has no part of the password of an address there either, which a message hides only later', async () => {
+    const address = 'postgres://app:hunter2-SuperLong-0123456789@db:5432/shop'
+    for (const before of [150, 170, 185]) {
+      const said = await reason(`${'x'.repeat(before)} ${address} refused`)
+      expect(said).not.toContain('hunter2')
+    }
+    // the variable is not secret: a line that fits keeps the address, for the deployment's own page
+    expect(await reason(`${address}?sslmode=require refused\nmore`)).toBe(
+      `${address}?sslmode=require refused`,
+    )
+  })
+
+  it('names the path of an HTTP check without its query, which can hold a key', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const { docker, run } = gateSetup({
+      healthcheck: { type: 'http', port: 8989, path: '/api/v3/health?apikey=k3y0f4pi' },
+      healthTimeoutSeconds: 10,
+    })
+    docker.answer = '401 Unauthorized'
+    const result = run()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(await result).toEqual({
+      ok: false,
+      reason: 'Not healthy after 10s (GET :8989/api/v3/health answered 401)',
+    })
   })
 })
 
