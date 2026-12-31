@@ -73,7 +73,7 @@ describe('a service whose container dies', () => {
     await expect.poll(events, { timeout: 60_000, interval: 250 }).toHaveLength(1)
     expect(Date.now() - killed).toBeGreaterThan(29_000)
     expect(events()).toEqual([`service.down Crashed: ${project}/box`])
-    expect(got[0]?.message).toBe('Its container stopped with exit code 137.')
+    expect(got[0]?.message).toBe('Its container stopped with exit code 137 (it was killed).')
 
     await h.api.services.start.mutate({ id })
     const started = Date.now()

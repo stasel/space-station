@@ -35,6 +35,7 @@ confirms in the manual clean-up.
 | Duplicate: what a copy gets, other projects, why no move    | [docs/duplicate.md](docs/duplicate.md)         |
 | variables: references, secrets, what is shown where         | [docs/variables.md](docs/variables.md)         |
 | server metrics: how it is read, disks nearly full, limits   | [server-metrics.md](docs/server-metrics.md)    |
+| why a service is down: the reason, its log lines, masking   | [docs/why-down.md](docs/why-down.md)           |
 
 Source files have doc comments on what they do and why; read the comment at the top of a file and above a function
 before changing it.
@@ -101,6 +102,8 @@ before changing it.
 | the sheet's header controls (stop, …)     | `features/service-controls.tsx`, `lib/service-actions.ts` (web)          |
 | the clean-up, tracking pulled images      | `engine/cleanup.ts`, `image-tracking.ts`, `features/cleanup.tsx` (web)   |
 | container state, logs, port detection     | `docker/state.ts`, `docker/logs.ts`, `docker/probe.ts`                   |
+| why a service is down: sentence, details  | `packages/shared/src/down.ts`, `apps/server/src/engine/why-down.ts`      |
+| the banner that says it, on General       | `features/service-sheet.tsx` (`DownBanner`), `lib/down.ts` (web)         |
 | the deployment the Logs tab shows         | `trpc/views.ts` (`loggedDeployment`), `trpc/routers/deployments.ts`      |
 | the log viewer, the lines it keeps        | `features/log-viewer.tsx`, `lib/log-lines.ts` (web)                      |
 | a service's terminal: shell, socket, tab  | `docker/terminal.ts`, `http/terminal.ts`, `service-terminal.tsx` (web)   |

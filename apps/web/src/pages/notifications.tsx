@@ -6,13 +6,14 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { CircleCheck, Info, type LucideIcon, Settings, Trash2, TriangleAlert, X } from 'lucide-react'
-import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ConfirmDialog, EmptyHint, LoadError, Loading } from '@/components/common'
 import { PageBody, PageHeader, PageTitle, pageHeading } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Spinner } from '@/components/ui/spinner'
 import { NOTIFICATIONS_SECTION_ID } from '@/features/notification-settings'
+import { useEveryMinute } from '@/hooks/use-every-minute'
 import { useRowFocus } from '@/hooks/use-row-focus'
 import { dateTime, timeAgo } from '@/lib/format'
 import { pathParts } from '@/lib/inbox'
@@ -202,15 +203,6 @@ function Row({
 const onVisibility = (fn: () => void) => {
   document.addEventListener('visibilitychange', fn)
   return () => document.removeEventListener('visibilitychange', fn)
-}
-
-/** Renders the page again every minute, so "just now" does not stand there for hours. */
-function useEveryMinute(): void {
-  const [, tick] = useReducer((n: number) => n + 1, 0)
-  useEffect(() => {
-    const timer = setInterval(tick, 60_000)
-    return () => clearInterval(timer)
-  }, [])
 }
 
 /**

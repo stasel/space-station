@@ -49,6 +49,33 @@ describe('a running container that the restart policy restarted recently', () =>
   })
 })
 
+describe('a container whose last start Docker refused', () => {
+  const refused = (over: Partial<ContainerSnapshot>) => container({ startFailed: true, ...over })
+
+  it('is down, whatever ended the run before: a 0, its memory, or there was none', () => {
+    expect(status(refused({ state: 'exited', exitCode: 0 }))).toBe('crashed')
+    expect(status(refused({ state: 'exited', exitCode: 137, oomKilled: true }))).toBe('crashed')
+    expect(status(refused({ state: 'exited', exitCode: 128 }))).toBe('crashed')
+    expect(status(refused({ state: 'created', exitCode: 128 }))).toBe('crashed')
+    // without that, both were meant, or are not known to be anything else
+    expect(status(container({ state: 'exited', exitCode: 0 }))).toBe('stopped')
+    expect(status(container({ state: 'created', exitCode: 0 }))).toBe('stopped')
+  })
+
+  it('is stopped once its service should not run', () => {
+    for (const state of ['exited', 'created'] as const)
+      expect(
+        serviceStatus({
+          hasActiveDeployment: true,
+          desiredState: 'stopped',
+          deploying: false,
+          latestFailed: false,
+          container: refused({ state, exitCode: 128 }),
+        }),
+      ).toBe('stopped')
+  })
+})
+
 describe('a service whose interrupted deployment is being recovered after a Space station restart', () => {
   it('is recovering, before anything else: its deployment row still reads as in progress', () => {
     const input = {

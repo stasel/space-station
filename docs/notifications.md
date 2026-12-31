@@ -70,8 +70,9 @@ A problem and its end are one checkbox: "back online" alone would say nothing. T
 Not told, on purpose:
 
 - a deployment somebody cancelled, and one that worked, unless it is an automatic update;
-- a service the user stopped, or whose container ended with exit code 0 or is paused, as both read as Stopped. That is a
-  job that is done, but also a server that somebody stopped cleanly outside Space station;
+- a service the user stopped, or whose container is paused or ended with exit code 0, unless Docker refused to start it
+  again: all of these read as Stopped. An end with 0 is a job that is done, but also a server that somebody stopped
+  cleanly outside Space station;
 - in the list of updates, the services that update automatically: their update, or its failure, is a message of its own.
 
 ## Where the code is
@@ -80,7 +81,7 @@ Not told, on purpose:
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | what is news, the queues, tries and limits (`app.notify`)  | `apps/server/src/notify/notifier.ts`                                                                                               |
 | when a service counts as down, or as back                  | `apps/server/src/notify/watch.ts` (`ServiceWatch`)                                                                                 |
-| every title and text (pure)                                | `apps/server/src/notify/messages.ts`                                                                                               |
+| every title and text (pure)                                | `apps/server/src/notify/messages.ts`; why a service is down: `packages/shared/src/down.ts`, which its page shows too               |
 | the request per channel type, sending, what a refusal says | `apps/server/src/notify/channels.ts`                                                                                               |
 | the notification center's rows                             | `apps/server/src/notify/inbox.ts`                                                                                                  |
 | channel types, events, labels, the rules of every field    | `packages/shared/src/notifications.ts` (the dialog and the server both use them)                                                   |
@@ -156,8 +157,9 @@ notifier reads the row:
   started one, the audit log does (`deploy.update`).
 
 **Services** (`watch.ts`). The status is the one the cards show (`Engine.status`), so a message never disagrees with
-the page. `crashing`, `crashed`, `oom`, `unhealthy` and `missing` are down (`DOWN_STATUSES`). `dueAt` holds the whole
-timing:
+the page. `crashing`, `crashed`, `oom`, `unhealthy` and `missing` are down (`DOWN_STATUSES`). Why it is down is one
+sentence, the one at the top of the service's General tab (for `missing`, the page has the drift banner instead). The
+statuses and the sentence are in `packages/shared/src/down.ts` ([why-down.md](why-down.md#the-sentence)). `dueAt` holds the whole timing:
 
 - down is told after 30 s, counted across problems: a crash loop goes from one to the other;
 - back online after 60 s, only when it was told down;
@@ -314,7 +316,8 @@ called after that does nothing, and notes no state.
   and the notifier runs `redactUrls` over it once more: do the same with any error a new message quotes. It can still
   quote a line of a build or a health check, or the value of a variable that is not secret: README and server-setup.md
   say so. The error of a database copy or a certificate is not quoted, as nothing redacts those for the outside: the
-  message names the page that shows it.
+  message names the page that shows it. Nor is anything that Docker or the app wrote when a service is down: that is
+  on its General tab only ([why-down.md](why-down.md)), and the message has the sentence.
 
 ## When something goes wrong
 
@@ -399,14 +402,16 @@ last one does not know is saved as a webhook, without its token. Read the servic
 
 Email needs an SMTP package: ask the owner before adding a dependency.
 
-**Another text** is in `messages.ts` only. Several tests match on titles and texts, not all of them with `notif` in
-their name: run `npm test`, and look at the e2e spec and the Docker test too.
+**Another text** is in `messages.ts` only, except why a service is down: that sentence is the page's too
+(`downReason` in `packages/shared/src/down.ts`). Several tests match on titles and texts, not all of them with `notif`
+in their name: run `npm test`, and look at the e2e spec and the Docker test too.
 
 ## Tests
 
 | File                                                                 | What it covers                                                                                      |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `apps/server/test/unit/notify-messages.test.ts`                      | every message event; the titles and texts of deploys and updates in full, most of those of services |
+| `packages/shared/test/down.test.ts`                                  | why a service is down: every sentence and exit code                                                 |
 | `notify-notifier.test.ts`                                            | told once, tries, order, limit, deployments, copies, certificates, disks; a fake clock and sender   |
 | `notify-watch.test.ts`                                               | when a service is told down and back; a fake clock and engine                                       |
 | `notify-channels.test.ts`                                            | the requests, refusals and masking, against a local listener; the rules of the fields               |

@@ -867,7 +867,8 @@ function ServiceAddresses({ serviceId }: { serviceId: string }) {
       '–'
     )
   return (
-    <div className="overflow-hidden rounded-lg border">
+    // positioned, so that it cuts off the names of the copy buttons too, which would let a phone slide the tab sideways
+    <div className="relative overflow-hidden rounded-lg border">
       <table aria-label="Addresses" className="w-full text-sm">
         <thead className="text-muted-foreground text-xs">
           <tr className="border-b">

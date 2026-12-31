@@ -1,14 +1,18 @@
 import {
   absPathProblem,
+  BUILTIN_VARIABLES,
+  findReferences,
   hasReferences,
   hostnameFor,
   type Mount,
   mountHasTemplates,
   normalizeImageRef,
   primaryRoute,
+  REFERENCE_RE,
   type ReachedVariable,
   type ResolvedEnv,
   type ResolvedTemplates,
+  type ResolvedText,
   type ResolveInput,
   type ResolveScope,
   type ResolveScopeRef,
@@ -433,7 +437,8 @@ const SHARED_SECRETS_SCOPE = '@shared-secrets'
 /**
  * The resolved values of every secret variable (own, shared and referenced). A secret that embeds a reference, e.g.
  * `redis://:pw@${{redis.SPACE_STATION_PRIVATE_DOMAIN}}`, only ever shows up resolved: secretsFor has it as written.
- * staged = true resolves the staged settings instead, as secretsFor reads them.
+ * staged = true resolves the staged settings instead, as secretsFor reads them. `values`: the settings that give the
+ * values, when not the ones that say which variables are secret.
  */
 export function resolvedSecrets(
   app: App,
@@ -441,8 +446,9 @@ export function resolvedSecrets(
   services: readonly Service[],
   domains?: ReadonlyMap<string, string>,
   opts: SecretsOptions = {},
+  values: SecretsOptions = opts,
 ): string[] {
-  const input = resolveInput(app, project, services, { staged: !!opts.staged, domains })
+  const input = resolveInput(app, project, services, { staged: !!values.staged, domains })
   const out: string[] = []
   const collect = (slug: string, keys: string[], scopes = input.services) => {
     if (!keys.length || !scopes.has(slug)) return
@@ -468,16 +474,102 @@ export function resolvedSecrets(
 }
 
 /**
+ * What each reference of a text gave, read back from what the text resolved to by the parts around them. Where one
+ * value ends and the next begins can be unclear: nothing stands between them, or what does is in a value too
+ * (`:` and `@` in the password of a URL). So each part is looked for at the first place it can have and at the last: a
+ * reference has every value between those, one when they are the same. Null for a value that is not of this text.
+ */
+function referencedValues(text: string, resolved: string): string[][] | null {
+  // the expressions REFERENCE_RE captures stand between the parts
+  const parts = text.split(REFERENCE_RE).filter((_, i) => i % 2 === 0)
+  const first = parts[0] ?? ''
+  const last = parts.at(-1) ?? ''
+  const between = parts.slice(1, -1)
+  const from = first.length
+  const to = resolved.length - last.length
+  if (to < from || !resolved.startsWith(first) || !resolved.endsWith(last)) return null
+  const starts = [[from], ...between.map((): number[] => [])]
+  const ends = [...between.map((): number[] => []), [to]]
+  let at = from
+  for (const [i, part] of between.entries()) {
+    at = resolved.indexOf(part, at)
+    if (at === -1 || at + part.length > to) return null
+    ends[i]?.push(at)
+    at += part.length
+    starts[i + 1]?.push(at)
+  }
+  // from the end: each part has a place there, as it has one from the start
+  at = to
+  for (const [i, part] of [...between.entries()].toReversed()) {
+    at = resolved.lastIndexOf(part, at - part.length)
+    ends[i]?.push(at)
+    starts[i + 1]?.push(at + part.length)
+  }
+  return starts.map((begin, i) => {
+    const values = begin.flatMap((a) =>
+      (ends[i] ?? []).flatMap((b) => (a <= b ? [resolved.slice(a, b)] : [])),
+    )
+    return [...new Set(values)]
+  })
+}
+
+/**
+ * What a deployment's variables got from secrets that have another value by now, or are gone: a secret saved since, or
+ * a rollback, which deploys older values. Nothing keeps such a value by itself, and in a plain variable
+ * (`postgres://app:${{shared.PASSWORD}}@db`) it would show. It is read back from the resolved one, all of which is
+ * hidden too where that is unclear. But when a plain value beside it changed, which explains the difference, a
+ * reference that can have given its value of today is taken as unchanged: that is hidden as today's secret, and the
+ * rest stays readable. One that is gone may have been to a secret, so it counts as one, but not a built-in, nor a
+ * variable of the deployment itself, which says whether it is.
+ */
+function formerSecrets(
+  slug: string,
+  variables: Variables,
+  env: Record<string, string>,
+  secret: (text: string) => boolean,
+  input: ProjectInput,
+): string[] {
+  const now = (text: string, services = input.services): ResolvedText | null =>
+    services.has(slug) ? resolveText(text, { kind: 'service', slug }, { ...input, services }) : null
+  const builtins = input.services.get(slug)?.builtins ?? {}
+  const asDeployed = new Map(input.services).set(slug, { vars: plainValues(variables), builtins })
+  const ref = (expr: string) => `\${{${expr}}}`
+  const builtin = (expr: string) => Object.hasOwn(BUILTIN_VARIABLES, expr.slice(expr.indexOf('.') + 1))
+  const gone = (expr: string) => !builtin(expr) && !!now(ref(expr), asDeployed)?.errors.length
+  return Object.entries(variables).flatMap(([key, { value: text }]) => {
+    const then = env[key]
+    if (!then || !hasReferences(text) || now(text)?.value === then) return []
+    const exprs = findReferences(text)
+    const hides = exprs.map((expr) => gone(expr) || secret(ref(expr)))
+    if (!hides.includes(true)) return []
+    const values = referencedValues(text, then)
+    if (!values) return [then]
+    const today = exprs.map((expr) => now(ref(expr))?.value ?? '')
+    const same = values.map((v, i) => v.includes(today[i] ?? ''))
+    // when none did, a secret changed, and what reads as its value of today can be a part of the old one
+    const plainChanged = same.some((is, i) => !is && !hides[i])
+    const former = values.flatMap((v, i) =>
+      !hides[i] || (plainChanged && same[i] && today[i]) ? [] : v.filter((value) => value !== today[i]),
+    )
+    return former.length && values.some((v) => v.length > 1) ? [then, ...former] : former
+  })
+}
+
+/**
  * What a deployment's output (log lines, errors) must never show: every secret of the project as stored and as
- * resolved, and the deployment's own secrets as it deployed them (a rollback deploys older values).
+ * resolved, and those the deployment got (a rollback deploys older values), its own and through references. `slug`: its
+ * service.
  */
 export function deploymentSecrets(
   app: App,
   project: Project,
+  slug: string,
   services: readonly Service[],
   spec: ServiceSpec,
   env: Record<string, string>,
 ): string[] {
+  const inputs = projectInputs(app, project, services)
+  const secret = secretTexts(app, project, slug, services, inputs)
   const own = Object.entries(spec.variables).flatMap(([k, v]) => {
     const resolved = v.secret ? env[k] : undefined
     return resolved ? [resolved] : []
@@ -488,5 +580,26 @@ export function deploymentSecrets(
     ...globalSecrets(app),
     ...secretValues(spec.variables),
     ...own,
+    ...formerSecrets(slug, spec.variables, env, secret, inputs(false)),
+  ]
+}
+
+/**
+ * What a page must never show of a deployment (its steps, its settings, why its service is down): also what was made
+ * secret since, in an edit that is only staged too.
+ */
+export function pageSecrets(
+  app: App,
+  project: Project,
+  slug: string,
+  services: readonly Service[],
+  spec: ServiceSpec,
+  env: Record<string, string>,
+): string[] {
+  return [
+    ...deploymentSecrets(app, project, slug, services, spec, env),
+    ...secretsFor(project, services, { staged: true }),
+    // with their applied values, which an app can have printed: the staged ones none has got, and they may not resolve
+    ...resolvedSecrets(app, project, services, undefined, { staged: true }, { staged: false }),
   ]
 }

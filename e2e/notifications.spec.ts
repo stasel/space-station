@@ -186,6 +186,24 @@ test('a deploy that fails sends "Deploy failed", with a link to the service', as
   })
   await openSection(page)
   await expect(row(page)).toContainText('Last sent')
+
+  // its page says so too, and offers no rollback: there is nothing to go back to
+  await page.goto(`/projects/${PROJECT.slug}?service=broken`)
+  const sheet = page.getByRole('dialog', { name: /^broken\b/ })
+  const banner = sheet.getByRole('alert').filter({ hasText: 'Deployment #1 failed' })
+  await expect(banner).toContainText('Its settings stay current. Fix them and deploy again.')
+  await expect(banner).not.toContainText(/still running|roll back/)
+  // a staged fix is what to deploy
+  await call(page, 'services.update', {
+    id,
+    change: { section: 'deploy', value: { command: ['sh', '-c', 'exit 4'], restartPolicy: 'no' } },
+  })
+  await expect(sheet.getByRole('alert').getByRole('button', { name: 'Review & deploy' })).toBeVisible()
+  await expect(banner).toHaveCount(0)
+  await call(page, 'services.discard', { id })
+  await banner.getByRole('button', { name: 'View logs' }).click()
+  await expect(sheet.getByRole('tab', { name: 'Deployments', selected: true })).toBeVisible()
+  await expect(page).toHaveURL(/[?&]deployment=/)
 })
 
 // by its address: on its own page the breadcrumb is a link of the same name

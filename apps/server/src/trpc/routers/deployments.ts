@@ -11,7 +11,7 @@ import {
 import { z } from 'zod'
 import type { App } from '#/app.ts'
 import { channel, type LogLine } from '#/bus.ts'
-import { deploymentSecrets, domainNames, resolveEnv, secretsFor, secretTexts } from '#/core/env.ts'
+import { domainNames, pageSecrets, resolveEnv, secretsFor, secretTexts } from '#/core/env.ts'
 import { globalSecrets } from '#/core/global-vars.ts'
 import {
   type DeploymentRow,
@@ -145,10 +145,7 @@ export const deploymentsRouter = router({
     const spec = deploymentSettings(app, d)
     // stored redacted with the secrets of their time; redacted again with today's (staged ones too), for a value made
     // secret since. The settings diff too: it holds the values of the snapshots, which may have been plain then
-    const redact = createRedactor([
-      ...deploymentSecrets(app, project, services, spec, deploymentEnv(app, d)),
-      ...secretsFor(project, services, { staged: true }),
-    ])
+    const redact = createRedactor(pageSecrets(app, project, svc.slug, services, spec, deploymentEnv(app, d)))
     for (const s of steps) if (s.detail) s.detail = redact(s.detail)
     const prevSpec = prev ? deploymentSettings(app, prev) : null
     return {

@@ -138,6 +138,13 @@ describe('security helpers', () => {
     expect(r('ab stays')).toBe('ab stays')
     expect(r('line MIIEvQIBADANBgkqhkiG9w0BAQEFAASC')).not.toContain('MIIEv')
   })
+  it('hides all that secrets cover together: replaced in turn, the rest of one that overlaps another would show', () => {
+    const r = createRedactor(['user:p', 'p@ssw0rd', 'ssw0'])
+    expect(r('login user:p@ssw0rd failed')).toBe('login •••••• failed')
+    expect(r('p@ssw0rd and user:p')).toBe('•••••• and ••••••')
+    // two beside each other stay two
+    expect(r('user:puser:p')).toBe('••••••••••••')
+  })
   it('allows IPs, localhost and configured hostnames only', () => {
     const extra = new Set(['panel.example.com'])
     expect(isAllowedHost('192.168.1.10:3000', extra)).toBe(true)

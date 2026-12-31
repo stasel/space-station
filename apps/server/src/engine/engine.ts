@@ -245,9 +245,10 @@ const ignoreRunning = (err: unknown) => {
 
 /**
  * Docker's error as it is, or with what to fix when it could not mount a volume's folder (volumeMountHint) or has no
- * GPU to give (gpuHint).
+ * GPU to give (gpuHint). The General tab shows the error a refused start left on the container the same way
+ * (why-down.ts).
  */
-const withDockerHint = (app: App, err: unknown): unknown => {
+export const withDockerHint = (app: App, err: unknown): unknown => {
   const message = dockerErrorMessage(err)
   const hint = volumeMountHint(message) ?? gpuHint(message, knownGpuCards(app))
   return hint ? new DeployError(`${message}. ${hint}`) : err
@@ -265,15 +266,6 @@ const startError = (app: App, err: unknown): unknown => {
         `Docker cannot start the container: ${dockerErrorMessage(err)}. Redeploy the service to create it again.`,
       )
     : hinted
-}
-
-/** Starts a container a deployment left stopped; one that runs already is as asked. Throws a startError. */
-async function startExisting(app: App, container: Docker.Container): Promise<void> {
-  try {
-    await container.start().catch(ignoreRunning)
-  } catch (err) {
-    throw startError(app, err)
-  }
 }
 
 /** The previous container a recreate stopped, put back as it was when the deploy fails. */
@@ -752,7 +744,9 @@ export class Engine {
     }
     let spec = deploymentSpec(app, dep)
     let env = pending?.env ?? deploymentEnv(app, dep)
-    const redact = createRedactor(deploymentSecrets(app, project, listServices(app, project.id), spec, env))
+    const redact = createRedactor(
+      deploymentSecrets(app, project, svc.slug, listServices(app, project.id), spec, env),
+    )
     const log = new DeploymentLogger(app, id, redact)
     const steps = new Steps(app, id, redact, () =>
       app.bus.change({ kind: 'deployment', projectId: svc.projectId, serviceId: svc.id, deploymentId: id }),
@@ -851,7 +845,9 @@ export class Engine {
       if (strategy === 'live' && prev && prevInfo) {
         // an update half applied cannot be taken back
         pointOfNoReturn()
-        await steps.run('update', () => this.#applyLive(project, svc, spec, prevInfo, log, stayStopped))
+        await steps.run('update', () =>
+          this.#applyLive(project, svc, spec, prevSpec, prevInfo, log, stayStopped),
+        )
         updateDeployment(app, id, { container_id: prev.container_id, container_name: prev.container_name })
       } else {
         const unkept = unkeptImageVolumes(image.volumes, spec)
@@ -1039,6 +1035,7 @@ export class Engine {
             } else log.sys('The previous deployment stays stopped, as the service was before this deployment')
           } catch (e) {
             log.err(`Could not restart the previous deployment: ${dockerErrorMessage(e)}`)
+            await this.states.startRefused(restore.container.id, e)
           }
         }
         outcome = { status: cancelled ? 'cancelled' : 'failed', error: message }
@@ -1262,6 +1259,7 @@ export class Engine {
     project: Project,
     svc: Service,
     spec: ServiceSpec,
+    prevSpec: ServiceSpec | null,
     prev: ContainerSnapshot,
     log: DeploymentLogger,
     stayStopped: boolean,
@@ -1272,6 +1270,8 @@ export class Engine {
       stayStopped ? { ...liveResources(spec), RestartPolicy: { Name: 'no' } } : liveResources(spec),
     )
     log.sys('Updated limits and restart policy')
+    // what it ran out of until now is not the limit it has from here on
+    if (prevSpec?.resources.memoryMb !== spec.resources.memoryMb) this.states.forgetRestarts(prev.id)
     const info = await c.inspect()
     const current = new Set(Object.keys(info.NetworkSettings.Networks ?? {}))
     const desired = networksFor(spec, project.slug, svc.slug)
@@ -1293,7 +1293,7 @@ export class Engine {
       await syncNames(this.#app, prev.id, { spec, projectSlug: project.slug, serviceSlug: svc.slug }),
     )
     if (!info.State.Running && !stayStopped) {
-      await startExisting(this.#app, c)
+      await this.#startActive(c)
       log.sys('Started the container')
     }
   }
@@ -1715,6 +1715,22 @@ export class Engine {
   }
 
   /**
+   * Starts a service's active container (one that runs already is as asked), or restarts it with `run`. When Docker
+   * refuses, its service says so (states.startRefused), and this throws a startError.
+   */
+  async #startActive(
+    container: Docker.Container,
+    run: () => Promise<unknown> = () => container.start().catch(ignoreRunning),
+  ): Promise<void> {
+    try {
+      await run()
+    } catch (err) {
+      await this.states.startRefused(container.id, err)
+      throw startError(this.#app, err)
+    }
+  }
+
+  /**
    * Starts the service's active container; a DeployError when it, or a network it is on, is gone. `via`: the service
    * whose start this one is part of, as one it depends on (engine/dependencies.ts), said in the audit entry.
    */
@@ -1725,7 +1741,7 @@ export class Engine {
       const { container, spec } = this.#activeContainer(svc)
       this.#app.db.run(`UPDATE services SET desired_state = 'running' WHERE id = :id`, { id: serviceId })
       await this.#setRestartPolicy(container, restartPolicyFor(spec))
-      await startExisting(this.#app, container)
+      await this.#startActive(container)
       await this.states.inspect(container.id)
       audit(this.#app.db, {
         actor,
@@ -1791,9 +1807,7 @@ export class Engine {
       const { container, spec } = this.#activeContainer(svc)
       this.#app.db.run(`UPDATE services SET desired_state = 'running' WHERE id = :id`, { id: serviceId })
       await this.#setRestartPolicy(container, restartPolicyFor(spec))
-      await container.restart({ t: spec.deploy.stopTimeoutSeconds }).catch((err) => {
-        throw startError(this.#app, err)
-      })
+      await this.#startActive(container, () => container.restart({ t: spec.deploy.stopTimeoutSeconds }))
       await this.states.inspect(container.id)
       audit(this.#app.db, { actor, action: 'service.restart', target: serviceLabel(this.#app, serviceId) })
     })
@@ -2156,6 +2170,7 @@ export class Engine {
     } catch (err) {
       app.log.warn({ err, container: id }, 'cannot start the active container again')
       log.err(`Could not start the previous deployment #${active.seq}: ${dockerErrorMessage(err)}`)
+      await this.states.startRefused(id, err)
     }
   }
 

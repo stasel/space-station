@@ -217,6 +217,8 @@ test('marks a memory limit that is near, far above or missing, with the numbers,
   const heading = sheet.getByRole('heading', { level: 3, name: 'Resources', exact: true })
   await expect(heading).toBeFocused()
   await expect(heading).toBeInViewport()
+  // only the tab scrolled to it: the sheet's own heading and controls stay
+  await expect(sheet.getByRole('heading', { level: 2, name: /^busybox\b/ })).toBeInViewport({ ratio: 1 })
 })
 
 test('the command palette opens the page', async ({ page }) => {

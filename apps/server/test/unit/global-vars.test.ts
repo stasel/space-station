@@ -634,7 +634,7 @@ describe('server-wide variables in use', () => {
     const services = listServices(app, projectId)
     const spec = services[0]?.spec
     if (!spec) throw new Error('no spec')
-    expect(deploymentSecrets(app, project, services, spec, {})).toEqual(
+    expect(deploymentSecrets(app, project, services[0]?.slug ?? '', services, spec, {})).toEqual(
       expect.arrayContaining(['hunter2-long', 'db://u:hunter2-long@db']),
     )
   })

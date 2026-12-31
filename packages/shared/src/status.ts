@@ -53,6 +53,17 @@ export interface ContainerSnapshot {
   recentRestarts?: number
   /** The latest of those restarts followed an out-of-memory kill (Docker clears OOMKilled on the restart). */
   lastRestartOom?: boolean
+  /**
+   * How the last run ended, also while the container runs again, when Docker itself says 0; null when that is not known
+   * (it never ended, it was started, restarted or given another memory limit since, or events of Docker were missed).
+   * `exitCode` is Docker's, for one that is down.
+   */
+  lastExitCode?: number | null
+  /**
+   * Docker refused the last start (a host port that is taken, say). `exitCode` and `finishedAt` are then not about it:
+   * they are those of the run before, though Docker can put 128 in place of an exit code 0.
+   */
+  startFailed?: boolean
 }
 
 export interface ServiceStatusInput {
@@ -88,10 +99,13 @@ export function serviceStatus(s: ServiceStatusInput): ServiceStatus {
     case 'exited':
     case 'dead':
       if (s.desiredState === 'stopped') return 'stopped'
+      // a start that Docker refused is no end that was meant, nor one for memory, whatever the run before ended with
+      if (c.startFailed) return 'crashed'
       if (c.oomKilled) return 'oom'
       return c.exitCode === 0 ? 'stopped' : 'crashed'
     default:
-      return 'stopped'
+      // one that never ran, as Docker refused its first start
+      return c.startFailed && s.desiredState === 'running' ? 'crashed' : 'stopped'
   }
 }
 

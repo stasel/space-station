@@ -39,8 +39,8 @@ function splitStamp(msg: Buffer): { t: number; body: Buffer } {
   return m && !Number.isNaN(t) ? { t, body: msg.subarray(m[0].length) } : { t: Date.now(), body: msg }
 }
 
-/** `since` as Docker's "<seconds>.<nanoseconds>", so a log re-opened after a stop starts at the millisecond. */
-function sinceParam(ms: number): string {
+/** `since` or `until` as Docker's "<seconds>.<nanoseconds>", so a log re-opened after a stop starts at the millisecond. */
+function timeParam(ms: number): string {
   const whole = Math.floor(ms)
   return `${Math.floor(whole / 1000)}.${String(whole % 1000).padStart(3, '0')}000000`
 }
@@ -216,11 +216,13 @@ function frameReader(lines: LineSplitter): LogReader {
  * BATCH_MS goes together.
  * TTY containers have a single raw stream; others are multiplexed and are read frame by frame.
  * `since` (ms) includes lines of that very millisecond: a caller re-opening a log drops the ones it already has.
+ * `until` (ms) leaves out what is later. Docker applies `tail` first, so the two together give the lines until then
+ * among the log's last ones: none, once more have come since.
  */
 export async function* containerLogStream(
   docker: Docker,
   containerId: string,
-  opts: { tail?: number; since?: number; follow: boolean; signal?: AbortSignal },
+  opts: { tail?: number; since?: number; until?: number; follow: boolean; signal?: AbortSignal },
 ): AsyncGenerator<RuntimeLine[]> {
   const container = docker.getContainer(containerId)
   const info = await container.inspect()
@@ -231,7 +233,8 @@ export async function* containerLogStream(
     timestamps: true,
   }
   if (opts.tail !== undefined) query.tail = opts.tail
-  if (opts.since) query.since = sinceParam(opts.since)
+  if (opts.since) query.since = timeParam(opts.since)
+  if (opts.until) query.until = timeParam(opts.until)
   // follow: true answers with a stream; follow: false with one Buffer of the same (multiplexed) bytes
   const result = (await container.logs(query as Docker.ContainerLogsOptions & { follow: true })) as unknown as
     | Readable
@@ -300,17 +303,24 @@ export async function* containerLogStream(
 }
 
 /** The last lines of a (possibly stopped) container, e.g. to keep them before the container is removed. */
-export async function tailContainerLogs(
+export const tailContainerLogs = (
   docker: Docker,
   containerId: string,
   tail: number,
+): Promise<RuntimeLine[]> => readContainerLogs(docker, containerId, { tail })
+
+/** Part of a container's log, as it is now: at most its last `tail` lines, and of those the ones between two moments. */
+export async function readContainerLogs(
+  docker: Docker,
+  containerId: string,
+  part: { tail?: number; since?: number; until?: number },
 ): Promise<RuntimeLine[]> {
   const ac = new AbortController()
   const out: RuntimeLine[] = []
   const timer = setTimeout(() => ac.abort(), 10_000)
   try {
     for await (const batch of containerLogStream(docker, containerId, {
-      tail,
+      ...part,
       follow: false,
       signal: ac.signal,
     }))

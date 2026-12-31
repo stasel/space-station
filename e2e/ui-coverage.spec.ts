@@ -26,8 +26,9 @@ import { dockerApi, readState } from './instance.ts'
  * Back up now and Clean up (stubbed) on the System page, and parts of the UI that only had server-side tests: the exposed ports of a service's
  * image and the port scan in its settings, the HTTP health check port they suggest, staging its port mappings and
  * HTTP addresses apart (host network mode too), the resource limit sliders, the capability pickers, the drift badge
- * and banner with their fixes, the controls in a service's sheet, and the build log of a GitHub deployment. Its
- * own project; the services, the project and their containers are removed at the end (the e2e panel removes the rest).
+ * and banner with their fixes, the controls in a service's sheet, why a crashed service is down, and the build log of a
+ * GitHub deployment. Its own project; the services, the project and their containers are removed at the end (the e2e
+ * panel removes the rest).
  */
 test.describe.configure({ mode: 'serial' })
 
@@ -387,6 +388,13 @@ test('Scan the running container lists the ports nginx listens on, and they forw
   await expect(items).toHaveCount(1)
   await expect(items.nth(0)).not.toContainText('listening')
   await expect(exposed.getByRole('button', { name: 'Scan the running container' })).toBeFocused()
+
+  // on the narrowest phone the table of its addresses is cut off at its box, its copy buttons' names with it: a tab
+  // that is wider than the screen would slide sideways under a thumb
+  await expect(sheet.getByRole('table', { name: 'Addresses' })).toContainText(`p-${PROJECT.slug}`)
+  await page.setViewportSize({ width: 320, height: 800 })
+  const scroller = sheet.getByRole('tabpanel', { name: 'Networking' }).locator('..')
+  expect(await scroller.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
 })
 
 test('with no domain, an exposed port asks for one before it gets an HTTP address, which then goes on it', async ({
@@ -1306,6 +1314,109 @@ test("the header's controls stop, start and restart the container, and pull and 
   await sheet.getByRole('button', { name: 'All deployments' }).click()
   await expect(deploymentRow(sheet, latest + 1)).toContainText('Redeploy')
   await expect(deploymentRow(sheet, latest + 1)).toContainText('Active', { timeout: DEPLOY_TIMEOUT })
+})
+
+test('a service that crashed says why on its General tab, its secrets masked, and does not count as drifted', async ({
+  page,
+}) => {
+  const SECRET = `token-${RUN}-e2e`
+  await openProject(page, PROJECT)
+  const project = await query<{ id: string }>(page, 'projects.get', { slug: PROJECT.slug })
+  const { id } = await call<{ id: string }>(page, 'services.create', {
+    projectId: project.id,
+    name: 'crasher',
+    source: { type: 'image', image: 'busybox:1.37' },
+    variables: [{ key: 'API_TOKEN', value: SECRET, secret: true }],
+  })
+  await call(page, 'services.update', {
+    id,
+    change: {
+      section: 'deploy',
+      value: {
+        // past the health check, so that it is deployed, and goes down after
+        command: ['sh', '-c', 'echo starting; sleep 6; echo "cannot sign in with $API_TOKEN"; exit 3'],
+        restartPolicy: 'no',
+        healthcheck: { type: 'uptime', seconds: 1 },
+        watchSeconds: 0,
+      },
+    },
+  })
+  await call(page, 'changes.deploy', { projectId: project.id })
+  const card = serviceCard(page, 'crasher')
+  await expect(card).toContainText('Crashed', { timeout: DEPLOY_TIMEOUT })
+
+  await card.click()
+  const sheet = page.getByRole('dialog', { name: /^crasher\b/ })
+  // a group named by the reason, not an alert: a screen reader would read a crash loop aloud at every restart
+  const banner = sheet.getByRole('group', { name: 'Its container stopped with exit code 3.' })
+  await expect(banner).toContainText('Docker does not restart it: its restart policy is no.')
+  await expect(banner.locator('time')).toHaveAttribute('title', /\d/)
+  await expect(banner).toContainText('starting')
+  await expect(banner).toContainText('cannot sign in with ••••••')
+  await expect(banner).not.toContainText(SECRET)
+
+  // the reconciler finds that it should run, which the status and the banner say already: loaded afresh, as the
+  // server has the difference by then
+  type Drift = { drift: { items: { field: string }[] } | null }
+  const drift = async () => (await call<Drift>(page, 'services.checkDrift', { id })).drift?.items ?? []
+  await expect.poll(async () => (await drift()).map((d) => d.field), { timeout: 30_000 }).toEqual(['state'])
+  // from here on by a clock of the page's own: when it stopped goes on being told, though nothing else changes
+  await page.clock.install()
+  await page.reload()
+  await expect(banner).toContainText('cannot sign in with ••••••')
+  await expect(driftBanner(sheet)).toHaveCount(0)
+  await page.clock.fastForward('05:00')
+  await expect(banner.locator('time')).toHaveText(/^\d+ minutes ago$/)
+
+  // a look at another tab keeps the place, though the lines are asked for anew
+  const general = sheet.getByRole('tabpanel', { name: 'General' })
+  const source = general.getByRole('heading', { name: 'Source' })
+  await page.setViewportSize({ width: 1280, height: 500 })
+  // in the middle: from the end, the browser itself goes back to it when lines come in above
+  await general.locator('..').evaluate((el) => el.scrollTo({ top: 200 }))
+  // only how high: the sheet may still slide in from the side
+  const height = async () => (await source.boundingBox())?.y
+  const place = await height()
+  await page.route('**/services.whyDown**', async (route) => {
+    await new Promise((r) => setTimeout(r, 500))
+    await route.continue()
+  })
+  await sheet.getByRole('tab', { name: 'Environment' }).click()
+  await expect(source).toBeHidden()
+  const again = page.waitForResponse(/services\.whyDown/)
+  await page.clock.fastForward('00:30')
+  await sheet.getByRole('tab', { name: 'General' }).click()
+  // with the lines it had, before Docker has said them again and after
+  expect(await height()).toBe(place)
+  await expect(banner).toContainText('cannot sign in with ••••••')
+  await again
+  expect(await height()).toBe(place)
+
+  // also when it was restarted from there and went down again: the new banner has asked for its lines by then
+  await sheet.getByRole('tab', { name: 'Environment' }).click()
+  const asked = page.waitForResponse(/services\.whyDown/)
+  await sheet.getByRole('button', { name: 'Restart', exact: true }).click()
+  await asked
+  const hidden = sheet.getByRole('group', { name: /exit code 3/, includeHidden: true })
+  await expect(hidden).toContainText('cannot sign in with ••••••')
+  // and General asks once more as it opens: the service may have gone down again before that answer came
+  const opened = page.waitForResponse(/services\.whyDown/)
+  await sheet.getByRole('tab', { name: 'General' }).click()
+  expect(await height()).toBe(place)
+  await opened
+  expect(await height()).toBe(place)
+  await expect(banner).toContainText('cannot sign in with ••••••')
+
+  await banner.getByRole('button', { name: 'Open the log' }).click()
+  const logs = sheet.getByRole('tab', { name: 'Logs', selected: true })
+  await expect(logs).toBeFocused()
+  await expect(sheet.getByRole('tabpanel', { name: 'Logs' })).toContainText('starting')
+  // only on General, where a card opens the service
+  await expect(banner).toBeHidden()
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  await expect(card).toContainText('Crashed')
+  await expect(card).not.toContainText('Drifted')
 })
 
 test('a GitHub service shows its source on General without asking GitHub, and its build output in the Build log', async ({

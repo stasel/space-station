@@ -654,6 +654,10 @@ test('on a narrow screen the tabs scroll sideways in one row, with the open one 
   const advanced = sheet.getByRole('tab', { name: 'Advanced', selected: true })
   const general = sheet.getByRole('tab', { name: 'General' })
   await expect(advanced).toBeInViewport()
+  // the tabs' contents do not: the hints of the limits, for screen readers only, are as wide as their text otherwise
+  await expect(sheet.getByRole('textbox', { name: 'Memory reservation (MB)' })).toBeAttached()
+  const scroller = sheet.getByRole('tabpanel', { name: 'Advanced' }).locator('..')
+  expect(await scroller.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
   // the first tab is scrolled out of view, not wrapped onto a row of its own
   await expect(general).not.toBeInViewport()
   expect((await general.boundingBox())?.y).toBe((await advanced.boundingBox())?.y)

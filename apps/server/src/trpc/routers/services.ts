@@ -35,6 +35,7 @@ import { ApplyError, rollbackTo } from '#/engine/apply.ts'
 import { cascadePlan, startWithDependencies, stopWithDependents } from '#/engine/dependencies.ts'
 import { DeployError } from '#/engine/engine.ts'
 import { serviceAddresses } from '#/engine/networks.ts'
+import { whyDown } from '#/engine/why-down.ts'
 import { fail, notFound, protectedProcedure, router } from '../init.ts'
 import { requireProject, requireService, serviceDetail } from '../views.ts'
 
@@ -144,6 +145,15 @@ export const servicesRouter = router({
   addresses: protectedProcedure
     .input(z.object({ id: idSchema }))
     .query(({ ctx, input }) => serviceAddresses(ctx.app, requireService(ctx.app, input.id))),
+
+  /**
+   * What the General tab says of a service that is down, below the sentence that is in the service itself: Docker's
+   * error, the last lines of its log or of its health check, all masked, its restart policy and its memory limit
+   * (engine/why-down.ts). Null when Docker or the container is not there to ask, never an error. Only reads Docker.
+   */
+  whyDown: protectedProcedure
+    .input(z.object({ id: idSchema }))
+    .query(({ ctx, input }) => whyDown(ctx.app, requireService(ctx.app, input.id))),
 
   /** Stages a new service. Nothing runs until the change is applied. */
   create: protectedProcedure

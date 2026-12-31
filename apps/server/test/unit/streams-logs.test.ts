@@ -11,7 +11,7 @@ import { Bus } from '#/bus.ts'
 import { storeSpec, storeVars } from '#/core/specs.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Db } from '#/db/sqlite.ts'
-import { containerLogStream, type RuntimeLine } from '#/docker/logs.ts'
+import { containerLogStream, type RuntimeLine, readContainerLogs } from '#/docker/logs.ts'
 import { DeploymentLogger, readDeploymentLog } from '#/engine/logger.ts'
 import { buildFailureSummary } from '#/github/build.ts'
 import { createRedactor } from '#/security/redact.ts'
@@ -302,6 +302,27 @@ describe('containerLogStream()', () => {
       since: `${Math.floor(T / 1000)}.123000000`,
       timestamps: true,
     })
+  })
+
+  it('reads the lines between two moments, or the last ones, for a caller that follows nothing', async () => {
+    const calls: Record<string, unknown>[] = []
+    const docker = fakeDocker(
+      false,
+      [new PassThrough(), new PassThrough()].map((s) => s.end()),
+      calls,
+    )
+    // never `tail` with `until`: Docker takes the last lines of the whole log first, and those can all be later
+    await readContainerLogs(docker, 'c1', { since: T, until: T2 })
+    expect(calls[0]).toEqual({
+      follow: false,
+      stdout: true,
+      stderr: true,
+      timestamps: true,
+      since: `${Math.floor(T / 1000)}.123000000`,
+      until: `${Math.floor(T2 / 1000)}.500000000`,
+    })
+    await readContainerLogs(docker, 'c1', { tail: 60 })
+    expect(calls[1]).toEqual({ follow: false, stdout: true, stderr: true, timestamps: true, tail: 60 })
   })
 
   it("passes on '\\r' progress while the stream is still open, and caps a line that never ends", async () => {

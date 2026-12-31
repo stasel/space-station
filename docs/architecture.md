@@ -2,7 +2,7 @@
 
 How Space station works inside, and where each part lives in the code. This page is for people and agents who change
 Space station. To run it on a server, read [server-setup.md](server-setup.md); to work on the code, read
-[development.md](development.md). GPUs have a page of their own, [gpus.md](gpus.md). Notifications have a page of their own, [notifications.md](notifications.md). So does the Terminal tab, [terminal.md](terminal.md). And image updates, [image-updates.md](image-updates.md). And the Files page, [files.md](files.md). And the server's own load, [server-metrics.md](server-metrics.md).
+[development.md](development.md). GPUs have a page of their own, [gpus.md](gpus.md). Notifications have a page of their own, [notifications.md](notifications.md). So does the Terminal tab, [terminal.md](terminal.md). And image updates, [image-updates.md](image-updates.md). And the Files page, [files.md](files.md). And the server's own load, [server-metrics.md](server-metrics.md). And why a service is down, [why-down.md](why-down.md).
 
 ## Overview
 
@@ -802,7 +802,10 @@ The compose export lists the options next to each hostname, for the proxy that r
   the field's that edits it, and the review's. The browser asks `variables.resolve` (`resolveTexts` in `core/env.ts`),
   and a text that reaches a secret, directly or through other values, comes back without a value. Anything else that
   shows a resolved name or path asks `secretTexts` first. See [variables.md](variables.md).
-- `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log.
+- `security/redact.ts` replaces secret values in build and deploy logs, errors and the audit log. For a
+  deployment, `deploymentSecrets` (`core/env.ts`) gives them: the secrets as they are now, and those the deployment got,
+  also when they have another value since. `pageSecrets` adds what was made secret since, for the steps and settings on
+  the deployment's page and for why a service is down: [why-down.md](why-down.md#what-is-masked) says how.
 - `packages/shared/src/dotenv.ts` parses the raw .env editor without interpolation, so `$`, `#`, quotes and newlines
   stay as written. For the Compose import, which does interpolate, it also gives every assignment in order with a
   `template`, where a `$` that is only a `$` is written `$$`. Env values go into the container's `Env` array as they
@@ -862,9 +865,15 @@ suggestion is highlighted and Enter takes it.
 ### Status, logs, metrics, drift
 
 - `docker/state.ts` `ContainerStates`: a cache of every managed container's state, kept current from Docker's
-  events and a refresh every 60 s. A restart within 10 minutes counts as crashing.
+  events and a refresh every 60 s. A restart within 10 minutes counts as crashing. It keeps what a later inspect no
+  longer tells, as in a crash loop the next run has started by then: the last run's exit code, its start, and that it ran
+  out of memory. Docker sends no event for a start it refuses, so whoever starts an active container tells
+  `ContainerStates.startRefused` when that fails.
 - `packages/shared/src/status.ts`: one mapping from Docker state to service status (new, recovering, deploying,
   online, unhealthy, crashing, crashed, oom, stopped, missing, failed), used by the server and the web.
+- Why a service is down is one sentence for the phone and the page (`downReason` in `packages/shared/src/down.ts`). On
+  the page only, `engine/why-down.ts` (`services.whyDown`) adds Docker's error, the last lines of the run that went down
+  or the last health check's output, masked. [why-down.md](why-down.md) has all of it.
 - Runtime logs come from Docker (`docker/logs.ts`); lines that arrive within 50 ms go to the browser together. The
   Logs tab shows the active deployment's container or, while a service has none, that of the one in progress, else of
   the newest that started: `loggedDeployment` (`trpc/views.ts`) decides, for the stream (`deployments.runtimeLog`)
@@ -890,7 +899,8 @@ suggestion is highlighted and Enter takes it.
   and smoke starts pass a reader with fixed numbers (`hostReader`). [server-metrics.md](server-metrics.md) has all of it.
 - `engine/drift.ts` `DriftChecker` compares every active container with its deployment every 60 s. It only reads;
   a redeploy is the fix it offers, except for a limit the server's kernel does not support, which a new container
-  would miss too. Busy services are skipped.
+  would miss too. Busy services are skipped. That a service should run is a difference like any other here; the web
+  leaves it out where the status says it already ([why-down.md](why-down.md#what-it-shows)).
 - Exposed ports (`trpc/routers/ports.ts`): `ports.exposed` reads the EXPOSE list of the image a service will run,
   for the Networking tab's exposed ports list without a scan. It reads the image of the settings that tab edits (the
   staged ones when there are any, so a staged change of source shows the new image's ports) and only inspects: it
@@ -1181,7 +1191,9 @@ name proved to be this instance's (or there is none).
   (`services.cascade`), a dialog names them first (`useStartStop` in `features/service-actions.tsx`, which the card's
   menu and the drift banner use too). A banner is its state as a title and its
   button; why, and what the button does, is behind the title's info button (`BannerTitle`), and an sr-only line of the
-  banner, so a screen reader still hears it. General has the name, icon and icon colour, the source with its updates,
+  banner, so a screen reader still hears it. Why a service is down is not in the header, which does not scroll, but at
+  the top of General (`DownBanner`), which a card and a notification's link open: it asks Docker each time the tab opens
+  ([why-down.md](why-down.md#the-banner)). General has the name, icon and icon colour, the source with its updates,
   Depends on (`features/depends-on-picker.tsx`, its choices in `lib/dependencies.ts`: the referenced services first,
   one that would close a loop disabled with why, and the services that need this one under it), and the Danger zone; Networking the exposed ports, port
   mappings, HTTP addresses and networks; Environment the variables; Volumes the mounts; Advanced the deploy, resources

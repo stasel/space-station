@@ -8,10 +8,8 @@ import {
   deployFailed,
   diskLow,
   diskRecovered,
-  downReason,
   type FailedDeploy,
   heldBack,
-  isDown,
   serviceDown,
   serviceRecovered,
   testMessage,
@@ -101,27 +99,19 @@ describe('deploy failed', () => {
 })
 
 describe('services', () => {
+  // the sentence itself is packages/shared/test/down.test.ts's: the page shows the same
   it('says why a service is down, from its status and container', () => {
-    expect(downReason('crashed', container({ state: 'exited', exitCode: 137 }))).toBe(
-      'Its container stopped with exit code 137.',
+    const message = (status: 'crashed' | 'crashing', c: ContainerSnapshot) =>
+      serviceDown(api, { at, status, container: c }).message
+    expect(message('crashed', container({ state: 'exited', exitCode: 137, lastExitCode: 137 }))).toBe(
+      'Its container stopped with exit code 137 (it was killed).',
     )
-    expect(downReason('crashed', null)).toBe('Its container stopped.')
-    expect(downReason('crashing', container({ recentRestarts: 1 }))).toBe(
-      'Its container keeps crashing: Docker restarted it 1 time in the last 10 minutes.',
+    expect(message('crashing', container({ recentRestarts: 14, lastExitCode: 3 }))).toBe(
+      'Its container keeps crashing with exit code 3: Docker restarted it 14 times in the last 10 minutes.',
     )
-    expect(downReason('crashing', container({ state: 'restarting' }))).toBe(
-      'Its container keeps crashing, and Docker restarts it.',
+    expect(message('crashed', container({ state: 'exited', exitCode: 128, startFailed: true }))).toBe(
+      'Docker could not start its container.',
     )
-    expect(downReason('oom', container({ state: 'exited', oomKilled: true }))).toBe(
-      'Its container ran out of memory.',
-    )
-    expect(downReason('oom', container({ recentRestarts: 3, lastRestartOom: true }))).toBe(
-      'Its container ran out of memory, and was restarted 3 times in the last 10 minutes.',
-    )
-    expect(downReason('unhealthy', container({ health: 'unhealthy' }))).toBe(
-      'Its container runs, but its health check fails.',
-    )
-    expect(downReason('missing', null)).toMatch(/^Space station cannot find its container/)
   })
 
   it('titles each problem as the page calls it; an unhealthy one is a warning', () => {
@@ -137,13 +127,6 @@ describe('services', () => {
     expect(m('oom').title).toBe('Out of memory: shop/api')
     expect(m('missing').title).toBe('Container missing: shop/api')
     expect(m('unhealthy')).toMatchObject({ severity: 'warning', title: 'Unhealthy: shop/api' })
-  })
-
-  it('knows which statuses are a problem', () => {
-    expect(['crashing', 'crashed', 'oom', 'unhealthy', 'missing'].every(isDown)).toBe(true)
-    expect(
-      ['new', 'recovering', 'deploying', 'online', 'stopped', 'failed', 'ok'].some((s) => isDown(s)),
-    ).toBe(false)
   })
 
   it('says it is back', () => {

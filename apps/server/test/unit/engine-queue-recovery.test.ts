@@ -2,13 +2,13 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultSpec, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
-import { afterEach, describe, expect, it } from 'vitest'
+import { defaultSpec, downReason, isDown, normalizeImageRef, type ServiceSpec } from '@space-station/shared'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { Bus } from '#/bus.ts'
 import { resolveEnv } from '#/core/env.ts'
 import { type DeploymentRow, getProject, getService, listServices, type Service } from '#/core/records.ts'
-import { storeSpec } from '#/core/specs.ts'
+import { storeSpec, storeVars } from '#/core/specs.ts'
 import { listAudit } from '#/db/audit.ts'
 import { migrate } from '#/db/migrate.ts'
 import { Settings } from '#/db/settings.ts'
@@ -18,6 +18,7 @@ import { DeployError, Engine } from '#/engine/engine.ts'
 import { deploymentLogDir, readDeploymentLog } from '#/engine/logger.ts'
 import { Notifier } from '#/notify/notifier.ts'
 import { SecretBox } from '#/security/secretbox.ts'
+import { appRouter } from '#/trpc/router.ts'
 
 // The deploy queue and what puts a service back as it was, against an in-memory Docker: deployments of one service
 // run in the order they were made (also while one waits for its dependencies), one that throws before it runs is failed,
@@ -40,6 +41,8 @@ interface Box {
   oom: boolean
   restart: string
   startedAt: string
+  /** Why Docker refused its last start. */
+  error: string
   networks: Map<string, Endpoint>
 }
 
@@ -71,10 +74,25 @@ class FakeDocker {
       oom: false,
       restart: 'unless-stopped',
       startedAt: new Date().toISOString(),
+      error: '',
       networks: new Map(),
     }
     this.containers.set(c.id, c)
     return c
+  }
+
+  /**
+   * A start or restart up to its hook: one Docker refuses leaves its reason on the container, one that works none. Not
+   * what it refuses before it tries (a 400), as a host folder it cannot look up.
+   */
+  async #starts(c: Box, hook: ((name: string) => unknown) | undefined) {
+    try {
+      await hook?.(c.name)
+      c.error = ''
+    } catch (err) {
+      if ((err as { statusCode?: number }).statusCode !== 400) c.error = (err as Error).message
+      throw err
+    }
   }
 
   byName(name: string): Box {
@@ -106,7 +124,7 @@ class FakeDocker {
             Restarting: false,
             ExitCode: c.exitCode,
             OOMKilled: c.oom,
-            Error: '',
+            Error: c.error,
             StartedAt: c.startedAt,
             FinishedAt: '0001-01-01T00:00:00Z',
           },
@@ -128,7 +146,7 @@ class FakeDocker {
       start: async () => {
         const c = get()
         this.calls.push(`start ${c.name}`)
-        this.hooks.start?.(c.name)
+        await this.#starts(c, this.hooks.start)
         if (c.running) throw dockerError(304, 'not modified')
         c.running = true
         c.startedAt = new Date().toISOString()
@@ -137,7 +155,7 @@ class FakeDocker {
       restart: async () => {
         const c = get()
         this.calls.push(`restart ${c.name}`)
-        await this.hooks.restart?.(c.name)
+        await this.#starts(c, this.hooks.restart)
         c.running = true
         c.startedAt = new Date().toISOString()
       },
@@ -527,6 +545,63 @@ describe('the hook at the end of a deployment (deploymentEnded), which the notif
   })
 })
 
+describe('a rollback after a secret was changed that a plain variable refers to', () => {
+  const OLD = 'old-hunter2'
+  const REASON = `exec: "postgres://app:${OLD}@db": no such file or directory`
+
+  /** One whose container Docker refuses to start, with an error that quotes the variable. */
+  async function rolledBack() {
+    const s = setup()
+    Object.assign(s.app, { engine: s.engine })
+    const save = (value: string) =>
+      s.app.db.run('UPDATE projects SET shared_vars = :v', {
+        v: storeVars(s.app.box, { PW: { value, secret: true, buildArg: false } }),
+      })
+    save(OLD)
+    const URL = { value: 'postgres://app:${{shared.PW}}@db', secret: false, buildArg: false }
+    const running = spec({ ...hostPort, variables: { URL } })
+    deployed(s, running, running)
+    save('new-swordfish')
+    s.docker.hooks.start = (name) => {
+      // the one before starts again
+      if (name !== 'shop-web-1') throw dockerError(500, REASON)
+    }
+    const from = row(s, 'dep_0000000001')
+    const id = s.engine.enqueue(SERVICE, { trigger: 'rollback', from, actor: 'test' })
+    await s.engine.whenDone(id)
+    return { s, id }
+  }
+
+  it('hides the value it had in its log, and in its error, which a notification has too', async () => {
+    const { s, id } = await rolledBack()
+    expect(row(s, id)).toMatchObject({
+      status: 'failed',
+      error: 'exec: "postgres://app:••••••@db": no such file or directory',
+    })
+    expect(logOf(s, id).join('\n')).not.toContain(OLD)
+  })
+
+  it('hides it on its page too, where an earlier Space station stored it readable', async () => {
+    const { s, id } = await rolledBack()
+    s.app.db.run(`UPDATE deployment_steps SET detail = :d WHERE deployment_id = :id AND step = 'start'`, {
+      d: REASON,
+      id,
+    })
+    const api = appRouter.createCaller({
+      app: s.app,
+      user: { userId: 'u1', username: 'admin', tokenHash: 'x' },
+      token: 't',
+      ip: '127.0.0.1',
+      userAgent: 'test',
+      secure: false,
+      reply: {} as never,
+    })
+    const steps = JSON.stringify((await api.deployments.get({ id })).steps)
+    expect(steps).toContain('postgres://app:••••••@db')
+    expect(steps).not.toContain(OLD)
+  })
+})
+
 describe('a container Docker has just created', () => {
   it('is recorded with its deployment before Docker is asked anything else about it', async () => {
     const s = setup()
@@ -645,6 +720,35 @@ describe('Stop, Start and Restart', () => {
     expect(listAudit(s.app.db, 5).filter((a) => a.action === 'service.restart')).toEqual([])
   })
 
+  it('show why Docker refused a start or restart: no event tells of it, so the container is read again', async () => {
+    const s = setup()
+    const box = deployed(s, spec(), spec(), { running: false })
+    await s.engine.states.inspect(box.id)
+    const seen: (boolean | undefined)[] = []
+    s.app.bus.onChange((c) => {
+      if (c.kind === 'service') seen.push(s.engine.status(svc(s)).container?.startFailed)
+    })
+    const refuse = () => {
+      throw dockerError(500, 'port is already allocated')
+    }
+    s.docker.hooks.start = refuse
+    await expect(s.engine.start(SERVICE, 'admin')).rejects.toThrow('port is already allocated')
+    expect(seen).toEqual([true])
+
+    // one that works clears it
+    s.docker.hooks.start = undefined
+    await s.engine.start(SERVICE, 'admin')
+    s.docker.hooks.restart = async () => refuse()
+    await expect(s.engine.restart(SERVICE, 'admin')).rejects.toThrow('port is already allocated')
+    expect(seen).toEqual([true, false, true])
+
+    // when the container cannot be read either, the error is still the start's
+    s.docker.hooks.inspect = () => {
+      throw dockerError(500, 'no answer')
+    }
+    await expect(s.engine.restart(SERVICE, 'admin')).rejects.toThrow('port is already allocated')
+  })
+
   it('a live update that must start the container says the same when a network of it is gone', async () => {
     const s = setup()
     // it crashed or was stopped outside Space station: its service should run
@@ -661,6 +765,87 @@ describe('Stop, Start and Restart', () => {
         'Docker cannot start the container: network s-data not found. Redeploy the service to create it again.',
     })
     expect(box.running).toBe(false)
+  })
+
+  describe('show that Docker refused also when it leaves no word of it on the container', () => {
+    const STALE = 'invalid mount config for type "bind": stat /mnt/nas/films: stale NFS file handle'
+    const refuse = (s: Setup) => {
+      s.docker.hooks.start = () => {
+        throw dockerError(400, STALE)
+      }
+    }
+    /** What the service's page and a notification say, and the error the page adds. */
+    const says = (s: Setup, box: Box) => {
+      const { status, container } = s.engine.status(svc(s))
+      return [isDown(status) && downReason(status, container), s.engine.states.refusedWith(box.id)]
+    }
+    const REFUSED = ['Docker could not start its container.', STALE]
+
+    it('after Start', async () => {
+      const s = setup()
+      const box = deployed(s, spec(), spec(), { running: false })
+      // it ended by itself: without the refusal the service would read Stopped
+      box.exitCode = 0
+      await s.engine.states.inspect(box.id)
+      refuse(s)
+      await expect(s.engine.start(SERVICE, 'admin')).rejects.toThrow(STALE)
+      expect(says(s, box)).toEqual(REFUSED)
+    })
+
+    it('after a deploy that failed, whose previous container it does not start again', async () => {
+      const s = setup()
+      const box = deployed(s, spec(hostPort), spec(hostPort))
+      s.docker.hooks.stop = () => {
+        box.exitCode = 143
+      }
+      refuse(s)
+      const id = s.engine.enqueue(SERVICE, { trigger: 'redeploy', actor: 'test' })
+      await s.engine.whenDone(id)
+      expect(row(s, id).status).toBe('failed')
+      expect(says(s, box)).toEqual(REFUSED)
+    })
+
+    it('after a live update that has to start it', async () => {
+      const s = setup()
+      const box = deployed(s, spec(), spec({}, { restartPolicy: 'always' }), { running: false })
+      box.exitCode = 143
+      refuse(s)
+      const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+      await s.engine.whenDone(id)
+      expect(row(s, id)).toMatchObject({ status: 'failed', strategy: 'live', error: STALE })
+      expect(says(s, box)).toEqual(REFUSED)
+    })
+
+    it('after the recovery of a deployment that was cut short', async () => {
+      const s = setup()
+      const box = deployed(s, spec(), spec(), { running: false })
+      box.exitCode = 143
+      interrupted(s, [{ step: 'stop-previous', status: 'done' }])
+      refuse(s)
+      await s.engine.recoverInterrupted()
+      expect(says(s, box)).toEqual(REFUSED)
+    })
+  })
+
+  it('a live update with another memory limit forgets what ran out of the one before, any other does not', async () => {
+    const s = setup()
+    const limited = (memoryMb: number, deploy: Partial<ServiceSpec['deploy']> = {}) => {
+      const base = spec({}, deploy)
+      return { ...base, resources: { ...base.resources, memoryMb } }
+    }
+    const box = deployed(s, limited(512), limited(512, { restartPolicy: 'always' }))
+    await s.engine.states.inspect(box.id)
+    const forgotten = vi.spyOn(s.engine.states, 'forgetRestarts')
+    const deploy = async () => {
+      const id = s.engine.enqueue(SERVICE, { trigger: 'apply', actor: 'test' })
+      await s.engine.whenDone(id)
+      expect(row(s, id)).toMatchObject({ status: 'active', strategy: 'live' })
+    }
+    await deploy()
+    expect(forgotten).not.toHaveBeenCalled()
+    apply(s, limited(1024, { restartPolicy: 'always' }))
+    await deploy()
+    expect(forgotten).toHaveBeenCalledExactlyOnceWith(box.id)
   })
 
   it('tell open pages once they are over, also when they fail', async () => {
@@ -739,9 +924,9 @@ describe('recovering a deployment cut short while it stopped the previous contai
       expect(logOf(s, 'dep_0000000002')).toContain('Restarted the previous deployment #1')
     })
 
-  it('does not say it was restarted when a network of it is gone', async () => {
+  it('does not say it was restarted when a network of it is gone, and shows that Docker refused', async () => {
     const s = setup()
-    deployed(s, spec(), spec(), { running: false })
+    const box = deployed(s, spec(), spec(), { running: false })
     interrupted(s, [{ step: 'stop-previous', status: 'done' }])
     s.docker.hooks.start = () => {
       throw dockerError(404, 'network p-shop not found')
@@ -750,6 +935,7 @@ describe('recovering a deployment cut short while it stopped the previous contai
     const log = logOf(s, 'dep_0000000002')
     expect(log).toContain('Could not start the previous deployment #1: network p-shop not found')
     expect(log).not.toContain('Restarted the previous deployment #1')
+    expect(s.engine.states.get(box.id)?.startFailed).toBe(true)
   })
 
   it('leaves a running container whose policy is its own as it is', async () => {

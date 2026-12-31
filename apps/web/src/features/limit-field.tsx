@@ -147,7 +147,8 @@ export function LimitField({
         </div>
       </div>
       {info && (
-        <span id={`${id}-hint`} className="sr-only">
+        // Field gives every sr-only child its text's width, and a tab that scrolls would scroll sideways for it
+        <span id={`${id}-hint`} className="sr-only w-px!">
           {plainTip(info)}
         </span>
       )}

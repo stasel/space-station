@@ -46,11 +46,13 @@ const flush = () => new Promise<void>((r) => setImmediate(r))
 
 interface FakeContainer {
   labels: Labels
-  state: 'running' | 'restarting' | 'exited'
+  state: 'created' | 'running' | 'restarting' | 'exited'
   exitCode: number
   oomKilled: boolean
   restartCount: number
   startedAt: string
+  /** Why Docker refused its last start. */
+  error?: string
 }
 
 class StatesDocker {
@@ -111,10 +113,11 @@ class StatesDocker {
           Config: { Labels: c.labels },
           State: {
             Status: c.state,
-            Running: c.state !== 'exited',
+            Running: c.state === 'running' || c.state === 'restarting',
             Restarting: c.state === 'restarting',
             ExitCode: c.exitCode,
             OOMKilled: c.oomKilled,
+            Error: c.error ?? '',
             StartedAt: c.startedAt,
             FinishedAt: '0001-01-01T00:00:00Z',
           },
@@ -129,12 +132,11 @@ class StatesDocker {
     return s
   }
 
-  /** What Docker sends for a container of ours. */
-  event(id: string, action: string) {
+  /** What Docker sends for a container of ours; `more` as the attributes of the action itself. */
+  event(id: string, action: string, more: Labels = {}) {
     const c = this.containers.get(id)
-    this.streams
-      .at(-1)
-      ?.write(`${JSON.stringify({ Action: action, Actor: { ID: id, Attributes: c?.labels } })}\n`)
+    const Attributes = { ...c?.labels, ...more }
+    this.streams.at(-1)?.write(`${JSON.stringify({ Action: action, Actor: { ID: id, Attributes } })}\n`)
   }
 }
 
@@ -382,12 +384,22 @@ describe('a crash loop that Docker restarts faster than Space station looks', ()
     docker.event('a', 'die')
     await settle()
     expect(status('a')).toBe('oom')
+    // looked at again while it waits, as the General tab, the drift check and the end of a deploy do
+    await states.details('a', performance.now())
     await vi.advanceTimersByTimeAsync(3200)
     Object.assign(c, { state: 'running', exitCode: 0, oomKilled: false, startedAt: new Date().toISOString() })
     docker.event('a', 'start')
     await settle()
     expect(states.get('a')).toMatchObject({ recentRestarts: 5, lastRestartOom: true })
     expect(status('a')).toBe('oom')
+
+    // which does not make the next crash one of memory too
+    Object.assign(c, { restartCount: 6, startedAt: new Date(Date.now() + 1).toISOString() })
+    docker.event('a', 'die', { exitCode: '3' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')).toMatchObject({ recentRestarts: 6, lastRestartOom: false, lastExitCode: 3 })
+    expect(status('a')).toBe('crashing')
 
     // the admin's Restart resets RestartCount: a new run with a clean record
     Object.assign(c, { restartCount: 0, startedAt: new Date(Date.now() + 1).toISOString() })
@@ -467,6 +479,81 @@ describe('a crash loop that Docker restarts faster than Space station looks', ()
     expect(states.get('a')).toMatchObject({ recentRestarts: 1, lastRestartOom: false })
   })
 
+  it('counts every restart that fits in the window', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const { docker, states } = statesSetup()
+    docker.add('a', 'svc_a')
+    await states.start()
+    const c = docker.containers.get('a') as FakeContainer
+    // runs of 10 s, each restarted after 100 ms
+    for (let n = 1; n <= 58; n++) {
+      await vi.advanceTimersByTimeAsync(10_100)
+      Object.assign(c, { restartCount: n, startedAt: new Date().toISOString() })
+      docker.event('a', 'die', { exitCode: '1' })
+      docker.event('a', 'start')
+      await flush()
+      await vi.advanceTimersByTimeAsync(151)
+      await flush()
+    }
+    expect(states.get('a')?.recentRestarts).toBe(58)
+  })
+
+  it('starts with a clean record when asked, as for another memory limit', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const { docker, states, changes, status } = statesSetup()
+    docker.add('a', 'svc_a')
+    await states.start()
+    const c = docker.containers.get('a') as FakeContainer
+    c.oomKilled = true
+    docker.event('a', 'oom')
+    Object.assign(c, { oomKilled: false, restartCount: 1, startedAt: new Date(Date.now() + 1).toISOString() })
+    docker.event('a', 'die', { exitCode: '137' })
+    docker.event('a', 'start')
+    await flush()
+    await vi.advanceTimersByTimeAsync(200)
+    await flush()
+    expect(status('a')).toBe('oom')
+    states.forgetRestarts('a')
+    expect(states.get('a')).toMatchObject({ recentRestarts: 0, lastRestartOom: false, lastExitCode: null })
+    expect(status('a')).toBe('online')
+    changes.length = 0
+    await vi.advanceTimersByTimeAsync(RESTART_WINDOW_MS)
+    expect(changes).toEqual([])
+  })
+
+  it('keeps that clean record when the container was waiting for its next try, and is looked at then', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const { docker, states, status } = statesSetup()
+    docker.add('a', 'svc_a')
+    await states.start()
+    const c = docker.containers.get('a') as FakeContainer
+    const settle = async () => {
+      await flush()
+      await vi.advanceTimersByTimeAsync(200)
+      await flush()
+    }
+    Object.assign(c, { state: 'restarting', restartCount: 1, exitCode: 137, oomKilled: true })
+    docker.event('a', 'oom')
+    docker.event('a', 'die', { exitCode: '137' })
+    await settle()
+    expect(status('a')).toBe('oom')
+    // a live update of the memory limit, which ends with a look at the container
+    states.forgetRestarts('a')
+    await states.details('a', performance.now())
+    Object.assign(c, { state: 'running', exitCode: 0, oomKilled: false, startedAt: new Date().toISOString() })
+    docker.event('a', 'start')
+    await settle()
+    expect(status('a')).toBe('online')
+    // the run with the new limit ends for another reason
+    await vi.advanceTimersByTimeAsync(60_000)
+    Object.assign(c, { restartCount: 2, startedAt: new Date(Date.now() + 1).toISOString() })
+    docker.event('a', 'die', { exitCode: '3' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')).toMatchObject({ recentRestarts: 1, lastRestartOom: false, lastExitCode: 3 })
+    expect(status('a')).toBe('crashing')
+  })
+
   it("starts with a clean record after Space station's own start or restart", async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     const { docker, states, changes, status } = statesSetup()
@@ -497,6 +584,279 @@ describe('a crash loop that Docker restarts faster than Space station looks', ()
     changes.length = 0
     await vi.advanceTimersByTimeAsync(RESTART_WINDOW_MS)
     expect(changes).toEqual([])
+  })
+})
+
+describe('how the last run of a container ended', () => {
+  /** A started tracker of one running container, and what lets its events and the inspect after them through. */
+  async function tracked(over: Partial<FakeContainer> = {}) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const s = statesSetup()
+    s.docker.add('a', 'svc_a', over)
+    await s.states.start()
+    s.changes.length = 0
+    const settle = async () => {
+      await flush()
+      await vi.advanceTimersByTimeAsync(200)
+      await flush()
+    }
+    return { ...s, c: s.docker.containers.get('a') as FakeContainer, settle }
+  }
+
+  it("is known from the 'die' event while the container runs again, when an inspect says 0", async () => {
+    const { docker, states, c, settle, status } = await tracked()
+    expect(states.get('a')?.lastExitCode).toBeNull()
+    Object.assign(c, { restartCount: 1, startedAt: new Date(Date.now() + 1).toISOString() })
+    docker.event('a', 'die', { exitCode: '3' })
+    docker.event('a', 'start')
+    // at once, before the inspect
+    await flush()
+    expect(states.get('a')?.lastExitCode).toBe(3)
+    await settle()
+    expect(states.get('a')).toMatchObject({ state: 'running', exitCode: null, lastExitCode: 3 })
+    expect(status('a')).toBe('crashing')
+
+    // every crash gives its own
+    Object.assign(c, { restartCount: 2, startedAt: new Date(Date.now() + 2).toISOString() })
+    docker.event('a', 'die', { exitCode: '0' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')).toMatchObject({ recentRestarts: 2, lastExitCode: 0 })
+  })
+
+  it('is read from a container that is down, or waits for its next try, when no event told of it', async () => {
+    const { docker, states, c } = await tracked()
+    Object.assign(c, { state: 'restarting', exitCode: 1, restartCount: 1 })
+    await states.refresh()
+    // Docker says that it runs, and gives the code of the crash
+    expect(states.get('a')).toMatchObject({ state: 'restarting', exitCode: null, lastExitCode: 1 })
+    Object.assign(c, { state: 'exited', exitCode: 2 })
+    await states.refresh()
+    expect(states.get('a')).toMatchObject({ exitCode: 2, lastExitCode: 2 })
+
+    // an event without a code changes nothing
+    docker.event('a', 'die')
+    await flush()
+    expect(states.get('a')?.lastExitCode).toBe(2)
+  })
+
+  it("is dropped by Space station's own restart, whose stop gives a code too", async () => {
+    const { docker, states, c, settle, status } = await tracked()
+    Object.assign(c, { restartCount: 1, startedAt: new Date(Date.now() + 1).toISOString() })
+    docker.event('a', 'die', { exitCode: '3' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')).toMatchObject({ recentRestarts: 1, lastExitCode: 3 })
+
+    // `docker restart` stops it (143) and resets RestartCount
+    await vi.advanceTimersByTimeAsync(60_000)
+    Object.assign(c, { restartCount: 0, startedAt: new Date().toISOString() })
+    docker.event('a', 'die', { exitCode: '143' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')).toMatchObject({ recentRestarts: 0, lastExitCode: null })
+    expect(status('a')).toBe('online')
+  })
+
+  it('is not what Docker has after a start it refused: the code of the run before, or 128', async () => {
+    const { docker, states, c, changes, settle } = await tracked()
+    Object.assign(c, { state: 'exited', exitCode: 3 })
+    docker.event('a', 'die', { exitCode: '3' })
+    await settle()
+    expect(states.get('a')).toMatchObject({ exitCode: 3, lastExitCode: 3, startFailed: false })
+    changes.length = 0
+
+    // Docker sends no event for it, and the container's state and exit code are the same: the re-list passes it by
+    const error = 'Bind for 0.0.0.0:8080 failed: port is already allocated'
+    c.error = error
+    await states.refresh()
+    expect(states.get('a')?.startFailed).toBe(false)
+    expect(changes).toEqual([])
+    // so whoever asked for the start has it read again, which tells the pages
+    await states.details('a', performance.now())
+    expect(states.get('a')).toMatchObject({ startFailed: true, lastExitCode: 3 })
+    expect(changes).toEqual(['svc_a'])
+
+    // the next start that works clears it
+    Object.assign(c, {
+      state: 'running',
+      exitCode: 0,
+      error: '',
+      startedAt: new Date(Date.now() + 1).toISOString(),
+    })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')).toMatchObject({ startFailed: false, lastExitCode: null })
+
+    // in place of a 0, Docker puts 128
+    Object.assign(c, { state: 'exited', exitCode: 0 })
+    docker.event('a', 'die', { exitCode: '0' })
+    await settle()
+    Object.assign(c, { exitCode: 128, error })
+    await states.details('a', performance.now())
+    expect(states.get('a')).toMatchObject({ startFailed: true, exitCode: 128, lastExitCode: 0 })
+  })
+
+  it('is not that of an older crash when the last one was missed, as the event stream was down', async () => {
+    const { docker, states, c, settle } = await tracked()
+    const first = Date.parse(c.startedAt)
+    Object.assign(c, { restartCount: 1, startedAt: new Date(Date.now() + 1).toISOString() })
+    docker.event('a', 'die', { exitCode: '137' })
+    docker.event('a', 'start')
+    await settle()
+    await vi.advanceTimersByTimeAsync(RESTART_WINDOW_MS + 100)
+    expect(states.get('a')).toMatchObject({ recentRestarts: 0, lastExitCode: 137 })
+
+    docker.streams.at(-1)?.end()
+    await flush()
+    Object.assign(c, { restartCount: 2, startedAt: new Date().toISOString() })
+    // the new stream is there after 2 s; the drift check's inspect finds the restart
+    await vi.advanceTimersByTimeAsync(2500)
+    await flush()
+    await states.details('a', performance.now())
+    expect(states.get('a')).toMatchObject({ recentRestarts: 1, lastExitCode: null })
+    // when that run began holds: the one that was missed began then, or later
+    expect(states.lastRunStart('a')).toBe(first)
+
+    // the next crash tells its own again
+    Object.assign(c, { restartCount: 3, startedAt: new Date(Date.now() + 1).toISOString() })
+    docker.event('a', 'die', { exitCode: '1' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')).toMatchObject({ recentRestarts: 2, lastExitCode: 1 })
+  })
+
+  it('comes with the start of that run, which Docker no longer has once the next one runs', async () => {
+    const { docker, states, c, settle } = await tracked()
+    const [first, second, third] = [0, 1000, 2000].map((ms) => Date.parse(c.startedAt) + ms) as [
+      number,
+      number,
+      number,
+    ]
+    const iso = (ms: number) => new Date(ms).toISOString()
+    expect(states.lastRunStart('a')).toBeNull()
+    // the inspect after both events sees the second run only
+    Object.assign(c, { restartCount: 1, startedAt: iso(second) })
+    docker.event('a', 'die', { exitCode: '3' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.get('a')?.startedAt).toBe(second)
+    expect(states.lastRunStart('a')).toBe(first)
+
+    // while it waits for its next try, Docker itself has the start of the run that ended
+    Object.assign(c, { state: 'restarting', exitCode: 3, restartCount: 2 })
+    await states.details('a', performance.now())
+    expect(states.lastRunStart('a')).toBe(second)
+    Object.assign(c, { state: 'running', exitCode: 0, startedAt: iso(third) })
+    await states.details('a', performance.now())
+    expect(states.lastRunStart('a')).toBe(second)
+
+    // gone with the exit code, after Space station's own restart
+    Object.assign(c, { restartCount: 0, startedAt: iso(third + 1000) })
+    docker.event('a', 'die', { exitCode: '143' })
+    docker.event('a', 'start')
+    await settle()
+    expect(states.lastRunStart('a')).toBeNull()
+  })
+
+  it('is unknown of a container whose first start Docker refused', async () => {
+    const { states } = await tracked({
+      state: 'created',
+      exitCode: 128,
+      error: 'Bind for 0.0.0.0:8080 failed: port is already allocated',
+    })
+    expect(states.get('a')).toMatchObject({ state: 'created', startFailed: true, lastExitCode: null })
+  })
+})
+
+describe('a start that Docker refused without a word on the container', () => {
+  const GONE = 'invalid mount config for type "bind": stat /mnt/nas/films: stale NFS file handle'
+  /** A container that was stopped, whose start Docker then answers with a 400. */
+  async function refused() {
+    const s = statesSetup()
+    s.docker.add('a', 'svc_a', { state: 'exited', exitCode: 143 })
+    await s.states.refresh()
+    s.changes.length = 0
+    const c = s.docker.containers.get('a') as FakeContainer
+    await s.states.startRefused('a', dockerError(400, GONE))
+    return { ...s, c }
+  }
+
+  it('is kept with its reason and told, and stays through a later look at the container', async () => {
+    const { states, changes, status } = await refused()
+    // Docker has the same state and exit code as before, and no error
+    expect(states.get('a')).toMatchObject({ state: 'exited', exitCode: 143, startFailed: true })
+    expect(status('a')).toBe('crashed')
+    expect(states.refusedWith('a')).toBe(GONE)
+    expect(changes).toEqual(['svc_a'])
+    await states.refresh()
+    await states.details('a', performance.now())
+    expect(states.refusedWith('a')).toBe(GONE)
+    // refused again, for another reason: told again, as nothing else changed
+    await states.startRefused('a', dockerError(400, 'another reason'))
+    expect(states.refusedWith('a')).toBe('another reason')
+    expect(changes).toEqual(['svc_a', 'svc_a'])
+  })
+
+  it('is over once the container runs, or ran since, however short', async () => {
+    const runs = await refused()
+    Object.assign(runs.c, { state: 'running', exitCode: 0, startedAt: ago(-1000) })
+    await runs.states.details('a', performance.now())
+    expect(runs.states.get('a')?.startFailed).toBe(false)
+    expect(runs.states.refusedWith('a')).toBeNull()
+
+    const ran = await refused()
+    Object.assign(ran.c, { exitCode: 1, startedAt: ago(-1000) })
+    await ran.states.details('a', performance.now())
+    expect(ran.states.get('a')).toMatchObject({ state: 'exited', exitCode: 1, startFailed: false })
+  })
+
+  it('gives way to an error that Docker notes itself, and goes with the container', async () => {
+    const { docker, states, c } = await refused()
+    c.error = 'port is already allocated'
+    await states.startRefused('a', dockerError(500, 'port is already allocated'))
+    expect(states.get('a')?.startFailed).toBe(true)
+    expect(states.refusedWith('a')).toBeNull()
+
+    c.error = ''
+    await states.startRefused('a', dockerError(400, GONE))
+    docker.containers.delete('a')
+    await states.details('a', performance.now())
+    expect(states.refusedWith('a')).toBeNull()
+  })
+
+  it('comes before the error of an earlier start, which Docker keeps until one works', async () => {
+    const { states, c } = await refused()
+    c.error = 'Bind for 0.0.0.0:8080 failed: port is already allocated'
+    await states.startRefused('a', dockerError(500, `Cannot restart container a: ${c.error}`))
+    expect(states.refusedWith('a')).toBeNull()
+
+    // the port is free again, and now the folder is gone
+    await states.startRefused('a', dockerError(400, GONE))
+    await states.details('a', performance.now())
+    expect(states.refusedWith('a')).toBe(GONE)
+    // until Docker notes another error
+    c.error = 'no such device'
+    await states.details('a', performance.now())
+    expect(states.refusedWith('a')).toBeNull()
+  })
+
+  it('is no refusal when the container runs, when it is gone, or when Docker gave no answer', async () => {
+    const { docker, states, changes } = statesSetup()
+    docker.add('a', 'svc_a')
+    docker.add('b', 'svc_b', { state: 'exited', exitCode: 143 })
+    docker.add('c', 'svc_c', { state: 'exited', exitCode: 143 })
+    await states.refresh()
+    changes.length = 0
+    // a restart whose stop failed
+    await states.startRefused('a', dockerError(500, 'did not receive an exit event'))
+    await states.startRefused('b', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+    docker.containers.delete('c')
+    await states.startRefused('c', dockerError(404, 'no such container'))
+    expect(['a', 'b', 'c'].map((id) => states.refusedWith(id))).toEqual([null, null, null])
+    expect(states.get('b')?.startFailed).toBe(false)
+    // read again and told all the same: what the pages have may be old
+    expect(changes).toEqual(['svc_a', 'svc_b', 'svc_c'])
   })
 })
 

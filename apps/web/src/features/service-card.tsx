@@ -15,6 +15,7 @@ import { type OnDuplicated, useRunningControl, useServiceActions } from '@/featu
 import { ServiceCardMenu } from '@/features/service-card-menu'
 import { UpdateArrows } from '@/features/update-arrows'
 import { openMenuFromKeyboard } from '@/hooks/use-menu-actions'
+import { previousRuns, shownDrift } from '@/lib/down'
 import { timeAgo } from '@/lib/format'
 import { ServiceIcon } from '@/lib/icons'
 import { CONTROL_RUNNING } from '@/lib/service-actions'
@@ -62,6 +63,7 @@ export function ServiceCard({
   const latestStatus = latest?.status as DeploymentStatus | undefined
   const inProgress = latestStatus ? IN_PROGRESS_DEPLOYMENT.has(latestStatus) : false
   const latestFailed = latestStatus === 'failed' && s.status !== 'failed'
+  const drifted = shownDrift(s).length
   // no edit of its own: the next deploy of the project redeploys it for its resolved variables
   const redeployOnly = s.redeployStaged && !s.staged && !s.isNew && !s.pendingDelete
   return (
@@ -129,11 +131,11 @@ export function ServiceCard({
         <div className="flex min-h-5 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <ServiceStatusBadge status={s.status} />
           <UpdateArrows update={s.update} />
-          {s.drift && (
+          {drifted > 0 && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="inline-flex">
-                  <DriftBadge count={s.drift.items.length} />
+                  <DriftBadge count={drifted} />
                 </span>
               </TooltipTrigger>
               <TooltipContent>
@@ -158,7 +160,11 @@ export function ServiceCard({
                   · #{latest.seq} {DEPLOYMENT_STATUS_META.failed.label.toLowerCase()}
                 </span>
               </TooltipTrigger>
-              <TooltipContent>The latest deployment failed; the previous one keeps running</TooltipContent>
+              <TooltipContent>
+                {previousRuns(s.status)
+                  ? 'The latest deployment failed; the previous one keeps running'
+                  : `Deployment #${latest.seq} failed`}
+              </TooltipContent>
             </Tooltip>
           )}
         </div>

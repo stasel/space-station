@@ -11,10 +11,10 @@
  * deploying, recovering or busy is left alone, and its clock starts again when that is over. One the user stopped is
  * not down, whatever its container says.
  */
-import type { ServiceStatus } from '@space-station/shared'
+import { isDown, type ServiceStatus } from '@space-station/shared'
 import type { App } from '#/app.ts'
 import { getService, listAllServices } from '#/core/records.ts'
-import { isDown, serviceDown, serviceRecovered } from './messages.ts'
+import { serviceDown, serviceRecovered } from './messages.ts'
 import { OK, type Told } from './notifier.ts'
 
 /** How long a service must be down before it is told. */

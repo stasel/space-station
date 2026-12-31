@@ -1,6 +1,6 @@
 import { type DeploymentStatus, IN_PROGRESS_DEPLOYMENT } from '@space-station/shared'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { CatchBoundary, type ErrorComponentProps, useBlocker } from '@tanstack/react-router'
+import { CatchBoundary, type ErrorComponentProps, Link, useBlocker } from '@tanstack/react-router'
 import {
   ChartLine,
   ExternalLink,
@@ -53,9 +53,13 @@ import { ServiceControls } from '@/features/service-controls'
 import { AdvancedTab, EnvironmentTab, GeneralTab, NetworkingTab, VolumesTab } from '@/features/service-tabs'
 import { UnstagedEditsContext } from '@/features/unstaged-edits'
 import { UpdateArrows } from '@/features/update-arrows'
+import { useEveryMinute } from '@/hooks/use-every-minute'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { lazyPart, whenIdle } from '@/lib/code-chunks'
+import { downFacts, downOutput, downTitle, type Part, previousRuns, shownDrift } from '@/lib/down'
+import { dateTime } from '@/lib/format'
 import { ServiceIcon } from '@/lib/icons'
+import { RESOURCES_SECTION_ID } from '@/lib/resources'
 import { CONTROL_RUNNING, redeployBlocked } from '@/lib/service-actions'
 import {
   EDIT_TABS,
@@ -66,7 +70,7 @@ import {
   warningTab,
 } from '@/lib/service-tabs'
 import { toastError } from '@/lib/toast-error'
-import { errorMessage, type RouterOutputs, trpc } from '@/lib/trpc'
+import { errorMessage, type RouterOutputs, trpc, UNBATCHED } from '@/lib/trpc'
 
 const TAB_ICONS: Record<ServiceTab, LucideIcon> = {
   general: Settings2,
@@ -209,6 +213,7 @@ export function ServiceSheet({
   const unsavedTabs = new Set(unstaged.values())
   const staged = s ? stagedTabs(s) : new Set<ServiceTab>()
   const warningTabs = new Set((s?.warnings ?? []).map((w) => warningTab(w.path)))
+  const down = s ? downTitle(s) : null
   // opened by a card (a navigation), not a trigger of its own: closing it sends the focus back to that card
   const returnFocus = useReturnFocus()
   return (
@@ -346,9 +351,11 @@ export function ServiceSheet({
             </SheetHeader>
             {/* The settings tabs open on a field, so their panels are no Tab stop of their own (Radix makes every panel
                 one, with no visible focus). The others keep the stop, with a ring, to scroll a log or reach a chart. */}
+            {/* positioned, so that what is absolute in a tab (the sr-only texts) scrolls with it: the sheet itself would get
+                taller for it, and a link to a section would scroll the header out of sight, for good */}
             <div
               ref={panels}
-              className="min-h-0 flex-1 overflow-y-auto px-6 py-5"
+              className="relative min-h-0 flex-1 overflow-y-auto px-6 py-5"
               onScroll={(e) => scrolled.current.set(tab, e.currentTarget.scrollTop)}
             >
               <TabsContent
@@ -357,6 +364,15 @@ export function ServiceSheet({
                 tabIndex={-1}
                 className="data-[state=inactive]:hidden"
               >
+                {/* mounted with its panel, or the tab would come back without the lines, and lose its place to them */}
+                {down && (
+                  <DownBanner
+                    service={s}
+                    title={down}
+                    open={tab === 'general'}
+                    onOpenLog={() => onTab('logs')}
+                  />
+                )}
                 <UnstagedEditsContext.Provider value={reporters.general}>
                   <GeneralTab
                     service={s}
@@ -527,7 +543,8 @@ function BannerTitle({ children, about, info }: { children: ReactNode; about: st
 
 /**
  * What the service is waiting for, at the top of the sheet: a staged deletion, a first deploy, a recovery, a failed
- * deployment, one in progress, or staged changes. A title and its button; why is behind the title's info button.
+ * deployment, one in progress, or staged changes. A title and its button; why is behind the title's info button. Why
+ * its container is down is not here but on the General tab (DownBanner).
  */
 function ServiceBanner({
   service: s,
@@ -540,6 +557,20 @@ function ServiceBanner({
 }) {
   const latest = s.latestDeployment
   const latestStatus = latest?.status as DeploymentStatus | undefined
+  const failed = (title: string, info: string) =>
+    latest && (
+      <Alert variant="destructive" className="py-2">
+        <TriangleAlert />
+        <BannerTitle about="the failed deployment" info={info}>
+          {title}
+        </BannerTitle>
+        <AlertDescription className="flex flex-wrap items-center gap-2">
+          <Button size="xs" variant="outline" onClick={() => onDeployment(latest.id)}>
+            View logs
+          </Button>
+        </AlertDescription>
+      </Alert>
+    )
   if (s.pendingDelete)
     return (
       <Alert variant="destructive" className="py-2">
@@ -594,21 +625,11 @@ function ServiceBanner({
       </Alert>
     )
   if (latest && latestStatus === 'failed' && s.activeDeployment && latest.id !== s.activeDeployment.id)
-    return (
-      <Alert variant="destructive" className="py-2">
-        <TriangleAlert />
-        <BannerTitle
-          about="the failed deployment"
-          info="Its settings stay current. Fix them and deploy again, or roll back."
-        >
-          Deployment #{latest.seq} failed; #{s.activeDeployment.seq} is still running
-        </BannerTitle>
-        <AlertDescription className="flex flex-wrap items-center gap-2">
-          <Button size="xs" variant="outline" onClick={() => onDeployment(latest.id)}>
-            View logs
-          </Button>
-        </AlertDescription>
-      </Alert>
+    return failed(
+      `Deployment #${latest.seq} failed${
+        previousRuns(s.status) ? `; #${s.activeDeployment.seq} is still running` : ''
+      }`,
+      'Its settings stay current. Fix them and deploy again, or roll back.',
     )
   if (latest && latestStatus && IN_PROGRESS_DEPLOYMENT.has(latestStatus))
     return (
@@ -635,16 +656,118 @@ function ServiceBanner({
         </AlertDescription>
       </Alert>
     )
+  // a first deploy: after the staged changes, as a fix that is staged is what to deploy
+  if (latest && latestStatus === 'failed')
+    return failed(`Deployment #${latest.seq} failed`, 'Its settings stay current. Fix them and deploy again.')
   return null
+}
+
+/** How often an unhealthy service's last check is read again. */
+const CHECK_REFETCH_MS = 10_000
+
+/**
+ * Why a service that should run does not, or keeps failing. On the General tab, which its card and a notification's
+ * link open, and not in the header, which does not scroll: a phone has no room for log lines there. The title is in
+ * the service itself, so it shows at once; Docker is asked for the rest. The words are lib/down.ts's. A group and not
+ * an alert, which a screen reader would read aloud at every restart of a loop.
+ */
+function DownBanner({
+  service: s,
+  title,
+  open,
+  onOpenLog,
+}: {
+  service: Detail
+  title: string
+  /**
+   * The General tab is open. While another one is, Docker is asked once, by a new banner, so that General comes back to
+   * its place with the lines there; they stay until General has asked again.
+   */
+  open: boolean
+  onOpenLog: () => void
+}) {
+  const id = useId()
+  useEveryMinute()
+  const { data: why } = useQuery({
+    // a request of its own: the service's status would wait for Docker's log
+    ...trpc.services.whyDown.queryOptions({ id: s.id }, UNBATCHED),
+    // forgotten with the banner, or the next crash would open with the lines of this one
+    gcTime: 0,
+    // so that General asks again whenever it opens: a first request still under way at the next crash is not made
+    // anew, and its answer, which can be about the crash before, would count as fresh
+    staleTime: 0,
+    enabled: (q) => open || q.state.data === undefined,
+    // a change of the service refetches it (lib/live.ts), but one more failed health check is no change of it
+    refetchInterval: s.status === 'unhealthy' && CHECK_REFETCH_MS,
+  })
+  const facts = downFacts(s, why)
+  const output = downOutput(s, why)
+  return (
+    <Alert
+      role="group"
+      aria-labelledby={id}
+      variant={s.status === 'unhealthy' ? 'warning' : 'destructive'}
+      className="mb-5"
+    >
+      <TriangleAlert />
+      <AlertTitle id={id}>{title}</AlertTitle>
+      {(facts.length > 0 || output) && (
+        <AlertDescription className="gap-2">
+          {facts.length > 0 && (
+            <p>
+              {facts.map((part, i) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one text, in their order
+                <FactPart key={i} part={part} service={s} />
+              ))}
+            </p>
+          )}
+          {output && (
+            <pre className="wrap-anywhere w-full first:mt-1.5 whitespace-pre-wrap rounded-md border bg-log px-3 py-2 font-mono text-[12px] text-foreground leading-[1.55]">
+              {output.text}
+            </pre>
+          )}
+          {output?.log && (
+            <Button size="xs" variant="outline" onClick={onOpenLog}>
+              Open the log
+            </Button>
+          )}
+        </AlertDescription>
+      )}
+    </Alert>
+  )
+}
+
+/** A part of the banner's sentences: a time with its moment on hover, a code, or the memory limit, a link to it. */
+function FactPart({ part: p, service: s }: { part: Part; service: Detail }) {
+  if (typeof p === 'string') return p
+  if (p.kind === 'code') return <code className="font-mono">{p.text}</code>
+  if (p.kind === 'time')
+    return (
+      <time dateTime={new Date(p.at).toISOString()} title={dateTime(p.at)}>
+        {p.text}
+      </time>
+    )
+  return (
+    <Link
+      to="/projects/$projectSlug"
+      params={{ projectSlug: s.projectSlug }}
+      search={{ service: s.slug, tab: 'advanced' }}
+      hash={RESOURCES_SECTION_ID}
+      resetScroll={false}
+      className="underline underline-offset-2 hover:text-foreground"
+    >
+      {p.text}
+    </Link>
+  )
 }
 
 /**
  * How the running container differs from its deployment (the reconciler's drift check), with the fix: a redeploy, or
  * a stop when the container of a stopped service was started outside the panel (a redeploy would start the service).
- * A redeploy always starts the service: for a stopped one its button says so. Items a redeploy does not fix
- * (`fixable: false`, their message says what does) offer no redeploy. The stop and the redeploy are the service's
- * controls (useServiceActions), as in the sheet's header and the card's menu: while one of them runs, wherever it was
- * started (useRunningControl), the fixes wait and say what runs.
+ * What the service's status says already is left out (shownDrift). A redeploy always starts the service: for a stopped
+ * one its button says so. Items a redeploy does not fix (`fixable: false`, their message says what does) offer no
+ * redeploy. The stop and the redeploy are the service's controls (useServiceActions), as in the sheet's header and the
+ * card's menu: while one of them runs, wherever it was started (useRunningControl), the fixes wait and say what runs.
  */
 function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployment: (id: string) => void }) {
   const { redeploy, start, stop } = useServiceActions(s.id, { onDeployment })
@@ -661,13 +784,13 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
       onError: (e) => toastError(e),
     }),
   )
-  const drift = s.drift
+  const items = shownDrift(s)
   // a deploy or recovery in flight replaces or restores the container anyway
-  if (!drift || s.status === 'deploying' || s.status === 'recovering') return null
-  const byHand = (d: (typeof drift.items)[number]) => d.field === 'state' && d.expected === 'stopped'
-  const startedByHand = drift.items.some(byHand)
+  if (items.length === 0 || s.status === 'deploying' || s.status === 'recovering') return null
+  const byHand = (d: (typeof items)[number]) => d.field === 'state' && d.expected === 'stopped'
+  const startedByHand = items.some(byHand)
   /** Differences a redeploy fixes, apart from a container started by hand (a stop fixes that). */
-  const redeployFixes = drift.items.some((d) => d.fixable !== false && !byHand(d))
+  const redeployFixes = items.some((d) => d.fixable !== false && !byHand(d))
   // a deploy always leaves the service running: a stopped one starts
   const stopped = s.desiredState === 'stopped'
   const again = s.sourceType === 'github' ? 'building the branch' : 'pulling the image'
@@ -691,7 +814,7 @@ function DriftBanner({ service: s, onDeployment }: { service: Detail; onDeployme
       </BannerTitle>
       <AlertDescription className="gap-2">
         <ul className="max-h-28 list-disc space-y-0.5 overflow-y-auto pl-4 text-xs">
-          {drift.items.map((d) => (
+          {items.map((d) => (
             <li key={`${d.field}:${d.message}`}>{d.message}</li>
           ))}
         </ul>

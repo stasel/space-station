@@ -504,9 +504,12 @@ async function startAgain(app: App, m: RecreateMarker): Promise<Pick<Driven, 'st
         { id: labels[LABEL.serviceId] ?? '' },
       )
       if (service?.desired !== 'running' || service.active !== info.Id) continue
-      await container.start().catch((err) => {
+      await container.start().catch(async (err) => {
         // started meanwhile (by Docker's restart policy, say)
-        if ((err as { statusCode?: number }).statusCode !== 304) throw err
+        if ((err as { statusCode?: number }).statusCode === 304) return
+        // its service's page says why it is down
+        await app.engine.states.startRefused(info.Id, err)
+        throw err
       })
       started.push(c.name)
       // the service's status, at once rather than with Docker's event

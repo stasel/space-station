@@ -6,7 +6,14 @@
  * what a variable that is not secret resolved to. Why a database copy or a certificate failed is not said, as nothing
  * redacts those errors for the outside; the message names the page that shows it.
  */
-import { type ContainerSnapshot, DISK_NAMES, type DiskHolds, formatBytes } from '@space-station/shared'
+import {
+  type ContainerSnapshot,
+  DISK_NAMES,
+  type DiskHolds,
+  type DownStatus,
+  downReason,
+  formatBytes,
+} from '@space-station/shared'
 import type { DeployTrigger } from '#/core/records.ts'
 
 export type Severity = 'error' | 'warning' | 'success' | 'info'
@@ -46,13 +53,6 @@ export interface ServiceRef {
   project: string
   service: string
 }
-
-/** The statuses that are a problem to tell of. Not `stopped` (the user's own, or a job that ended) or `failed`. */
-export const DOWN_STATUSES = ['crashing', 'crashed', 'oom', 'unhealthy', 'missing'] as const
-export type DownStatus = (typeof DOWN_STATUSES)[number]
-
-export const isDown = (status: string): status is DownStatus =>
-  (DOWN_STATUSES as readonly string[]).includes(status)
 
 /** The longest error a message quotes; the deployment's page has all of it. */
 const ERROR_CHARS = 600
@@ -144,28 +144,7 @@ export function updateInstalled(
 
 // ── services ──────────────────────────────────────────────────────────────────
 
-/** Why a service is down, from what Docker says of its container. */
-export function downReason(status: DownStatus, c: ContainerSnapshot | null): string {
-  const restarts = c?.recentRestarts ?? 0
-  const again = restarts > 0 ? `, and was restarted ${plural(restarts, 'time')} in the last 10 minutes` : ''
-  switch (status) {
-    case 'crashing':
-      return restarts > 0
-        ? `Its container keeps crashing: Docker restarted it ${plural(restarts, 'time')} in the last 10 minutes.`
-        : 'Its container keeps crashing, and Docker restarts it.'
-    case 'crashed':
-      return c?.exitCode === null || c?.exitCode === undefined
-        ? 'Its container stopped.'
-        : `Its container stopped with exit code ${c.exitCode}.`
-    case 'oom':
-      return `Its container ran out of memory${again}.`
-    case 'unhealthy':
-      return 'Its container runs, but its health check fails.'
-    case 'missing':
-      return 'Space station cannot find its container: something else removed it, or Docker cannot read it.'
-  }
-}
-
+/** Why it is down is the sentence of the service's page too (downReason in packages/shared/src/down.ts). */
 export function serviceDown(
   s: ServiceRef,
   d: { at: number; status: DownStatus; container: ContainerSnapshot | null },

@@ -569,6 +569,12 @@ would miss it too. Typical causes are changes by hand (`docker update`, `docker 
 redeploy. The list names variables, never their values. A service with a deploy, an action or a recovery in progress
 is checked once that is done.
 
+A service that crashed, ran out of memory or that Docker refused to start is not listed as drifted for that: its card
+says that it is down, and its General tab why. One whose container ended with exit code 0 or is paused reads Stopped, so
+there **Drifted** is what says that it should run. Docker looks up host folders before it starts a container: when it
+refuses for one, a dead network mount say, only Space station remembers that, and after a restart of it the service
+reads as its last run ended, until you start it again.
+
 ## Image updates
 
 Every 6 hours, and when you press **Check now** (Settings → Updates, or under a service's Source), Space station asks

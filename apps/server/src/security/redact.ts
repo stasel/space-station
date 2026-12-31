@@ -15,11 +15,19 @@ export function createRedactor(secrets: Iterable<string>): (text: string) => str
     for (const line of s.split('\n')) if (line.trim().length >= 12) needles.add(line.trim())
   }
   if (needles.size === 0) return (t) => t
-  const sorted = [...needles].sort((a, b) => b.length - a.length)
   return (text: string) => {
-    let out = text
-    for (const n of sorted) if (out.includes(n)) out = out.split(n).join(REDACTED)
-    return out
+    // each is looked for in the text as it came: replaced one after the other, one that overlaps the next would leave
+    // the rest of that readable
+    const found: [from: number, to: number][] = []
+    for (const n of needles)
+      for (let at = text.indexOf(n); at !== -1; at = text.indexOf(n, at + 1)) found.push([at, at + n.length])
+    let out = ''
+    let end = 0
+    for (const [from, to] of found.sort((a, b) => a[0] - b[0])) {
+      if (from >= end) out += text.slice(end, from) + REDACTED
+      end = Math.max(end, to)
+    }
+    return out + text.slice(end)
   }
 }
 

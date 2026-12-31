@@ -2,7 +2,7 @@ import type { ContainerSnapshot, ContainerState } from '@space-station/shared'
 import { healthFromStatusText } from '@space-station/shared'
 import type Docker from 'dockerode'
 import type { App } from '#/app.ts'
-import { CALL_TIMEOUT_MS, isNotFound, isTimeout, noAnswerReason } from './client.ts'
+import { CALL_TIMEOUT_MS, dockerErrorMessage, isNotFound, isTimeout, noAnswerReason } from './client.ts'
 import { instanceFilter, LABEL } from './labels.ts'
 
 const ts = (s: string | undefined): number | null => {
@@ -16,12 +16,29 @@ const destroy = (stream: NodeJS.ReadableStream | null): void =>
 
 /** How long a restart by the restart policy keeps a running container 'crashing' (or 'oom'). */
 export const RESTART_WINDOW_MS = 10 * 60_000
-/** Restarts kept per container: enough to count a loop, bounded after a long gap in the event stream. */
-const MAX_RESTARTS = 50
+/**
+ * Restarts kept per container, bounded after a long gap in the event stream. A page says the number, so all that fit in
+ * the window: Docker restarts a run of 10 s or more at once, which makes up to 59, and waits longer after a shorter one.
+ */
+const MAX_RESTARTS = 60
 
 interface Restart {
   at: number
   oom: boolean
+}
+
+/** How a container's last run ended, and when it had started; null when that is not known. */
+interface LastRun {
+  exitCode: number | null
+  startedAt: number | null
+}
+
+/** Docker's answer to a start it refused, and the start of the run before that, which tells of a newer one. */
+interface Refusal {
+  why: string
+  startedAt: number | null
+  /** The error Docker had on the container then, which is of an earlier start: only one that works clears it. */
+  noted: string
 }
 
 /** What the UI shows of a container, so refresh() reports exactly the changes that matter. */
@@ -34,7 +51,8 @@ const sameSnapshot = (a: ContainerSnapshot | undefined, b: ContainerSnapshot | u
     a.exitCode === b.exitCode &&
     a.oomKilled === b.oomKilled &&
     a.restartCount === b.restartCount &&
-    a.startedAt === b.startedAt)
+    a.startedAt === b.startedAt &&
+    !!a.startFailed === !!b.startFailed)
 
 export function snapshotFromInspect(i: Docker.ContainerInspectInfo): ContainerSnapshot {
   const st = i.State as Docker.ContainerInspectInfo['State'] & { Health?: { Status?: string } }
@@ -48,7 +66,19 @@ export function snapshotFromInspect(i: Docker.ContainerInspectInfo): ContainerSn
     restartCount: i.RestartCount,
     startedAt: ts(st.StartedAt),
     finishedAt: ts(st.FinishedAt),
+    // Docker clears its error with the next start that works
+    startFailed: !!st.Error,
   }
+}
+
+/**
+ * How the container's last run ended, while Docker still says it: down, or waiting for its next try (then it says
+ * Running and Restarting at once). Null while it runs, as the code is 0 then, before its first run, and after a start
+ * that Docker refused, which leaves the code of the run before, or 128 in place of a 0.
+ */
+function exitCodeOf(st: Docker.ContainerInspectInfo['State']): number | null {
+  if (st.Restarting) return st.ExitCode
+  return st.Running || st.Error || st.Status === 'created' ? null : st.ExitCode
 }
 
 /**
@@ -74,6 +104,17 @@ export class ContainerStates {
    * before an inspect sees it, so the mark is kept here until a restart or a new run uses it up.
    */
   readonly #oomRun = new Set<string>()
+  /**
+   * Each container's last run. In a crash loop the next one starts so soon that an inspect finds it running, with exit
+   * code 0 and its own start: only the 'die' event has the code, and only the snapshot from before it that start. Kept
+   * until a start or restart that is not the restart policy's; the code only until events may have been missed.
+   */
+  readonly #lastRun = new Map<string, LastRun>()
+  /**
+   * The starts Docker refused without a word on the container (startRefused). Not stored: after a restart of Space
+   * station the container reads as the run before left it, until the next start.
+   */
+  readonly #refused = new Map<string, Refusal>()
   /** The last full inspect of each container and when it was taken (performance.now()), for details(). */
   readonly #details = new Map<string, { at: number; info: Docker.ContainerInspectInfo }>()
   /** The containers were read at least once: until then get() knows none, and every service would read as missing. */
@@ -164,6 +205,12 @@ export class ContainerStates {
       const serviceId = info.Config?.Labels?.[LABEL.serviceId]
       if (serviceId) this.#serviceOf.set(snap.id, serviceId)
       this.#trackRestarts(this.#byId.get(snap.id), snap)
+      const exitCode = exitCodeOf(info.State)
+      if (exitCode !== null) this.#lastRun.set(snap.id, { exitCode, startedAt: snap.startedAt })
+      const refused = this.#refused.get(snap.id)
+      // it was started since, or Docker noted another error
+      if (refused && (info.State.Error !== refused.noted || snap.startedAt !== refused.startedAt))
+        this.#refused.delete(snap.id)
       this.#byId.set(snap.id, snap)
       return this.#withRestarts(snap)
     } catch (err) {
@@ -192,12 +239,51 @@ export class ContainerStates {
   }
 
   /**
+   * For whoever asked Docker to start or restart an active container and got `err`: reads the container again and
+   * reports its service, as Docker sends no event for a start it refuses, and refresh() passes by a container whose
+   * state is the same. Mostly Docker leaves its reason on the container. But it looks up the host folders before it
+   * tries, and what it answers then (a 400: a network mount that is dead, say) it notes nowhere: that is kept here.
+   * Never throws.
+   */
+  async startRefused(id: string, err: unknown): Promise<void> {
+    const known = this.#serviceOf.get(id)
+    const snap = await this.inspect(id).catch(() => null)
+    const st = snap && this.#details.get(id)?.info.State
+    // only an answer has a status code: a Docker that could not be asked refused nothing
+    const answered = typeof (err as { statusCode?: unknown } | null)?.statusCode === 'number'
+    const why = dockerErrorMessage(err)
+    // what Docker notes is the end of its answer: any other error there is of an earlier start
+    if (st?.Error && why.endsWith(st.Error)) this.#refused.delete(id)
+    else if (st && !st.Running && answered)
+      this.#refused.set(id, { why, startedAt: snap.startedAt, noted: st.Error })
+    const serviceId = this.#serviceOf.get(id) ?? known
+    if (serviceId) this.#notify(serviceId)
+  }
+
+  /** Docker's answer to the container's last start, when it refused that and left no error on the container. */
+  refusedWith(id: string): string | null {
+    return this.#refused.get(id)?.why ?? null
+  }
+
+  /** When the container's last run had started, also once the next one runs; null when that is not known. */
+  lastRunStart(id: string): number | null {
+    return this.#lastRun.get(id)?.startedAt ?? null
+  }
+
+  /** A clean record, as after a start: for a container whose memory limit is another one than its last runs had. */
+  forgetRestarts(id: string): void {
+    this.#clearRestarts(id)
+  }
+
+  /**
    * RestartCount only grows with the restart policy's restarts (the panel's start or restart resets it to 0), so a
    * rise between two inspects is a crash. Without an earlier snapshot (the panel just started) nothing is recorded: an
    * old RestartCount with a fresh StartedAt is also what a host reboot looks like.
    */
   #trackRestarts(prev: ContainerSnapshot | undefined, snap: ContainerSnapshot): void {
     const id = snap.id
+    // while it waits for its next try, Docker's mark is still of the run whose restart is counted, not of the next one
+    const marked = snap.oomKilled && snap.state !== 'restarting'
     if (prev && snap.restartCount > prev.restartCount) {
       const oom = snap.oomKilled || this.#oomRun.has(id)
       this.#oomRun.delete(id)
@@ -207,7 +293,7 @@ export class ContainerStates {
         list.push({ at: now, oom })
       this.#restarts.set(id, list.slice(-MAX_RESTARTS))
       this.#scheduleLapse(id, now + RESTART_WINDOW_MS)
-    } else if (snap.oomKilled) this.#oomRun.add(id)
+    } else if (marked) this.#oomRun.add(id)
     // a new run that no restart policy started (the panel's start or restart, which reset RestartCount): the crashes
     // before it are not this run's, so it starts with a clean record. A run that follows a 'restarting' snapshot with
     // the same RestartCount is the policy's restart of a crash already recorded: Docker raised the count before the
@@ -227,7 +313,13 @@ export class ContainerStates {
 
   #withRestarts(snap: ContainerSnapshot): ContainerSnapshot {
     const recent = this.#recentRestarts(snap.id)
-    return { ...snap, recentRestarts: recent.length, lastRestartOom: recent.at(-1)?.oom ?? false }
+    return {
+      ...snap,
+      startFailed: snap.startFailed || this.#refused.has(snap.id),
+      recentRestarts: recent.length,
+      lastRestartOom: recent.at(-1)?.oom ?? false,
+      lastExitCode: this.#lastRun.get(snap.id)?.exitCode ?? null,
+    }
   }
 
   #scheduleLapse(id: string, at: number): void {
@@ -249,6 +341,7 @@ export class ContainerStates {
   #clearRestarts(id: string): void {
     this.#restarts.delete(id)
     this.#oomRun.delete(id)
+    this.#lastRun.delete(id)
     clearTimeout(this.#lapse.get(id))
     this.#lapse.delete(id)
   }
@@ -256,6 +349,7 @@ export class ContainerStates {
   #forget(id: string): void {
     this.#byId.delete(id)
     this.#details.delete(id)
+    this.#refused.delete(id)
     this.#serviceOf.delete(id)
     this.#clearRestarts(id)
   }
@@ -338,6 +432,10 @@ export class ContainerStates {
         return
       }
       this.#stream = stream
+      // a container can have crashed while there was none: how the run before that one ended is not its reason. An
+      // inspect or the next 'die' gives it again. When that run began still holds for its lines: the last one began
+      // then, or later
+      for (const run of this.#lastRun.values()) run.exitCode = null
       const live = stream
       let buf = ''
       live.on('data', (chunk: Buffer) => {
@@ -392,6 +490,10 @@ export class ContainerStates {
     if (serviceId) this.#serviceOf.set(id, serviceId)
     // noted at once: oom, die and start can all arrive before the inspect below, which then sees OOMKilled cleared
     if (action === 'oom') this.#oomRun.add(id)
+    // and the run's exit code and start, for which that inspect gives 0 and the start of the next one
+    const exitCode = Number(attrs.exitCode)
+    if (action === 'die' && Number.isInteger(exitCode))
+      this.#lastRun.set(id, { exitCode, startedAt: this.#byId.get(id)?.startedAt ?? null })
     // coalesce bursts (die → restart → start) into one inspect
     clearTimeout(this.#pending.get(id))
     this.#pending.set(

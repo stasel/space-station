@@ -9,7 +9,7 @@ import {
   parseCidr,
   type ServiceSpec,
 } from '@space-station/shared'
-import { afterAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type App, DockerHolder } from '#/app.ts'
 import { storeSpec } from '#/core/specs.ts'
 import { listAudit } from '#/db/audit.ts'
@@ -334,6 +334,7 @@ const states = {
   get: () => null,
   inspect: async (): Promise<ContainerSnapshot | null> => null,
   details: async () => null,
+  startRefused: async (_id: string, _err: unknown) => {},
 }
 const engine = new Engine(app, states as unknown as ContainerStates)
 ;(app as { engine: Engine }).engine = engine
@@ -1320,9 +1321,15 @@ describe('at start', () => {
     const s = await cutShort()
     s.api2.State = 'exited'
     const restore = refuseStarts()
+    const noted = vi.spyOn(states, 'startRefused')
     try {
       const r = await api.networks.recreate({ kind: 'project', id: s.pid })
       expect(r).toMatchObject({ started: [], notStarted: ['shop-api-2: port is already allocated'] })
+      // no event tells of it: its service's page says why, with Docker's answer
+      expect(noted).toHaveBeenCalledExactlyOnceWith(
+        s.api2.Id,
+        expect.objectContaining({ statusCode: 500, message: 'port is already allocated' }),
+      )
       expect(recreatedText(r)).toEqual({
         title: 'Network recreated, but a container did not start',
         description:
@@ -1330,6 +1337,7 @@ describe('at start', () => {
         warning: true,
       })
     } finally {
+      noted.mockRestore()
       restore()
     }
     expect(s.api2.State).toBe('exited')

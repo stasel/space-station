@@ -46,6 +46,10 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
   stopped, image, variables, limits, ports, mounts, networks and DNS names) and shows what changed behind its back,
   e.g. a `docker update` or `docker network disconnect` by hand, with a redeploy to fix it. It never changes anything
   on its own ([details](docs/server-setup.md#drift-detection)).
+- **Why a service is down**: when a service that should run crashed, keeps crashing, ran out of memory or fails its
+  health check, or Docker refused to start it, its General tab says why: what happened, with the exit code and what it
+  means, how often Docker restarted it, and the last lines it printed before it went down, or Docker's own error, or
+  what the last health check printed. Secrets are masked in them.
 - **Notifications**: Space station tells you when a deploy fails, a service goes down or is back online, an update is
   available or was installed automatically, the database copy fails, a certificate fails, or a disk is nearly full. The
   bell at the top right counts what you haven't seen, in red when there is a problem among it, and opens the list, which
@@ -59,9 +63,10 @@ staged changes, and deploy. Deploys are health-checked and roll back on their ow
 - **Variables**: per service, shared per project and server-wide (Settings → Variables, for values such as `TZ`,
   `PUID` and `PGID`), with references (`${{shared.KEY}}`, `${{db.PASSWORD}}`, `${{global.TZ}}`). They
   are encrypted at rest, and a secret comes back to the browser only when you reveal, copy or edit it, which is
-  audited; it never shows up in logs. The editor suggests the names your other services use, completes a reference
-  as you type `${{` (names only, never a value), and shows what a reference resolves to when you hover it (a secret
-  stays hidden). The image name and mounts take references too (`nginx:${{global.NGINX_VERSION}}`,
+  audited; it is masked in the build and deploy logs, but not in what an app itself prints to its log. The editor
+  suggests the names your other services use, completes a reference as you type `${{` (names only, never a value), and
+  shows what a reference resolves to when you hover it (a secret stays hidden). The image name and mounts take
+  references too (`nginx:${{global.NGINX_VERSION}}`,
   `${{global.STORAGE_ROOT}}/media`): a change of the variable redeploys the services that use it, and a deployment
   keeps what it resolved to, so a rollback runs the same image and folders.
 - **Ports**: other containers on a service's networks reach all its ports. Port mappings forward a host port to a
